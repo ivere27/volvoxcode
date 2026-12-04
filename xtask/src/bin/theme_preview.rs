@@ -440,7 +440,7 @@ fn build_left_pane(t: &Theme) -> Vec<Line> {
             Span::new("   ", t.text, bg),
             Span::new("⡠⠔⠊⠉⠉⠑⠢⢄", membrane_top, bg).bold(),
             Span::new("      ", t.text, bg),
-            Span::new("volvoxcode 0.9.0", t.text, bg).bold(),
+            Span::new("volvoxcode X.Y.Z", t.text, bg).bold(),
             Span::new(" (ui)", t.muted, bg),
         ],
         vec![
