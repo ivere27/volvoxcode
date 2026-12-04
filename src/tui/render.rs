@@ -146,78 +146,293 @@ fn shortcut_section_lines(section: &ShortcutSection, col_w: usize) -> Vec<markdo
     rows
 }
 
-fn shortcuts_panel_rows(width: usize) -> Vec<markdown::Line> {
-    if width == 0 {
-        return Vec::new();
-    }
-    if width >= SHORTCUTS_TWO_COL_MIN_WIDTH {
-        let left_w = width.saturating_sub(1) / 2;
-        let right_w = width.saturating_sub(left_w + 1);
-        let mut left_rows = Vec::new();
-        for (i, section) in SHORTCUT_SECTIONS[..2].iter().enumerate() {
-            if i > 0 {
-                left_rows.push(Vec::new());
-            }
-            left_rows.extend(shortcut_section_lines(section, left_w));
+fn clip_line_to_width(line: markdown::Line, max_w: usize) -> markdown::Line {
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for span in line {
+        if used >= max_w {
+            break;
         }
-        let mut right_rows = Vec::new();
-        for (i, section) in SHORTCUT_SECTIONS[2..].iter().enumerate() {
-            if i > 0 {
-                right_rows.push(Vec::new());
-            }
-            right_rows.extend(shortcut_section_lines(section, right_w));
-        }
-        right_rows.push(Vec::new());
-        right_rows.extend(shortcut_section_lines(&SHORTCUT_QUICK_COMMANDS, right_w));
-
-        let total = left_rows.len().max(right_rows.len());
-        let mut combined = Vec::with_capacity(total);
-        for i in 0..total {
-            let mut row = Vec::new();
-            let mut lw = 0usize;
-            if let Some(l) = left_rows.get(i) {
-                for span in l {
-                    lw += span.text.width();
-                    row.push(span.clone());
-                }
-            }
-            if lw < left_w {
-                row.push(Span {
-                    text: " ".repeat(left_w - lw),
-                    face: Face::TEXT,
+        let w = span.text.width();
+        if used + w <= max_w {
+            used += w;
+            out.push(span);
+        } else {
+            let text = clip(&span.text, max_w - used);
+            if !text.is_empty() {
+                out.push(Span {
+                    text,
+                    face: span.face,
                 });
             }
-            row.push(Span {
-                text: "│".into(),
-                face: Face::SUBTLE,
-            });
-            if let Some(r) = right_rows.get(i) {
-                row.extend(r.iter().cloned());
-            }
-            combined.push(row);
+            break;
         }
-        combined
-    } else {
-        let mut rows = Vec::new();
-        for (i, section) in SHORTCUT_SECTIONS.iter().enumerate() {
-            if i > 0 {
-                rows.push(Vec::new());
-            }
-            rows.extend(shortcut_section_lines(section, width));
-        }
-        rows.push(Vec::new());
-        rows.extend(shortcut_section_lines(&SHORTCUT_QUICK_COMMANDS, width));
-        rows
     }
-}
-
-pub(super) fn shortcuts_panel_metrics(width: usize, avail_rows: usize) -> (usize, usize) {
-    let total = shortcuts_panel_rows(width).len();
-    let visible = total.min(avail_rows.saturating_sub(1));
-    (total, visible)
+    out
 }
 
 impl State {
+    fn shortcuts_banner_rows(&self, max_w: usize) -> Vec<markdown::Line> {
+        let logo_rows = super::logo::render_animated_logo(self.started.elapsed().as_millis());
+        let version = crate::build_info::display_version();
+        let commit = crate::build_info::commit_head();
+
+        // Uptime from local daemon runtime status, if reported.
+        let runtime = &self.status["runtime"];
+        let uptime_text = runtime["uptime_ms"]
+            .as_u64()
+            .map(|ms| {
+                let s = ms / 1000;
+                format!("{}h {:02}m {:02}s", s / 3600, (s / 60) % 60, s % 60)
+            })
+            .unwrap_or_else(|| "--".into());
+
+        // Local daemon health (mirrors `State::runtime_details`).
+        let age = self.last_status_at.map(|at| at.elapsed());
+        let stale =
+            self.status_disconnected || age.is_some_and(|e| e > std::time::Duration::from_secs(5));
+        let (local_text, local_face) = if self.status_disconnected {
+            ("disconnected", Face::DANGER_BOLD)
+        } else if self.last_status_at.is_none() {
+            ("waiting", Face::MUTED)
+        } else if stale {
+            ("stale", Face::DANGER_BOLD)
+        } else if !runtime.is_object() {
+            ("not reported", Face::MUTED)
+        } else if runtime["stopping"] == true {
+            ("stopping", Face::DANGER_BOLD)
+        } else {
+            ("responding", Face::HIGHLIGHT_BOLD)
+        };
+
+        // Remote / server status (mirrors `State::daemon_summary`).
+        let connection = &self.status["provider_connection"];
+        let (server_text, server_face, server_subrow) = match connection["transport"].as_str() {
+            Some("grpc") => {
+                let connected = connection["connected"] == true;
+                let addr = self.daemon_remote_addr().unwrap_or_else(|| "remote".into());
+                let state_str = if connected { "connected" } else { "offline" };
+                let face = if connected {
+                    Face::HIGHLIGHT_BOLD
+                } else {
+                    Face::DANGER_BOLD
+                };
+                let mut sub = vec![Span {
+                    text: "        ".into(),
+                    face: Face::MUTED,
+                }];
+                if let Some(emoji) = self.daemon_tls_emoji() {
+                    sub.push(Span {
+                        text: format!("{emoji} · "),
+                        face: Face::TEXT,
+                    });
+                }
+                sub.push(Span {
+                    text: state_str.into(),
+                    face,
+                });
+                if connected {
+                    if let Some(n) = connection["connected_clients"].as_u64() {
+                        let noun = if n == 1 { "host" } else { "hosts" };
+                        sub.push(Span {
+                            text: format!(" · {n} {noun}"),
+                            face: Face::MUTED,
+                        });
+                    }
+                }
+                (format!("remote {addr}"), Face::TEXT, Some(sub))
+            }
+            Some("local") => {
+                let lbl = self.daemon_label();
+                (
+                    lbl.to_owned(),
+                    if lbl == "local" {
+                        Face::HIGHLIGHT_BOLD
+                    } else {
+                        Face::DANGER_BOLD
+                    },
+                    None,
+                )
+            }
+            _ => {
+                let lbl = self.daemon_label();
+                let face = match lbl {
+                    "local" | "remote" => Face::HIGHLIGHT_BOLD,
+                    "checking" | "unknown" => Face::MUTED,
+                    _ => Face::DANGER_BOLD,
+                };
+                (lbl.to_owned(), face, None)
+            }
+        };
+
+        let mut info0 = vec![Span {
+            text: format!("volvoxcode {version}"),
+            face: Face::BOLD,
+        }];
+        if let Some(head) = commit {
+            info0.push(Span {
+                text: format!(" ({head})"),
+                face: Face::MUTED,
+            });
+        }
+        let mut local_row = vec![
+            Span {
+                text: "Local   ".into(),
+                face: Face::MUTED,
+            },
+            Span {
+                text: local_text.into(),
+                face: local_face,
+            },
+        ];
+        if !stale {
+            if let Some(clients) = runtime["connected_clients"].as_u64() {
+                let noun = if clients == 1 { "TUI" } else { "TUIs" };
+                local_row.push(Span {
+                    text: format!(" · {clients} {noun}"),
+                    face: Face::MUTED,
+                });
+            }
+        }
+        let mut info_rows: Vec<Vec<Span>> = vec![
+            info0,
+            vec![
+                Span {
+                    text: "Uptime  ".into(),
+                    face: Face::MUTED,
+                },
+                Span {
+                    text: uptime_text,
+                    face: Face::TEXT,
+                },
+            ],
+            local_row,
+            vec![
+                Span {
+                    text: "Server  ".into(),
+                    face: Face::MUTED,
+                },
+                Span {
+                    text: server_text,
+                    face: server_face,
+                },
+            ],
+        ];
+        if let Some(sub) = server_subrow {
+            info_rows.push(sub);
+        }
+
+        let total = logo_rows.len().max(info_rows.len());
+        let empty_logo_pad = " ".repeat(super::logo::LOGO_WIDTH);
+        let mut rows = Vec::with_capacity(total);
+        for idx in 0..total {
+            let mut line = vec![Span {
+                text: "  ".into(),
+                face: Face::TEXT,
+            }];
+            if let Some(logo_row) = logo_rows.get(idx) {
+                for seg in logo_row {
+                    let face = match (seg.style.rgb, seg.style.bold) {
+                        (Some((r, g, b)), true) => Face::rgb_bold(r, g, b),
+                        (Some((r, g, b)), false) => Face::rgb(r, g, b),
+                        (None, true) => Face::BOLD,
+                        (None, false) => Face::TEXT,
+                    };
+                    line.push(Span {
+                        text: seg.text.clone(),
+                        face,
+                    });
+                }
+            } else {
+                line.push(Span {
+                    text: empty_logo_pad.clone(),
+                    face: Face::TEXT,
+                });
+            }
+            if let Some(info_spans) = info_rows.get(idx) {
+                line.push(Span {
+                    text: "   ".into(),
+                    face: Face::TEXT,
+                });
+                line.extend(info_spans.iter().cloned());
+            }
+            rows.push(clip_line_to_width(line, max_w));
+        }
+        rows
+    }
+
+    fn shortcuts_panel_rows(&self, width: usize) -> Vec<markdown::Line> {
+        if width == 0 {
+            return Vec::new();
+        }
+        if width >= SHORTCUTS_TWO_COL_MIN_WIDTH {
+            let left_w = width.saturating_sub(1) / 2;
+            let right_w = width.saturating_sub(left_w + 1);
+            let mut left_rows = self.shortcuts_banner_rows(left_w);
+            for section in &SHORTCUT_SECTIONS[..2] {
+                left_rows.push(Vec::new());
+                left_rows.extend(shortcut_section_lines(section, left_w));
+            }
+
+            let mut right_rows = Vec::new();
+            for (i, section) in SHORTCUT_SECTIONS[2..].iter().enumerate() {
+                if i > 0 {
+                    right_rows.push(Vec::new());
+                }
+                right_rows.extend(shortcut_section_lines(section, right_w));
+            }
+            right_rows.push(Vec::new());
+            right_rows.extend(shortcut_section_lines(&SHORTCUT_QUICK_COMMANDS, right_w));
+
+            let total = left_rows.len().max(right_rows.len());
+            let mut combined = Vec::with_capacity(total);
+            for i in 0..total {
+                let mut row = Vec::new();
+                let mut lw = 0usize;
+                if let Some(l) = left_rows.get(i) {
+                    for span in l {
+                        lw += span.text.width();
+                        row.push(span.clone());
+                    }
+                }
+                if lw < left_w {
+                    row.push(Span {
+                        text: " ".repeat(left_w - lw),
+                        face: Face::TEXT,
+                    });
+                }
+                row.push(Span {
+                    text: "│".into(),
+                    face: Face::SUBTLE,
+                });
+                if let Some(r) = right_rows.get(i) {
+                    row.extend(r.iter().cloned());
+                }
+                combined.push(row);
+            }
+            combined
+        } else {
+            let mut rows = self.shortcuts_banner_rows(width);
+            for section in SHORTCUT_SECTIONS {
+                rows.push(Vec::new());
+                rows.extend(shortcut_section_lines(section, width));
+            }
+            rows.push(Vec::new());
+            rows.extend(shortcut_section_lines(&SHORTCUT_QUICK_COMMANDS, width));
+            rows
+        }
+    }
+
+    pub(super) fn shortcuts_panel_metrics(
+        &self,
+        width: usize,
+        avail_rows: usize,
+    ) -> (usize, usize) {
+        let total = self.shortcuts_panel_rows(width).len();
+        let visible = total.min(avail_rows.saturating_sub(1));
+        (total, visible)
+    }
+
     fn spinner(&self) -> &'static str {
         SPINNER_FRAMES[(self.started.elapsed().as_millis() / 120 % 10) as usize]
     }
@@ -2810,7 +3025,7 @@ impl State {
         if safe_w == 0 {
             return Ok(());
         }
-        let rows = shortcuts_panel_rows(safe_w);
+        let rows = self.shortcuts_panel_rows(safe_w);
         let total_body = rows.len();
         let visible_body = total_body.min(avail_rows.saturating_sub(1));
         if visible_body == 0 {

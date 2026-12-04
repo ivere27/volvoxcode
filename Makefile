@@ -26,10 +26,10 @@ export CARGO_PROFILE_RELEASE_DEBUG := 0
 export CARGO_INCREMENTAL := 1
 endif
 
-.PHONY: help proto build package publish check test test-transports test-tui theme build-linux build-windows build-macos docker-linux docker-windows docker-windows-remote docker-macos docker-runtime clean clean-dist
+.PHONY: help proto icons build package publish check test test-transports test-tui theme build-linux build-windows build-macos docker-linux docker-windows docker-windows-remote docker-macos docker-runtime clean clean-dist
 help:
 	@printf '%s\n' \
-		'make build | package | check | test | test-transports | test-tui | theme | proto' \
+		'make build | package | check | test | test-transports | test-tui | theme | icons | proto' \
 		'make build-linux | build-windows | build-macos' \
 		'make docker-linux | docker-windows | docker-windows-remote | docker-macos APPLE_SDK_DIR=/path/to/sdk-archive-directory' \
 		'make docker-runtime' \
@@ -54,6 +54,8 @@ test-tui:
 	cargo run --locked -q -p xtask -- tui $(BUILD_ARGS)
 theme:
 	cargo run -q -p xtask --bin theme_preview -- $(ARGS)
+icons:
+	cargo run --locked -q -p xtask -- icons $(ARGS)
 build-linux:
 	cargo run --locked -q -p xtask -- package --profile $(PROFILE) --target $(LINUX_TARGET)
 build-windows:

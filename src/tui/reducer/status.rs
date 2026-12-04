@@ -120,6 +120,13 @@ impl State {
                 .unwrap_or("unavailable"),
             self.status["server_id"].as_str().unwrap_or("unavailable")
         );
+        if connection["transport"] == "grpc" && connection["connected"] == true {
+            if let Some(clients) = connection["connected_clients"].as_u64() {
+                details.push_str(&format!(
+                    "\nConnected hosts: {clients} (includes this host)"
+                ));
+            }
+        }
         if let Some(error) = connection["error"]
             .as_str()
             .filter(|error| !error.is_empty())

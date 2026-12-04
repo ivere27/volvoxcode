@@ -15,7 +15,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((command, rest)) = args.split_first() else {
         eprintln!(
-            "Usage: cargo run --locked -q -p xtask -- <build|package|check|test|transports|tui|macos-cross|proto|publish|release-ci|bench> [options]"
+            "Usage: cargo run --locked -q -p xtask -- <build|package|check|test|transports|tui|macos-cross|proto|icons|publish|release-ci|bench> [options]"
         );
         std::process::exit(2);
     };
@@ -30,6 +30,7 @@ fn main() {
         "tui" => xtask::build::run_cli(&root, Action::Tui, rest),
         "macos-cross" => xtask::build::run_macos_cross(&root, rest),
         "proto" => xtask::generate::run_cli(&root),
+        "icons" => xtask::icons::run_cli(&root, rest),
         "publish" => xtask::publish::run_cli(&root, rest),
         "release-ci" => xtask::publish::run_ci_cli(&root, rest),
         "bench" => xtask::bench::run_cli(&root, rest),

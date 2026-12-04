@@ -140,81 +140,47 @@ impl State {
         };
         let workspace_label = Self::format_workspace_home(&self.options.workspace);
 
-        // Theme-independent Volvox algae palette,
-        // tuned for contrast on both dark and light terminal themes.
-        const MEMBRANE_TOP: Face = Face::rgb_bold(0x3B, 0xB8, 0x73);
-        const MEMBRANE: Face = Face::rgb(0x2E, 0x9E, 0x62);
-        const MEMBRANE_BOTTOM: Face = Face::rgb(0x23, 0x7D, 0x4E);
-        const COLONY_LIME: Face = Face::rgb_bold(0x88, 0xC9, 0x38);
-        const COLONY_EMERALD: Face = Face::rgb_bold(0x26, 0xA6, 0x5B);
-        const COLONY_DEEP: Face = Face::rgb_bold(0x1B, 0x7A, 0x4C);
-        const SPORE: Face = Face::rgb(0x6C, 0xBF, 0x64);
-
-        let mut row0 = vec![
-            ("    ".into(), Face::TEXT),
-            ("⡠⠔⠊⠉⠉⠑⠢⢄".into(), MEMBRANE_TOP),
-            ("      ".into(), Face::TEXT),
-            (format!("volvoxcode {version}"), Face::BOLD),
-        ];
+        let mut info0 = vec![(format!("volvoxcode {version}"), Face::BOLD)];
         if let Some(head) = commit {
-            row0.push((format!(" ({head})"), Face::MUTED));
+            info0.push((format!(" ({head})"), Face::MUTED));
         }
-
-        let row1 = vec![
-            ("   ".into(), Face::TEXT),
-            ("⡰⠁".into(), MEMBRANE),
-            (" ".into(), Face::TEXT),
-            ("⠛".into(), COLONY_LIME),
-            (" ".into(), Face::TEXT),
-            ("⠂".into(), SPORE),
-            (" ".into(), Face::TEXT),
-            ("⠶".into(), COLONY_EMERALD),
-            ("⠈⢆".into(), MEMBRANE),
-            ("     ".into(), Face::TEXT),
-            (account_label.clone(), account_face),
+        let info_rows: [(String, Vec<(String, Face)>); 4] = [
+            (version_label, info0),
+            (account_label.clone(), vec![(account_label, account_face)]),
+            (model_label.clone(), vec![(model_label, model_face)]),
+            (
+                workspace_label.clone(),
+                vec![(workspace_label, Face::MUTED)],
+            ),
         ];
 
-        let row2 = vec![
-            ("   ".into(), Face::TEXT),
-            ("⡇".into(), MEMBRANE),
-            (" ".into(), Face::TEXT),
-            ("⠄".into(), SPORE),
-            (" ".into(), Face::TEXT),
-            ("⣤".into(), COLONY_DEEP),
-            (" ".into(), Face::TEXT),
-            ("⠛".into(), COLONY_LIME),
-            (" ".into(), Face::TEXT),
-            ("⠐".into(), SPORE),
-            ("⢸".into(), MEMBRANE),
-            ("     ".into(), Face::TEXT),
-            (model_label.clone(), model_face),
-        ];
-
-        let row3 = vec![
-            ("   ".into(), Face::TEXT),
-            ("⠱⡀".into(), MEMBRANE_BOTTOM),
-            (" ".into(), Face::TEXT),
-            ("⠶".into(), COLONY_EMERALD),
-            (" ".into(), Face::TEXT),
-            ("⠐".into(), SPORE),
-            (" ".into(), Face::TEXT),
-            ("⠂".into(), COLONY_LIME),
-            ("⢀⠎".into(), MEMBRANE_BOTTOM),
-            ("     ".into(), Face::TEXT),
-            (workspace_label.clone(), Face::MUTED),
-        ];
-
-        let row4 = vec![
-            ("    ".into(), Face::TEXT),
-            ("⠑⠢⢄⣀⣀⡠⠔⠊".into(), MEMBRANE_BOTTOM),
-        ];
+        let total_rows = crate::tui::logo::LOGO_ROWS.len().max(info_rows.len());
+        let empty_logo_pad = " ".repeat(crate::tui::logo::LOGO_WIDTH);
 
         self.log_spans("", Vec::new());
-        self.log_spans(&version_label, row0);
-        self.log_spans(&account_label, row1);
-        self.log_spans(&model_label, row2);
-        self.log_spans(&workspace_label, row3);
-        self.log_spans("", row4);
+        for idx in 0..total_rows {
+            let mut spans = vec![("   ".into(), Face::TEXT)];
+            if let Some(logo_row) = crate::tui::logo::LOGO_ROWS.get(idx) {
+                for seg in *logo_row {
+                    let face = match (seg.style.rgb, seg.style.bold) {
+                        (Some((r, g, b)), true) => Face::rgb_bold(r, g, b),
+                        (Some((r, g, b)), false) => Face::rgb(r, g, b),
+                        (None, true) => Face::BOLD,
+                        (None, false) => Face::TEXT,
+                    };
+                    spans.push((seg.text.into(), face));
+                }
+            } else {
+                spans.push((empty_logo_pad.clone(), Face::TEXT));
+            }
+            if let Some((plain, info_spans)) = info_rows.get(idx) {
+                spans.push(("     ".into(), Face::TEXT));
+                spans.extend(info_spans.iter().cloned());
+                self.log_spans(plain, spans);
+            } else {
+                self.log_spans("", spans);
+            }
+        }
         if !has_provider {
             self.log_spans("", Vec::new());
             self.log_no_provider_guide(false);

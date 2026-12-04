@@ -25,6 +25,7 @@ pub struct Host {
     pub role: String,
     pub _lease: Option<fs::File>,
     pub(super) cache_cancel: crate::agent::CancelToken,
+    connected_clients: std::sync::OnceLock<Arc<std::sync::atomic::AtomicUsize>>,
 }
 impl Host {
     pub fn provider(root: &Path) -> Result<Arc<Self>> {
@@ -139,6 +140,7 @@ impl Host {
             role: role.into(),
             _lease: lease,
             cache_cancel: crate::agent::CancelToken::new(),
+            connected_clients: std::sync::OnceLock::new(),
         });
         host.core.start_background_tasks();
         if role == "workspace" {
@@ -148,6 +150,9 @@ impl Host {
             host.start_cache_maintenance();
         }
         Ok(host)
+    }
+    pub(super) fn attach_active_clients(&self, active: Arc<std::sync::atomic::AtomicUsize>) {
+        let _ = self.connected_clients.set(active);
     }
     pub(super) fn expected_provider_server_id(&self) -> Option<&str> {
         self.provider_connection
@@ -249,6 +254,8 @@ impl Host {
                         host_status.active_account_id = cached.active_account_id;
                         host_status.providers = cached.providers;
                         status.connected = true;
+                        status.connected_clients =
+                            cached.runtime.as_ref().map(|r| r.connected_clients);
                         status.error.clear();
                     }
                     Err(_) => {
@@ -1231,8 +1238,18 @@ impl Host {
                         })
                     })
                     .collect::<Result<_>>()?;
+                let runtime = self
+                    .connected_clients
+                    .get()
+                    .map(|counter| pb::RuntimeStatus {
+                        connected_clients: counter
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            .try_into()
+                            .unwrap_or(u32::MAX),
+                        ..Default::default()
+                    });
                 reply!(pb::HostStatus {
-                    runtime: None,
+                    runtime,
                     active_runs: self.core.orchestrator.active_run_count(),
                     pending_interactions: self
                         .core
