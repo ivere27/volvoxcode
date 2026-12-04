@@ -2,6 +2,8 @@ target
 dist
 .tools
 .git
+.env
+.env.*
 **/__pycache__
 *.log
 *.pem

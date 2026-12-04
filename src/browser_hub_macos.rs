@@ -1,29 +1,39 @@
-//! Unified macOS 2-Tier Browser Hub (`vxc __browser-viewer`).
+//! Unified macOS 2-Tier Native-Docking Browser Hub (`vxc __browser-viewer`).
 //!
-//! Renders a lightweight native AppKit 60px docked 2-tier tab header bar (zero external GUI
-//! crate dependencies, pure `libobjc` + `AppKit` FFI) and coordinates native Chrome windows
-//! directly underneath without requiring Accessibility or Screen Recording permissions:
+//! Renders a compact 60px-tall native AppKit 2-tier tab header window (`NSWindow`, zero external
+//! GUI crate dependencies, pure `libobjc` + `AppKit` + `QuartzCore` FFI) docked directly above
+//! the active native Chrome window:
 //! - **Row 1 (Accounts)**: switch between active provider accounts + `/browser`
-//!   (`Click` or `Ctrl/Cmd+1..9`); inactive accounts are hidden via `NSRunningApplication.hide()`.
+//!   (`Click` or `Ctrl/Cmd+1..9`).
 //! - **Row 2 (Workers)**: dynamically lists every open Chrome window for the active account via
-//!   CDP (`Click` or `Alt+1..9`). All worker windows of the active account are stacked at identical
-//!   docked bounds `(dock_x, dock_y, W, H)` via `Browser.setWindowBounds` and raised via
-//!   `Target.activateTarget`, while staying `document.visibilityState === "visible"` via
-//!   `--disable-features=CalculateNativeWinOcclusion`.
-//! - **Safe close**: clicking `X` or running `/account hide` hides all managed accounts and exits
-//!   the Hub without restarting Chrome.
+//!   browser-level CDP (`Click` or `Alt+1..9`).
+//! - **Native Chrome Viewport**: all open worker windows of the active account are stacked flush
+//!   beneath the header via `Browser.setWindowBounds` (100% native GPU, IME, clipboard, and zero
+//!   page-level CDP/screencast/input-emulation footprint). Inactive accounts stay hidden via
+//!   `NSRunningApplication.hide()` while remaining `document.visibilityState === "visible"`
+//!   (`--disable-features=CalculateNativeWinOcclusion`).
+//! - **Bidirectional sync**: moving/resizing the header moves/resizes all docked Chrome windows
+//!   beneath it; moving or resizing Chrome pulls the header along without requiring macOS
+//!   Accessibility permissions.
+//! - **Safe close**: clicking `X`, `Cmd+Q`, `/account hide`, or `SIGTERM` hides all managed
+//!   Chrome apps without restarting them and exits the Hub.
 #![cfg(target_os = "macos")]
 
+use std::cell::RefCell;
 use std::env;
-use std::ffi::{c_void, CString};
+use std::ffi::{c_void, CStr, CString};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use serde_json::json;
+
 use crate::browser_host::{
-    cdp_focus_target, cdp_set_windows_bounds_batch, list_cdp_windows, CdpWindowTab,
+    fetch_version, list_cdp_windows, ws_path_from_url, CdpClient, CdpWindowTab,
 };
 use crate::browser_surface::{
     clear_hub_viewer_pid_if_matches_in, format_hub_title, hub_header_hit_test, hub_tab_width,
@@ -41,6 +51,14 @@ type BoolObjC = i8;
 
 const NO: BoolObjC = 0;
 const YES: BoolObjC = 1;
+
+const MOD_CONTROL: u64 = 1 << 18;
+const MOD_OPTION: u64 = 1 << 19;
+const MOD_COMMAND: u64 = 1 << 20;
+
+const MIN_HUB_WIDTH: i32 = 320;
+const MAX_HUB_WIDTH: i32 = 3840;
+const MIN_DOCK_HEIGHT: i32 = 240;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,6 +81,14 @@ struct NSRect {
     size: NSSize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChromeBounds {
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+}
+
 #[link(name = "AppKit", kind = "framework")]
 extern "C" {}
 
@@ -75,6 +101,9 @@ extern "C" {}
 #[link(name = "objc")]
 extern "C" {
     fn objc_getClass(name: *const i8) -> Id;
+    fn objc_allocateClassPair(superclass: Id, name: *const i8, extra_bytes: usize) -> Id;
+    fn objc_registerClassPair(cls: Id);
+    fn class_addMethod(cls: Id, name: Sel, imp: *const c_void, types: *const i8) -> BoolObjC;
     fn sel_registerName(name: *const i8) -> Sel;
     fn objc_msgSend();
     #[cfg(target_arch = "x86_64")]
@@ -89,6 +118,72 @@ extern "C" fn handle_stop_signal(_sig: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
 }
 
+// ============================================================================
+// Pure Coordinate Helpers (AppKit bottom-left <-> Chrome CDP top-left)
+// ============================================================================
+
+/// Converts the Hub header window's AppKit `frame` (bottom-left origin) into Chrome CDP
+/// window bounds (top-left origin) docked flush underneath the header.
+fn appkit_header_to_chrome_bounds(
+    header_frame: NSRect,
+    primary_screen_h: f64,
+    dock_h: i32,
+) -> ChromeBounds {
+    let left = header_frame.origin.x.round() as i32;
+    let top = (primary_screen_h - header_frame.origin.y).round() as i32;
+    let width = (header_frame.size.width.round() as i32).clamp(MIN_HUB_WIDTH, MAX_HUB_WIDTH);
+    let height = dock_h.max(MIN_DOCK_HEIGHT);
+    ChromeBounds {
+        left,
+        top,
+        width,
+        height,
+    }
+}
+
+/// Converts Chrome CDP window bounds (top-left origin) into the Hub header window's AppKit
+/// `frame` (bottom-left origin) docked flush on top of Chrome.
+///
+/// If Chrome was dragged too close to the macOS menu bar so the header would overflow above
+/// `visible_top`, clamps the header below the menu bar and returns `Some(adjusted_chrome)` so
+/// the caller can nudge Chrome down beneath the header instead of overlapping Chrome's tab bar.
+fn chrome_bounds_to_appkit_header(
+    chrome: ChromeBounds,
+    primary_screen_h: f64,
+    visible_top: f64,
+    header_frame_h: f64,
+) -> (NSRect, Option<ChromeBounds>) {
+    let raw_y = primary_screen_h - f64::from(chrome.top);
+    let max_y = visible_top - header_frame_h;
+    let clamped_y = raw_y.min(max_y);
+    let width = chrome.width.clamp(MIN_HUB_WIDTH, MAX_HUB_WIDTH);
+    let header = NSRect {
+        origin: NSPoint {
+            x: f64::from(chrome.left),
+            y: clamped_y,
+        },
+        size: NSSize {
+            width: f64::from(width),
+            height: header_frame_h,
+        },
+    };
+    let adjusted_chrome = if (raw_y - clamped_y).abs() >= 1.0 {
+        Some(ChromeBounds {
+            left: chrome.left,
+            top: (primary_screen_h - clamped_y).round() as i32,
+            width,
+            height: chrome.height.max(MIN_DOCK_HEIGHT),
+        })
+    } else {
+        None
+    };
+    (header, adjusted_chrome)
+}
+
+// ============================================================================
+// Minimal Objective-C / AppKit FFI Helpers
+// ============================================================================
+
 unsafe fn cls(name: &str) -> Id {
     let c = CString::new(name).unwrap();
     objc_getClass(c.as_ptr())
@@ -97,6 +192,11 @@ unsafe fn cls(name: &str) -> Id {
 unsafe fn sel(name: &str) -> Sel {
     let c = CString::new(name).unwrap();
     sel_registerName(c.as_ptr())
+}
+
+unsafe fn add_method(class: Id, name: &str, imp: *const c_void, types: &str) {
+    let t = CString::new(types).unwrap();
+    let _ = class_addMethod(class, sel(name), imp, t.as_ptr());
 }
 
 unsafe fn msg0_id(obj: Id, s: &str) -> Id {
@@ -152,6 +252,12 @@ unsafe fn msg1_void_id(obj: Id, s: &str, a: Id) {
     f(obj, sel(s), a);
 }
 
+unsafe fn msg1_bool_id(obj: Id, s: &str, a: Id) -> bool {
+    let f: extern "C" fn(Id, Sel, Id) -> BoolObjC =
+        std::mem::transmute(objc_msgSend as *const c_void);
+    f(obj, sel(s), a) != NO
+}
+
 unsafe fn msg1_void_bool(obj: Id, s: &str, a: BoolObjC) {
     let f: extern "C" fn(Id, Sel, BoolObjC) = std::mem::transmute(objc_msgSend as *const c_void);
     f(obj, sel(s), a);
@@ -162,10 +268,42 @@ unsafe fn msg1_void_i64(obj: Id, s: &str, a: i64) {
     f(obj, sel(s), a);
 }
 
+unsafe fn msg1_void_size(obj: Id, s: &str, sz: NSSize) {
+    let f: extern "C" fn(Id, Sel, NSSize) = std::mem::transmute(objc_msgSend as *const c_void);
+    f(obj, sel(s), sz);
+}
+
+unsafe fn msg1_void_rect(obj: Id, s: &str, r: NSRect) {
+    let f: extern "C" fn(Id, Sel, NSRect) = std::mem::transmute(objc_msgSend as *const c_void);
+    f(obj, sel(s), r);
+}
+
 unsafe fn msg1_id_rect(obj: Id, s: &str, r: NSRect) -> Id {
     let f: extern "C" fn(Id, Sel, NSRect) -> Id =
         std::mem::transmute(objc_msgSend as *const c_void);
     f(obj, sel(s), r)
+}
+
+unsafe fn set_window_frame(window: Id, frame: NSRect, display: bool) {
+    let f: extern "C" fn(Id, Sel, NSRect, BoolObjC) =
+        std::mem::transmute(objc_msgSend as *const c_void);
+    f(
+        window,
+        sel("setFrame:display:"),
+        frame,
+        if display { YES } else { NO },
+    );
+}
+
+unsafe fn convert_point_from_window(view: Id, pt: NSPoint) -> NSPoint {
+    let f: extern "C" fn(Id, Sel, NSPoint, Id) -> NSPoint =
+        std::mem::transmute(objc_msgSend as *const c_void);
+    f(
+        view,
+        sel("convertPoint:fromView:"),
+        pt,
+        std::ptr::null_mut(),
+    )
 }
 
 unsafe fn nsstring(text: &str) -> Id {
@@ -184,7 +322,7 @@ unsafe fn nsstring_to_rust(ns_str: Id) -> String {
     if ptr.is_null() {
         return String::new();
     }
-    std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
+    CStr::from_ptr(ptr).to_string_lossy().into_owned()
 }
 
 unsafe fn nscolor_rgb(rgb: u32) -> Id {
@@ -221,8 +359,8 @@ unsafe fn add_colored_box(parent: Id, x: f64, y: f64, w: f64, h: f64, rgb: u32) 
         NSRect {
             origin: NSPoint { x, y },
             size: NSSize {
-                width: w,
-                height: h,
+                width: w.max(0.0),
+                height: h.max(0.0),
             },
         },
     );
@@ -234,7 +372,6 @@ unsafe fn add_colored_box(parent: Id, x: f64, y: f64, w: f64, h: f64, rgb: u32) 
         msg1_void_id(layer, "setBackgroundColor:", cg_color);
     }
     msg1_void_id(parent, "addSubview:", view);
-    // Balance alloc/initWithFrame (+1) now that parent retains the subview.
     msg0_void(view, "release");
     view
 }
@@ -248,8 +385,8 @@ unsafe fn add_label(parent: Id, x: f64, y: f64, w: f64, h: f64, text: &str, rgb:
         NSRect {
             origin: NSPoint { x, y },
             size: NSSize {
-                width: w,
-                height: h,
+                width: w.max(1.0),
+                height: h.max(1.0),
             },
         },
     );
@@ -263,12 +400,36 @@ unsafe fn add_label(parent: Id, x: f64, y: f64, w: f64, h: f64, text: &str, rgb:
     // NSLineBreakByTruncatingTail = 4
     msg1_void_i64(field, "setLineBreakMode:", 4);
     msg1_void_id(parent, "addSubview:", field);
-    // Balance alloc/initWithFrame (+1) now that parent retains the subview.
     msg0_void(field, "release");
 }
 
-/// Returns the height of the primary display (`NSScreen.screens[0]`), which defines the global
-/// AppKit `(0, 0)` origin for multi-monitor coordinate conversion.
+unsafe fn main_screen_visible_frame() -> NSRect {
+    let screen = msg0_id(cls("NSScreen"), "mainScreen");
+    if !screen.is_null() {
+        return msg0_rect(screen, "visibleFrame");
+    }
+    NSRect {
+        origin: NSPoint { x: 0.0, y: 0.0 },
+        size: NSSize {
+            width: 1440.0,
+            height: 900.0,
+        },
+    }
+}
+
+/// Returns the visible frame of the screen currently hosting `window`, falling back to `mainScreen`.
+unsafe fn window_screen_visible_frame(window: Id) -> NSRect {
+    if !window.is_null() {
+        let screen = msg0_id(window, "screen");
+        if !screen.is_null() {
+            return msg0_rect(screen, "visibleFrame");
+        }
+    }
+    main_screen_visible_frame()
+}
+
+/// Returns the full height of the primary display (`NSScreen.screens[0].frame.size.height`),
+/// which is the reference origin for converting AppKit bottom-left Y to Chrome top-left Y.
 unsafe fn primary_screen_height() -> f64 {
     let screens = msg0_id(cls("NSScreen"), "screens");
     if !screens.is_null() && msg0_u64(screens, "count") > 0 {
@@ -276,44 +437,1052 @@ unsafe fn primary_screen_height() -> f64 {
             std::mem::transmute(objc_msgSend as *const c_void);
         let primary = obj_at(screens, sel("objectAtIndex:"), 0);
         if !primary.is_null() {
-            return msg0_rect(primary, "frame").size.height.max(480.0);
+            let h = msg0_rect(primary, "frame").size.height;
+            if h.is_finite() && h > 100.0 {
+                return h;
+            }
         }
     }
-    let screen = msg0_id(cls("NSScreen"), "mainScreen");
-    if screen.is_null() {
-        return 1080.0;
+    let main = msg0_id(cls("NSScreen"), "mainScreen");
+    if !main.is_null() {
+        let h = msg0_rect(main, "frame").size.height;
+        if h.is_finite() && h > 100.0 {
+            return h;
+        }
     }
-    msg0_rect(screen, "frame").size.height.max(480.0)
+    900.0
 }
 
-/// Directly hides or unhides a Chrome process via AppKit `NSRunningApplication` without spawning
-/// `osascript` subprocesses on the UI thread.
-unsafe fn set_running_app_visible(pid: u32, visible: bool, activate: bool) {
+unsafe fn running_app_for_pid(pid: u32) -> Id {
     if pid == 0 {
-        return;
+        return std::ptr::null_mut();
     }
-    let running_app_fn: extern "C" fn(Id, Sel, i32) -> Id =
-        std::mem::transmute(objc_msgSend as *const c_void);
-    let app = running_app_fn(
+    let f: extern "C" fn(Id, Sel, i32) -> Id = std::mem::transmute(objc_msgSend as *const c_void);
+    f(
         cls("NSRunningApplication"),
         sel("runningApplicationWithProcessIdentifier:"),
         pid as i32,
-    );
-    if app.is_null() {
-        return;
-    }
-    if visible {
-        let _ = msg0_bool(app, "unhide");
-        if activate {
-            let activate_fn: extern "C" fn(Id, Sel, u64) -> BoolObjC =
-                std::mem::transmute(objc_msgSend as *const c_void);
-            // NSApplicationActivateAllWindows (1) | NSApplicationActivateIgnoringOtherApps (2)
-            let _ = activate_fn(app, sel("activateWithOptions:"), 3);
-        }
-    } else {
+    )
+}
+
+/// Directly hides a managed Chrome process via AppKit `NSRunningApplication.hide()`.
+unsafe fn hide_running_app(pid: u32) {
+    let app = running_app_for_pid(pid);
+    if !app.is_null() {
         let _ = msg0_bool(app, "hide");
     }
 }
+
+/// Unhides and optionally activates a managed Chrome process via AppKit `NSRunningApplication`.
+unsafe fn show_running_app(pid: u32, activate: bool) {
+    let app = running_app_for_pid(pid);
+    if !app.is_null() {
+        let _ = msg0_bool(app, "unhide");
+        if activate {
+            // NSApplicationActivateAllWindows (1) | NSApplicationActivateIgnoringOtherApps (2) = 3
+            let act_fn: extern "C" fn(Id, Sel, u64) -> BoolObjC =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let _ = act_fn(app, sel("activateWithOptions:"), 3);
+        }
+    }
+}
+
+unsafe fn stop_nsapp_immediately() {
+    let app = msg0_id(cls("NSApplication"), "sharedApplication");
+    msg1_void_id(app, "stop:", std::ptr::null_mut());
+    // Post a synthetic NSEventTypeApplicationDefined (15) event so `[NSApp run]` wakes up now.
+    let ev_fn: extern "C" fn(Id, Sel, u64, NSPoint, u64, f64, i64, Id, i16, i64, i64) -> Id =
+        std::mem::transmute(objc_msgSend as *const c_void);
+    let ev = ev_fn(
+        cls("NSEvent"),
+        sel("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
+        15,
+        NSPoint { x: 0.0, y: 0.0 },
+        0,
+        0.0,
+        0,
+        std::ptr::null_mut(),
+        0,
+        0,
+        0,
+    );
+    if !ev.is_null() {
+        let post_fn: extern "C" fn(Id, Sel, Id, BoolObjC) =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        post_fn(app, sel("postEvent:atStart:"), ev, YES);
+    }
+}
+
+// ============================================================================
+// Off-Thread Browser-Level CDP Docking Bridge (Zero Page-Level CDP Footprint)
+// ============================================================================
+
+enum DockCmd {
+    /// Stacks all open worker windows of `port` into `bounds` beneath the Hub header and
+    /// optionally focuses `target_id`.
+    DockWindows {
+        port: u16,
+        window_ids: Vec<i64>,
+        target_id: Option<String>,
+        bounds: ChromeBounds,
+    },
+    /// Refreshes the list of open Chrome windows for `port` off the main AppKit thread.
+    RefreshWorkers {
+        port: u16,
+        activate_after: bool,
+    },
+    /// Queries `Browser.getWindowBounds` for the active Chrome window so the header can follow.
+    PollBounds {
+        port: u16,
+        window_id: i64,
+        generation: u64,
+    },
+    Shutdown,
+}
+
+type WorkersSlot = Arc<Mutex<Option<(u16, bool, Vec<CdpWindowTab>)>>>;
+type BoundsSlot = Arc<Mutex<Option<(u16, i64, u64, ChromeBounds)>>>;
+
+struct DockBridge {
+    tx: mpsc::Sender<DockCmd>,
+    workers_out: WorkersSlot,
+    bounds_out: BoundsSlot,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl DockBridge {
+    fn spawn() -> Self {
+        let (tx, rx) = mpsc::channel();
+        let workers_out: WorkersSlot = Arc::new(Mutex::new(None));
+        let bounds_out: BoundsSlot = Arc::new(Mutex::new(None));
+        let w_slot = workers_out.clone();
+        let b_slot = bounds_out.clone();
+
+        let worker = std::thread::Builder::new()
+            .name("macos-hub-dock".into())
+            .spawn(move || run_dock_worker(rx, w_slot, b_slot))
+            .ok();
+
+        Self {
+            tx,
+            workers_out,
+            bounds_out,
+            worker,
+        }
+    }
+
+    fn send(&self, cmd: DockCmd) {
+        let _ = self.tx.send(cmd);
+    }
+
+    fn take_refreshed_workers(&self) -> Option<(u16, bool, Vec<CdpWindowTab>)> {
+        self.workers_out.lock().ok().and_then(|mut g| g.take())
+    }
+
+    fn take_polled_bounds(&self) -> Option<(u16, i64, u64, ChromeBounds)> {
+        self.bounds_out.lock().ok().and_then(|mut g| g.take())
+    }
+
+    fn shutdown(&mut self) {
+        let _ = self.tx.send(DockCmd::Shutdown);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Persistent single-port browser-level CDP connection cache owned by `run_dock_worker` so
+/// periodic `PollBounds` / drag updates reuse one WebSocket instead of spawning threads every tick.
+struct CachedBrowserCdp {
+    conn: Option<(u16, CdpClient)>,
+}
+
+impl CachedBrowserCdp {
+    fn new() -> Self {
+        Self { conn: None }
+    }
+
+    fn invalidate(&mut self) {
+        self.conn = None;
+    }
+
+    fn get_or_connect(&mut self, port: u16) -> Option<&mut CdpClient> {
+        let needs_reconnect = match self.conn.as_ref() {
+            Some((p, c)) => *p != port || c.is_invalid(),
+            None => true,
+        };
+        if needs_reconnect {
+            self.conn = None;
+            let ver = fetch_version(port).ok()?;
+            let ws_path = ws_path_from_url(&ver.ws_url).ok()?;
+            let client = CdpClient::connect(port, &ws_path).ok()?;
+            self.conn = Some((port, client));
+        }
+        let (_, client) = self.conn.as_mut()?;
+        client.set_control(
+            crate::agent::CancelToken::new(),
+            Instant::now() + Duration::from_millis(1200),
+        );
+        Some(client)
+    }
+
+    fn set_windows_bounds(
+        &mut self,
+        port: u16,
+        window_ids: &[i64],
+        target_id: Option<&str>,
+        b: ChromeBounds,
+    ) {
+        if window_ids.is_empty() && target_id.is_none() {
+            return;
+        }
+        let bounds_val = json!({
+            "left": b.left,
+            "top": b.top,
+            "width": b.width.clamp(MIN_HUB_WIDTH, MAX_HUB_WIDTH),
+            "height": b.height.max(MIN_DOCK_HEIGHT),
+            "windowState": "normal"
+        });
+        for attempt in 0..2 {
+            let Some(cdp) = self.get_or_connect(port) else {
+                return;
+            };
+            let mut failed = false;
+            for &window_id in window_ids {
+                if cdp
+                    .call(
+                        "Browser.setWindowBounds",
+                        json!({ "windowId": window_id, "bounds": bounds_val }),
+                    )
+                    .is_err()
+                {
+                    failed = true;
+                    break;
+                }
+            }
+            if !failed {
+                if let Some(tid) = target_id {
+                    if cdp
+                        .call("Target.activateTarget", json!({ "targetId": tid }))
+                        .is_err()
+                    {
+                        failed = true;
+                    }
+                }
+            }
+            if !failed {
+                return;
+            }
+            self.invalidate();
+            if attempt == 1 {
+                return;
+            }
+        }
+    }
+
+    fn get_window_bounds(&mut self, port: u16, window_id: i64) -> Option<ChromeBounds> {
+        for attempt in 0..2 {
+            let cdp = self.get_or_connect(port)?;
+            match cdp.call("Browser.getWindowBounds", json!({ "windowId": window_id })) {
+                Ok(res) => {
+                    let bounds = res.get("bounds")?;
+                    let state = bounds
+                        .get("windowState")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("normal");
+                    if state == "minimized" || state == "fullscreen" {
+                        return None;
+                    }
+                    let left = bounds.get("left")?.as_i64()? as i32;
+                    let top = bounds.get("top")?.as_i64()? as i32;
+                    let width = bounds.get("width")?.as_i64()? as i32;
+                    let height = bounds.get("height")?.as_i64()? as i32;
+                    if width < 100 || height < 100 {
+                        return None;
+                    }
+                    return Some(ChromeBounds {
+                        left,
+                        top,
+                        width,
+                        height,
+                    });
+                }
+                Err(_) => {
+                    self.invalidate();
+                    if attempt == 1 {
+                        return None;
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+fn run_dock_worker(rx: mpsc::Receiver<DockCmd>, workers_out: WorkersSlot, bounds_out: BoundsSlot) {
+    let mut cached_cdp = CachedBrowserCdp::new();
+
+    while let Ok(first) = rx.recv() {
+        // Coalesce bursty drag/resize commands so we only send the latest bounds to Chrome.
+        let mut latest_dock: Option<(u16, Vec<i64>, Option<String>, ChromeBounds)> = None;
+        let mut refresh_req: Option<(u16, bool)> = None;
+        let mut poll_bounds: Option<(u16, i64, u64)> = None;
+        let mut shutdown = false;
+
+        let mut consume = |cmd: DockCmd| match cmd {
+            DockCmd::DockWindows {
+                port,
+                window_ids,
+                target_id,
+                bounds,
+            } => {
+                let merged_target = target_id.or_else(|| {
+                    latest_dock
+                        .as_ref()
+                        .filter(|(p, _, _, _)| *p == port)
+                        .and_then(|(_, _, tid, _)| tid.clone())
+                });
+                latest_dock = Some((port, window_ids, merged_target, bounds));
+            }
+            DockCmd::RefreshWorkers {
+                port,
+                activate_after,
+            } => {
+                let merged_activate = activate_after
+                    || refresh_req
+                        .as_ref()
+                        .is_some_and(|(p, act)| *p == port && *act);
+                refresh_req = Some((port, merged_activate));
+            }
+            DockCmd::PollBounds {
+                port,
+                window_id,
+                generation,
+            } => {
+                poll_bounds = Some((port, window_id, generation));
+            }
+            DockCmd::Shutdown => {
+                shutdown = true;
+            }
+        };
+
+        consume(first);
+        while let Ok(next) = rx.try_recv() {
+            consume(next);
+        }
+
+        if shutdown {
+            break;
+        }
+
+        if let Some((port, window_ids, target_id, bounds)) = latest_dock {
+            cached_cdp.set_windows_bounds(port, &window_ids, target_id.as_deref(), bounds);
+        }
+        if let Some((port, activate_after)) = refresh_req {
+            let list = list_cdp_windows(port);
+            if let Ok(mut g) = workers_out.lock() {
+                *g = Some((port, activate_after, list));
+            }
+        }
+        if let Some((port, window_id, generation)) = poll_bounds {
+            if let Some(b) = cached_cdp.get_window_bounds(port, window_id) {
+                if let Ok(mut g) = bounds_out.lock() {
+                    *g = Some((port, window_id, generation, b));
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Hub State & AppKit Event Handlers
+// ============================================================================
+
+struct MacHubState {
+    home: PathBuf,
+    discover_hub: bool,
+    window: Id,
+    header_view: Id,
+    header_w: u16,
+    dock_h: i32,
+    entries: Vec<BrowserHubEntry>,
+    active_account: usize,
+    workers: Vec<CdpWindowTab>,
+    active_worker: usize,
+    active_window_id: Option<i64>,
+    last_docked_bounds: Option<ChromeBounds>,
+    dock_generation: u64,
+    suppress_header_move_until: Instant,
+    suppress_poll_until: Instant,
+    bridge: DockBridge,
+    last_refresh: Instant,
+    last_bounds_poll: Instant,
+    closing: bool,
+}
+
+thread_local! {
+    static HUB_STATE: RefCell<Option<MacHubState>> = const { RefCell::new(None) };
+}
+
+impl MacHubState {
+    unsafe fn hide_all_managed(&self) {
+        for entry in &self.entries {
+            if entry.pid != 0 {
+                hide_running_app(entry.pid);
+            }
+        }
+    }
+
+    unsafe fn hide_inactive_accounts(&self) {
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if idx != self.active_account && entry.pid != 0 {
+                hide_running_app(entry.pid);
+            }
+        }
+    }
+
+    unsafe fn update_title(&self) {
+        if let Some(entry) = self.entries.get(self.active_account) {
+            let title = format_hub_title(&entry.label, self.active_worker, self.workers.len());
+            msg1_void_id(self.window, "setTitle:", nsstring(&title));
+        }
+    }
+
+    unsafe fn sync_header_view_width_from_window(&mut self) {
+        let content = msg0_rect(msg0_id(self.window, "contentView"), "bounds");
+        let new_w = (content.size.width.round() as i32).clamp(MIN_HUB_WIDTH, MAX_HUB_WIDTH) as u16;
+        if new_w != self.header_w {
+            self.header_w = new_w;
+            msg1_void_rect(
+                self.header_view,
+                "setFrame:",
+                NSRect {
+                    origin: NSPoint { x: 0.0, y: 0.0 },
+                    size: NSSize {
+                        width: f64::from(self.header_w),
+                        height: f64::from(HUB_HEADER_HEIGHT),
+                    },
+                },
+            );
+            self.rebuild_header_views();
+        }
+    }
+
+    unsafe fn rebuild_header_views(&self) {
+        let subviews = msg0_id(self.header_view, "subviews");
+        let subviews_copy = msg0_id(subviews, "copy");
+        let count = msg0_u64(subviews_copy, "count");
+        let obj_at: extern "C" fn(Id, Sel, u64) -> Id =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        for i in 0..count {
+            let sub = obj_at(subviews_copy, sel("objectAtIndex:"), i);
+            msg0_void(sub, "removeFromSuperview");
+        }
+        msg0_void(subviews_copy, "release");
+
+        let w = f64::from(self.header_w);
+        let acc_h = f64::from(HUB_ACCOUNT_BAR_HEIGHT);
+        let wrk_h = f64::from(HUB_HEADER_HEIGHT - HUB_ACCOUNT_BAR_HEIGHT);
+
+        // AppKit Y=0 is bottom of header_view: Row 2 is [0..wrk_h], Row 1 is [wrk_h..wrk_h+acc_h].
+        add_colored_box(self.header_view, 0.0, wrk_h, w, acc_h, HUB_COLOR_ACCOUNT_BG);
+        add_colored_box(self.header_view, 0.0, 0.0, w, wrk_h, HUB_COLOR_WORKER_BG);
+
+        // Row 1: Accounts
+        let acc_tab_w = f64::from(hub_tab_width(self.header_w, self.entries.len(), 110, 190));
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let x0 = (idx as f64) * acc_tab_w;
+            if x0 >= w {
+                break;
+            }
+            let tw = acc_tab_w.min(w - x0);
+            let is_active = idx == self.active_account;
+            let bg = if is_active {
+                HUB_COLOR_ACCOUNT_ACTIVE
+            } else {
+                HUB_COLOR_ACCOUNT_INACTIVE
+            };
+            add_colored_box(self.header_view, x0, wrk_h + 1.0, tw - 1.0, acc_h - 1.0, bg);
+            add_colored_box(
+                self.header_view,
+                x0 + tw - 1.0,
+                wrk_h,
+                1.0,
+                acc_h,
+                HUB_COLOR_BORDER,
+            );
+            if is_active {
+                add_colored_box(
+                    self.header_view,
+                    x0,
+                    wrk_h,
+                    tw - 1.0,
+                    3.0,
+                    HUB_COLOR_ACCOUNT_ACCENT,
+                );
+            }
+            let max_chars = ((tw - 16.0) / 7.0).max(4.0) as usize;
+            let text = truncate_tab_label(&format!("{}: {}", idx + 1, entry.label), max_chars);
+            add_label(
+                self.header_view,
+                x0 + 8.0,
+                wrk_h + 6.0,
+                (tw - 14.0).max(20.0),
+                18.0,
+                &text,
+                if is_active {
+                    HUB_COLOR_TEXT_ACTIVE
+                } else {
+                    HUB_COLOR_TEXT_INACTIVE
+                },
+                is_active,
+            );
+        }
+
+        // Divider
+        add_colored_box(self.header_view, 0.0, wrk_h, w, 1.0, HUB_COLOR_BORDER);
+
+        // Row 2: Workers
+        let worker_count = self.workers.len().max(1);
+        let worker_tab_w = f64::from(hub_tab_width(self.header_w, worker_count, 84, 160));
+        if self.workers.is_empty() {
+            add_label(
+                self.header_view,
+                10.0,
+                5.0,
+                w - 20.0,
+                18.0,
+                "Waiting for Chrome window...",
+                HUB_COLOR_TEXT_INACTIVE,
+                false,
+            );
+        } else {
+            for (idx, win) in self.workers.iter().enumerate() {
+                let x0 = (idx as f64) * worker_tab_w;
+                if x0 >= w {
+                    break;
+                }
+                let tw = worker_tab_w.min(w - x0);
+                let is_active = idx == self.active_worker;
+                let bg = if is_active {
+                    HUB_COLOR_WORKER_ACTIVE
+                } else {
+                    HUB_COLOR_WORKER_INACTIVE
+                };
+                add_colored_box(self.header_view, x0, 1.0, tw - 1.0, wrk_h - 1.0, bg);
+                add_colored_box(
+                    self.header_view,
+                    x0 + tw - 1.0,
+                    0.0,
+                    1.0,
+                    wrk_h,
+                    HUB_COLOR_BORDER,
+                );
+                if is_active {
+                    add_colored_box(
+                        self.header_view,
+                        x0,
+                        0.0,
+                        tw - 1.0,
+                        3.0,
+                        HUB_COLOR_WORKER_ACCENT,
+                    );
+                }
+                let max_chars = ((tw - 14.0) / 7.0).max(4.0) as usize;
+                let text = truncate_tab_label(&format!("{}: {}", idx + 1, win.label), max_chars);
+                add_label(
+                    self.header_view,
+                    x0 + 8.0,
+                    5.0,
+                    (tw - 12.0).max(20.0),
+                    17.0,
+                    &text,
+                    if is_active {
+                        HUB_COLOR_TEXT_ACTIVE
+                    } else {
+                        HUB_COLOR_TEXT_INACTIVE
+                    },
+                    is_active,
+                );
+            }
+        }
+        add_colored_box(self.header_view, 0.0, 0.0, w, 1.0, HUB_COLOR_BORDER);
+    }
+
+    unsafe fn current_dock_bounds(&self) -> ChromeBounds {
+        let frame = msg0_rect(self.window, "frame");
+        let primary_h = primary_screen_height();
+        appkit_header_to_chrome_bounds(frame, primary_h, self.dock_h)
+    }
+
+    unsafe fn dock_active_chrome(&mut self, activate_chrome: bool, activate_target: bool) {
+        let Some(entry) = self.entries.get(self.active_account).cloned() else {
+            return;
+        };
+        let Some(worker) = self.workers.get(self.active_worker).cloned() else {
+            self.active_window_id = None;
+            return;
+        };
+        let bounds = self.current_dock_bounds();
+        let all_window_ids: Vec<i64> = self.workers.iter().map(|w| w.window_id).collect();
+        self.active_window_id = Some(worker.window_id);
+        self.last_docked_bounds = Some(bounds);
+        self.dock_generation = self.dock_generation.wrapping_add(1);
+        self.suppress_poll_until = Instant::now() + Duration::from_millis(500);
+
+        self.bridge.send(DockCmd::DockWindows {
+            port: entry.port,
+            window_ids: all_window_ids,
+            target_id: activate_target.then_some(worker.target_id),
+            bounds,
+        });
+        if entry.pid != 0 {
+            show_running_app(entry.pid, activate_chrome);
+        }
+        // Keep the 60px header visible right above Chrome instead of getting buried behind it.
+        msg0_void(self.window, "orderFrontRegardless");
+    }
+
+    /// Switches to the active account asynchronously (never blocks the AppKit main thread on CDP).
+    unsafe fn apply_active_selection(&mut self, activate_chrome: bool) {
+        let Some(active_entry) = self.entries.get(self.active_account).cloned() else {
+            return;
+        };
+        self.hide_inactive_accounts();
+        self.workers.clear();
+        self.active_window_id = None;
+        self.dock_generation = self.dock_generation.wrapping_add(1);
+        self.suppress_poll_until = Instant::now() + Duration::from_millis(500);
+        if active_entry.pid != 0 {
+            show_running_app(active_entry.pid, activate_chrome);
+        }
+        self.bridge.send(DockCmd::RefreshWorkers {
+            port: active_entry.port,
+            activate_after: activate_chrome,
+        });
+        self.update_title();
+        self.rebuild_header_views();
+        msg0_void(self.window, "orderFrontRegardless");
+    }
+
+    unsafe fn select_account(&mut self, idx: usize) {
+        if idx >= self.entries.len() || idx == self.active_account {
+            return;
+        }
+        self.active_account = idx;
+        self.active_worker = 0;
+        self.apply_active_selection(true);
+    }
+
+    unsafe fn select_worker(&mut self, idx: usize) {
+        if idx >= self.workers.len() || idx == self.active_worker {
+            return;
+        }
+        self.active_worker = idx;
+        self.dock_active_chrome(true, true);
+        self.update_title();
+        self.rebuild_header_views();
+    }
+
+    unsafe fn on_header_moved_or_resized(&mut self, resized: bool) {
+        if Instant::now() < self.suppress_header_move_until {
+            return;
+        }
+        if resized {
+            self.sync_header_view_width_from_window();
+        }
+        self.dock_active_chrome(false, false);
+    }
+
+    unsafe fn follow_chrome_bounds(&mut self, bounds: ChromeBounds) {
+        if self.last_docked_bounds == Some(bounds) {
+            return;
+        }
+        self.dock_h = bounds.height.max(MIN_DOCK_HEIGHT);
+
+        let cur_frame = msg0_rect(self.window, "frame");
+        let primary_h = primary_screen_height();
+        let visible = window_screen_visible_frame(self.window);
+        let visible_top = visible.origin.y + visible.size.height;
+        let (target_frame, adjusted_chrome) =
+            chrome_bounds_to_appkit_header(bounds, primary_h, visible_top, cur_frame.size.height);
+
+        let changed = (cur_frame.origin.x - target_frame.origin.x).abs() >= 2.0
+            || (cur_frame.origin.y - target_frame.origin.y).abs() >= 2.0
+            || (cur_frame.size.width - target_frame.size.width).abs() >= 2.0;
+        if changed {
+            self.suppress_header_move_until = Instant::now() + Duration::from_millis(250);
+            set_window_frame(self.window, target_frame, true);
+            self.sync_header_view_width_from_window();
+        }
+
+        if let Some(nudged) = adjusted_chrome {
+            // Chrome was dragged right under the menu bar; nudge Chrome down so the header does
+            // not cover Chrome's tab bar.
+            self.last_docked_bounds = Some(nudged);
+            if let Some(port) = self.entries.get(self.active_account).map(|e| e.port) {
+                let all_wids: Vec<i64> = self.workers.iter().map(|w| w.window_id).collect();
+                self.dock_generation = self.dock_generation.wrapping_add(1);
+                self.suppress_poll_until = Instant::now() + Duration::from_millis(500);
+                self.bridge.send(DockCmd::DockWindows {
+                    port,
+                    window_ids: all_wids,
+                    target_id: None,
+                    bounds: nudged,
+                });
+            }
+        } else {
+            self.last_docked_bounds = Some(bounds);
+        }
+    }
+
+    unsafe fn on_timer_tick(&mut self) {
+        if self.closing {
+            return;
+        }
+        if STOP_REQUESTED.load(Ordering::SeqCst) || take_hub_stop_request_in(&self.home) {
+            self.closing = true;
+            stop_nsapp_immediately();
+            return;
+        }
+
+        // Apply async worker refresh results.
+        if let Some((port, activate_after, latest)) = self.bridge.take_refreshed_workers() {
+            if self.entries.get(self.active_account).map(|e| e.port) == Some(port) {
+                let ids_changed = latest.len() != self.workers.len()
+                    || latest
+                        .iter()
+                        .zip(self.workers.iter())
+                        .any(|(a, b)| a.window_id != b.window_id || a.target_id != b.target_id);
+                if ids_changed || activate_after {
+                    let prev_wid = self.active_window_id;
+                    self.workers = latest;
+                    if self.workers.is_empty() {
+                        self.active_worker = 0;
+                        self.active_window_id = None;
+                    } else if let Some(pos) = prev_wid
+                        .and_then(|wid| self.workers.iter().position(|w| w.window_id == wid))
+                    {
+                        self.active_worker = pos;
+                        // Re-stack all worker windows so newly spawned workers align under the header.
+                        self.dock_active_chrome(activate_after, activate_after);
+                    } else {
+                        self.active_worker = 0;
+                        self.dock_active_chrome(activate_after, true);
+                    }
+                    self.update_title();
+                    self.rebuild_header_views();
+                } else if latest != self.workers {
+                    self.workers = latest;
+                    self.update_title();
+                    self.rebuild_header_views();
+                }
+            }
+        }
+
+        // Apply async Chrome bounds poll only when it matches the latest dock generation and
+        // the user is not currently dragging/resizing the header bar.
+        let in_live_resize = msg0_bool(self.window, "inLiveResize");
+        if let Some((port, wid, gen, bounds)) = self.bridge.take_polled_bounds() {
+            if !in_live_resize
+                && gen == self.dock_generation
+                && Instant::now() >= self.suppress_poll_until
+                && self.entries.get(self.active_account).map(|e| e.port) == Some(port)
+                && self.active_window_id == Some(wid)
+            {
+                self.follow_chrome_bounds(bounds);
+            }
+        }
+
+        // Handle `/account show` focus requests.
+        if let Some(focus_port) = take_hub_focus_request_in(&self.home) {
+            if self.discover_hub {
+                let refreshed = list_hub_entries_in(&self.home);
+                if !refreshed.is_empty() {
+                    self.entries = refreshed;
+                }
+            }
+            if let Some(idx) = self.entries.iter().position(|e| e.port == focus_port) {
+                if idx == self.active_account && !self.workers.is_empty() {
+                    // Already on this account: preserve current active worker and raise both.
+                    self.dock_active_chrome(true, true);
+                } else {
+                    self.active_account = idx;
+                    self.active_worker = 0;
+                    self.apply_active_selection(true);
+                }
+            }
+            msg0_void(self.window, "orderFrontRegardless");
+        }
+
+        // Periodic Chrome bounds poll (every 250ms, off-thread, paused during header drag/dock).
+        if !in_live_resize
+            && Instant::now() >= self.suppress_poll_until
+            && self.last_bounds_poll.elapsed() >= Duration::from_millis(250)
+        {
+            self.last_bounds_poll = Instant::now();
+            if let (Some(port), Some(wid)) = (
+                self.entries.get(self.active_account).map(|e| e.port),
+                self.active_window_id,
+            ) {
+                self.bridge.send(DockCmd::PollBounds {
+                    port,
+                    window_id: wid,
+                    generation: self.dock_generation,
+                });
+            }
+        }
+
+        // Periodic account & worker list discovery (every 600ms).
+        if self.last_refresh.elapsed() >= Duration::from_millis(600) {
+            self.last_refresh = Instant::now();
+            if self.discover_hub {
+                let refreshed = list_hub_entries_in(&self.home);
+                if refreshed.is_empty() {
+                    self.closing = true;
+                    stop_nsapp_immediately();
+                    return;
+                }
+                let prev_active = self
+                    .entries
+                    .get(self.active_account)
+                    .map(|e| (e.port, e.pid));
+                let ports_changed = refreshed.len() != self.entries.len()
+                    || refreshed
+                        .iter()
+                        .zip(self.entries.iter())
+                        .any(|(a, b)| a.port != b.port || a.pid != b.pid);
+                if ports_changed {
+                    self.entries = refreshed;
+                    if let Some((prev_port, prev_pid)) = prev_active {
+                        if let Some(idx) = self.entries.iter().position(|e| e.port == prev_port) {
+                            self.active_account = idx;
+                            if self.entries[idx].pid != prev_pid {
+                                // Chrome restarted on the same port: re-show and re-dock it.
+                                self.active_worker = 0;
+                                self.apply_active_selection(false);
+                            } else {
+                                self.hide_inactive_accounts();
+                                self.update_title();
+                                self.rebuild_header_views();
+                            }
+                            return;
+                        }
+                    }
+                    self.active_account = 0;
+                    self.active_worker = 0;
+                    self.apply_active_selection(false);
+                    return;
+                } else if refreshed != self.entries {
+                    self.entries = refreshed;
+                    self.update_title();
+                    self.rebuild_header_views();
+                }
+            }
+            if let Some(port) = self.entries.get(self.active_account).map(|e| e.port) {
+                self.bridge.send(DockCmd::RefreshWorkers {
+                    port,
+                    activate_after: false,
+                });
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Objective-C Callbacks (Header View + Window Delegate)
+// ============================================================================
+
+extern "C" fn header_accepts_first_responder(_this: Id, _cmd: Sel) -> BoolObjC {
+    YES
+}
+
+extern "C" fn header_mouse_down(this: Id, _cmd: Sel, event: Id) {
+    unsafe {
+        let win_pt = msg0_point(event, "locationInWindow");
+        let pt = convert_point_from_window(this, win_pt);
+        // Convert AppKit bottom-left Y in header_view to top-down Y for hub_header_hit_test.
+        let top_y = (f64::from(HUB_HEADER_HEIGHT) - pt.y).round() as i16;
+        let x = pt.x.round() as i16;
+        HUB_STATE.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                if let Some(state) = guard.as_mut() {
+                    match hub_header_hit_test(
+                        x,
+                        top_y,
+                        state.header_w,
+                        state.entries.len(),
+                        state.workers.len(),
+                    ) {
+                        HubHeaderClick::Account(idx) => state.select_account(idx),
+                        HubHeaderClick::Worker(idx) => state.select_worker(idx),
+                        HubHeaderClick::None => {}
+                    }
+                }
+            }
+        });
+    }
+}
+
+extern "C" fn header_key_down(_this: Id, _cmd: Sel, event: Id) {
+    unsafe {
+        let mods = msg0_u64(event, "modifierFlags");
+        let chars = nsstring_to_rust(msg0_id(event, "charactersIgnoringModifiers"));
+        let Some(ch) = chars.chars().next() else {
+            return;
+        };
+        if (mods & MOD_COMMAND) != 0 && matches!(ch, 'q' | 'Q' | 'w' | 'W') {
+            HUB_STATE.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(state) = guard.as_mut() {
+                        state.closing = true;
+                    }
+                }
+            });
+            stop_nsapp_immediately();
+            return;
+        }
+        if ('1'..='9').contains(&ch) {
+            let idx = (ch as u8 - b'1') as usize;
+            let ctrl_or_cmd = (mods & (MOD_CONTROL | MOD_COMMAND)) != 0;
+            let opt = (mods & MOD_OPTION) != 0;
+            HUB_STATE.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(state) = guard.as_mut() {
+                        if ctrl_or_cmd {
+                            state.select_account(idx);
+                        } else if opt {
+                            state.select_worker(idx);
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
+extern "C" fn delegate_window_did_move(_this: Id, _cmd: Sel, _notif: Id) {
+    unsafe {
+        HUB_STATE.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                if let Some(state) = guard.as_mut() {
+                    state.on_header_moved_or_resized(false);
+                }
+            }
+        });
+    }
+}
+
+extern "C" fn delegate_window_did_resize(_this: Id, _cmd: Sel, _notif: Id) {
+    unsafe {
+        HUB_STATE.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                if let Some(state) = guard.as_mut() {
+                    state.on_header_moved_or_resized(true);
+                }
+            }
+        });
+    }
+}
+
+extern "C" fn delegate_window_will_close(_this: Id, _cmd: Sel, _notif: Id) {
+    unsafe {
+        HUB_STATE.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                if let Some(state) = guard.as_mut() {
+                    state.closing = true;
+                }
+            }
+        });
+        stop_nsapp_immediately();
+    }
+}
+
+extern "C" fn delegate_on_hub_timer(_this: Id, _cmd: Sel, _timer: Id) {
+    unsafe {
+        HUB_STATE.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                if let Some(state) = guard.as_mut() {
+                    state.on_timer_tick();
+                }
+            }
+        });
+    }
+}
+
+unsafe fn register_hub_classes() -> Result<(Id, Id), String> {
+    let header_cls = {
+        let existing = cls("VolvoxHubHeaderView");
+        if !existing.is_null() {
+            existing
+        } else {
+            let c_name = CString::new("VolvoxHubHeaderView").unwrap();
+            let c = objc_allocateClassPair(cls("NSView"), c_name.as_ptr(), 0);
+            if c.is_null() {
+                return Err("objc_allocateClassPair failed for VolvoxHubHeaderView".into());
+            }
+            #[cfg(target_arch = "aarch64")]
+            let bool_getter_types = "B@:";
+            #[cfg(not(target_arch = "aarch64"))]
+            let bool_getter_types = "c@:";
+            add_method(
+                c,
+                "acceptsFirstResponder",
+                header_accepts_first_responder as *const c_void,
+                bool_getter_types,
+            );
+            add_method(c, "mouseDown:", header_mouse_down as *const c_void, "v@:@");
+            add_method(c, "keyDown:", header_key_down as *const c_void, "v@:@");
+            objc_registerClassPair(c);
+            c
+        }
+    };
+
+    let delegate_cls = {
+        let existing = cls("VolvoxHubWindowDelegate");
+        if !existing.is_null() {
+            existing
+        } else {
+            let c_name = CString::new("VolvoxHubWindowDelegate").unwrap();
+            let c = objc_allocateClassPair(cls("NSObject"), c_name.as_ptr(), 0);
+            if c.is_null() {
+                return Err("objc_allocateClassPair failed for VolvoxHubWindowDelegate".into());
+            }
+            add_method(
+                c,
+                "windowDidMove:",
+                delegate_window_did_move as *const c_void,
+                "v@:@",
+            );
+            add_method(
+                c,
+                "windowDidResize:",
+                delegate_window_did_resize as *const c_void,
+                "v@:@",
+            );
+            add_method(
+                c,
+                "windowWillClose:",
+                delegate_window_will_close as *const c_void,
+                "v@:@",
+            );
+            add_method(
+                c,
+                "onHubTimer:",
+                delegate_on_hub_timer as *const c_void,
+                "v@:@",
+            );
+            objc_registerClassPair(c);
+            c
+        }
+    };
+
+    Ok((header_cls, delegate_cls))
+}
+
+// ============================================================================
+// Public Entrypoints
+// ============================================================================
 
 /// Spawns the singleton `vxc __browser-viewer` Hub focused on `entry`.
 pub fn spawn_viewer(entry: &BrowserHubEntry) -> Result<u32, String> {
@@ -429,269 +1598,6 @@ pub fn run_viewer_cli(args: &[String]) -> Result<(), String> {
     res
 }
 
-struct MacHubState {
-    home: PathBuf,
-    discover_hub: bool,
-    window: Id,
-    content_view: Id,
-    view_w: u16,
-    view_h: u16,
-    entries: Vec<BrowserHubEntry>,
-    active_account: usize,
-    workers: Vec<CdpWindowTab>,
-    active_worker: usize,
-    last_frame: NSRect,
-    pending_bounds_sync: Option<Instant>,
-    last_refresh: Instant,
-}
-
-impl MacHubState {
-    unsafe fn dock_bounds_cdp(&self) -> (i32, i32, u32, u32) {
-        let frame = msg0_rect(self.window, "frame");
-        let primary_h = primary_screen_height();
-        let left = frame.origin.x.round() as i32;
-        // Global AppKit origin is primary screen bottom-left; CDP top is primary screen top-left.
-        // Do not clamp to >= 0 so secondary monitors positioned above primary work accurately.
-        let top = (primary_h - frame.origin.y).round() as i32;
-        (left, top, u32::from(self.view_w), u32::from(self.view_h))
-    }
-
-    unsafe fn update_title(&self) {
-        if let Some(entry) = self.entries.get(self.active_account) {
-            let title = format_hub_title(&entry.label, self.active_worker, self.workers.len());
-            msg1_void_id(self.window, "setTitle:", nsstring(&title));
-        }
-    }
-
-    unsafe fn rebuild_header_views(&self) {
-        let subviews = msg0_id(self.content_view, "subviews");
-        let subviews_copy = msg0_id(subviews, "copy");
-        let count = msg0_u64(subviews_copy, "count");
-        let obj_at: extern "C" fn(Id, Sel, u64) -> Id =
-            std::mem::transmute(objc_msgSend as *const c_void);
-        for i in 0..count {
-            let sub = obj_at(subviews_copy, sel("objectAtIndex:"), i);
-            msg0_void(sub, "removeFromSuperview");
-        }
-        msg0_void(subviews_copy, "release");
-
-        let w = f64::from(self.view_w);
-        let acc_h = f64::from(HUB_ACCOUNT_BAR_HEIGHT);
-        let wrk_h = f64::from(HUB_HEADER_HEIGHT - HUB_ACCOUNT_BAR_HEIGHT);
-
-        // AppKit Y=0 is bottom: Row 2 is [0..wrk_h], Row 1 is [wrk_h..wrk_h+acc_h].
-        add_colored_box(
-            self.content_view,
-            0.0,
-            wrk_h,
-            w,
-            acc_h,
-            HUB_COLOR_ACCOUNT_BG,
-        );
-        add_colored_box(self.content_view, 0.0, 0.0, w, wrk_h, HUB_COLOR_WORKER_BG);
-
-        // Row 1: Accounts
-        let acc_tab_w = f64::from(hub_tab_width(self.view_w, self.entries.len(), 110, 190));
-        for (idx, entry) in self.entries.iter().enumerate() {
-            let x0 = (idx as f64) * acc_tab_w;
-            if x0 >= w {
-                break;
-            }
-            let tw = acc_tab_w.min(w - x0);
-            let is_active = idx == self.active_account;
-            let bg = if is_active {
-                HUB_COLOR_ACCOUNT_ACTIVE
-            } else {
-                HUB_COLOR_ACCOUNT_INACTIVE
-            };
-            add_colored_box(
-                self.content_view,
-                x0,
-                wrk_h + 1.0,
-                tw - 1.0,
-                acc_h - 1.0,
-                bg,
-            );
-            add_colored_box(
-                self.content_view,
-                x0 + tw - 1.0,
-                wrk_h,
-                1.0,
-                acc_h,
-                HUB_COLOR_BORDER,
-            );
-            if is_active {
-                add_colored_box(
-                    self.content_view,
-                    x0,
-                    wrk_h,
-                    tw - 1.0,
-                    3.0,
-                    HUB_COLOR_ACCOUNT_ACCENT,
-                );
-            }
-            let max_chars = ((tw - 16.0) / 7.0).max(4.0) as usize;
-            let text = truncate_tab_label(&format!("{}: {}", idx + 1, entry.label), max_chars);
-            add_label(
-                self.content_view,
-                x0 + 8.0,
-                wrk_h + 6.0,
-                (tw - 14.0).max(20.0),
-                18.0,
-                &text,
-                if is_active {
-                    HUB_COLOR_TEXT_ACTIVE
-                } else {
-                    HUB_COLOR_TEXT_INACTIVE
-                },
-                is_active,
-            );
-        }
-
-        // Divider
-        add_colored_box(self.content_view, 0.0, wrk_h, w, 1.0, HUB_COLOR_BORDER);
-
-        // Row 2: Workers
-        let worker_count = self.workers.len().max(1);
-        let worker_tab_w = f64::from(hub_tab_width(self.view_w, worker_count, 84, 160));
-        if self.workers.is_empty() {
-            add_label(
-                self.content_view,
-                10.0,
-                5.0,
-                w - 20.0,
-                18.0,
-                "Waiting for Chrome window...",
-                HUB_COLOR_TEXT_INACTIVE,
-                false,
-            );
-        } else {
-            for (idx, win) in self.workers.iter().enumerate() {
-                let x0 = (idx as f64) * worker_tab_w;
-                if x0 >= w {
-                    break;
-                }
-                let tw = worker_tab_w.min(w - x0);
-                let is_active = idx == self.active_worker;
-                let bg = if is_active {
-                    HUB_COLOR_WORKER_ACTIVE
-                } else {
-                    HUB_COLOR_WORKER_INACTIVE
-                };
-                add_colored_box(self.content_view, x0, 1.0, tw - 1.0, wrk_h - 1.0, bg);
-                add_colored_box(
-                    self.content_view,
-                    x0 + tw - 1.0,
-                    0.0,
-                    1.0,
-                    wrk_h,
-                    HUB_COLOR_BORDER,
-                );
-                if is_active {
-                    add_colored_box(
-                        self.content_view,
-                        x0,
-                        0.0,
-                        tw - 1.0,
-                        3.0,
-                        HUB_COLOR_WORKER_ACCENT,
-                    );
-                }
-                let max_chars = ((tw - 14.0) / 7.0).max(4.0) as usize;
-                let text = truncate_tab_label(&format!("{}: {}", idx + 1, win.label), max_chars);
-                add_label(
-                    self.content_view,
-                    x0 + 8.0,
-                    5.0,
-                    (tw - 12.0).max(20.0),
-                    17.0,
-                    &text,
-                    if is_active {
-                        HUB_COLOR_TEXT_ACTIVE
-                    } else {
-                        HUB_COLOR_TEXT_INACTIVE
-                    },
-                    is_active,
-                );
-            }
-        }
-        add_colored_box(self.content_view, 0.0, 0.0, w, 1.0, HUB_COLOR_BORDER);
-    }
-
-    unsafe fn hide_all_managed(&self) {
-        for entry in &self.entries {
-            if entry.pid != 0 {
-                set_running_app_visible(entry.pid, false, false);
-            }
-        }
-    }
-
-    unsafe fn apply_active_selection(&mut self, activate: bool) {
-        let Some(active_entry) = self.entries.get(self.active_account).cloned() else {
-            return;
-        };
-
-        // Hide inactive accounts directly via AppKit NSRunningApplication.hide()
-        for (idx, entry) in self.entries.iter().enumerate() {
-            if idx != self.active_account && entry.pid != 0 {
-                set_running_app_visible(entry.pid, false, false);
-            }
-        }
-        if active_entry.pid != 0 {
-            set_running_app_visible(active_entry.pid, true, activate);
-        }
-
-        self.workers = list_cdp_windows(active_entry.port);
-        if self.active_worker >= self.workers.len() {
-            self.active_worker = 0;
-        }
-
-        // Stack all worker windows of the active account at identical docked bounds below the Hub
-        // bar in a single batched CDP session so inactive workers stay `visible` yet covered.
-        let (left, top, w, h) = self.dock_bounds_cdp();
-        let ids: Vec<i64> = self.workers.iter().map(|win| win.window_id).collect();
-        let _ = cdp_set_windows_bounds_batch(active_entry.port, &ids, left, top, w, h);
-        if let Some(target) = self.workers.get(self.active_worker) {
-            let _ = cdp_focus_target(active_entry.port, &target.target_id);
-        }
-
-        self.update_title();
-        self.rebuild_header_views();
-    }
-
-    unsafe fn sync_workers_to_hub_bounds(&self) {
-        let Some(active_entry) = self.entries.get(self.active_account) else {
-            return;
-        };
-        let (left, top, w, h) = self.dock_bounds_cdp();
-        let ids: Vec<i64> = self.workers.iter().map(|win| win.window_id).collect();
-        let _ = cdp_set_windows_bounds_batch(active_entry.port, &ids, left, top, w, h);
-    }
-
-    unsafe fn select_account(&mut self, idx: usize) {
-        if idx >= self.entries.len() || idx == self.active_account {
-            return;
-        }
-        self.active_account = idx;
-        self.active_worker = 0;
-        self.apply_active_selection(true);
-    }
-
-    unsafe fn select_worker(&mut self, idx: usize) {
-        if idx >= self.workers.len() || idx == self.active_worker {
-            return;
-        }
-        self.active_worker = idx;
-        if let Some(entry) = self.entries.get(self.active_account) {
-            if let Some(target) = self.workers.get(self.active_worker) {
-                let _ = cdp_focus_target(entry.port, &target.target_id);
-            }
-        }
-        self.update_title();
-        self.rebuild_header_views();
-    }
-}
-
 fn run_macos_hub(home: PathBuf, seed: BrowserHubEntry, discover_hub: bool) -> Result<(), String> {
     STOP_REQUESTED.store(false, Ordering::SeqCst);
     unsafe {
@@ -713,28 +1619,52 @@ fn run_macos_hub(home: PathBuf, seed: BrowserHubEntry, discover_hub: bool) -> Re
         .position(|e| e.port == seed.port)
         .unwrap_or(0);
 
-    let view_w = seed.width.clamp(320, 3840) as u16;
-    let view_h = seed.height.clamp(240, 2160) as u16;
-
     unsafe {
         let pool = objc_autoreleasePoolPush();
-        let app = msg0_id(cls("NSApplication"), "sharedApplication");
-        // NSApplicationActivationPolicyAccessory = 1 (no extra Dock icon clutter)
-        msg1_void_i64(app, "setActivationPolicy:", 1);
-        // Required when pumping AppKit events manually via nextEventMatchingMask instead of [app run].
-        msg0_void(app, "finishLaunching");
+        let (header_cls, delegate_cls) = match register_hub_classes() {
+            Ok(c) => c,
+            Err(e) => {
+                objc_autoreleasePoolPop(pool);
+                return Err(e);
+            }
+        };
 
-        let screen_h = primary_screen_height();
-        let init_y = (screen_h - 120.0).max(100.0);
+        let app = msg0_id(cls("NSApplication"), "sharedApplication");
+        // NSApplicationActivationPolicyAccessory = 1 (no extra Dock icon for the 60px header bar).
+        msg1_void_i64(app, "setActivationPolicy:", 1);
+
+        let visible = main_screen_visible_frame();
+        let header_h = f64::from(HUB_HEADER_HEIGHT);
+        let max_w = (visible.size.width - 40.0).max(f64::from(MIN_HUB_WIDTH));
+        let header_w = (f64::from(seed.width)
+            .min(max_w)
+            .clamp(f64::from(MIN_HUB_WIDTH), f64::from(MAX_HUB_WIDTH)))
+        .round() as u16;
+        // Reserve ~28px for the macOS window titlebar + 60px header content above Chrome.
+        let approx_bar_h = header_h + 28.0;
+        let max_dock_h =
+            (visible.size.height - approx_bar_h - 24.0).max(f64::from(MIN_DOCK_HEIGHT));
+        let dock_h = (f64::from(seed.height)
+            .min(max_dock_h)
+            .clamp(f64::from(MIN_DOCK_HEIGHT), 2160.0))
+        .round() as i32;
+
+        let origin_x =
+            visible.origin.x + ((visible.size.width - f64::from(header_w)) * 0.5).max(0.0);
+        let origin_y = visible.origin.y + f64::from(dock_h);
+
         let content_rect = NSRect {
-            origin: NSPoint { x: 80.0, y: init_y },
+            origin: NSPoint {
+                x: origin_x.round(),
+                y: origin_y.round(),
+            },
             size: NSSize {
-                width: f64::from(view_w),
-                height: f64::from(HUB_HEADER_HEIGHT),
+                width: f64::from(header_w),
+                height: header_h,
             },
         };
-        // Titled (1) | Closable (2) — omit Miniaturizable (4) so close (`X`) consistently hides.
-        let style_mask: u64 = 1 | 2;
+        // Titled (1) | Closable (2) | Resizable (8)
+        let style_mask: u64 = 1 | 2 | 8;
         // NSBackingStoreBuffered = 2
         let backing: u64 = 2;
         let win_alloc = msg0_id(cls("NSWindow"), "alloc");
@@ -753,230 +1683,164 @@ fn run_macos_hub(home: PathBuf, seed: BrowserHubEntry, discover_hub: bool) -> Re
             return Err("NSWindow creation failed for macOS Browser Hub".into());
         }
         msg1_void_bool(window, "setReleasedWhenClosed:", NO);
-        msg1_void_id(window, "makeKeyAndOrderFront:", std::ptr::null_mut());
-        msg1_void_bool(app, "activateIgnoringOtherApps:", YES);
+        // Lock content height to HUB_HEADER_HEIGHT while allowing horizontal width resize.
+        msg1_void_size(
+            window,
+            "setContentMinSize:",
+            NSSize {
+                width: f64::from(MIN_HUB_WIDTH),
+                height: header_h,
+            },
+        );
+        msg1_void_size(
+            window,
+            "setContentMaxSize:",
+            NSSize {
+                width: f64::from(MAX_HUB_WIDTH),
+                height: header_h,
+            },
+        );
 
         let content_view = msg0_id(window, "contentView");
-        let initial_frame = msg0_rect(window, "frame");
+        let header_view = msg1_id_rect(
+            msg0_id(header_cls, "alloc"),
+            "initWithFrame:",
+            NSRect {
+                origin: NSPoint { x: 0.0, y: 0.0 },
+                size: NSSize {
+                    width: f64::from(header_w),
+                    height: header_h,
+                },
+            },
+        );
+        msg1_void_id(content_view, "addSubview:", header_view);
+        msg0_void(header_view, "release");
 
+        let delegate = msg0_id(msg0_id(delegate_cls, "alloc"), "init");
+        msg1_void_id(window, "setDelegate:", delegate);
+
+        let _ = msg1_bool_id(window, "makeFirstResponder:", header_view);
+        msg1_void_id(window, "makeKeyAndOrderFront:", std::ptr::null_mut());
+
+        let bridge = DockBridge::spawn();
         let mut state = MacHubState {
             home,
             discover_hub,
             window,
-            content_view,
-            view_w,
-            view_h,
+            header_view,
+            header_w,
+            dock_h,
             entries,
             active_account,
             workers: Vec::new(),
             active_worker: 0,
-            last_frame: initial_frame,
-            pending_bounds_sync: None,
+            active_window_id: None,
+            last_docked_bounds: None,
+            dock_generation: 0,
+            suppress_header_move_until: Instant::now(),
+            suppress_poll_until: Instant::now(),
+            bridge,
             last_refresh: Instant::now(),
+            last_bounds_poll: Instant::now(),
+            closing: false,
         };
         state.apply_active_selection(true);
 
-        let default_mode = nsstring("kCFRunLoopDefaultMode");
-        let date_cls = cls("NSDate");
-        let date_with_interval: extern "C" fn(Id, Sel, f64) -> Id =
+        HUB_STATE.with(|cell| {
+            *cell.borrow_mut() = Some(state);
+        });
+
+        let timer_fn: extern "C" fn(Id, Sel, f64, Id, Sel, Id, BoolObjC) -> Id =
             std::mem::transmute(objc_msgSend as *const c_void);
-        let next_event_fn: extern "C" fn(Id, Sel, u64, Id, Id, BoolObjC) -> Id =
+        let timer = timer_fn(
+            cls("NSTimer"),
+            sel("timerWithTimeInterval:target:selector:userInfo:repeats:"),
+            0.12,
+            delegate,
+            sel("onHubTimer:"),
+            std::ptr::null_mut(),
+            YES,
+        );
+        let run_loop = msg0_id(cls("NSRunLoop"), "mainRunLoop");
+        let add_timer_fn: extern "C" fn(Id, Sel, Id, Id) =
             std::mem::transmute(objc_msgSend as *const c_void);
+        add_timer_fn(
+            run_loop,
+            sel("addTimer:forMode:"),
+            timer,
+            nsstring("kCFRunLoopCommonModes"),
+        );
 
-        while !STOP_REQUESTED.load(Ordering::SeqCst) {
-            let iter_pool = objc_autoreleasePoolPush();
+        msg0_void(app, "run");
 
-            if !msg0_bool(state.window, "isVisible") || take_hub_stop_request_in(&state.home) {
-                objc_autoreleasePoolPop(iter_pool);
-                break;
+        // Teardown: stop timer, shut down CDP dock worker, keep Chrome hidden, close Hub bar.
+        msg0_void(timer, "invalidate");
+        msg1_void_id(window, "setDelegate:", std::ptr::null_mut());
+
+        HUB_STATE.with(|cell| {
+            if let Some(mut st) = cell.borrow_mut().take() {
+                st.bridge.shutdown();
+                st.hide_all_managed();
             }
+        });
 
-            let until = date_with_interval(date_cls, sel("dateWithTimeIntervalSinceNow:"), 0.04);
-            let event = next_event_fn(
-                app,
-                sel("nextEventMatchingMask:untilDate:inMode:dequeue:"),
-                u64::MAX,
-                until,
-                default_mode,
-                YES,
-            );
-            if !event.is_null() {
-                let ev_type = msg0_u64(event, "type");
-                let mut handled = false;
-                // NSEventTypeLeftMouseDown = 1
-                if ev_type == 1 {
-                    let ev_win = msg0_id(event, "window");
-                    if ev_win == state.window {
-                        let pt = msg0_point(event, "locationInWindow");
-                        let y_top = (f64::from(HUB_HEADER_HEIGHT) - pt.y).floor() as i16;
-                        match hub_header_hit_test(
-                            pt.x.floor() as i16,
-                            y_top,
-                            state.view_w,
-                            state.entries.len(),
-                            state.workers.len(),
-                        ) {
-                            HubHeaderClick::Account(idx) => {
-                                state.select_account(idx);
-                                handled = true;
-                            }
-                            HubHeaderClick::Worker(idx) => {
-                                state.select_worker(idx);
-                                handled = true;
-                            }
-                            HubHeaderClick::None => {}
-                        }
-                    }
-                } else if ev_type == 10 {
-                    // NSEventTypeKeyDown = 10
-                    let mods = msg0_u64(event, "modifierFlags");
-                    let chars = nsstring_to_rust(msg0_id(event, "charactersIgnoringModifiers"));
-                    if let Some(ch) = chars.chars().next() {
-                        if ('1'..='9').contains(&ch) {
-                            let idx = (ch as u8 - b'1') as usize;
-                            // Control (1<<18) or Command (1<<20) => Account; Option/Alt (1<<19) => Worker
-                            let is_ctrl_or_cmd = (mods & ((1 << 18) | (1 << 20))) != 0;
-                            let is_alt = (mods & (1 << 19)) != 0;
-                            if is_ctrl_or_cmd {
-                                state.select_account(idx);
-                                handled = true;
-                            } else if is_alt {
-                                state.select_worker(idx);
-                                handled = true;
-                            }
-                        }
-                    }
-                }
-                if !handled {
-                    msg1_void_id(app, "sendEvent:", event);
-                }
-                msg0_void(app, "updateWindows");
-            }
-
-            // Debounce drag-move CDP bounds sync (80ms) to avoid blocking the UI thread per frame.
-            let cur_frame = msg0_rect(state.window, "frame");
-            if cur_frame != state.last_frame {
-                state.last_frame = cur_frame;
-                state.pending_bounds_sync = Some(Instant::now());
-            } else if let Some(since) = state.pending_bounds_sync {
-                if since.elapsed() >= Duration::from_millis(80) {
-                    state.pending_bounds_sync = None;
-                    state.sync_workers_to_hub_bounds();
-                }
-            }
-
-            // Focus request from `/account view`
-            if let Some(focus_port) = take_hub_focus_request_in(&state.home) {
-                if state.discover_hub {
-                    let refreshed = list_hub_entries_in(&state.home);
-                    if !refreshed.is_empty() {
-                        state.entries = refreshed;
-                    }
-                }
-                if let Some(idx) = state.entries.iter().position(|e| e.port == focus_port) {
-                    state.active_account = idx;
-                    state.active_worker = 0;
-                    state.apply_active_selection(true);
-                }
-                msg1_void_id(state.window, "makeKeyAndOrderFront:", std::ptr::null_mut());
-            }
-
-            // Periodic account & worker refresh (500ms)
-            if state.last_refresh.elapsed() >= Duration::from_millis(500) {
-                state.last_refresh = Instant::now();
-                if state.discover_hub {
-                    let refreshed = list_hub_entries_in(&state.home);
-                    if refreshed.is_empty() {
-                        objc_autoreleasePoolPop(iter_pool);
-                        break;
-                    }
-                    let active_port = state.entries.get(state.active_account).map(|e| e.port);
-                    let ports_changed = refreshed.len() != state.entries.len()
-                        || refreshed
-                            .iter()
-                            .zip(state.entries.iter())
-                            .any(|(a, b)| a.port != b.port || a.pid != b.pid);
-                    if ports_changed {
-                        state.entries = refreshed;
-                        if let Some(idx) =
-                            active_port.and_then(|p| state.entries.iter().position(|e| e.port == p))
-                        {
-                            state.active_account = idx;
-                            for (i, entry) in state.entries.iter().enumerate() {
-                                if i != state.active_account && entry.pid != 0 {
-                                    set_running_app_visible(entry.pid, false, false);
-                                }
-                            }
-                            state.update_title();
-                            state.rebuild_header_views();
-                        } else {
-                            state.active_account = 0;
-                            state.active_worker = 0;
-                            state.apply_active_selection(false);
-                        }
-                        objc_autoreleasePoolPop(iter_pool);
-                        continue;
-                    } else if refreshed != state.entries {
-                        state.entries = refreshed;
-                        state.update_title();
-                        state.rebuild_header_views();
-                    }
-                }
-                if let Some(entry) = state.entries.get(state.active_account).cloned() {
-                    let latest = list_cdp_windows(entry.port);
-                    let wids_changed = latest.len() != state.workers.len()
-                        || latest
-                            .iter()
-                            .zip(state.workers.iter())
-                            .any(|(a, b)| a.window_id != b.window_id);
-                    if wids_changed {
-                        let prev_wid = state.workers.get(state.active_worker).map(|w| w.window_id);
-                        let old_ids: std::collections::HashSet<i64> =
-                            state.workers.iter().map(|w| w.window_id).collect();
-                        state.workers = latest;
-                        if let Some(pos) = prev_wid
-                            .and_then(|wid| state.workers.iter().position(|w| w.window_id == wid))
-                        {
-                            // Active worker still exists: align newly opened worker windows at the
-                            // docked bounds and keep the active worker on top without stealing OS focus.
-                            state.active_worker = pos;
-                            let new_ids: Vec<i64> = state
-                                .workers
-                                .iter()
-                                .filter(|w| !old_ids.contains(&w.window_id))
-                                .map(|w| w.window_id)
-                                .collect();
-                            if !new_ids.is_empty() {
-                                let (left, top, w, h) = state.dock_bounds_cdp();
-                                let _ = cdp_set_windows_bounds_batch(
-                                    entry.port, &new_ids, left, top, w, h,
-                                );
-                                if let Some(active_tab) = state.workers.get(state.active_worker) {
-                                    let _ = cdp_focus_target(entry.port, &active_tab.target_id);
-                                }
-                            }
-                            state.update_title();
-                            state.rebuild_header_views();
-                        } else {
-                            state.active_worker = 0;
-                            state.apply_active_selection(false);
-                        }
-                    } else if latest != state.workers {
-                        // Title-only change (e.g. SPA page title update): update header only.
-                        state.workers = latest;
-                        state.update_title();
-                        state.rebuild_header_views();
-                    }
-                }
-            }
-
-            objc_autoreleasePoolPop(iter_pool);
-        }
-
-        state.hide_all_managed();
-        msg0_void(state.window, "close");
+        msg0_void(window, "close");
+        msg0_void(window, "release");
+        msg0_void(delegate, "release");
         objc_autoreleasePoolPop(pool);
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_and_chrome_bounds_roundtrip_cleanly() {
+        let primary_h = 900.0;
+        let visible_top = 875.0;
+        let header_frame_h = 88.0;
+        let header = NSRect {
+            origin: NSPoint { x: 80.0, y: 780.0 },
+            size: NSSize {
+                width: 1280.0,
+                height: header_frame_h,
+            },
+        };
+        let chrome = appkit_header_to_chrome_bounds(header, primary_h, 740);
+        assert_eq!(
+            chrome,
+            ChromeBounds {
+                left: 80,
+                top: 120,
+                width: 1280,
+                height: 740,
+            }
+        );
+        let (roundtrip, adjusted) =
+            chrome_bounds_to_appkit_header(chrome, primary_h, visible_top, header_frame_h);
+        assert_eq!(roundtrip, header);
+        assert_eq!(adjusted, None);
+    }
+
+    #[test]
+    fn chrome_near_menubar_clamps_header_and_nudges_chrome_down() {
+        let primary_h = 900.0;
+        let visible_top = 875.0;
+        let header_frame_h = 88.0;
+        let chrome_at_top = ChromeBounds {
+            left: 100,
+            top: 25,
+            width: 1200,
+            height: 700,
+        };
+        let (header, adjusted) =
+            chrome_bounds_to_appkit_header(chrome_at_top, primary_h, visible_top, header_frame_h);
+        assert_eq!(header.origin.y, visible_top - header_frame_h);
+        let nudged = adjusted.expect("Chrome should be nudged below clamped header");
+        assert_eq!(nudged.top, (primary_h - header.origin.y) as i32);
+        assert_eq!(nudged.width, 1200);
+    }
 }

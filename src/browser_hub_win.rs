@@ -1,17 +1,16 @@
 //! Unified Windows 2-Tier Browser Hub (`vxc __browser-viewer`).
 //!
-//! Renders a lightweight native Win32 60px docked 2-tier tab header bar (zero external GUI
-//! dependencies) and coordinates native Chrome windows directly underneath:
+//! A single native Win32 top-level window (one taskbar entry) with a 60px 2-tier tab header.
+//! Chrome windows are **reparented into the Hub as borderless child windows** so every
+//! account/worker lives inside one resizable window:
 //! - **Row 1 (Accounts)**: switch between active provider accounts + `/browser` (`Click` or `Ctrl+1..9`)
-//! - **Row 2 (Workers)**: dynamically lists every open `Chrome_WidgetWin_1` window for the active account
+//! - **Row 2 (Workers)**: lists every `Chrome_WidgetWin_1` window for the active account
 //!   (`Click` or `Alt+1..9`)
-//! - **Viewport**: the single active `[Account × Worker]` Chrome window is uncloaked and docked directly
-//!   below the header bar (`native GPU, native IME, native clipboard, zero pixel-copy overhead`);
-//!   all inactive accounts and workers remain Win32-cloaked (`WS_EX_TOOLWINDOW | WS_EX_LAYERED alpha=0
-//!   | WS_EX_TRANSPARENT`) while staying `document.visibilityState === "visible"` via
-//!   `--disable-features=CalculateNativeWinOcclusion`.
-//! - **Safe close**: clicking `X` or running `/account hide` re-cloaks all Chrome windows and exits
-//!   the Hub without restarting Chrome.
+//! - **Viewport**: the active `[Account × Worker]` Chrome window fills the client area below the
+//!   header (native GPU, IME, clipboard); inactive windows are parked off-screen inside the Hub so
+//!   they stay `document.visibilityState === "visible"` (`--disable-features=CalculateNativeWinOcclusion`).
+//! - **Safe close**: closing the Hub or `/account hide` detaches every embedded Chrome window back to
+//!   a cloaked top-level window and exits without restarting Chrome.
 #![cfg(target_os = "windows")]
 
 use std::cell::RefCell;
@@ -19,7 +18,6 @@ use std::env;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::{
@@ -32,26 +30,28 @@ use windows_sys::Win32::{
         PAINTSTRUCT, TRANSPARENT,
     },
     System::LibraryLoader::GetModuleHandleW,
-    UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU},
+    UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
+    UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_MENU},
     UI::WindowsAndMessaging::{
         AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetMessageW, GetWindowRect, IsIconic, KillTimer, LoadCursorW, PostQuitMessage,
-        RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
-        TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOP, IDC_ARROW, MSG, SWP_NOACTIVATE,
-        SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
-        WM_MOVE, WM_PAINT, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_OVERLAPPED,
-        WS_SYSMENU, WS_VISIBLE,
+        GetMessageW, GetWindowThreadProcessId, KillTimer, LoadCursorW, PostQuitMessage,
+        RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowTextW, ShowWindow,
+        TranslateMessage, CHILDID_SELF, CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_CREATE,
+        EVENT_OBJECT_SHOW, IDC_ARROW, MSG, OBJID_WINDOW, SIZE_MINIMIZED, SW_SHOW,
+        WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_PAINT, WM_SIZE,
+        WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
     },
 };
 
 use crate::browser_surface::{
     clear_hub_viewer_pid_if_matches_in, format_hub_title, hub_header_hit_test, hub_tab_width,
     list_hub_entries_in, take_hub_focus_request_in, take_hub_stop_request_in, truncate_tab_label,
-    windows_cloak_hwnd, windows_get_hwnd_rect, windows_list_chrome_windows,
-    windows_uncloak_and_dock_hwnd, write_hub_viewer_pid_in, BrowserHubEntry, HubHeaderClick,
-    WinChromeWindow, HUB_ACCOUNT_BAR_HEIGHT, HUB_COLOR_ACCOUNT_ACCENT, HUB_COLOR_ACCOUNT_ACTIVE,
-    HUB_COLOR_ACCOUNT_BG, HUB_COLOR_ACCOUNT_INACTIVE, HUB_COLOR_BORDER, HUB_COLOR_TEXT_ACTIVE,
-    HUB_COLOR_TEXT_INACTIVE, HUB_COLOR_WORKER_ACCENT, HUB_COLOR_WORKER_ACTIVE, HUB_COLOR_WORKER_BG,
+    windows_cloak_hwnd, windows_detach_and_cloak_hwnd, windows_embed_hwnd,
+    windows_is_top_level_chrome_window, windows_list_chrome_windows_in, write_hub_viewer_pid_in,
+    BrowserHubEntry, HubHeaderClick, WinChromeWindow, HUB_ACCOUNT_BAR_HEIGHT,
+    HUB_COLOR_ACCOUNT_ACCENT, HUB_COLOR_ACCOUNT_ACTIVE, HUB_COLOR_ACCOUNT_BG,
+    HUB_COLOR_ACCOUNT_INACTIVE, HUB_COLOR_BORDER, HUB_COLOR_TEXT_ACTIVE, HUB_COLOR_TEXT_INACTIVE,
+    HUB_COLOR_WORKER_ACCENT, HUB_COLOR_WORKER_ACTIVE, HUB_COLOR_WORKER_BG,
     HUB_COLOR_WORKER_INACTIVE, HUB_HEADER_HEIGHT, VIEWER_SUBCOMMAND,
 };
 
@@ -59,11 +59,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const TIMER_POLL_ID: usize = 1;
 const TIMER_POLL_MS: u32 = 120;
 
-static SYNCING_MOVE: AtomicBool = AtomicBool::new(false);
-
 struct PollAction {
     keep_running: bool,
-    move_hub_to: Option<(i32, i32)>,
     focus_hub: bool,
 }
 
@@ -198,7 +195,6 @@ struct WinHubState {
     workers: Vec<WinChromeWindow>,
     active_worker: usize,
     active_chrome_hwnd: Option<isize>,
-    last_docked_chrome_rect: Option<(i32, i32, i32, i32)>,
     last_refresh: Instant,
 }
 
@@ -207,17 +203,59 @@ thread_local! {
 }
 
 impl WinHubState {
-    fn hub_outer_rect(&self) -> (i32, i32, i32, i32) {
-        let mut rc: RECT = unsafe { std::mem::zeroed() };
-        unsafe {
-            GetWindowRect(self.hwnd, &mut rc);
-        }
-        (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
+    fn parent(&self) -> isize {
+        self.hwnd as isize
     }
 
-    fn dock_origin(&self) -> (i32, i32) {
-        let (x, y, _w, h) = self.hub_outer_rect();
-        (x, y + h)
+    /// Top-level Chrome windows of `pid` plus those already embedded in this Hub.
+    fn list_windows(&self, pid: u32) -> Vec<WinChromeWindow> {
+        if pid == 0 {
+            return Vec::new();
+        }
+        windows_list_chrome_windows_in(pid, Some(self.parent()))
+    }
+
+    /// Viewport (client coords) below the header.
+    fn viewport(&self) -> (i32, i32, i32, i32) {
+        (
+            0,
+            i32::from(HUB_HEADER_HEIGHT),
+            i32::from(self.view_w),
+            i32::from(self.view_h),
+        )
+    }
+
+    /// Embeds `raw` but parks it off-screen (still "visible" to Chrome, clipped by the Hub).
+    fn park(&self, raw: isize) {
+        let (_x, y, w, h) = self.viewport();
+        windows_embed_hwnd(raw, self.parent(), -(w + 64), y, w, h, false);
+    }
+
+    fn layout_active(&self) {
+        if let Some(raw) = self.active_chrome_hwnd {
+            let (x, y, w, h) = self.viewport();
+            windows_embed_hwnd(raw, self.parent(), x, y, w, h, true);
+        }
+    }
+
+    fn park_inactive_accounts(&self) {
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if idx != self.active_account {
+                for win in self.list_windows(entry.pid) {
+                    self.park(win.hwnd);
+                }
+            }
+        }
+    }
+
+    /// Detaches every embedded Chrome window back to a cloaked top-level window. Must run before
+    /// the Hub window is destroyed so child Chrome windows are not destroyed with it.
+    fn detach_all(&self) {
+        for entry in &self.entries {
+            for win in self.list_windows(entry.pid) {
+                windows_detach_and_cloak_hwnd(win.hwnd);
+            }
+        }
     }
 
     fn update_title(&self) {
@@ -236,41 +274,17 @@ impl WinHubState {
         }
     }
 
-    fn cloak_all_managed(&self) {
-        for entry in &self.entries {
-            if entry.pid == 0 {
-                continue;
-            }
-            for win in windows_list_chrome_windows(entry.pid) {
-                windows_cloak_hwnd(win.hwnd);
-            }
-        }
-    }
-
     fn apply_active_selection(&mut self, activate_chrome: bool) {
         let Some(active_entry) = self.entries.get(self.active_account).cloned() else {
             return;
         };
 
-        // Cloak all inactive accounts so only the active account's selected worker is visible.
-        for (idx, entry) in self.entries.iter().enumerate() {
-            if idx != self.active_account && entry.pid != 0 {
-                for win in windows_list_chrome_windows(entry.pid) {
-                    windows_cloak_hwnd(win.hwnd);
-                }
-            }
-        }
-
-        self.workers = if active_entry.pid != 0 {
-            windows_list_chrome_windows(active_entry.pid)
-        } else {
-            Vec::new()
-        };
+        self.park_inactive_accounts();
+        self.workers = self.list_windows(active_entry.pid);
 
         if self.workers.is_empty() {
             self.active_worker = 0;
             self.active_chrome_hwnd = None;
-            self.last_docked_chrome_rect = None;
             self.update_title();
             self.repaint();
             return;
@@ -283,16 +297,18 @@ impl WinHubState {
         let target_hwnd = self.workers[self.active_worker].hwnd;
         for (idx, win) in self.workers.iter().enumerate() {
             if idx != self.active_worker {
-                windows_cloak_hwnd(win.hwnd);
+                self.park(win.hwnd);
             }
         }
 
-        let (dock_x, dock_y) = self.dock_origin();
-        let w = i32::from(self.view_w);
-        let h = i32::from(self.view_h);
-        if windows_uncloak_and_dock_hwnd(target_hwnd, dock_x, dock_y, w, h, activate_chrome) {
+        let (x, y, w, h) = self.viewport();
+        if windows_embed_hwnd(target_hwnd, self.parent(), x, y, w, h, true) {
             self.active_chrome_hwnd = Some(target_hwnd);
-            self.last_docked_chrome_rect = windows_get_hwnd_rect(target_hwnd);
+            if activate_chrome {
+                unsafe {
+                    SetFocus(target_hwnd as HWND);
+                }
+            }
         }
         self.update_title();
         self.repaint();
@@ -315,43 +331,16 @@ impl WinHubState {
         self.apply_active_selection(true);
     }
 
-    fn sync_chrome_to_hub(&mut self) {
-        if SYNCING_MOVE.load(Ordering::SeqCst) || unsafe { IsIconic(self.hwnd) != 0 } {
-            return;
-        }
-        let Some(chrome_hwnd) = self.active_chrome_hwnd else {
-            return;
-        };
-        let (dock_x, dock_y) = self.dock_origin();
-        let w = i32::from(self.view_w);
-        let h = i32::from(self.view_h);
-        SYNCING_MOVE.store(true, Ordering::SeqCst);
-        windows_uncloak_and_dock_hwnd(chrome_hwnd, dock_x, dock_y, w, h, false);
-        self.last_docked_chrome_rect = windows_get_hwnd_rect(chrome_hwnd);
-        SYNCING_MOVE.store(false, Ordering::SeqCst);
-    }
-
-    fn compute_hub_move_if_chrome_dragged(&mut self) -> Option<(i32, i32)> {
-        if SYNCING_MOVE.load(Ordering::SeqCst) || unsafe { IsIconic(self.hwnd) != 0 } {
-            return None;
-        }
-        let chrome_hwnd = self.active_chrome_hwnd?;
-        let cur_rect = windows_get_hwnd_rect(chrome_hwnd)?;
-        if Some(cur_rect) != self.last_docked_chrome_rect {
-            let (_hx, _hy, _hw, hub_h) = self.hub_outer_rect();
-            let new_hub_x = cur_rect.0;
-            // Allow negative Y on multi-monitor setups where a secondary monitor sits above primary.
-            let new_hub_y = cur_rect.1 - hub_h;
-            self.last_docked_chrome_rect = Some(cur_rect);
-            return Some((new_hub_x, new_hub_y));
-        }
-        None
+    fn on_resize(&mut self, client_w: u16, client_h: u16) {
+        self.view_w = client_w.max(1);
+        self.view_h = client_h.saturating_sub(HUB_HEADER_HEIGHT).max(1);
+        self.layout_active();
+        self.repaint();
     }
 
     fn on_poll_tick(&mut self) -> PollAction {
         let mut action = PollAction {
             keep_running: true,
-            move_hub_to: None,
             focus_hub: false,
         };
 
@@ -375,8 +364,6 @@ impl WinHubState {
             action.focus_hub = true;
         }
 
-        action.move_hub_to = self.compute_hub_move_if_chrome_dragged();
-
         if self.last_refresh.elapsed() >= Duration::from_millis(500) {
             self.last_refresh = Instant::now();
             if self.discover_hub {
@@ -397,14 +384,8 @@ impl WinHubState {
                         active_port.and_then(|p| self.entries.iter().position(|e| e.port == p));
                     if let Some(idx) = still_same_active {
                         self.active_account = idx;
-                        // Cloak any newly added inactive accounts without stealing focus or re-docking.
-                        for (i, entry) in self.entries.iter().enumerate() {
-                            if i != self.active_account && entry.pid != 0 {
-                                for win in windows_list_chrome_windows(entry.pid) {
-                                    windows_cloak_hwnd(win.hwnd);
-                                }
-                            }
-                        }
+                        // Pull newly added accounts into the Hub without stealing focus.
+                        self.park_inactive_accounts();
                         self.update_title();
                         self.repaint();
                     } else {
@@ -420,9 +401,9 @@ impl WinHubState {
                 }
             }
 
-            if let Some(entry) = self.entries.get(self.active_account) {
-                if entry.pid != 0 {
-                    let latest = windows_list_chrome_windows(entry.pid);
+            if let Some(pid) = self.entries.get(self.active_account).map(|e| e.pid) {
+                if pid != 0 {
+                    let latest = self.list_windows(pid);
                     let hwnds_changed = latest.len() != self.workers.len()
                         || latest
                             .iter()
@@ -434,12 +415,12 @@ impl WinHubState {
                         if let Some(pos) =
                             prev_hwnd.and_then(|ph| self.workers.iter().position(|w| w.hwnd == ph))
                         {
-                            // Active window still exists: quietly cloak newly spawned background
-                            // workers without re-docking or stealing focus from the user.
+                            // Active window still exists: quietly embed newly spawned workers
+                            // (parked) without stealing focus from the user.
                             self.active_worker = pos;
                             for (idx, win) in self.workers.iter().enumerate() {
                                 if idx != self.active_worker {
-                                    windows_cloak_hwnd(win.hwnd);
+                                    self.park(win.hwnd);
                                 }
                             }
                             self.update_title();
@@ -456,6 +437,8 @@ impl WinHubState {
                     }
                 }
             }
+            // Snap the active window back if Chrome moved/maximized itself inside the Hub.
+            self.layout_active();
         }
 
         action
@@ -734,12 +717,14 @@ unsafe extern "system" fn hub_wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        WM_MOVE => {
-            if !SYNCING_MOVE.load(Ordering::SeqCst) {
+        WM_SIZE => {
+            if wparam as u32 != SIZE_MINIMIZED {
+                let w = (lparam & 0xFFFF) as u16;
+                let h = ((lparam >> 16) & 0xFFFF) as u16;
                 HUB_STATE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(state) = guard.as_mut() {
-                            state.sync_chrome_to_hub();
+                            state.on_resize(w, h);
                         }
                     }
                 });
@@ -755,29 +740,14 @@ unsafe extern "system" fn hub_wnd_proc(
                         None
                     }
                 });
-                // Execute Win32 calls that synchronously dispatch WM_MOVE/WM_PAINT *after*
-                // releasing the RefCell borrow to prevent re-entrant BorrowMutError panics.
+                // Win32 calls that synchronously dispatch messages run *after* releasing the
+                // RefCell borrow to prevent re-entrant BorrowMutError panics.
                 if let Some(act) = action {
                     if !act.keep_running {
                         DestroyWindow(hwnd);
-                    } else {
-                        if let Some((nx, ny)) = act.move_hub_to {
-                            SYNCING_MOVE.store(true, Ordering::SeqCst);
-                            SetWindowPos(
-                                hwnd,
-                                HWND_TOP,
-                                nx,
-                                ny,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                            );
-                            SYNCING_MOVE.store(false, Ordering::SeqCst);
-                        }
-                        if act.focus_hub {
-                            ShowWindow(hwnd, SW_SHOW);
-                            SetForegroundWindow(hwnd);
-                        }
+                    } else if act.focus_hub {
+                        ShowWindow(hwnd, SW_SHOW);
+                        SetForegroundWindow(hwnd);
                     }
                 }
             }
@@ -789,10 +759,85 @@ unsafe extern "system" fn hub_wnd_proc(
         }
         WM_DESTROY => {
             KillTimer(hwnd, TIMER_POLL_ID);
+            // Detach embedded Chrome windows before the system destroys our children.
+            HUB_STATE.with(|cell| {
+                if let Ok(guard) = cell.try_borrow() {
+                    if let Some(state) = guard.as_ref() {
+                        state.detach_all();
+                    }
+                }
+            });
             PostQuitMessage(0);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Intercepts newly created/shown top-level `Chrome_WidgetWin_1` windows belonging to any
+/// managed Hub account so they are cloaked before their first frame or taskbar button can flash,
+/// then immediately parked or embedded into the Hub without waiting for the 500ms poll tick.
+unsafe extern "system" fn hub_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if hwnd.is_null() || id_object != OBJID_WINDOW || id_child != CHILDID_SELF as i32 {
+        return;
+    }
+    let raw = hwnd as isize;
+    if !windows_is_top_level_chrome_window(raw) {
+        return;
+    }
+    let mut win_pid = 0u32;
+    GetWindowThreadProcessId(hwnd, &mut win_pid);
+    if win_pid == 0 {
+        return;
+    }
+
+    let managed = HUB_STATE.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|g| {
+                g.as_ref().map(|s| {
+                    let is_managed = s.entries.iter().any(|e| e.pid == win_pid);
+                    let is_active_account = s
+                        .entries
+                        .get(s.active_account)
+                        .is_some_and(|e| e.pid == win_pid);
+                    (is_managed, is_active_account)
+                })
+            })
+            .unwrap_or((false, false))
+    });
+    if !managed.0 {
+        return;
+    }
+
+    // Cloak immediately outside the RefCell borrow to avoid re-entrant borrows.
+    windows_cloak_hwnd(raw);
+
+    if event == EVENT_OBJECT_SHOW {
+        HUB_STATE.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                if let Some(state) = guard.as_mut() {
+                    if managed.1 && state.active_chrome_hwnd.is_none() {
+                        state.apply_active_selection(false);
+                    } else {
+                        state.park(raw);
+                        if managed.1 {
+                            state.workers = state.list_windows(win_pid);
+                            state.update_title();
+                            state.repaint();
+                        }
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -826,19 +871,20 @@ fn run_hub_loop(home: PathBuf, seed: BrowserHubEntry, discover_hub: bool) -> Res
             hInstance: hinstance,
             hIcon: std::ptr::null_mut(),
             hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-            hbrBackground: std::ptr::null_mut(),
+            hbrBackground: CreateSolidBrush(rgb_to_colorref(HUB_COLOR_WORKER_BG)),
             lpszMenuName: std::ptr::null(),
             lpszClassName: class_name.as_ptr(),
             hIconSm: std::ptr::null_mut(),
         };
         RegisterClassExW(&wc);
 
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+        // Create hidden first, embed Chrome, then show so the user never sees an empty Hub flash.
+        let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
         let mut rc = RECT {
             left: 0,
             top: 0,
             right: i32::from(view_w),
-            bottom: i32::from(HUB_HEADER_HEIGHT),
+            bottom: i32::from(HUB_HEADER_HEIGHT) + i32::from(view_h),
         };
         AdjustWindowRectEx(&mut rc, style, 0, 0);
         let win_w = rc.right - rc.left;
@@ -863,7 +909,7 @@ fn run_hub_loop(home: PathBuf, seed: BrowserHubEntry, discover_hub: bool) -> Res
             return Err("CreateWindowExW failed for Windows Browser Hub".into());
         }
 
-        HUB_STATE.with(|cell| {
+        let initial_chrome = HUB_STATE.with(|cell| {
             let mut state = WinHubState {
                 home,
                 discover_hub,
@@ -875,12 +921,29 @@ fn run_hub_loop(home: PathBuf, seed: BrowserHubEntry, discover_hub: bool) -> Res
                 workers: Vec::new(),
                 active_worker: 0,
                 active_chrome_hwnd: None,
-                last_docked_chrome_rect: None,
                 last_refresh: Instant::now(),
             };
-            state.apply_active_selection(true);
+            state.apply_active_selection(false);
+            let active = state.active_chrome_hwnd;
             *cell.borrow_mut() = Some(state);
+            active
         });
+
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        if let Some(chrome_hwnd) = initial_chrome {
+            SetFocus(chrome_hwnd as HWND);
+        }
+
+        let win_event_hook = SetWinEventHook(
+            EVENT_OBJECT_CREATE,
+            EVENT_OBJECT_SHOW,
+            std::ptr::null_mut(),
+            Some(hub_win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
 
         SetTimer(hwnd, TIMER_POLL_ID, TIMER_POLL_MS, None);
 
@@ -890,10 +953,12 @@ fn run_hub_loop(home: PathBuf, seed: BrowserHubEntry, discover_hub: bool) -> Res
             DispatchMessageW(&msg);
         }
 
+        if !win_event_hook.is_null() {
+            UnhookWinEvent(win_event_hook);
+        }
+
         HUB_STATE.with(|cell| {
-            if let Some(state) = cell.borrow_mut().take() {
-                state.cloak_all_managed();
-            }
+            cell.borrow_mut().take();
         });
     }
 

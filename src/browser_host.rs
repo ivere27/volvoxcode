@@ -804,6 +804,15 @@ impl PublicBrowser {
                 .spawn()
                 .map_err(|e| format!("launch isolated Chrome: {e}"))?,
         );
+        #[cfg(target_os = "windows")]
+        let _launch_cloak_guard = if use_cloaked_gui {
+            browser
+                .child
+                .as_ref()
+                .map(|c| crate::browser_surface::windows_start_launch_cloak_guard(c.id()))
+        } else {
+            None
+        };
         #[cfg(windows)]
         {
             browser.job = Some(BrowserJob::attach(browser.child.as_ref().unwrap())?);
@@ -1154,7 +1163,7 @@ pub fn create_tab(port: u16, target_url: &str) -> Result<TargetInfo, String> {
             "top": 0,
             "width": win_w,
             "height": win_h,
-            "background": false
+            "background": cfg!(target_os = "windows")
         }),
         crate::browser_surface::TargetWindowPolicy::SingleWindowTabs => {
             json!({ "url": target_url, "background": true })
@@ -2461,6 +2470,16 @@ pub fn launch_browser(opts: &LaunchOptions) -> Result<BrowserSession, String> {
         }
     };
     let pid = child.id();
+    #[cfg(target_os = "windows")]
+    let _launch_cloak_guard = if !actual_headless
+        && surface_kind == crate::browser_surface::SurfaceKind::WindowsCloakedVisible
+    {
+        Some(crate::browser_surface::windows_start_launch_cloak_guard(
+            pid,
+        ))
+    } else {
+        None
+    };
 
     let finalize_launch = |ready_port: u16| {
         let user_data_dir = opts.profile_dir.to_string_lossy().to_string();
