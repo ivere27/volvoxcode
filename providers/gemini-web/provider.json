@@ -1,0 +1,6 @@
+{
+  "id": "gemini-web",
+  "name": "Gemini Web",
+  "allow_anonymous": true,
+  "inline_prompt_chars": 8000
+}

@@ -1,0 +1,897 @@
+// tonic's public service contract requires Status as the error type.
+#![allow(clippy::result_large_err)]
+use super::{codec, host::Host, pb, MAX_MESSAGE};
+use crate::domain::{Result, ServiceError};
+use futures_util::{Stream, StreamExt};
+use prost::Message;
+use std::{pin::Pin, sync::Arc};
+use tonic::{metadata::MetadataMap, transport::Server};
+
+pub type TypedStream<T> = Pin<Box<dyn Stream<Item = std::result::Result<T, tonic::Status>> + Send>>;
+
+#[derive(Clone)]
+pub struct ConnectionContext {
+    pub peer: Option<std::net::SocketAddr>,
+    pub started: std::time::Instant,
+    pub logged_auth_success: Arc<std::sync::atomic::AtomicBool>,
+    pub auth_failures: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+pub(crate) fn sanitize_header_value(val: &str, max_len: usize) -> String {
+    let mut s = String::with_capacity(max_len + 3);
+    let mut truncated = false;
+    for (count, c) in val.chars().enumerate() {
+        if count >= max_len {
+            truncated = true;
+            break;
+        }
+        let safe = match c {
+            '[' | ']' => '_',
+            c if c.is_ascii() && !c.is_ascii_control() => c,
+            _ => '_',
+        };
+        s.push(safe);
+    }
+    if truncated {
+        s.push_str("...");
+    }
+    s
+}
+
+pub fn log_timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    crate::build_info::format_local_log_timestamp(secs)
+}
+
+pub fn format_duration(d: std::time::Duration) -> String {
+    let total_secs = d.as_secs();
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours}h {mins}m {secs}s")
+    } else if mins > 0 {
+        format!("{mins}m {secs}s")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+#[derive(Clone)]
+pub struct GrpcApi {
+    host: Option<Arc<Host>>,
+    pub token: Option<String>,
+    local: Option<super::local::LocalInfo>,
+    context: Option<ConnectionContext>,
+}
+impl GrpcApi {
+    pub fn new(host: Arc<Host>, token: Option<String>) -> Self {
+        Self {
+            host: Some(host),
+            token,
+            local: None,
+            context: None,
+        }
+    }
+    fn local() -> Self {
+        Self {
+            host: None,
+            token: None,
+            local: None,
+            context: None,
+        }
+    }
+    fn for_request(&self, extensions: &http::Extensions) -> Self {
+        let mut api = self.clone();
+        if api.token.is_none() {
+            api.local = extensions.get::<super::local::LocalInfo>().cloned();
+        }
+        api.context = extensions.get::<ConnectionContext>().cloned();
+        api
+    }
+    async fn selected_host(&self) -> std::result::Result<Arc<Host>, tonic::Status> {
+        match (&self.local, &self.host) {
+            (Some(local), _) => local.host().await.map_err(codec::status),
+            (None, Some(host)) => Ok(host.clone()),
+            (None, None) => Err(codec::status(ServiceError::invalid(
+                "call PlatformService.ConnectClient before workspace operations",
+            ))),
+        }
+    }
+    pub fn authorize(
+        &self,
+        metadata: &MetadataMap,
+    ) -> std::result::Result<crate::core::auth::CallerIdentity, tonic::Status> {
+        let version = metadata
+            .get("x-volvoxcode-version")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| sanitize_header_value(s, 128));
+        let client_id = metadata
+            .get("x-volvoxcode-client")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| sanitize_header_value(s, 128));
+
+        let client_desc = match (version.as_deref(), client_id.as_deref()) {
+            (Some(v), Some(c)) => format!("[Client: {v}, {c}]"),
+            (Some(v), None) => format!("[Client: {v}]"),
+            (None, Some(c)) => format!("[Client: {c}]"),
+            (None, None) => "[Client]".into(),
+        };
+
+        let Some(expected) = &self.token else {
+            if let Some(local) = &self.local {
+                if !local.is_automatic()
+                    && !local
+                        .logged_first
+                        .swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    eprintln!(
+                        "{} client identified: local {}",
+                        log_timestamp(),
+                        client_desc
+                    );
+                }
+            }
+            return Ok(crate::core::auth::CallerIdentity::LocalOwner);
+        };
+        let provided = metadata
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .unwrap_or("");
+        let master_valid = !expected.is_empty() && super::constant_time_eq(provided, expected);
+        let principal_opt = if master_valid {
+            None
+        } else if !provided.is_empty() {
+            self.host
+                .as_ref()
+                .and_then(|h| h.service.store.verify_principal_token(provided).ok())
+                .flatten()
+        } else {
+            None
+        };
+        let is_valid = master_valid || principal_opt.is_some();
+
+        if let Some(ctx) = &self.context {
+            let peer_str = ctx
+                .peer
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "unknown".into());
+            if is_valid {
+                if !ctx
+                    .logged_auth_success
+                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    eprintln!(
+                        "{} client authenticated: {} {} (auth: verified)",
+                        log_timestamp(),
+                        peer_str,
+                        client_desc
+                    );
+                }
+            } else {
+                let fails = ctx
+                    .auth_failures
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                if fails <= 5 {
+                    eprintln!(
+                        "{} client auth failed: {} {} (auth: invalid token)",
+                        log_timestamp(),
+                        peer_str,
+                        client_desc
+                    );
+                } else if fails == 6 {
+                    eprintln!(
+                        "{} client auth failed: {} {} (further failed attempts on this connection suppressed)",
+                        log_timestamp(),
+                        peer_str,
+                        client_desc
+                    );
+                }
+            }
+        }
+
+        if master_valid {
+            // Master network token has full admin principal scopes, but NOT LocalOwner (cannot inject local paths).
+            Ok(crate::core::auth::CallerIdentity::Principal(
+                pb::Principal {
+                    id: "master".into(),
+                    kind: pb::PrincipalKind::ApiClient as i32,
+                    label: "Master Token".into(),
+                    scopes: Some(pb::PrincipalScopes {
+                        workspace_ids: Vec::new(),
+                        allow_all_workspaces: true,
+                        allow_approvals: true,
+                        allow_admin: true,
+                    }),
+                    revoked: false,
+                    created_at_ms: 0,
+                    last_used_ms: None,
+                },
+            ))
+        } else if let Some(principal) = principal_opt {
+            Ok(crate::core::auth::CallerIdentity::Principal(principal))
+        } else {
+            Err(tonic::Status::unauthenticated("invalid daemon token"))
+        }
+    }
+    pub async fn call<Req: Message, Resp: Message + Default>(
+        &self,
+        path: &str,
+        request: Req,
+        caller: crate::core::auth::CallerIdentity,
+    ) -> std::result::Result<Resp, tonic::Status> {
+        let mut bytes = if path == "/volvox.v1.PlatformService/ConnectClient" {
+            let local = self.local.as_ref().ok_or_else(|| {
+                tonic::Status::failed_precondition(
+                    "ConnectClient requires a local socket or named pipe",
+                )
+            })?;
+            let request = pb::ConnectClientRequest::decode(request.encode_to_vec().as_slice())
+                .map_err(|_| tonic::Status::invalid_argument("invalid client binding"))?;
+            local
+                .bind(request)
+                .await
+                .map_err(codec::status)?
+                .encode_to_vec()
+        } else if path == "/volvox.v1.PlatformService/Shutdown" {
+            if let Some(local) = &self.local {
+                local
+                    .shutdown(request.encode_to_vec())
+                    .await
+                    .map_err(codec::status)?
+            } else {
+                self.selected_host()
+                    .await?
+                    .dispatch_as(&caller, path, request.encode_to_vec())
+                    .await
+                    .map_err(codec::status)?
+            }
+        } else {
+            self.selected_host()
+                .await?
+                .dispatch_as(&caller, path, request.encode_to_vec())
+                .await
+                .map_err(codec::status)?
+        };
+        if path == "/volvox.v1.PlatformService/GetStatus" {
+            if let Some(local) = &self.local {
+                let mut status = pb::HostStatus::decode(bytes.as_slice())
+                    .map_err(|_| tonic::Status::internal("invalid host status"))?;
+                status.runtime = Some(local.status().map_err(codec::status)?);
+                bytes = status.encode_to_vec();
+            }
+        }
+        Resp::decode(bytes.as_slice()).map_err(|_| tonic::Status::internal("invalid host response"))
+    }
+    async fn stream<Req: ServerStreamReq>(
+        &self,
+        path: &str,
+        request: Req,
+        caller: crate::core::auth::CallerIdentity,
+    ) -> std::result::Result<tonic::Response<TypedStream<Req::Item>>, tonic::Status> {
+        let host = self.selected_host().await?;
+        let rx = request
+            .open_stream(host, path, caller)
+            .await
+            .map_err(codec::status)?;
+        Ok(tonic::Response::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(rx).map(|v| v.map_err(codec::status)),
+        )))
+    }
+    async fn client_stream<Req: ClientStreamReq>(
+        &self,
+        _path: &str,
+        stream: tonic::Streaming<Req>,
+        caller: crate::core::auth::CallerIdentity,
+    ) -> std::result::Result<Req::Resp, tonic::Status> {
+        let host = self.selected_host().await?;
+        Req::handle_client_stream(host, caller, stream)
+            .await
+            .map_err(codec::status)
+    }
+}
+
+#[tonic::async_trait]
+trait ServerStreamReq: Sized {
+    type Item: Send + 'static;
+    async fn open_stream(
+        self,
+        host: Arc<Host>,
+        path: &str,
+        caller: crate::core::auth::CallerIdentity,
+    ) -> Result<tokio::sync::mpsc::Receiver<Result<Self::Item>>>;
+}
+
+#[tonic::async_trait]
+impl ServerStreamReq for pb::TurnEventCursor {
+    type Item = pb::TurnEvent;
+    async fn open_stream(
+        self,
+        host: Arc<Host>,
+        _path: &str,
+        caller: crate::core::auth::CallerIdentity,
+    ) -> Result<tokio::sync::mpsc::Receiver<Result<Self::Item>>> {
+        host.watch_turn_events_as(&caller, self).await
+    }
+}
+
+#[tonic::async_trait]
+impl ServerStreamReq for pb::SubscribeSessionRequest {
+    type Item = pb::SessionEvent;
+    async fn open_stream(
+        self,
+        host: Arc<Host>,
+        _path: &str,
+        caller: crate::core::auth::CallerIdentity,
+    ) -> Result<tokio::sync::mpsc::Receiver<Result<Self::Item>>> {
+        host.subscribe_session(&caller, self).await
+    }
+}
+
+#[tonic::async_trait]
+impl ServerStreamReq for pb::SubscribeGlobalRequest {
+    type Item = pb::GlobalEvent;
+    async fn open_stream(
+        self,
+        host: Arc<Host>,
+        _path: &str,
+        caller: crate::core::auth::CallerIdentity,
+    ) -> Result<tokio::sync::mpsc::Receiver<Result<Self::Item>>> {
+        host.subscribe_global(&caller, self).await
+    }
+}
+
+#[tonic::async_trait]
+impl ServerStreamReq for pb::ArtifactRef {
+    type Item = pb::GetArtifactChunk;
+    async fn open_stream(
+        self,
+        host: Arc<Host>,
+        _path: &str,
+        caller: crate::core::auth::CallerIdentity,
+    ) -> Result<tokio::sync::mpsc::Receiver<Result<Self::Item>>> {
+        host.get_artifact_stream_as(&caller, self).await
+    }
+}
+
+#[tonic::async_trait]
+trait ClientStreamReq: Sized + Send + 'static {
+    type Resp: Send + 'static;
+    async fn handle_client_stream(
+        host: Arc<Host>,
+        caller: crate::core::auth::CallerIdentity,
+        stream: tonic::Streaming<Self>,
+    ) -> Result<Self::Resp>;
+}
+
+#[tonic::async_trait]
+impl ClientStreamReq for pb::PutArtifactChunk {
+    type Resp = pb::ArtifactMeta;
+    async fn handle_client_stream(
+        host: Arc<Host>,
+        caller: crate::core::auth::CallerIdentity,
+        stream: tonic::Streaming<Self>,
+    ) -> Result<Self::Resp> {
+        host.put_artifact_stream_as(&caller, stream.map(|item| item.map_err(codec::from_status)))
+            .await
+    }
+}
+include!(concat!(env!("OUT_DIR"), "/grpc_bindings.rs"));
+
+#[derive(Debug)]
+struct TlsIdentityState {
+    certificate: Vec<u8>,
+    key: Vec<u8>,
+    certified_key: Option<Arc<rustls::sign::CertifiedKey>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TlsIdentity {
+    state: Arc<std::sync::RwLock<TlsIdentityState>>,
+}
+impl TlsIdentity {
+    pub fn from_pem(certificate: Vec<u8>, key: Vec<u8>) -> Self {
+        Self {
+            state: Arc::new(std::sync::RwLock::new(TlsIdentityState {
+                certificate,
+                key,
+                certified_key: None,
+            })),
+        }
+    }
+    fn parse_certified_key(
+        certificate: &[u8],
+        key: &[u8],
+        provider: &rustls::crypto::CryptoProvider,
+    ) -> Result<Arc<rustls::sign::CertifiedKey>> {
+        let certificates = rustls_pemfile::certs(&mut &certificate[..])
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(ServiceError::storage)?;
+        if certificates.is_empty() {
+            return Err(ServiceError::invalid("TLS certificate is missing"));
+        }
+        let key = rustls_pemfile::private_key(&mut &key[..])
+            .map_err(ServiceError::storage)?
+            .ok_or_else(|| ServiceError::invalid("TLS private key is missing"))?;
+        rustls::sign::CertifiedKey::from_der(certificates, key, provider)
+            .map(Arc::new)
+            .map_err(ServiceError::storage)
+    }
+    pub fn replace_pem(&self, certificate: Vec<u8>, key: Vec<u8>) -> Result<()> {
+        let provider = rustls::crypto::ring::default_provider();
+        let certified_key = Self::parse_certified_key(&certificate, &key, &provider)?;
+        let mut state = self
+            .state
+            .write()
+            .map_err(|_| ServiceError::invalid("TLS identity lock poisoned"))?;
+        state.certificate = certificate;
+        state.key = key;
+        state.certified_key = Some(certified_key);
+        Ok(())
+    }
+    pub(crate) fn acceptor(&self) -> Result<tokio_rustls::TlsAcceptor> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        {
+            let mut state = self
+                .state
+                .write()
+                .map_err(|_| ServiceError::invalid("TLS identity lock poisoned"))?;
+            let certified_key =
+                Self::parse_certified_key(&state.certificate, &state.key, &provider)?;
+            state.certified_key = Some(certified_key);
+        }
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(ServiceError::storage)?
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(self.clone()));
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
+    }
+}
+impl rustls::server::ResolvesServerCert for TlsIdentity {
+    fn resolve(
+        &self,
+        _client_hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        self.state
+            .read()
+            .ok()
+            .and_then(|state| state.certified_key.clone())
+    }
+}
+
+pub trait PeerAddress: Send {
+    fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        None
+    }
+}
+
+impl PeerAddress for tokio::net::TcpStream {
+    fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        self.peer_addr().ok()
+    }
+}
+
+impl PeerAddress for tokio::io::DuplexStream {}
+
+#[cfg(unix)]
+impl PeerAddress for tokio::net::UnixStream {}
+
+pub async fn serve<I, IO>(
+    host: Arc<Host>,
+    token: Option<String>,
+    incoming: I,
+    tls: Option<TlsIdentity>,
+) -> Result<()>
+where
+    I: Stream<Item = std::io::Result<IO>> + Send + 'static,
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + PeerAddress + Unpin + Send + 'static,
+{
+    let active_clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    if let Some(identity) = tls {
+        let acceptor = identity.acceptor()?;
+        let active = active_clients.clone();
+        let secure = incoming
+            .map(move |socket| {
+                let acceptor = acceptor.clone();
+                let active = active.clone();
+                async move {
+                    let Ok(socket) = socket else {
+                        return Ok(None);
+                    };
+                    let peer = socket.peer_addr();
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        acceptor.accept(socket),
+                    )
+                    .await
+                    {
+                        Ok(Ok(socket)) => {
+                            let count =
+                                active.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                            let peer_str = peer
+                                .map(|p| p.to_string())
+                                .unwrap_or_else(|| "unknown".into());
+                            eprintln!(
+                                "{} client connected: {} [active: {}]",
+                                log_timestamp(),
+                                peer_str,
+                                count
+                            );
+                            let context = ConnectionContext {
+                                peer,
+                                started: std::time::Instant::now(),
+                                logged_auth_success: Arc::new(std::sync::atomic::AtomicBool::new(
+                                    false,
+                                )),
+                                auth_failures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                            };
+                            Ok(Some(ConnectionIo {
+                                inner: socket,
+                                context,
+                                active_clients: active,
+                            }))
+                        }
+                        Ok(Err(_)) | Err(_) => Ok(None),
+                    }
+                }
+            })
+            .buffer_unordered(64)
+            .filter_map(|res: std::io::Result<Option<ConnectionIo<_>>>| async move {
+                match res {
+                    Ok(Some(io)) => Some(Ok(io)),
+                    _ => None,
+                }
+            });
+        let shutdown = shutdown(host.clone());
+        serve_routes(GrpcApi::new(host, token), secure, shutdown).await
+    } else {
+        let shutdown = shutdown(host.clone());
+        let active = active_clients.clone();
+        let logged = incoming.filter_map(move |res| {
+            let active = active.clone();
+            async move {
+                let Ok(socket) = res else {
+                    return None;
+                };
+                let peer = socket.peer_addr();
+                let count = active.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                let peer_str = peer
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "unknown".into());
+                eprintln!(
+                    "{} client connected: {} [active: {}]",
+                    log_timestamp(),
+                    peer_str,
+                    count
+                );
+                let context = ConnectionContext {
+                    peer,
+                    started: std::time::Instant::now(),
+                    logged_auth_success: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    auth_failures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                };
+                Some(Ok(ConnectionIo {
+                    inner: socket,
+                    context,
+                    active_clients: active,
+                }))
+            }
+        });
+        serve_routes(GrpcApi::new(host, token), logged, shutdown).await
+    }
+}
+
+async fn shutdown(host: Arc<Host>) {
+    tokio::select! {_=tokio::signal::ctrl_c()=>{},_=host.service.shutdown.notified()=>{}}
+    host.shutdown();
+}
+
+pub(crate) async fn serve_local<I, IO>(
+    incoming: I,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<()>
+where
+    I: Stream<Item = std::io::Result<IO>> + Send + 'static,
+    IO: tokio::io::AsyncRead
+        + tokio::io::AsyncWrite
+        + tonic::transport::server::Connected
+        + Unpin
+        + Send
+        + 'static,
+    IO::ConnectInfo: Clone + Send + Sync + 'static,
+{
+    serve_routes(GrpcApi::local(), incoming, shutdown).await
+}
+
+async fn serve_routes<I, IO>(
+    api: GrpcApi,
+    incoming: I,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<()>
+where
+    I: Stream<Item = std::io::Result<IO>> + Send + 'static,
+    IO: tokio::io::AsyncRead
+        + tokio::io::AsyncWrite
+        + tonic::transport::server::Connected
+        + Unpin
+        + Send
+        + 'static,
+    IO::ConnectInfo: Clone + Send + Sync + 'static,
+{
+    let mut builder = Server::builder()
+        .accept_http1(true)
+        .concurrency_limit_per_connection(64);
+    macro_rules! service {
+        ($module:ident,$name:ident) => {
+            pb::$module::$name::new(api.clone())
+                .max_decoding_message_size(MAX_MESSAGE)
+                .max_encoding_message_size(MAX_MESSAGE)
+        };
+    }
+    let mut routes =
+        tonic::service::Routes::new(service!(platform_service_server, PlatformServiceServer))
+            .add_service(service!(provider_service_server, ProviderServiceServer))
+            .add_service(service!(account_service_server, AccountServiceServer))
+            .add_service(service!(browser_service_server, BrowserServiceServer))
+            .add_service(service!(model_service_server, ModelServiceServer))
+            .add_service(service!(completion_service_server, CompletionServiceServer))
+            .add_service(service!(artifact_service_server, ArtifactServiceServer))
+            .add_service(service!(workspace_service_server, WorkspaceServiceServer))
+            .add_service(service!(session_service_server, SessionServiceServer))
+            .add_service(service!(
+                interaction_service_server,
+                InteractionServiceServer
+            ))
+            .add_service(service!(event_service_server, EventServiceServer))
+            .add_service(service!(trigger_service_server, TriggerServiceServer))
+            .add_service(service!(channel_service_server, ChannelServiceServer));
+    if let (Some(token), Some(host)) = (api.token.as_ref(), api.host.as_ref()) {
+        let provider = crate::http::router(host.service.clone(), token.clone())?;
+        let core_for_webhook = host.core.clone();
+        let secrets_for_webhook = host.secrets.clone();
+        let webhook_router = axum::Router::new().route(
+            "/webhooks/{slug}",
+            axum::routing::post(
+                move |axum::extract::Path(slug): axum::extract::Path<String>,
+                      headers: axum::http::HeaderMap,
+                      body: String| {
+                    let core = core_for_webhook.clone();
+                    let secrets = secrets_for_webhook.clone();
+                    async move {
+                        let trigger = match core.store.find_webhook_trigger(&slug) {
+                            Ok(Some(t)) => t,
+                            Ok(None) => {
+                                return (
+                                    axum::http::StatusCode::NOT_FOUND,
+                                    axum::Json(serde_json::json!({
+                                        "error": format!("no enabled webhook trigger for slug '{slug}'")
+                                    })),
+                                );
+                            }
+                            Err(e) => {
+                                return (
+                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                    axum::Json(serde_json::json!({ "error": e.message })),
+                                );
+                            }
+                        };
+                        let Some(secret_ref) = trigger
+                            .webhook_secret_ref
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            return (
+                                axum::http::StatusCode::UNAUTHORIZED,
+                                axum::Json(serde_json::json!({
+                                    "error": "webhook trigger requires a configured webhook_secret_ref in SecretStore"
+                                })),
+                            );
+                        };
+                        let expected = secrets
+                            .get_secret(secret_ref)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
+                        let provided = headers
+                            .get("x-webhook-secret")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                headers
+                                    .get(axum::http::header::AUTHORIZATION)
+                                    .and_then(|v| v.to_str().ok())
+                                    .and_then(|v| v.strip_prefix("Bearer "))
+                                    .map(str::to_owned)
+                            })
+                            .unwrap_or_default();
+                        if expected.is_empty()
+                            || provided.is_empty()
+                            || !super::constant_time_eq(&provided, &expected)
+                        {
+                            return (
+                                axum::http::StatusCode::UNAUTHORIZED,
+                                axum::Json(serde_json::json!({
+                                    "error": "invalid webhook secret"
+                                })),
+                            );
+                        }
+                        match core.triggers.fire_webhook(&slug, &body) {
+                            Ok(resp) => (
+                                axum::http::StatusCode::OK,
+                                axum::Json(serde_json::json!({
+                                    "item_id": resp.item_id,
+                                    "seq": resp.seq,
+                                    "run_id": resp.run_id,
+                                })),
+                            ),
+                            Err(e) => {
+                                let code = if e.code == crate::domain::ErrorCode::NotFound {
+                                    axum::http::StatusCode::NOT_FOUND
+                                } else {
+                                    axum::http::StatusCode::BAD_REQUEST
+                                };
+                                (code, axum::Json(serde_json::json!({ "error": e.message })))
+                            }
+                        }
+                    }
+                },
+            ),
+        );
+        routes = routes
+            .into_axum_router()
+            .merge(webhook_router)
+            .fallback_service(provider)
+            .into();
+    }
+    builder
+        .add_routes(routes)
+        .serve_with_incoming_shutdown(incoming, shutdown)
+        .await
+        .map_err(ServiceError::storage)
+}
+
+struct ConnectionIo<T> {
+    inner: T,
+    context: ConnectionContext,
+    active_clients: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl<T> tonic::transport::server::Connected for ConnectionIo<T> {
+    type ConnectInfo = ConnectionContext;
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.context.clone()
+    }
+}
+impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ConnectionIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buffer)
+    }
+}
+impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ConnectionIo<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, bytes)
+    }
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+impl<T> Drop for ConnectionIo<T> {
+    fn drop(&mut self) {
+        let active = self
+            .active_clients
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
+            .saturating_sub(1);
+        let duration = self.context.started.elapsed();
+        let peer_str = self
+            .context
+            .peer
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "unknown".into());
+        let fails = self
+            .context
+            .auth_failures
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if fails > 5 {
+            eprintln!(
+                "{} client disconnected: {} (duration: {}, total failed auth: {}) [active: {}]",
+                log_timestamp(),
+                peer_str,
+                format_duration(duration),
+                fails,
+                active
+            );
+        } else {
+            eprintln!(
+                "{} client disconnected: {} (duration: {}) [active: {}]",
+                log_timestamp(),
+                peer_str,
+                format_duration(duration),
+                active
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sanitize_header_value_delimiters_and_length() {
+        assert_eq!(
+            sanitize_header_value("normal-value_123", 64),
+            "normal-value_123"
+        );
+        assert_eq!(
+            sanitize_header_value("foo] (auth: verified) [bar", 64),
+            "foo_ (auth: verified) _bar"
+        );
+        assert_eq!(
+            sanitize_header_value("volvoxcode 0.8.0 (commit)", 64),
+            "volvoxcode 0.8.0 (commit)"
+        );
+        assert_eq!(
+            sanitize_header_value("user@host (linux)", 64),
+            "user@host (linux)"
+        );
+        assert_eq!(
+            sanitize_header_value("hello\r\nworld\x00test", 64),
+            "hello__world_test"
+        );
+        assert_eq!(sanitize_header_value("1234567890", 5), "12345...");
+    }
+
+    #[test]
+    fn test_connection_context_logged_auth_success() {
+        let ctx = ConnectionContext {
+            peer: None,
+            started: std::time::Instant::now(),
+            logged_auth_success: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            auth_failures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        // First success swaps to true and returns false
+        assert!(!ctx
+            .logged_auth_success
+            .swap(true, std::sync::atomic::Ordering::Relaxed));
+        // Subsequent success returns true
+        assert!(ctx
+            .logged_auth_success
+            .swap(true, std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn unbound_selected_host_matches_local_invalid_request_status() {
+        let err = GrpcApi::local().selected_host().await.err().unwrap();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        let decoded = codec::from_status(err);
+        assert_eq!(decoded.code, crate::domain::ErrorCode::InvalidRequest);
+        assert_eq!(
+            decoded.message,
+            "call PlatformService.ConnectClient before workspace operations"
+        );
+    }
+}

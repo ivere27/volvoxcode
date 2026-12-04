@@ -1,0 +1,11 @@
+{
+  "generator_release": "v0.8.0",
+  "proto_files": [
+    "volvox/v1/common.proto",
+    "volvox/v1/agent.proto",
+    "volvox/v1/channel.proto",
+    "volvox/v1/runtime.proto"
+  ],
+  "runtime_commit": "53180b484cf7ca07a1e7d6f24e58b8a19a2dcfa8",
+  "schema_sha256": "f61785fe634177c4228d2f0040604faf6d4ed418d991b1f248450674758dd93a"
+}

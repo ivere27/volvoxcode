@@ -1,0 +1,1004 @@
+syntax = "proto3";
+package volvox.v1;
+option java_package = "io.volvox.v1";
+option java_multiple_files = true;
+
+import "volvox/v1/common.proto";
+
+// =============================================================================
+// Low-Level Model, Account, Browser & Platform Runtime Services
+// =============================================================================
+
+service PlatformService {
+  // Binds a local IPC connection to a runtime backend (local IPC only).
+  rpc ConnectClient(ConnectClientRequest) returns (HostInfo);
+  rpc GetInfo(Empty) returns (HostInfo);
+  rpc GetStatus(Empty) returns (HostStatus);
+  rpc GetUsage(Empty) returns (Usage);
+  rpc ManageCache(CacheRequest) returns (CacheReport);
+  rpc Shutdown(Empty) returns (Empty);
+
+  // Principal & Scoped Token Management (LOCAL_OWNER or admin principal only)
+  rpc ListPrincipals(Empty) returns (PrincipalList);
+  rpc CreatePrincipal(CreatePrincipalRequest) returns (CreatePrincipalResponse);
+  rpc RevokePrincipal(PrincipalRef) returns (Empty);
+}
+
+service ProviderService {
+  rpc ListProviders(Empty) returns (ProviderList);
+  rpc GetProvider(ProviderRef) returns (ProviderInfo);
+  rpc UpsertProvider(UpsertProviderRequest) returns (ProviderInfo);
+  rpc TestProvider(TestProviderRequest) returns (TestProviderResult);
+  rpc DeleteProvider(DeleteProviderRequest) returns (Empty);
+}
+
+service AccountService {
+  rpc ListAccounts(Empty) returns (AccountList);
+  rpc EnsureProviderAccount(ProviderRef) returns (Account);
+  rpc UpsertAccount(UpsertAccountRequest) returns (Account);
+  rpc DeleteAccount(AccountRef) returns (Empty);
+  rpc SetActiveAccount(AccountRef) returns (Account);
+  rpc PauseAccount(AccountRef) returns (Account);
+  rpc GetAccountUsage(AccountRef) returns (AccountUsage);
+  rpc ClearWebHistory(AccountRef) returns (WebHistoryCleanupStatus);
+  rpc GetWebHistoryCleanup(AccountRef) returns (WebHistoryCleanupStatus);
+
+  // Account browser profile & session operations (1 Account = 1 Chrome Profile)
+  rpc GetAccountSession(AccountRef) returns (AccountSessionStatus);
+  rpc OpenLogin(AccountRef) returns (Empty);
+  rpc SetAccountView(SetAccountViewRequest) returns (AccountSessionStatus);
+  rpc AttachBrowser(AttachBrowserRequest) returns (AccountSessionStatus);
+  rpc DetachBrowser(AccountRef) returns (AccountSessionStatus);
+}
+
+service BrowserService {
+  rpc BrowserFetch(BrowserFetchRequest) returns (BrowserFetchResponse);
+  rpc BrowserControl(BrowserControlRequest) returns (BrowserControlResponse);
+}
+
+service ModelService {
+  rpc GetCatalog(AccountRef) returns (ModelCatalog);
+  rpc RefreshCatalog(AccountRef) returns (ModelCatalog);
+}
+
+service CompletionService {
+  rpc CreateTurn(TurnRequest) returns (TurnRef);
+  rpc GetTurn(TurnRef) returns (Turn);
+  rpc ListTurns(ListTurnsRequest) returns (TurnList);
+  rpc CancelTurn(TurnRef) returns (Empty);
+  rpc ReadTurnEvents(TurnEventCursor) returns (TurnEventPage);
+  rpc WatchTurnEvents(TurnEventCursor) returns (stream TurnEvent);
+
+  // Low-level WebProvider tab / remote conversation sessions
+  rpc GetProviderSession(ProviderSessionRef) returns (ProviderSession);
+  rpc ListProviderSessions(ListProviderSessionsRequest) returns (ProviderSessionList);
+  rpc CloseProviderSession(ProviderSessionRef) returns (Empty);
+  rpc CloseProviderSessions(CloseProviderSessionsRequest) returns (CloseProviderSessionsResult);
+  rpc DeleteProviderConversation(ProviderSessionRef) returns (Empty);
+  rpc RecoverMedia(ProviderSessionRef) returns (ArtifactList);
+}
+
+// =============================================================================
+// Platform & Principal Messages
+// =============================================================================
+
+message RemoteProvider {
+  string endpoint = 1;
+  string token = 2;
+  optional string ca_file = 3;
+  optional string server_name = 4;
+  optional string tls_pin = 5;
+}
+
+message ConnectClientRequest {
+  string protocol = 1;
+  RemoteProvider remote = 2;
+  optional uint32 workers = 3;
+  optional string pace = 4;
+}
+
+message HostInfo {
+  string server_id = 1;
+  string role = 2; // workspace | provider
+  string version = 3;
+  string platform = 4;
+  repeated string services = 5;
+  uint32 max_artifact_bytes = 6;
+  uint32 max_message_bytes = 7;
+}
+
+message RuntimeStatus {
+  uint32 pid = 1;
+  string version = 2;
+  bool automatic = 3;
+  bool stopping = 4;
+  string transport = 5;
+  string endpoint = 6;
+  uint64 uptime_ms = 7;
+  uint32 connected_clients = 8;
+}
+
+message ProviderConnection {
+  string transport = 1;
+  string endpoint = 2;
+  string server_id = 3;
+  bool connected = 4;
+  string error = 5;
+}
+
+message AccountStatus {
+  string id = 1;
+  string provider = 2;
+  string state = 3;
+  optional string identity = 4;
+  optional string label = 5;
+  bool active = 6;
+  optional string selected_model = 7;
+  optional AccountBrowser browser = 8;
+  bool browser_active = 9;
+  LoginStatus login = 10;
+  ModelCatalog catalog = 11;
+  bool credentials_configured = 12;
+  optional string api_key_env = 13;
+  repeated string header_names = 14;
+}
+
+message Usage {
+  uint64 queued = 1;
+  uint64 running = 2;
+  uint64 completed = 3;
+  uint64 reused_turns = 4;
+  uint64 input_chars = 5;
+  uint64 submitted_chars = 6;
+  uint64 output_chars = 7;
+  optional uint64 input_tokens = 8;
+  optional uint64 output_tokens = 9;
+  optional uint64 cached_tokens = 10;
+  optional uint64 reasoning_tokens = 11;
+}
+
+message ChatCleanupStatus {
+  uint32 pending = 1;
+  uint32 running = 2;
+  uint32 completed = 3;
+  uint32 failed = 4;
+  uint32 unmapped = 5;
+  string last_error = 6;
+}
+
+enum SandboxDriverKind {
+  SANDBOX_DRIVER_KIND_UNSPECIFIED = 0;
+  SANDBOX_DRIVER_KIND_NONE = 1;
+  SANDBOX_DRIVER_KIND_LINUX_BWRAP_SECCOMP = 2;
+  SANDBOX_DRIVER_KIND_LINUX_LANDLOCK_SECCOMP = 3;
+  SANDBOX_DRIVER_KIND_MACOS_SEATBELT = 4;
+  SANDBOX_DRIVER_KIND_WINDOWS_APPCONTAINER = 5;
+  SANDBOX_DRIVER_KIND_WINDOWS_RESTRICTED_TOKEN = 6;
+}
+
+message SandboxCapabilities {
+  SandboxDriverKind active_driver = 1;
+  bool available = 2;
+  bool degraded = 3;
+  bool supports_workspace_only_read = 4;
+  bool supports_network_isolation = 5;
+  bool supports_domain_proxy = 6;
+  optional string bwrap_path = 7;
+  optional string unavailable_reason = 8;
+  optional string remediation_hint = 9;
+}
+
+message HostStatus {
+  string server_id = 1;
+  RuntimeStatus runtime = 2;
+  ProviderConnection provider_connection = 3;
+  repeated ProviderInfo providers = 4;
+  repeated AccountStatus accounts = 5;
+  optional string active_account_id = 6;
+  Usage usage = 7;
+  uint32 active_runs = 8;
+  uint32 pending_interactions = 9;
+  ChatCleanupStatus chat_cleanup = 10;
+  SandboxCapabilities sandbox = 11;
+}
+
+message CacheRequest {
+  uint32 days = 1;
+  bool prune = 2;
+  bool dry_run = 3;
+}
+
+message CacheStats {
+  uint32 retention_days = 1;
+  uint64 blob_bytes = 2;
+  uint64 temporary_bytes = 3;
+  uint64 reclaimable_bytes = 4;
+  uint64 reclaimed_bytes = 5;
+  uint64 eligible_artifacts = 6;
+  uint64 temporary_entries = 7;
+  uint64 orphan_blobs = 8;
+  uint64 expired_cache = 9;
+  int64 last_cleanup = 10;
+  bool pruned = 11;
+  bool busy = 12;
+  uint64 pruned_events = 13;
+  uint64 compacted_turns = 14;
+  uint64 pruned_thoughts = 15;
+  uint32 thoughts_retention_days = 16;
+  uint64 pruned_worktrees = 17;
+}
+
+message CacheStoreReport {
+  string role = 1;
+  string server_id = 2;
+  CacheStats stats = 3;
+  string error = 4;
+}
+
+message CacheReport {
+  repeated CacheStoreReport stores = 1;
+}
+
+message PrincipalScopes {
+  repeated string workspace_ids = 1; // Empty + allow_all_workspaces = all
+  bool allow_all_workspaces = 2;
+  bool allow_approvals = 3;
+  bool allow_admin = 4;
+}
+
+enum PrincipalKind {
+  PRINCIPAL_KIND_UNSPECIFIED = 0;
+  PRINCIPAL_KIND_PAIRED_DEVICE = 1;
+  PRINCIPAL_KIND_CHANNEL_ADAPTER = 2;
+  PRINCIPAL_KIND_API_CLIENT = 3;
+}
+
+message Principal {
+  string id = 1;
+  PrincipalKind kind = 2;
+  string label = 3;
+  PrincipalScopes scopes = 4;
+  bool revoked = 5;
+  int64 created_at_ms = 6;
+  optional int64 last_used_ms = 7;
+}
+
+message PrincipalRef {
+  string id = 1;
+}
+
+message PrincipalList {
+  repeated Principal principals = 1;
+}
+
+message CreatePrincipalRequest {
+  PrincipalKind kind = 1;
+  string label = 2;
+  PrincipalScopes scopes = 3;
+}
+
+message CreatePrincipalResponse {
+  Principal principal = 1;
+  string bearer_token = 2; // Returned only once on creation
+}
+
+// =============================================================================
+// ProviderService Messages
+// =============================================================================
+
+message ProviderRef {
+  string id = 1;
+}
+
+enum ProviderTransport {
+  PROVIDER_TRANSPORT_UNSPECIFIED = 0;
+  PROVIDER_TRANSPORT_WEB = 1;
+  PROVIDER_TRANSPORT_API = 2;
+}
+
+enum AuthMode {
+  AUTH_MODE_UNSPECIFIED = 0;
+  AUTH_MODE_BROWSER = 1;
+  AUTH_MODE_API_KEY = 2;
+  AUTH_MODE_OPTIONAL = 3;
+}
+
+message ProviderCapabilities {
+  bool browser_auth = 1;
+  bool temporary_sessions = 2;
+  bool file_uploads = 3;
+  bool image_generation = 4;
+  bool web_usage = 5;
+  bool web_history_cleanup = 6;
+  bool native_tools = 7;
+  bool streaming = 8;
+  bool vision = 9;
+  bool reasoning = 10;
+  bool prompt_file_transport = 11;
+}
+
+message OpenAiCompatDialect {
+  string system_role = 1;
+  string max_tokens_field = 2;
+  optional bool send_stream_options = 3;
+  repeated string reasoning_fields = 4;
+  string reasoning_history_mode = 5;
+  string thinking_param_mode = 6;
+  optional string extra_body_json = 7;
+}
+
+message OpenAiCompatConfig {
+  string base_url = 1;
+  optional string preset = 2;
+  AuthMode auth_mode = 3;
+  optional string default_api_key_env = 4;
+  optional string api_key_header = 5;
+  map<string, string> headers = 6;
+  repeated string static_models = 7;
+  string wire_api = 8;
+  optional uint32 max_tokens = 9;
+  optional uint32 context_window = 10;
+  optional uint32 connect_timeout_secs = 11;
+  optional uint32 first_byte_timeout_secs = 12;
+  optional OpenAiCompatDialect dialect = 13;
+}
+
+message AnthropicApiConfig {
+  string base_url = 1;
+  AuthMode auth_mode = 2;
+  optional string default_api_key_env = 3;
+  optional string anthropic_version = 4;
+  map<string, string> headers = 5;
+  repeated string static_models = 6;
+  optional uint32 max_tokens = 7;
+  optional uint32 context_window = 8;
+  optional uint32 connect_timeout_secs = 9;
+  optional uint32 first_byte_timeout_secs = 10;
+  optional string extra_body_json = 11;
+}
+
+message GeminiApiConfig {
+  string base_url = 1;
+  AuthMode auth_mode = 2;
+  optional string default_api_key_env = 3;
+  optional string api_key_header = 4;
+  map<string, string> headers = 5;
+  repeated string static_models = 6;
+  optional uint32 max_tokens = 7;
+  optional uint32 context_window = 8;
+  optional uint32 connect_timeout_secs = 9;
+  optional uint32 first_byte_timeout_secs = 10;
+  optional string extra_body_json = 11;
+}
+
+message WebProviderConfig {
+  string entry_url = 1;
+  repeated string allowed_origins = 2;
+  repeated string auth_url_substrings = 3;
+  repeated string chat_url_prefixes = 4;
+  repeated string reusable_path_prefixes = 5;
+  optional string usage_url = 6;
+  bool requires_models_control = 7;
+  optional string observer_binding = 8;
+  optional string scripts_dir = 9;
+  map<string, string> scripts = 10;
+  optional uint32 inline_prompt_chars = 11;
+  bool allow_anonymous = 12;
+}
+
+message ProviderInfo {
+  string id = 1;
+  string name = 2;
+  string version = 3;
+  ProviderTransport transport = 4;
+  string kind = 5;
+  string source = 6;
+  optional string endpoint = 7;
+  string default_model = 8;
+  ProviderCapabilities capabilities = 9;
+  AuthMode auth_mode = 10;
+  optional string preset = 11;
+  optional uint32 context_window = 12;
+  repeated string warnings = 13;
+  optional uint32 inline_prompt_chars = 14;
+  bool allow_anonymous = 15;
+}
+
+message ProviderList {
+  repeated ProviderInfo providers = 1;
+}
+
+message ProviderSpec {
+  string id = 1;
+  string name = 2;
+  string version = 3;
+  optional string default_model = 4;
+  ProviderCapabilities capabilities = 5;
+  oneof config {
+    WebProviderConfig web = 6;
+    OpenAiCompatConfig openai_compat = 7;
+    AnthropicApiConfig anthropic_api = 8;
+    GeminiApiConfig gemini_api = 9;
+  }
+}
+
+message UpsertProviderRequest {
+  ProviderSpec provider = 1;
+  bool ensure_default_account = 2;
+  optional AccountCredentials initial_credentials = 3;
+  bool set_active = 4;
+}
+
+message DeleteProviderRequest {
+  string id = 1;
+  bool cascade_accounts = 2;
+}
+
+message TestProviderRequest {
+  oneof target {
+    string provider_id = 1;
+    UpsertProviderRequest candidate = 2;
+  }
+  optional string account_id = 3;
+}
+
+message TestProviderResult {
+  bool ok = 1;
+  uint64 latency_ms = 2;
+  repeated string discovered_models = 3;
+  string detail = 4;
+  optional ErrorDetail error = 5;
+}
+
+// =============================================================================
+// AccountService & BrowserService Messages
+// =============================================================================
+
+message AccountRef {
+  string account_id = 1;
+}
+
+message AccountBrowser {
+  uint32 port = 1;
+  string user_data_dir = 2;
+  optional string profile_directory = 3;
+  bool managed = 4;
+}
+
+message Account {
+  string id = 1;
+  string provider = 2;
+  string state = 3;
+  optional string identity = 4;
+  optional string label = 5;
+  optional AccountBrowser browser = 6;
+  optional string api_key_env = 7;
+  optional string user_field = 8;
+  repeated string header_names = 9;
+  bool credentials_configured = 10;
+}
+
+message AccountCredentials {
+  optional string api_key = 1;
+  optional string api_key_env = 2;
+  map<string, string> headers = 3;
+  optional string user_field = 4;
+  bool clear_api_key = 5;
+  bool clear_headers = 6;
+}
+
+message UpsertAccountRequest {
+  optional string id = 1;
+  string provider = 2;
+  optional string label = 3;
+  optional string identity = 4;
+  optional AccountCredentials credentials = 5;
+  bool set_active = 6;
+}
+
+message AccountList {
+  repeated Account accounts = 1;
+}
+
+message AttachBrowserRequest {
+  string account_id = 1;
+  uint32 port = 2;
+}
+
+enum AccountViewMode {
+  ACCOUNT_VIEW_MODE_UNSPECIFIED = 0;
+  ACCOUNT_VIEW_MODE_HIDDEN = 1;
+  ACCOUNT_VIEW_MODE_VISIBLE = 2;
+}
+
+message SetAccountViewRequest {
+  string account_id = 1;
+  AccountViewMode mode = 2;
+}
+
+message LoginStatus {
+  string state = 1;
+  string error = 2;
+}
+
+message AccountSessionStatus {
+  string account_id = 1;
+  string provider_id = 2;
+  bool active_in_browser = 3;
+  bool connected = 4;
+  string endpoint = 5;
+  optional string browser = 6;
+  string user_data_dir = 7;
+  optional string profile_directory = 8;
+  optional bool profile_matches = 9;
+  AccountViewMode view_mode = 10;
+  uint64 owned_sessions = 11;
+  optional bool last_verified_sign_in = 12;
+  optional int64 checked_at = 13;
+  LoginStatus login = 14;
+}
+
+message WebUsageLimit {
+  string label = 1;
+  optional string used = 2;
+  optional string remaining = 3;
+  optional string limit = 4;
+  optional double used_percent = 5;
+  optional string reset = 6;
+  string status = 7;
+  string detail = 8;
+}
+
+message WebUsage {
+  string account_id = 1;
+  string server_id = 2;
+  optional string plan = 3;
+  repeated WebUsageLimit limits = 4;
+  string notice = 5;
+  string updated_label = 6;
+  string timezone = 7;
+  int64 checked_at = 8;
+}
+
+message QuotaLine {
+  string label = 1;
+  string value = 2;
+}
+
+message ApiQuota {
+  string provider_id = 1;
+  string account_id = 2;
+  string server_id = 3;
+  repeated QuotaLine lines = 4;
+  optional string note = 5;
+  int64 checked_at = 6;
+}
+
+message ScopedUsage {
+  string provider = 1;
+  optional string account_id = 2;
+  Usage usage = 3;
+}
+
+message AccountUsage {
+  string account_id = 1;
+  string provider_id = 2;
+  string server_id = 3;
+  oneof quota {
+    WebUsage web = 4;
+    ApiQuota api = 5;
+  }
+  repeated ScopedUsage by_provider = 6;
+  optional Usage total = 7;
+}
+
+message WebHistoryCleanupStatus {
+  string account_id = 1;
+  string state = 2;
+  uint32 deleted = 3;
+  string error = 4;
+  int64 started_at = 5;
+  int64 updated_at = 6;
+}
+
+message BrowserFetchRequest {
+  string account_id = 1;
+  string url = 2;
+  uint32 wait_ms = 3;
+  uint32 max_chars = 4;
+}
+
+message BrowserFetchResponse {
+  string url = 1;
+  string title = 2;
+  string text = 3;
+}
+
+message BrowserNavigate {
+  string url = 1;
+}
+
+message BrowserRole {
+  string role = 1;
+  string name = 2;
+}
+
+message BrowserTarget {
+  oneof locator {
+    string ref = 1;
+    string css = 2;
+    string name = 3;
+    BrowserRole role = 4;
+  }
+}
+
+message BrowserRegion {
+  double x = 1;
+  double y = 2;
+  double width = 3;
+  double height = 4;
+}
+
+message BrowserPoint {
+  string screenshot_id = 1;
+  double x = 2;
+  double y = 3;
+}
+
+message BrowserCapture {
+  BrowserRegion region = 1;
+}
+
+message BrowserTextInput {
+  BrowserTarget target = 1;
+  string text = 2;
+}
+
+message BrowserKey {
+  string key = 1;
+  BrowserTarget target = 2;
+  repeated string modifiers = 3;
+}
+
+message BrowserSelect {
+  BrowserTarget target = 1;
+  string value = 2;
+}
+
+message BrowserScroll {
+  BrowserTarget target = 1;
+  int32 x = 2;
+  int32 y = 3;
+}
+
+message BrowserWheel {
+  BrowserPoint point = 1;
+  double delta_x = 2;
+  double delta_y = 3;
+}
+
+message BrowserWait {
+  enum State {
+    VISIBLE = 0;
+    HIDDEN = 1;
+  }
+  BrowserTarget target = 1;
+  State state = 2;
+}
+
+message BrowserControlRequest {
+  string account_id = 1;
+  string session_id = 2;
+  string tab_id = 3;
+  uint32 timeout_ms = 4;
+  uint32 max_chars = 5;
+  uint32 wait_ms = 6;
+  oneof command {
+    Empty tabs = 7;
+    BrowserNavigate open = 8;
+    Empty use_tab = 9;
+    Empty close = 10;
+    Empty reset = 11;
+    Empty snapshot = 12;
+    BrowserCapture screenshot = 13;
+    BrowserNavigate navigate = 14;
+    Empty back = 15;
+    Empty forward = 16;
+    Empty reload = 17;
+    BrowserTarget click = 18;
+    BrowserPoint click_point = 19;
+    BrowserTextInput fill = 20;
+    BrowserTextInput type = 21;
+    BrowserKey press = 22;
+    BrowserSelect select = 23;
+    BrowserScroll scroll = 24;
+    BrowserWheel wheel = 25;
+    BrowserWait wait = 26;
+  }
+}
+
+message BrowserSelectOption {
+  string value = 1;
+  string label = 2;
+  bool selected = 3;
+}
+
+message BrowserControlElement {
+  string ref_id = 1;
+  string tag = 2;
+  string role = 3;
+  string label = 4;
+  string value = 5;
+  string href = 6;
+  bool disabled = 7;
+  optional bool checked = 8;
+  repeated BrowserSelectOption options = 9;
+}
+
+message BrowserScreenshot {
+  string id = 1;
+  string artifact_id = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  BrowserRegion region = 5;
+  bytes png = 6;
+}
+
+message BrowserTab {
+  string tab_id = 1;
+  string url = 2;
+  string title = 3;
+}
+
+message BrowserSnapshot {
+  string tab_id = 1;
+  string url = 2;
+  string title = 3;
+  string text = 4;
+  bool text_truncated = 5;
+  repeated BrowserControlElement elements = 6;
+  bool elements_truncated = 7;
+  BrowserScreenshot screenshot = 8;
+}
+
+message BrowserControlResponse {
+  string session_id = 1;
+  string active_tab_id = 2;
+  repeated BrowserTab tabs = 3;
+  BrowserSnapshot page = 4;
+  string message = 5;
+}
+
+// =============================================================================
+// ModelService Messages
+// =============================================================================
+
+message ModelOption {
+  uint32 index = 1;
+  string mode_id = 2;
+  string label = 3;
+  string sublabel = 4;
+  bool selected = 5;
+  bool locked = 6;
+  optional string rate_limit_reset = 7;
+}
+
+message ThinkingOption {
+  uint32 index = 1;
+  string level = 2;
+  string label = 3;
+  string sublabel = 4;
+  bool selected = 5;
+  bool locked = 6;
+  optional string rate_limit_reset = 7;
+}
+
+message ThinkingOptions {
+  repeated ThinkingOption options = 1;
+}
+
+message ModelCatalog {
+  string account_id = 1;
+  string server_id = 2;
+  string provider = 3;
+  optional string adapter = 4;
+  optional int64 checked_at = 5;
+  repeated ModelOption models = 6;
+  repeated ThinkingOption thinking = 7;
+  map<string, ThinkingOptions> model_thinking = 8;
+}
+
+// =============================================================================
+// CompletionService Messages (Turns & ProviderSessions)
+// =============================================================================
+
+// Remote provider conversation mode (orthogonal to ProviderSessionRetention).
+enum ProviderSessionMode {
+  PROVIDER_SESSION_MODE_UNSPECIFIED = 0;
+  // Standard remote chat persisted in the provider's conversation history.
+  PROVIDER_SESSION_MODE_CHAT = 1;
+  // Remote temporary/incognito chat (no remote sidebar history). Can still be retained
+  // across multiple turns via PROVIDER_SESSION_RETENTION_RETAIN.
+  PROVIDER_SESSION_MODE_TEMPORARY = 2;
+}
+
+enum ProviderSessionState {
+  PROVIDER_SESSION_STATE_UNSPECIFIED = 0;
+  PROVIDER_SESSION_STATE_READY = 1;
+  PROVIDER_SESSION_STATE_RUNNING = 2;
+  PROVIDER_SESSION_STATE_AWAITING_HUMAN = 3;
+  PROVIDER_SESSION_STATE_CLEANUP_PENDING = 4;
+  PROVIDER_SESSION_STATE_CLOSED = 5;
+  PROVIDER_SESSION_STATE_DELETED = 6;
+  PROVIDER_SESSION_STATE_INVALIDATED = 7;
+  PROVIDER_SESSION_STATE_OUTCOME_UNKNOWN = 8;
+}
+
+// Local browser tab / provider session lifecycle after a Turn completes
+// (orthogonal to ProviderSessionMode).
+enum ProviderSessionRetention {
+  PROVIDER_SESSION_RETENTION_UNSPECIFIED = 0;
+  // Close the browser tab / provider session as soon as the Turn finishes (one-shot use).
+  PROVIDER_SESSION_RETENTION_EPHEMERAL = 1;
+  // Keep the browser tab / provider session open in Ready state for multi-turn reuse
+  // (used for both standard and `/temp` multi-turn user Sessions).
+  PROVIDER_SESSION_RETENTION_RETAIN = 2;
+}
+
+message TurnRef {
+  string id = 1;
+}
+
+message TurnEventCursor {
+  string turn_id = 1;
+  int64 after = 2;
+}
+
+message TurnEvent {
+  string turn_id = 1;
+  int64 sequence = 2;
+  string kind = 3;
+  string data_json = 4;
+  int64 at_ms = 5;
+}
+
+message TurnEventPage {
+  repeated TurnEvent events = 1;
+}
+
+message ToolDefinition {
+  string kind = 1;
+  string name = 2;
+  string description = 3;
+  string parameters_json = 4;
+}
+
+message ToolCall {
+  string kind = 1;
+  string id = 2;
+  string name = 3;
+  string arguments_json = 4;
+}
+
+message ToolResult {
+  string call_id = 1;
+  string content = 2;
+}
+
+message ContentBlock {
+  oneof value {
+    string text = 1;
+    ToolCall tool_call = 2;
+    ToolResult tool_result = 3;
+    string artifact_id = 4;
+    ThoughtBlock thought = 5;
+  }
+}
+
+message Message {
+  string role = 1;
+  repeated ContentBlock blocks = 2;
+}
+
+message TurnRequest {
+  string account_id = 1;
+  optional string provider_session_id = 2;
+  ProviderSessionMode mode = 3;
+  ProviderSessionRetention retention = 4;
+  optional string reuse_scope = 5;
+  optional string model = 6;
+  optional string thinking = 7;
+  repeated Message messages = 8;
+  repeated string artifacts = 9;
+  repeated ToolDefinition tools = 10;
+  string tool_choice_json = 11;
+  bool parallel_tool_calls = 12;
+  bool generate_image = 13;
+  optional string idempotency_key = 14;
+  uint64 timeout_secs = 15;
+  optional uint64 output_token_hint = 16;
+  repeated string ephemeral_artifacts = 17;
+  optional double temperature = 18;
+  optional double top_p = 19;
+  repeated string stop = 20;
+  optional string response_format_json = 21;
+}
+
+message TurnResult {
+  string provider_session_id = 1;
+  optional string model = 2;
+  string text = 3;
+  repeated ToolCall tool_calls = 4;
+  repeated string artifacts = 5;
+  uint64 elapsed_ms = 6;
+  optional TokenUsage usage = 7;
+  optional string finish_reason = 8;
+  repeated ThoughtBlock thoughts = 9;
+  StepTiming timing = 10;
+}
+
+message Turn {
+  string id = 1;
+  string state = 2;
+  TurnRequest request = 3;
+  optional TurnResult result = 4;
+  optional ErrorDetail error = 5;
+  int64 created_at_ms = 6;
+  int64 updated_at_ms = 7;
+}
+
+message ListTurnsRequest {
+  uint32 limit = 1;
+}
+
+message TurnSummary {
+  string id = 1;
+  string account_id = 2;
+  string state = 3;
+  uint64 input_chars = 4;
+  uint64 output_chars = 5;
+  int64 updated_at_ms = 6;
+}
+
+message TurnList {
+  repeated TurnSummary turns = 1;
+}
+
+message ProviderSessionRef {
+  string id = 1;
+}
+
+message ProviderSession {
+  string id = 1;
+  string account_id = 2;
+  string provider = 3;
+  ProviderSessionMode mode = 4;
+  ProviderSessionState state = 5;
+  bool continuable = 6;
+  optional string reuse_scope = 7;
+  optional string model = 8;
+  optional string thinking = 9;
+  uint64 remote_turns = 10;
+  int64 last_used_ms = 11;
+  ProviderTransport transport = 12;
+}
+
+message ListProviderSessionsRequest {
+  optional string account_id = 1;
+  ProviderSessionMode mode = 2;
+  ProviderSessionState state = 3;
+}
+
+message ProviderSessionList {
+  repeated ProviderSession sessions = 1;
+}
+
+message CloseProviderSessionsRequest {
+  repeated string session_ids = 1;
+}
+
+message CloseProviderSessionsResult {
+  repeated string closed = 1;
+  repeated string skipped = 2;
+  map<string, ErrorDetail> errors = 3;
+}

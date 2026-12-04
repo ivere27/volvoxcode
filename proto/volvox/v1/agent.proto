@@ -1,0 +1,1234 @@
+syntax = "proto3";
+package volvox.v1;
+option java_package = "io.volvox.v1";
+option java_multiple_files = true;
+
+import "volvox/v1/common.proto";
+
+// =============================================================================
+// 1. Workspace, AgentProfile, Knowledge & Thoughts
+// =============================================================================
+
+service WorkspaceService {
+  rpc CreateWorkspace(CreateWorkspaceRequest) returns (Workspace);
+  rpc GetWorkspace(WorkspaceRef) returns (Workspace);
+  rpc ListWorkspaces(ListWorkspacesRequest) returns (WorkspaceList);
+  rpc UpdateWorkspace(UpdateWorkspaceRequest) returns (Workspace);
+  rpc DeleteWorkspace(WorkspaceRef) returns (Empty);
+
+  // Lookup or auto-create a Workspace by local directory path (LOCAL_OWNER only).
+  rpc ResolveLocalWorkspace(ResolveLocalWorkspaceRequest) returns (Workspace);
+
+  // AgentProfile management
+  rpc ListProfiles(Empty) returns (ProfileList);
+  rpc UpsertProfile(AgentProfile) returns (AgentProfile);
+  rpc DeleteProfile(ProfileRef) returns (Empty);
+
+  // Workspace Knowledge & Notes
+  rpc QueryKnowledge(KnowledgeQuery) returns (KnowledgeResults);
+  rpc SaveNote(SaveNoteRequest) returns (NoteRecord);
+  rpc ListNotes(WorkspaceRef) returns (NoteList);
+
+  // CoT Thoughts History, Search, Analytics & Retention
+  rpc ListThoughts(ListThoughtsRequest) returns (ThoughtList);
+  rpc GetThought(ThoughtRef) returns (ThoughtDetail);
+  rpc GetThoughtStats(ThoughtStatsRequest) returns (ThoughtStats);
+  rpc PruneThoughts(PruneThoughtsRequest) returns (PruneThoughtsResult);
+}
+
+enum WorkspaceKind {
+  WORKSPACE_KIND_UNSPECIFIED = 0;
+  WORKSPACE_KIND_CODING = 1;
+  WORKSPACE_KIND_NOTEBOOK = 2;
+  WORKSPACE_KIND_PERSONAL = 3;
+  WORKSPACE_KIND_CUSTOM = 4;
+}
+
+// =============================================================================
+// Orthogonal Execution, Sandbox & Approval Policies
+// =============================================================================
+
+// Effective execution policy layered across:
+//   AgentProfile.default_policy -> Workspace.policy_override -> Session.policy_override.
+//
+// Security invariants (enforced by VolvoxCore):
+// - Non-owner remote Principals may only TIGHTEN an inherited policy; any widening change or UNRESTRICTED / BYPASS_ALL requires CallerIdentity::LocalOwner.
+// - Subagents (`spawn_agent`) are always monotonically attenuated (child <= parent).
+message ExecutionPolicy {
+  // Axis 2: Which tool packs are exposed to the model.
+  CapabilityPolicy capabilities = 1;
+  // Axis 3: Technical filesystem, OS process, network, and environment boundary.
+  SandboxPolicy sandbox = 2;
+  // Axis 4: When human approval is required before executing or crossing boundaries.
+  ApprovalPolicy approval = 3;
+}
+
+message CapabilityPolicy {
+  // Enabled tool packs, e.g. ["fs_read", "fs_edit", "shell", "browser", "knowledge",
+  // "delegate", "interact", "schedule", "mcp:<server>"].
+  repeated string enabled_packs = 1;
+}
+
+// Technical write/isolation tier enforced by BOTH in-process file tools (WorkspaceJail)
+// and OS-level process confinement (bwrap+seccomp / Landlock / Seatbelt / Windows sandbox).
+enum SandboxMode {
+  // Defaults to SANDBOX_MODE_WORKSPACE_WRITE for coding profiles, SANDBOX_MODE_READ_ONLY otherwise.
+  SANDBOX_MODE_UNSPECIFIED = 0;
+  // Strictly read-only: no file writes inside or outside the workspace (enforced in-process and by OS kernel).
+  SANDBOX_MODE_READ_ONLY = 1;
+  // Writes confined to the active workspace root (or session worktree), a per-session temp directory,
+  // and explicit `extra_write_paths`. Protected VCS/agent metadata subpaths remain read-only.
+  SANDBOX_MODE_WORKSPACE_WRITE = 2;
+  // Disables OS sandboxing and path enforcement (LOCAL_OWNER only; used by --yolo or externally containerized runs).
+  SANDBOX_MODE_UNRESTRICTED = 3;
+}
+
+// Controls which host paths are readable by file tools and sandboxed shell processes.
+enum ReadBoundary {
+  // Defaults to READ_BOUNDARY_HOST_EXCEPT_DENIED (industry de-facto for compiler/toolchain ergonomics).
+  READ_BOUNDARY_UNSPECIFIED = 0;
+  // Host filesystem readable except `deny_read_paths` and built-in sensitive credential defaults
+  // (<VOLVOXCODE_HOME>, ~/.ssh, ~/.aws, ~/.gnupg, ~/.kube, ~/.netrc, ~/.git-credentials, ...).
+  READ_BOUNDARY_HOST_EXCEPT_DENIED = 1;
+  // Strict least-privilege visibility: only the active workspace/worktree, minimal OS runtime dirs,
+  // configured read-only toolchains, and `extra_read_paths` are visible. Host $HOME and other repos are hidden.
+  READ_BOUNDARY_WORKSPACE_ONLY = 2;
+}
+
+// Controls read-only mounting of common developer toolchains (rustup, cargo, nvm, pyenv, go, homebrew)
+// and automatic redirection of writable compiler/package caches to per-session temp dirs.
+enum ToolchainMountMode {
+  // Defaults to TOOLCHAIN_MOUNT_MODE_AUTO_READ_ONLY.
+  TOOLCHAIN_MOUNT_MODE_UNSPECIFIED = 0;
+  // Auto-detect standard developer toolchains (RO) and redirect writable caches to session temp.
+  TOOLCHAIN_MOUNT_MODE_AUTO_READ_ONLY = 1;
+  // Pure OS runtime + workspace only (no user-home toolchain auto-mounts).
+  TOOLCHAIN_MOUNT_MODE_NONE = 2;
+}
+
+message FilesystemPolicy {
+  ReadBoundary read_boundary = 1;
+  ToolchainMountMode toolchain_mounts = 2;
+  // Additional absolute host paths permitted for read-only access outside the workspace.
+  repeated string extra_read_paths = 3;
+  // Additional absolute host paths permitted for read-write access when mode == WORKSPACE_WRITE (implies read).
+  repeated string extra_write_paths = 4;
+  // Absolute paths or workspace-relative globs ALWAYS denied for reads (and implicitly writes). Highest precedence.
+  repeated string deny_read_paths = 5;
+  // Absolute paths or workspace-relative globs ALWAYS denied for writes.
+  repeated string deny_write_paths = 6;
+  // Default false: protects .git/hooks, .git/config, .volvox, .agents, .claude, .codex from writes even in WORKSPACE_WRITE.
+  bool allow_vcs_metadata_write = 7;
+}
+
+// Outbound network mode shared by sandboxed shell/process tools (via host proxy)
+// and built-in web_fetch / browser_fetch tools.
+enum NetworkMode {
+  NETWORK_MODE_UNSPECIFIED = 0;
+  // Offline (Linux --unshare-net, macOS deny network*, Windows no net capability). Default for shell_mode.
+  NETWORK_MODE_OFF = 1;
+  // Destinations matching allow_domains/allow_cidrs (or builtin_web_allowlist for web_fetch) run without prompt;
+  // other public hosts prompt when allow_escalation=true. Default for web_fetch_mode.
+  NETWORK_MODE_ALLOWLIST = 2;
+  // Public internet allowed without prompt except deny_domains, deny_cidrs, and private_network rules.
+  NETWORK_MODE_ALLOW_PUBLIC = 3;
+  // Unrestricted direct network access (LOCAL_OWNER only; used by --yolo).
+  NETWORK_MODE_UNRESTRICTED = 4;
+}
+
+// Controls access to RFC1918 private subnets, loopback (localhost/127.0.0.0/8/::1), and link-local IPs
+// when not already covered by explicit `allow_cidrs` or `allowed_loopback_ports`.
+// Cloud metadata endpoints (169.254.169.254/32, 169.254.170.2/32, fd00:ec2::254/128) are ALWAYS denied
+// unless --yolo is active. Public-to-private HTTP redirects are blocked unless PRIVATE_NETWORK_POLICY_ALLOW.
+enum PrivateNetworkPolicy {
+  // Defaults to PRIVATE_NETWORK_POLICY_ASK.
+  PRIVATE_NETWORK_POLICY_UNSPECIFIED = 0;
+  // Prompt with resolved IP/port warning (allows corporate intranet / localhost dev servers on approval;
+  // automatically denies when allow_escalation=false).
+  PRIVATE_NETWORK_POLICY_ASK = 1;
+  // Strictly deny all private/local IPs unless explicitly listed in allow_cidrs / allowed_loopback_ports.
+  PRIVATE_NETWORK_POLICY_DENY = 2;
+  // Allow private/local subnets without prompt (for dedicated intranet workspaces; deny_cidrs still apply).
+  PRIVATE_NETWORK_POLICY_ALLOW = 3;
+}
+
+// Built-in preapproved public search & official developer documentation domains
+// for read-only web_fetch / browser_fetch (Claude Code preapproved-domains pattern).
+// NEVER inherited by run_shell / start_process or browser_control; ALWAYS overridden by deny_domains.
+enum BuiltinWebAllowlistMode {
+  // Defaults to BUILTIN_WEB_ALLOWLIST_MODE_SEARCH_AND_DEV_DOCS.
+  BUILTIN_WEB_ALLOWLIST_MODE_UNSPECIFIED = 0;
+  BUILTIN_WEB_ALLOWLIST_MODE_SEARCH_AND_DEV_DOCS = 1;
+  // Disable built-in preapproved web domains (used by --strict).
+  BUILTIN_WEB_ALLOWLIST_MODE_DISABLED = 2;
+}
+
+// Precedence (unless --yolo):
+//   deny_domains / deny_cidrs (incl. cloud metadata)
+//   > private_network policy (checked on literal IP AND all DNS-resolved IPs)
+//   > channel mode (shell_mode / web_fetch_mode) + allow_domains / allow_cidrs / builtin_web_allowlist.
+message NetworkPolicy {
+  NetworkMode shell_mode = 1;
+  NetworkMode web_fetch_mode = 2;
+  PrivateNetworkPolicy private_network = 3;
+  BuiltinWebAllowlistMode builtin_web_allowlist = 4;
+  repeated string deny_domains = 5;
+  repeated string deny_cidrs = 6;
+  repeated string allow_domains = 7;
+  repeated string allow_cidrs = 8;
+  // Explicit host loopback ports allowed without prompt (e.g. [3000, 8080]).
+  repeated uint32 allowed_loopback_ports = 9;
+}
+
+enum EnvIsolationMode {
+  // Defaults to ENV_ISOLATION_MODE_SCRUBBED.
+  ENV_ISOLATION_MODE_UNSPECIFIED = 0;
+  // Allowlist-only safe baseline (PATH, LANG, LC_*, TERM, TZ, USER, session TMPDIR/caches) + pass_env.
+  ENV_ISOLATION_MODE_SCRUBBED = 1;
+  // Inherit host env minus secret patterns (*_KEY, *_TOKEN, *_SECRET, *_PASSWORD, AWS_*, VOLVOXCODE_*) and deny_env.
+  ENV_ISOLATION_MODE_INHERIT_MINUS_SECRETS = 2;
+  // Inherit full host env (permitted only with SANDBOX_MODE_UNRESTRICTED / --yolo).
+  ENV_ISOLATION_MODE_INHERIT_ALL = 3;
+}
+
+message EnvPolicy {
+  EnvIsolationMode mode = 1;
+  repeated string pass_env = 2;
+  repeated string deny_env = 3;
+}
+
+// Behavior when OS process sandboxing is required (READ_ONLY / WORKSPACE_WRITE) but unavailable on the host.
+enum SandboxFallbackPolicy {
+  // Defaults to SANDBOX_FALLBACK_POLICY_FAIL_CLOSED.
+  SANDBOX_FALLBACK_POLICY_UNSPECIFIED = 0;
+  // Refuse shell/process execution with actionable diagnostic & remediation hint. Never silently run unsandboxed.
+  SANDBOX_FALLBACK_POLICY_FAIL_CLOSED = 1;
+  // Allow Tier-2 degraded backend (e.g. Linux Landlock under HOST_EXCEPT_DENIED) with warning, else FAIL_CLOSED.
+  SANDBOX_FALLBACK_POLICY_ALLOW_DEGRADED_BACKEND = 2;
+  // Downgrade AUTO_IN_SANDBOX to ASK_ALL and prompt with explicit UNSANDBOXED warning on every shell call.
+  SANDBOX_FALLBACK_POLICY_PROMPT_UNSANDBOXED = 3;
+  // Run unsandboxed with a session warning notice (LOCAL_OWNER only; for externally containerized hosts).
+  SANDBOX_FALLBACK_POLICY_ALLOW_UNSANDBOXED_WITH_WARNING = 4;
+}
+
+message SandboxPolicy {
+  SandboxMode mode = 1;
+  FilesystemPolicy filesystem = 2;
+  NetworkPolicy network = 3;
+  EnvPolicy env = 4;
+  SandboxFallbackPolicy fallback = 5;
+  // When true, agent may request human approval for external paths, unapproved domains/subnets, or unsandboxed retries.
+  bool allow_escalation = 6;
+}
+
+enum ApprovalMode {
+  // Defaults to APPROVAL_MODE_AUTO_IN_SANDBOX when OS sandbox is active, else APPROVAL_MODE_ASK_ALL.
+  APPROVAL_MODE_UNSPECIFIED = 0;
+  // Prompt for every tool call outside auto_approve_packs / shell_rules.allow.
+  APPROVAL_MODE_ASK_ALL = 1;
+  // Auto-approve in-boundary file reads/edits and sandboxed shell commands when OS sandbox is active;
+  // prompt for escalations, shell_rules.ask, background daemons (`start_process`), browser_control, and destructive MCP.
+  APPROVAL_MODE_AUTO_IN_SANDBOX = 2;
+  // Headless/CI: never prompt; execute auto-approved in-boundary actions and immediately DENY anything else.
+  APPROVAL_MODE_NEVER_ASK = 3;
+  // --yolo (LOCAL_OWNER only): bypass ALL approval prompts, shell deny rules, path/CIDR denies, and sandbox checks.
+  APPROVAL_MODE_BYPASS_ALL = 4;
+}
+
+// Precedence (when ApprovalMode != BYPASS_ALL): deny > ask > allow.
+// `unsandboxed_allow` is strictly separate from `allow` so in-sandbox rules never authorize unsandboxed escapes.
+message ShellCommandRules {
+  repeated string deny = 1;
+  repeated string ask = 2;
+  repeated string allow = 3;
+  // Commands explicitly permitted to bypass OS sandbox (e.g. "docker compose"); LOCAL_OWNER only.
+  repeated string unsandboxed_allow = 4;
+}
+
+message ApprovalPolicy {
+  ApprovalMode mode = 1;
+  // Tool packs auto-approved even under APPROVAL_MODE_ASK_ALL (e.g. ["fs_read", "interact", "knowledge"]).
+  repeated string auto_approve_packs = 2;
+  ShellCommandRules shell_rules = 3;
+}
+
+message McpServerConfig {
+  string name = 1;
+  string command = 2;
+  repeated string args = 3;
+  map<string, string> env_refs = 4; // SecretStore key names, never raw secrets
+  bool enabled = 5;
+  bool sandboxed = 6;
+}
+
+message AgentProfile {
+  string id = 1; // "coding", "notebook", "assistant", "chat", or custom
+  string name = 2;
+  string description = 3;
+  string system_instructions = 4;
+  ExecutionPolicy default_policy = 5;
+  uint32 default_max_steps = 6;
+  bool builtin = 7;
+}
+
+message WorkspaceRef {
+  string id = 1;
+}
+
+message ProfileRef {
+  string id = 1;
+}
+
+message Workspace {
+  string id = 1;
+  string name = 2;
+  WorkspaceKind kind = 3;
+  string description = 4;
+  optional string root_path = 5;
+  string default_profile_id = 6;
+  optional ModelSelection default_model = 7;
+  optional ExecutionPolicy policy_override = 8;
+  repeated McpServerConfig mcp_servers = 9;
+  string instructions = 10;
+  bool archived = 11;
+  int64 created_at_ms = 12;
+  int64 updated_at_ms = 13;
+}
+
+message CreateWorkspaceRequest {
+  string name = 1;
+  WorkspaceKind kind = 2;
+  string description = 3;
+  optional string root_path = 4; // LOCAL_OWNER only
+  string default_profile_id = 5;
+  optional ModelSelection default_model = 6;
+  optional ExecutionPolicy policy_override = 7;
+  string instructions = 8;
+}
+
+message UpdateWorkspaceRequest {
+  string id = 1;
+  optional string name = 2;
+  optional string description = 3;
+  optional string default_profile_id = 4;
+  optional ModelSelection default_model = 5;
+  optional ExecutionPolicy policy_override = 6;
+  repeated McpServerConfig mcp_servers = 7;
+  bool replace_mcp_servers = 8;
+  optional string instructions = 9;
+  optional bool archived = 10;
+  // When true, clears default_model (takes precedence if default_model is also set).
+  bool clear_default_model = 11;
+  // When true, clears policy_override (takes precedence if policy_override is also set).
+  bool clear_policy_override = 12;
+}
+
+message ListWorkspacesRequest {
+  bool include_archived = 1;
+}
+
+message WorkspaceList {
+  repeated Workspace workspaces = 1;
+}
+
+message ResolveLocalWorkspaceRequest {
+  string root_path = 1;
+  bool create_if_missing = 2;
+}
+
+message ProfileList {
+  repeated AgentProfile profiles = 1;
+}
+
+// --- Knowledge & Notes ---
+
+message KnowledgeQuery {
+  string query = 1;
+  optional string workspace_id = 2;
+  optional string source = 3;
+  uint32 limit = 4;
+}
+
+message KnowledgeExcerpt {
+  string source = 1;
+  string path = 2;
+  uint64 line = 3;
+  string text = 4;
+  string hash = 5;
+  string citation = 6;
+}
+
+message KnowledgeResults {
+  repeated KnowledgeExcerpt excerpts = 1;
+}
+
+message SaveNoteRequest {
+  string workspace_id = 1;
+  string slug = 2;
+  string title = 3;
+  string content = 4;
+  repeated string tags = 5;
+}
+
+message NoteRecord {
+  string workspace_id = 1;
+  string slug = 2;
+  string title = 3;
+  string content = 4;
+  repeated string tags = 5;
+  int64 updated_at_ms = 6;
+}
+
+message NoteList {
+  repeated NoteRecord notes = 1;
+}
+
+// --- Thoughts (CoT History, Search, Analytics & Retention) ---
+
+message ThoughtRef {
+  string id = 1; // "<run_id>:s<step>"
+}
+
+message ListThoughtsRequest {
+  optional string session_id = 1;
+  optional string workspace_id = 2;
+  optional string model = 3;
+  optional string query = 4;
+  optional uint32 days = 5;
+  bool only_outliers = 6;
+  uint32 limit = 7;
+  uint32 offset = 8;
+}
+
+message ThoughtSummary {
+  string id = 1;
+  string session_id = 2;
+  string run_id = 3;
+  uint32 step = 4;
+  string workspace_id = 5;
+  string provider = 6;
+  string account_id = 7;
+  string model = 8;
+  string thinking_level = 9;
+  bool chat_only = 10;
+  bool temp_chat = 11;
+  ThoughtStatus status = 12;
+  string task_preview = 13;
+  string context_summary = 14;
+  repeated string tools_called = 15;
+  bool had_tool_error = 16;
+  bool had_retry = 17;
+  uint64 plain_chars = 18;
+  uint32 redacted_count = 19;
+  uint64 redacted_bytes = 20;
+  optional uint64 reasoning_tokens = 21;
+  optional uint64 output_tokens = 22;
+  StepTiming timing = 23;
+  string snippet = 24;
+  int64 created_at_ms = 25;
+}
+
+message ThoughtList {
+  repeated ThoughtSummary items = 1;
+  uint64 total = 2;
+}
+
+message ThoughtDetail {
+  ThoughtSummary summary = 1;
+  repeated ThoughtBlock blocks = 2;
+}
+
+message ThoughtStatsRequest {
+  optional string workspace_id = 1;
+  optional uint32 days = 2;
+}
+
+message ModelThoughtStats {
+  string model = 1;
+  string thinking_level = 2;
+  uint64 steps = 3;
+  uint64 reasoning_tokens = 4;
+  uint64 output_tokens = 5;
+  uint64 thinking_ms = 6;
+  uint64 answer_ms = 7;
+  uint64 tools_ms = 8;
+  uint64 redacted_steps = 9;
+  uint64 friction_steps = 10;
+}
+
+message ThoughtStats {
+  uint64 runs = 1;
+  uint64 steps = 2;
+  uint64 temp_runs = 3;
+  uint64 reasoning_tokens = 4;
+  uint64 output_tokens = 5;
+  uint64 thinking_ms = 6;
+  uint64 answer_ms = 7;
+  uint64 tools_ms = 8;
+  uint64 redacted_steps = 9;
+  uint64 redacted_blocks = 10;
+  uint64 redacted_bytes = 11;
+  uint64 friction_steps = 12;
+  uint64 friction_reasoning_tokens = 13;
+  uint32 retention_days = 14;
+  repeated ModelThoughtStats by_model = 15;
+  repeated ThoughtSummary top_outliers = 16;
+}
+
+message PruneThoughtsRequest {
+  optional uint32 days = 1;
+  bool dry_run = 2;
+}
+
+message PruneThoughtsResult {
+  uint32 effective_days = 1;
+  uint64 eligible_steps = 2;
+  uint64 pruned_steps = 3;
+  uint64 reclaimed_bytes = 4;
+  bool dry_run = 5;
+}
+
+// =============================================================================
+// 2. Session, Unified Input, Timeline & Live Stream
+// =============================================================================
+
+service SessionService {
+  // Creates a new multi-turn Session inside a Workspace.
+  rpc CreateSession(CreateSessionRequest) returns (Session);
+  rpc GetSession(SessionRef) returns (Session);
+  rpc ListSessions(ListSessionsRequest) returns (SessionList);
+  rpc UpdateSession(UpdateSessionRequest) returns (Session);
+  // Forks a Session's durable timeline (up to `up_to_seq`, or latest) into a new Session.
+  rpc ForkSession(ForkSessionRequest) returns (Session);
+  // Deletes a Session, its timeline, its worktree (if any), and closes any retained WebProvider tab.
+  // Fails with CONFLICT while a Run is active; call CancelRun first.
+  rpc DeleteSession(SessionRef) returns (Empty);
+
+  // Unified idempotent input entry point for a multi-turn Session:
+  // - If Session is IDLE: starts a new Run (disposition = STARTED_RUN).
+  // - If Session is BUSY: steers active Run, queues next Run, or rejects per `busy_policy`.
+  //
+  // Always returns the persisted UserMessageItem's `seq` and associated `run_id`.
+  // Clients following just this turn MUST pass `start_from = after_seq(resp.seq)` and
+  // `run_id = resp.run_id` to `SubscribeSession`.
+  rpc SendInput(SendInputRequest) returns (SendInputResponse);
+  rpc CancelRun(CancelRunRequest) returns (Empty);
+  rpc ListQueuedInputs(SessionRef) returns (QueuedInputList);
+  rpc CancelQueuedInput(CancelQueuedInputRequest) returns (Empty);
+
+  // Remote/TUI worktree inspection, merge, and cleanup (GIT_WORKTREE sessions only).
+  rpc GetSessionDiff(GetSessionDiffRequest) returns (SessionDiff);
+  rpc MergeWorktree(MergeWorktreeRequest) returns (MergeWorktreeResult);
+  rpc DiscardWorktree(SessionRef) returns (Empty);
+
+  // Paginated durable timeline query (committed TimelineItems only; excludes ephemeral deltas).
+  rpc GetTimeline(GetTimelineRequest) returns (TimelinePage);
+
+  // Typed real-time event stream over a Session's lifecycle.
+  // Always choose an explicit `start_from` cursor (`after_seq` vs `live_only`) and optional
+  // `run_id` filter so multi-turn clients never accidentally replay prior turns.
+  rpc SubscribeSession(SubscribeSessionRequest) returns (stream SessionEvent);
+}
+
+enum SessionStatus {
+  SESSION_STATUS_UNSPECIFIED = 0;
+  SESSION_STATUS_IDLE = 1;
+  SESSION_STATUS_RUNNING = 2;
+  SESSION_STATUS_WAITING_INTERACTION = 3;
+  SESSION_STATUS_ERROR = 4;
+  SESSION_STATUS_ARCHIVED = 5;
+}
+
+// Filesystem isolation strategy for a Session within its Workspace.
+// Strictly orthogonal to `Session.temporary` (which controls remote chat & thought privacy).
+enum SessionIsolation {
+  // Defaults to SESSION_ISOLATION_SHARED_DIR (or inherits source isolation in ForkSession).
+  SESSION_ISOLATION_UNSPECIFIED = 0;
+  // Session operates directly in the Workspace's `root_path`.
+  SESSION_ISOLATION_SHARED_DIR = 1;
+  // Session gets a dedicated git worktree and branch off the Workspace repo.
+  SESSION_ISOLATION_GIT_WORKTREE = 2;
+}
+
+enum BusyPolicy {
+  // Defaults to BUSY_POLICY_STEER.
+  BUSY_POLICY_UNSPECIFIED = 0;
+  // Injects the user input into the currently running agent loop at the next step boundary.
+  BUSY_POLICY_STEER = 1;
+  // Appends the input to the session's FIFO queue to run immediately after the active Run ends.
+  BUSY_POLICY_QUEUE = 2;
+  // Rejects the request with CONFLICT while a Run is active.
+  BUSY_POLICY_REJECT = 3;
+}
+
+message SessionRef {
+  string id = 1;
+}
+
+// A persistent, multi-turn conversation thread inside a Workspace.
+// One Session hosts 0..N sequential Runs, each appending durable TimelineItems with
+// strictly monotonic `seq` values (`1, 2, 3, ...`) tracked by `last_seq`.
+message Session {
+  string id = 1;
+  string workspace_id = 2;
+  string title = 3;
+  SessionStatus status = 4;
+  // Filesystem isolation mode (SHARED_DIR vs GIT_WORKTREE).
+  SessionIsolation isolation = 5;
+  string profile_id = 6;
+  optional ModelSelection model = 7;
+  optional ExecutionPolicy policy_override = 8;
+  // Set to the currently executing Run ID while status is RUNNING or WAITING_INTERACTION.
+  optional string active_run_id = 9;
+  optional string worktree_path = 10;
+  optional string worktree_branch = 11;
+  // Highest durable TimelineItem `seq` committed to this Session (`0` if empty).
+  // Use as `SubscribeSessionRequest.after_seq` when attaching to an already-active Session
+  // without replaying earlier durable items.
+  int64 last_seq = 12;
+  uint32 pending_interactions = 13;
+  int64 created_at_ms = 14;
+  int64 updated_at_ms = 15;
+  // Privacy mode (`/temp`). Orthogonal to `isolation`:
+  // - WebProviders open a remote Temporary/Incognito chat (no remote sidebar history).
+  // - Local CoT thoughts persist stats only (`THOUGHT_STATUS_TEMP_STATS_ONLY`, no raw text).
+  // - Multi-turn continuity IS preserved: this Session retains its timeline and remote temporary browser tab across turns until deleted or the browser exits (internal one-shot subagents are NOT represented as Sessions).
+  bool temporary = 16;
+}
+
+message CreateSessionRequest {
+  string workspace_id = 1;
+  optional string title = 2;
+  optional string profile_id = 3;
+  optional ModelSelection model = 4;
+  // Filesystem isolation mode (defaults to SESSION_ISOLATION_SHARED_DIR).
+  SessionIsolation isolation = 5;
+  optional ExecutionPolicy policy_override = 6;
+  // Enables `/temp` privacy mode while keeping multi-turn continuity for this Session.
+  bool temporary = 7;
+}
+
+message UpdateSessionRequest {
+  string id = 1;
+  optional string title = 2;
+  optional string profile_id = 3;
+  optional ModelSelection model = 4;
+  optional ExecutionPolicy policy_override = 5;
+  optional bool archived = 6;
+  // When true, clears model (takes precedence if model is also set).
+  bool clear_model = 7;
+  // When true, clears policy_override (takes precedence if policy_override is also set).
+  bool clear_policy_override = 8;
+}
+
+message ForkSessionRequest {
+  string source_session_id = 1;
+  // Optional inclusive cutoff sequence number; if omitted, copies up to source.last_seq.
+  optional int64 up_to_seq = 2;
+  optional string title = 3;
+  // If UNSPECIFIED, inherits source Session's filesystem isolation.
+  SessionIsolation isolation = 4;
+  // If omitted, inherits source Session's `temporary` privacy setting.
+  optional bool temporary = 5;
+}
+
+message ListSessionsRequest {
+  optional string workspace_id = 1;
+  bool include_archived = 2;
+  uint32 limit = 3;
+  optional string cursor = 4;
+}
+
+message SessionList {
+  repeated Session sessions = 1;
+  optional string next_cursor = 2;
+}
+
+message InputOrigin {
+  string channel_id = 1;
+  string actor_id = 2;
+  string actor_name = 3;
+  optional string external_message_id = 4;
+}
+
+message SendInputRequest {
+  string session_id = 1;
+  string idempotency_key = 2;
+  InputOrigin origin = 3;
+  repeated ContentPart parts = 4;
+  BusyPolicy busy_policy = 5;
+  optional ModelSelection model_override = 6;
+}
+
+enum InputDisposition {
+  INPUT_DISPOSITION_UNSPECIFIED = 0;
+  INPUT_DISPOSITION_STARTED_RUN = 1;
+  INPUT_DISPOSITION_STEERED_ACTIVE_RUN = 2;
+  INPUT_DISPOSITION_QUEUED_NEXT_RUN = 3;
+  INPUT_DISPOSITION_DEDUPLICATED = 4;
+}
+
+message SendInputResponse {
+  // ID of the committed UserMessageItem in the Session's durable timeline.
+  string item_id = 1;
+  // Durable sequence number assigned to this UserMessageItem (`>= 1`).
+  // Pass `after_seq = seq` to `SubscribeSession` to stream only items produced AFTER
+  // this user prompt without replaying earlier turns in the same Session.
+  int64 seq = 2;
+  InputDisposition disposition = 3;
+  // Run ID that will process this input (or the currently active Run when steered/queued).
+  // Pass to `SubscribeSessionRequest.run_id` to isolate this turn's events.
+  optional string run_id = 4;
+}
+
+message CancelRunRequest {
+  string session_id = 1;
+  optional string run_id = 2; // If set, cancels only if this run_id is currently active
+}
+
+message QueuedInput {
+  // Same identifier as SendInputResponse.item_id so callers can cancel without re-listing.
+  string item_id = 1;
+  string session_id = 2;
+  InputOrigin origin = 3;
+  repeated ContentPart parts = 4;
+  optional ModelSelection model_override = 5;
+  int64 queued_at_ms = 6;
+}
+
+message QueuedInputList {
+  repeated QueuedInput items = 1;
+}
+
+message CancelQueuedInputRequest {
+  string session_id = 1;
+  // Same identifier as SendInputResponse.item_id and QueuedInput.item_id.
+  string item_id = 2;
+}
+
+message GetSessionDiffRequest {
+  string session_id = 1;
+  // Max inline diff bytes (0 uses server default, 256 KiB). Larger diffs spill to diff_artifact_id.
+  uint32 max_bytes = 2;
+  // When true, returns files_changed and has_changes without computing inline diff text.
+  bool stat_only = 3;
+}
+
+message SessionDiff {
+  string session_id = 1;
+  optional string branch = 2;
+  string diff = 3;
+  repeated string files_changed = 4;
+  bool has_changes = 5;
+  bool truncated = 6;
+  // Populated when full diff exceeds max_bytes; download via ArtifactService.GetArtifact.
+  optional string diff_artifact_id = 7;
+}
+
+enum MergeStrategy {
+  MERGE_STRATEGY_UNSPECIFIED = 0;
+  MERGE_STRATEGY_MERGE = 1;   // git merge --no-ff (default)
+  MERGE_STRATEGY_SQUASH = 2;  // git merge --squash + commit
+  MERGE_STRATEGY_FF_ONLY = 3; // git merge --ff-only
+}
+
+message MergeWorktreeRequest {
+  string session_id = 1;
+  optional string commit_message = 2;
+  bool delete_after_merge = 3;
+  MergeStrategy strategy = 4;
+}
+
+message MergeWorktreeResult {
+  bool merged = 1;
+  string summary = 2;
+  repeated string conflict_files = 3;
+  // Resulting HEAD commit SHA on the target workspace branch after a successful merge.
+  optional string commit_sha = 4;
+}
+
+message TimelineItem {
+  string id = 1;
+  string session_id = 2;
+  int64 seq = 3;
+  optional string run_id = 4;
+  int64 created_at_ms = 5;
+  oneof body {
+    UserMessageItem user_message = 10;
+    AssistantMessageItem assistant_message = 11;
+    ThoughtItem thought = 12;
+    ToolExecutionItem tool_execution = 13;
+    InteractionItem interaction = 14;
+    SubagentSummaryItem subagent_summary = 15;
+    SystemNoticeItem system_notice = 16;
+  }
+}
+
+message UserMessageItem {
+  InputOrigin origin = 1;
+  repeated ContentPart parts = 2;
+  bool steered = 3;
+}
+
+message AssistantMessageItem {
+  repeated ContentPart parts = 1;
+  optional string model = 2;
+  optional TokenUsage usage = 3;
+  optional StepTiming timing = 4;
+  repeated string files_changed = 5;
+}
+
+message ThoughtItem {
+  uint32 step = 1;
+  StepThought thought = 2;
+  StepTiming timing = 3;
+}
+
+message ToolExecutionItem {
+  uint32 step = 1;
+  string call_id = 2;
+  string tool_name = 3;
+  string args_json = 4;
+  bool ok = 5;
+  string output = 6;
+  repeated ArtifactPart artifacts = 7;
+  uint64 elapsed_ms = 8;
+}
+
+message InteractionItem {
+  Interaction interaction = 1;
+}
+
+message SubagentSummaryItem {
+  string subagent_id = 1;
+  string label = 2;
+  string task = 3;
+  bool ok = 4;
+  string summary = 5;
+  repeated string files_changed = 6;
+  uint64 elapsed_ms = 7;
+}
+
+message SystemNoticeItem {
+  string level = 1; // info | warning | error
+  string message = 2;
+  optional ErrorDetail error = 3;
+}
+
+message GetTimelineRequest {
+  string session_id = 1;
+  // Exclusive upper bound (`seq < before_seq`) for backward pagination.
+  optional int64 before_seq = 2;
+  // Exclusive lower bound (`seq > after_seq`) for forward pagination / catch-up.
+  optional int64 after_seq = 3;
+  // Max items to return (0 uses server default).
+  uint32 limit = 4;
+}
+
+message TimelinePage {
+  repeated TimelineItem items = 1;
+  bool has_more = 2;
+}
+
+// Subscribes to a Session's durable timeline items and/or live streaming events.
+// Always choose an explicit `start_from` mode so callers never confuse full-history replay
+// with following a newly submitted turn.
+message SubscribeSessionRequest {
+  string session_id = 1;
+
+  // Starting point for the stream. If omitted, safely defaults to `live_only`
+  // (a zero-initialized request never silently replays prior turns).
+  oneof start_from {
+    // Replay every committed TimelineItem with `seq > after_seq`, followed by buffered
+    // ephemeral events for the active Run (if `include_ephemeral = true`), then live events:
+    // - `0`: replay the entire Session timeline from seq 1.
+    // - `SendInputResponse.seq`: follow only events emitted after that turn's input.
+    // - `Session.last_seq`: attach to an already-active Session without replaying history.
+    int64 after_seq = 2;
+
+    // Tail only newly arriving live events (skips durable backfill and buffered ephemeral
+    // events). Pending Interactions are still replayed so UIs immediately show prompts.
+    bool live_only = 4;
+  }
+
+  // When true, deliver transient streaming events (`SessionEvent.ephemeral = true`, `seq = 0`)
+  // such as TextDelta, ThoughtDelta, StageUpdate, ToolStarted/Output/Finished, SubagentProgress.
+  bool include_ephemeral = 3;
+
+  // Optional Run filter. When set, the server delivers only events matching this `run_id`
+  // (plus session-level SessionUpdated, GapNotice, and session-scoped Interactions).
+  // Recommended whenever following a single turn via `SendInputResponse.run_id`.
+  optional string run_id = 5;
+}
+
+// A single event emitted on `SessionService.SubscribeSession`.
+//
+// Sequence & durability contract:
+// - Durable `item_added` events carry `ephemeral = false` and strictly increasing `seq > 0`.
+// - Transient streaming events carry `ephemeral = true` and `seq = 0`, are buffered in RAM only for the active Run, and are cleared at every Run boundary so a new turn never replays the previous turn's streaming state.
+// - Control events (`run_changed`, `interaction_*`, `session_updated`, `gap_notice`) carry `ephemeral = false` and do not advance durable item `seq` (`session_updated` / `gap_notice` report the current high-water `seq`).
+message SessionEvent {
+  string session_id = 1;
+  // Durable TimelineItem sequence (`> 0` for `item_added`, `0` for `ephemeral = true` events).
+  int64 seq = 2;
+  int64 at_ms = 3;
+  // True for RAM-only streaming events (never written to SQLite).
+  bool ephemeral = 4;
+  oneof payload {
+    TimelineItem item_added = 10;
+    RunStatusChanged run_changed = 11;
+    TextDelta text_delta = 12;
+    // Incremental CoT plaintext chunk (emitted by providers that stream raw thinking tokens).
+    ThoughtDelta thought_delta = 13;
+    // Notification that a provider emitted an opaque encrypted redacted_thinking block.
+    ThoughtRedacted thought_redacted = 14;
+    ToolStarted tool_started = 15;
+    ToolOutputDelta tool_output_delta = 16;
+    ToolFinished tool_finished = 17;
+    Interaction interaction_requested = 18;
+    Interaction interaction_resolved = 19;
+    SubagentProgress subagent_progress = 20;
+    Session session_updated = 21;
+    GapNotice gap_notice = 22;
+    // High-level backend phase update (e.g. WebProvider `thinking`, `responding`,
+    // `submitting`, `prompt_attachment`), complementary to `thought_delta`.
+    StageUpdate stage_update = 23;
+  }
+}
+
+enum RunState {
+  RUN_STATE_UNSPECIFIED = 0;
+  RUN_STATE_QUEUED = 1;
+  RUN_STATE_RUNNING = 2;
+  RUN_STATE_COMPLETED = 3;
+  RUN_STATE_MAX_STEPS = 4;
+  RUN_STATE_CANCELLED = 5;
+  RUN_STATE_FAILED = 6;
+  RUN_STATE_INTERRUPTED = 7;
+}
+
+message RunStatusChanged {
+  string run_id = 1;
+  RunState state = 2;
+  optional ErrorDetail error = 3;
+  optional TokenUsage usage = 4;
+  uint64 elapsed_ms = 5;
+}
+
+message TextDelta {
+  string run_id = 1;
+  uint32 step = 2;
+  string text = 3;
+}
+
+message ThoughtDelta {
+  string run_id = 1;
+  uint32 step = 2;
+  uint32 block_index = 3;
+  string text = 4;
+}
+
+message ThoughtRedacted {
+  string run_id = 1;
+  uint32 step = 2;
+  uint32 block_index = 3;
+  uint64 bytes = 4;
+}
+
+message ToolStarted {
+  string run_id = 1;
+  uint32 step = 2;
+  string call_id = 3;
+  string tool_name = 4;
+  string args_json = 5;
+}
+
+message ToolOutputDelta {
+  string run_id = 1;
+  string call_id = 2;
+  string stream = 3; // stdout | stderr
+  string text = 4;
+}
+
+message ToolFinished {
+  string run_id = 1;
+  string call_id = 2;
+  bool ok = 3;
+  string output_preview = 4;
+  uint64 elapsed_ms = 5;
+}
+
+message SubagentProgress {
+  string run_id = 1;
+  string subagent_id = 2;
+  string label = 3;
+  string phase = 4;
+  string detail = 5;
+}
+
+message GapNotice {
+  // Refers to session seq in SessionEvent, or global_seq in GlobalEvent.
+  int64 evicted_through_seq = 1;
+  string reason = 2;
+}
+
+// High-level backend execution stage (e.g. WebProvider `thinking` with live preview text,
+// `responding`, `submitting`, `prompt_attachment`). Ephemeral (`seq = 0`), scoped to `run_id`.
+message StageUpdate {
+  string run_id = 1;
+  string stage = 2;
+  string detail = 3;
+}
+
+// =============================================================================
+// 3. Human-in-the-Loop Interactions (Approval + AskUser + AuthChallenge)
+// =============================================================================
+
+service InteractionService {
+  rpc ListPending(ListPendingRequest) returns (InteractionList);
+  rpc Respond(RespondInteractionRequest) returns (Interaction);
+}
+
+enum InteractionState {
+  INTERACTION_STATE_UNSPECIFIED = 0;
+  INTERACTION_STATE_PENDING = 1;
+  INTERACTION_STATE_RESOLVED = 2;
+  INTERACTION_STATE_CANCELLED = 3;
+  INTERACTION_STATE_EXPIRED = 4;
+}
+
+enum EscalationKind {
+  ESCALATION_KIND_UNSPECIFIED = 0;
+  ESCALATION_KIND_TOOL_EXECUTION = 1;
+  ESCALATION_KIND_EXTERNAL_READ_PATH = 2;
+  ESCALATION_KIND_EXTERNAL_WRITE_PATH = 3;
+  ESCALATION_KIND_NETWORK_DOMAIN = 4;
+  // Private/local subnet or localhost access (target_resource includes resolved IP & port).
+  ESCALATION_KIND_PRIVATE_NETWORK = 5;
+  // Command executing outside OS sandbox (full host disk & network warning required).
+  ESCALATION_KIND_UNSANDBOXED_COMMAND = 6;
+}
+
+message ProposedToolCall {
+  string call_id = 1;
+  string tool_name = 2;
+  string args_json = 3;
+  string summary = 4;
+  EscalationKind escalation_kind = 5;
+  // Target path, domain, or host(ip:port) for UI scope-expansion editing.
+  optional string target_resource = 6;
+  // Mandatory warning text for UNSANDBOXED_COMMAND and PRIVATE_NETWORK escalations.
+  optional string risk_warning = 7;
+  repeated string suggested_shell_allow = 8;
+}
+
+message ToolApprovalPrompt {
+  repeated ProposedToolCall calls = 1;
+  optional string source_label = 2;
+}
+
+message QuestionOption {
+  string id = 1;
+  string label = 2;
+  string description = 3;
+}
+
+message UserQuestionPrompt {
+  string question = 1;
+  repeated QuestionOption options = 2;
+  bool multi_select = 3;
+  bool allow_free_text = 4;
+}
+
+enum AuthChallengeReason {
+  AUTH_CHALLENGE_REASON_UNSPECIFIED = 0;
+  AUTH_CHALLENGE_REASON_LOGIN_REQUIRED = 1;
+  AUTH_CHALLENGE_REASON_CAPTCHA_REQUIRED = 2;
+}
+
+message AuthChallengePrompt {
+  string account_id = 1;
+  string provider_id = 2;
+  AuthChallengeReason reason = 3;
+}
+
+message InteractionResolution {
+  InputOrigin resolved_by = 1;
+  int64 resolved_at_ms = 2;
+  oneof decision {
+    ToolApprovalDecision tool_approval = 10;
+    UserQuestionAnswer user_question = 11;
+    AuthChallengeAck auth_challenge = 12;
+  }
+}
+
+enum ApprovalAction {
+  APPROVAL_ACTION_UNSPECIFIED = 0;
+  APPROVAL_ACTION_ALLOW_ONCE = 1;
+  APPROVAL_ACTION_ALLOW_SESSION = 2;
+  APPROVAL_ACTION_ALLOW_WORKSPACE = 3;
+  APPROVAL_ACTION_DENY = 4;
+}
+
+message ToolApprovalDecision {
+  ApprovalAction action = 1;
+  repeated string remember_shell_allow = 2;
+  // Scoped grants persisted to session/workspace policy when action is ALLOW_SESSION or ALLOW_WORKSPACE.
+  repeated string grant_read_paths = 3;
+  repeated string grant_write_paths = 4;
+  repeated string grant_network_domains = 5;
+  repeated string grant_network_cidrs = 6;
+  // Must be explicitly true to approve an ESCALATION_KIND_UNSANDBOXED_COMMAND call.
+  bool confirm_unsandboxed = 7;
+  optional string note = 8;
+  // Optional per-call override keyed by ProposedToolCall.call_id for parallel tool calls.
+  // Precedence: per_call_actions[call_id] wins; missing call_ids fall back to `action`
+  // (if `action` is APPROVAL_ACTION_UNSPECIFIED, missing call_ids are denied).
+  map<string, ApprovalAction> per_call_actions = 9;
+}
+
+message UserQuestionAnswer {
+  repeated string selected_option_ids = 1;
+  optional string free_text = 2;
+}
+
+message AuthChallengeAck {
+  bool retry = 1;
+}
+
+message Interaction {
+  string id = 1;
+  string workspace_id = 2;
+  string session_id = 3;
+  string run_id = 4;
+  InteractionState state = 5;
+  int64 created_at_ms = 6;
+  optional int64 expires_at_ms = 7;
+  oneof prompt {
+    ToolApprovalPrompt tool_approval = 10;
+    UserQuestionPrompt user_question = 11;
+    AuthChallengePrompt auth_challenge = 12;
+  }
+  optional InteractionResolution resolution = 20;
+}
+
+message ListPendingRequest {
+  optional string workspace_id = 1;
+  optional string session_id = 2;
+}
+
+message InteractionList {
+  repeated Interaction interactions = 1;
+}
+
+message RespondInteractionRequest {
+  string interaction_id = 1;
+  InputOrigin actor = 2;
+  oneof decision {
+    ToolApprovalDecision tool_approval = 10;
+    UserQuestionAnswer user_question = 11;
+    AuthChallengeAck auth_challenge = 12;
+  }
+}
+
+// =============================================================================
+// 4. Global Event Bus (Cross-Workspace Notifications & Sidebar Sync)
+// =============================================================================
+
+service EventService {
+  rpc SubscribeGlobal(SubscribeGlobalRequest) returns (stream GlobalEvent);
+}
+
+message SubscribeGlobalRequest {
+  // Optional in-memory ringbuffer cursor:
+  // - Omitted: tail newly arriving live events only (no ringbuffer replay).
+  // - Set (`seq >= 0`): replay buffered events with `global_seq > seq` (emitting a leading `GapNotice` if older events were evicted), then stream live events.
+  optional int64 after_global_seq = 1;
+  // Optional workspace allowlist (intersected with the caller's authorized workspaces).
+  repeated string workspace_ids = 2;
+}
+
+message GlobalEvent {
+  int64 global_seq = 1;
+  int64 at_ms = 2;
+  oneof payload {
+    Workspace workspace_changed = 10;
+    Session session_changed = 11;
+    Interaction interaction_requested = 12;
+    Interaction interaction_resolved = 13;
+    SessionActivityNotice session_activity = 14;
+    AccountAttentionNotice account_attention = 15;
+    GapNotice gap_notice = 16;
+  }
+}
+
+message SessionActivityNotice {
+  string workspace_id = 1;
+  string session_id = 2;
+  int64 session_seq = 3;
+  string preview = 4;
+  string kind = 5; // new_message | run_completed | run_failed
+}
+
+message AccountAttentionNotice {
+  string account_id = 1;
+  string state = 2; // auth_required | verification_required | ready
+  string detail = 3;
+}
+
+// =============================================================================
+// 5. Autonomous Triggers (Cron / Webhook / FileWatch)
+// =============================================================================
+
+service TriggerService {
+  rpc UpsertTrigger(UpsertTriggerRequest) returns (Trigger);
+  rpc ListTriggers(ListTriggersRequest) returns (TriggerList);
+  rpc DeleteTrigger(TriggerRef) returns (Empty);
+  rpc FireTriggerNow(TriggerRef) returns (SendInputResponse);
+}
+
+message TriggerRef {
+  string id = 1;
+}
+
+message UpsertTriggerRequest {
+  optional string id = 1;
+  string workspace_id = 2;
+  optional string target_session_id = 3;
+  string name = 4;
+  bool enabled = 5;
+  string prompt_template = 6;
+  oneof schedule {
+    string cron_expr = 10;
+    string webhook_slug = 11;
+    string file_watch_glob = 12;
+  }
+  optional string webhook_secret_ref = 15; // SecretStore key name for webhook Bearer/HMAC auth
+  repeated string notify_binding_ids = 20;
+}
+
+message Trigger {
+  string id = 1;
+  string workspace_id = 2;
+  optional string target_session_id = 3;
+  string name = 4;
+  bool enabled = 5;
+  string prompt_template = 6;
+  oneof schedule {
+    string cron_expr = 10;
+    string webhook_slug = 11;
+    string file_watch_glob = 12;
+  }
+  optional string webhook_secret_ref = 15;
+  repeated string notify_binding_ids = 20;
+  optional int64 last_fired_at_ms = 21;
+  optional int64 next_fire_at_ms = 22;
+}
+
+message ListTriggersRequest {
+  optional string workspace_id = 1;
+}
+
+message TriggerList {
+  repeated Trigger triggers = 1;
+}

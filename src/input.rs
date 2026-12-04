@@ -1,0 +1,2587 @@
+//! File mentions are references to native uploads, never expanded file contents.
+use crate::domain::{Result, ServiceError};
+use std::{
+    collections::HashMap,
+    io::{Read, Write},
+    ops::Range,
+    path::{Path, PathBuf},
+};
+
+pub const MAX_FILES: usize = 30;
+pub const MAX_FILE_BYTES: u64 = crate::domain::MAX_ARTIFACT_BYTES;
+
+pub(crate) const IGNORED_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    "__pycache__",
+    ".next",
+    ".venv",
+    "venv",
+    "dist",
+    ".cache",
+    ".hg",
+    ".svn",
+];
+
+pub(crate) fn is_glob_pattern(path: &str) -> bool {
+    path.contains(['*', '?'])
+}
+
+/// Match a single path segment against a glob segment supporting `*` and `?` only.
+/// Character classes like `[id]` are intentionally treated as literal characters.
+fn glob_match_segment(pat: &str, seg: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let s: Vec<char> = seg.chars().collect();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let (mut star_p, mut star_s) = (None, 0usize);
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            star_s = si;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_s += 1;
+            si = star_s;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+pub(crate) fn glob_match_path(pattern: &str, path: &str) -> bool {
+    let pat_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let path_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let mut dp = vec![vec![false; path_segs.len() + 1]; pat_segs.len() + 1];
+    dp[0][0] = true;
+    for i in 1..=pat_segs.len() {
+        if pat_segs[i - 1] == "**" {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=pat_segs.len() {
+        for j in 1..=path_segs.len() {
+            if pat_segs[i - 1] == "**" {
+                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+            } else if dp[i - 1][j - 1] && glob_match_segment(pat_segs[i - 1], path_segs[j - 1]) {
+                dp[i][j] = true;
+            }
+        }
+    }
+    dp[pat_segs.len()][path_segs.len()]
+}
+
+fn is_binary_file(path: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 8192];
+    match f.read(&mut buf) {
+        Ok(n) => buf[..n].contains(&0),
+        Err(_) => false,
+    }
+}
+
+pub(crate) struct GlobResolution {
+    pub files: Vec<PathBuf>,
+    pub total_matched: usize,
+    pub skipped: usize,
+}
+
+const MAX_GLOB_WALK_ENTRIES: usize = 25_000;
+
+fn resolve_glob_files_internal(
+    workspace: &Path,
+    raw_pattern: &str,
+    cancel: Option<(&std::sync::atomic::AtomicU64, u64)>,
+    preview_only: bool,
+) -> Option<GlobResolution> {
+    let is_cancelled = || {
+        cancel.is_some_and(|(counter, id)| counter.load(std::sync::atomic::Ordering::Relaxed) != id)
+    };
+    if is_cancelled() {
+        return None;
+    }
+    let pattern = raw_pattern.trim_start_matches("./");
+    if pattern.is_empty()
+        || pattern.starts_with('/')
+        || pattern.starts_with("~/")
+        || pattern.split('/').any(|s| s == "..")
+    {
+        return Some(GlobResolution {
+            files: Vec::new(),
+            total_matched: 0,
+            skipped: 0,
+        });
+    }
+    let pat_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    if pat_segs.is_empty() {
+        return Some(GlobResolution {
+            files: Vec::new(),
+            total_matched: 0,
+            skipped: 0,
+        });
+    }
+    let first_wild = pat_segs
+        .iter()
+        .position(|s| is_glob_pattern(s))
+        .unwrap_or(pat_segs.len());
+    let walk_root = if first_wild > 0 {
+        let mut root = workspace.to_path_buf();
+        for seg in &pat_segs[..first_wild] {
+            root.push(seg);
+        }
+        root
+    } else {
+        workspace.to_path_buf()
+    };
+    if !walk_root.exists() {
+        return Some(GlobResolution {
+            files: Vec::new(),
+            total_matched: 0,
+            skipped: 0,
+        });
+    }
+    let has_globstar = pat_segs.contains(&"**");
+    let include_hidden = pat_segs.iter().any(|s| s.starts_with('.'));
+    let owned_segs: Vec<String> = pat_segs.iter().map(|s| (*s).to_owned()).collect();
+    let mut builder = ignore::WalkBuilder::new(&walk_root);
+    builder
+        .standard_filters(false)
+        .hidden(!include_hidden)
+        .ignore(true)
+        .parents(true)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .require_git(false);
+    if !has_globstar {
+        let remaining_depth = pat_segs.len().saturating_sub(first_wild);
+        builder.max_depth(Some(remaining_depth));
+    }
+    builder.filter_entry(move |entry| {
+        if entry.depth() == 0 {
+            return true;
+        }
+        if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+            let name = entry.file_name().to_string_lossy();
+            if IGNORED_DIRS.contains(&name.as_ref()) {
+                let seg_idx = first_wild + entry.depth() - 1;
+                let explicitly_named = owned_segs
+                    .get(seg_idx)
+                    .is_some_and(|seg| seg == name.as_ref());
+                if !explicitly_named {
+                    return false;
+                }
+            }
+        }
+        true
+    });
+
+    let mut matched: Vec<(String, PathBuf)> = Vec::new();
+    let mut total_matched = 0usize;
+    let mut skipped = 0usize;
+    let mut visited = 0usize;
+    for entry in builder.build().flatten() {
+        visited += 1;
+        if visited.is_multiple_of(128) && is_cancelled() {
+            return None;
+        }
+        if visited > MAX_GLOB_WALK_ENTRIES {
+            break;
+        }
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(workspace) else {
+            continue;
+        };
+        let rel_str = format_rel_mention_path(rel);
+        if !glob_match_path(pattern, &rel_str) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+            skipped += 1;
+            continue;
+        }
+        // Once over MAX_FILES, skip expensive binary sniffing and canonicalization.
+        if total_matched > MAX_FILES {
+            total_matched += 1;
+            continue;
+        }
+        if is_binary_file(entry.path()) {
+            skipped += 1;
+            continue;
+        }
+        total_matched += 1;
+        if !preview_only && total_matched <= MAX_FILES {
+            if let Ok(canon) = entry.path().canonicalize() {
+                matched.push((rel_str, canon));
+            }
+        }
+    }
+    if is_cancelled() {
+        return None;
+    }
+    if total_matched > MAX_FILES {
+        return Some(GlobResolution {
+            files: Vec::new(),
+            total_matched,
+            skipped,
+        });
+    }
+    matched.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut files = Vec::with_capacity(matched.len());
+    for (_, path) in matched {
+        if !files.contains(&path) {
+            files.push(path);
+        }
+    }
+    Some(GlobResolution {
+        files,
+        total_matched,
+        skipped,
+    })
+}
+
+pub(crate) fn resolve_glob_files(workspace: &Path, raw_pattern: &str) -> GlobResolution {
+    resolve_glob_files_internal(workspace, raw_pattern, None, false).unwrap_or(GlobResolution {
+        files: Vec::new(),
+        total_matched: 0,
+        skipped: 0,
+    })
+}
+
+pub(crate) fn preview_glob_count(
+    workspace: &Path,
+    raw_pattern: &str,
+    cancel: Option<(&std::sync::atomic::AtomicU64, u64)>,
+) -> Option<usize> {
+    resolve_glob_files_internal(workspace, raw_pattern, cancel, true).map(|res| res.total_matched)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PreparedInput {
+    pub text: String,
+    pub display_text: String,
+    pub promotions: Vec<Range<usize>>,
+    pub files: Vec<PathBuf>,
+    pub temp_files: Vec<PathBuf>,
+    pub warnings: Vec<String>,
+    pub resolved_mentions: Vec<String>,
+}
+
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+pub(crate) fn expand_home_path(path: &str) -> Option<PathBuf> {
+    path.strip_prefix("~/")
+        .and_then(|tail| Some(home_dir()?.join(tail)))
+}
+
+pub(crate) fn is_mention_boundary(before: Option<char>) -> bool {
+    before.is_none_or(char::is_whitespace)
+}
+
+pub(crate) fn is_bracketed_mention_boundary(before: Option<char>) -> bool {
+    before.is_none_or(|c| {
+        c.is_whitespace() || matches!(c, '(' | '[' | '{' | '"' | '\'' | '\u{201c}' | '\u{2018}')
+    })
+}
+
+pub(crate) fn parse_bracketed_mention(
+    tail: &str,
+) -> std::result::Result<Option<(&str, usize)>, &'static str> {
+    if !tail.starts_with("@[") {
+        return Ok(None);
+    }
+    let inner = &tail[2..];
+    let mut depth = 0usize;
+    for (i, c) in inner.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => {
+                if depth == 0 {
+                    return Ok(Some((&inner[..i], 2 + i + 1)));
+                }
+                depth -= 1;
+            }
+            '\n' | '\r' => break,
+            _ => {}
+        }
+    }
+    Err("unclosed bracketed attachment path")
+}
+
+pub(crate) fn find_bracketed_mention_spans(text: &str) -> Vec<Range<usize>> {
+    find_bracketed_mention_spans_with_literals(text, &[])
+}
+
+pub(crate) fn find_bracketed_mention_spans_with_literals(
+    text: &str,
+    literals: &[Range<usize>],
+) -> Vec<Range<usize>> {
+    let literal_index_at =
+        |position: usize| literals.iter().position(|range| range.contains(&position));
+    let is_literal = |position: usize| literal_index_at(position).is_some();
+    let mut spans = Vec::new();
+    let mut outer_fenced = None;
+    let mut active_paste: Option<usize> = None;
+    let mut paste_fenced = None;
+    let mut line_offset = 0;
+    for line in text.split_inclusive('\n') {
+        let offset = line_offset;
+        line_offset += line.len();
+        let trimmed = line.trim_start();
+        let marker_start = offset + line.len() - trimmed.len();
+        if !(marker_start..marker_start + 3).any(is_literal)
+            && crate::tool_codec::toggle_fence(trimmed, &mut outer_fenced)
+        {
+            continue;
+        }
+        if outer_fenced.is_some() {
+            continue;
+        }
+        let mut pos = 0;
+        if let Some(p_idx) = literal_index_at(marker_start) {
+            if (marker_start..marker_start + 3).all(|p| literal_index_at(p) == Some(p_idx)) {
+                if active_paste != Some(p_idx) {
+                    active_paste = Some(p_idx);
+                    paste_fenced = None;
+                }
+                if crate::tool_codec::toggle_fence(trimmed, &mut paste_fenced) {
+                    pos = literals[p_idx].end.saturating_sub(offset).min(line.len());
+                    if pos >= line.len() {
+                        continue;
+                    }
+                }
+            }
+        }
+        let mut outer_inline = false;
+        let mut paste_inline = false;
+        while pos < line.len() {
+            let abs_pos = offset + pos;
+            let cur_paste = literal_index_at(abs_pos);
+            if cur_paste != active_paste {
+                active_paste = cur_paste;
+                paste_fenced = None;
+                paste_inline = false;
+            }
+            let c = line[pos..].chars().next().unwrap();
+            let in_paste = cur_paste.is_some();
+            if in_paste && paste_fenced.is_some() {
+                pos += c.len_utf8();
+                continue;
+            }
+            if c == '`' {
+                if in_paste {
+                    paste_inline = !paste_inline;
+                } else {
+                    outer_inline = !outer_inline;
+                }
+                pos += 1;
+                continue;
+            }
+            let in_inline = if in_paste { paste_inline } else { outer_inline };
+            if in_inline || c != '@' {
+                pos += c.len_utf8();
+                continue;
+            }
+            let before = line[..pos].chars().next_back();
+            if !is_bracketed_mention_boundary(before) {
+                pos += 1;
+                continue;
+            }
+            if line[pos..].starts_with("@@[") {
+                pos += 2;
+                continue;
+            }
+            if let Ok(Some((inner, len))) = parse_bracketed_mention(&line[pos..]) {
+                if !inner.is_empty() {
+                    spans.push(offset + pos..offset + pos + len);
+                }
+                pos += len;
+                continue;
+            }
+            pos += 1;
+        }
+    }
+    spans
+}
+
+pub fn file(workspace: &Path, path: &Path) -> Result<PathBuf> {
+    let path = if let Some(tail) = path.to_str().and_then(|s| s.strip_prefix("~/")) {
+        home_dir().unwrap_or_default().join(tail)
+    } else {
+        workspace.join(path)
+    };
+    let path = path
+        .canonicalize()
+        .map_err(|e| ServiceError::invalid(format!("cannot attach {}: {e}", path.display())))?;
+    let metadata = path.metadata().map_err(ServiceError::storage)?;
+    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
+        return Err(ServiceError::invalid(format!(
+            "attachments must be regular files of at most {}",
+            crate::domain::MAX_ARTIFACT_LABEL
+        )));
+    }
+    Ok(path)
+}
+
+fn run_git_patch(
+    workspace: &Path,
+    args: &[&str],
+    filename: &str,
+    operation: &str,
+    empty_err: &str,
+) -> Result<PathBuf> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(workspace).args(args);
+    let temp_dir =
+        std::env::temp_dir().join(format!("volvoxcode-git-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&temp_dir).map_err(ServiceError::storage)?;
+    let patch_path = temp_dir.join(filename);
+
+    let mut child = match cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            let _ = std::fs::remove_dir(&temp_dir);
+            return Err(ServiceError::invalid(format!("git command failed: {e}")));
+        }
+    };
+
+    let mut file = match std::fs::File::create(&patch_path) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_dir(&temp_dir);
+            return Err(ServiceError::storage(e));
+        }
+    };
+
+    let cleanup = || {
+        let _ = std::fs::remove_file(&patch_path);
+        let _ = std::fs::remove_dir(&temp_dir);
+    };
+
+    let mut stdout = child.stdout.take().expect("stdout piped");
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total_bytes = 0u64;
+    let mut has_non_whitespace = false;
+    let mut exceeded = false;
+
+    loop {
+        let n = match stdout.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(file);
+                cleanup();
+                return Err(ServiceError::invalid(format!(
+                    "failed to read {operation}: {e}"
+                )));
+            }
+        };
+        total_bytes += n as u64;
+        if total_bytes > MAX_FILE_BYTES {
+            exceeded = true;
+            let _ = child.kill();
+            break;
+        }
+        if !has_non_whitespace && buffer[..n].iter().any(|b| !b.is_ascii_whitespace()) {
+            has_non_whitespace = true;
+        }
+        if let Err(e) = file.write_all(&buffer[..n]) {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(file);
+            cleanup();
+            return Err(ServiceError::storage(e));
+        }
+    }
+
+    if exceeded {
+        let _ = child.wait();
+        drop(file);
+        cleanup();
+        return Err(ServiceError::invalid(format!(
+            "attachments must be regular files of at most {}",
+            crate::domain::MAX_ARTIFACT_LABEL
+        )));
+    }
+
+    if let Err(e) = file.flush() {
+        let _ = child.wait();
+        drop(file);
+        cleanup();
+        return Err(ServiceError::storage(e));
+    }
+    drop(file);
+
+    let mut stderr_bytes = Vec::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_end(&mut stderr_bytes);
+    }
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(e) => {
+            cleanup();
+            return Err(ServiceError::invalid(format!("git command failed: {e}")));
+        }
+    };
+
+    if !status.success() {
+        cleanup();
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        if stderr.to_ascii_lowercase().contains("not a git repository") {
+            return Err(ServiceError::invalid("not a git repository"));
+        }
+        return Err(ServiceError::invalid(format!(
+            "{operation} failed: {}",
+            stderr.trim()
+        )));
+    }
+
+    if total_bytes == 0 || !has_non_whitespace {
+        cleanup();
+        return Err(ServiceError::invalid(empty_err));
+    }
+
+    Ok(patch_path)
+}
+
+pub(crate) fn sanitize_pathspec_slug(ps: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in ps.trim_matches('/').chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+            slug.push(ch);
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+        if slug.len() >= 32 {
+            break;
+        }
+    }
+    slug.trim_end_matches('-').to_owned()
+}
+
+fn validate_git_pathspec(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ServiceError::invalid("empty git pathspec"));
+    }
+    if trimmed.starts_with('-')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("~/")
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(ServiceError::invalid(format!(
+            "invalid git pathspec: {trimmed}"
+        )));
+    }
+    let normalized = trimmed.trim_start_matches("./");
+    if normalized.is_empty()
+        || Path::new(normalized).components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(ServiceError::invalid(format!(
+            "invalid git pathspec: {trimmed}"
+        )));
+    }
+    Ok(normalized.to_owned())
+}
+
+pub fn git_diff_file(workspace: &Path, staged: bool) -> Result<PathBuf> {
+    git_diff_file_with_pathspec(workspace, staged, None)
+}
+
+fn git_diff_file_with_pathspec(
+    workspace: &Path,
+    staged: bool,
+    pathspec: Option<&str>,
+) -> Result<PathBuf> {
+    let suffix = pathspec
+        .map(sanitize_pathspec_slug)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("-{s}"))
+        .unwrap_or_default();
+    let mut args: Vec<&str> = if staged {
+        vec!["diff", "--staged", "--no-color", "--no-ext-diff"]
+    } else {
+        vec!["diff", "--no-color", "--no-ext-diff"]
+    };
+    if let Some(ps) = pathspec {
+        args.push("--");
+        args.push(ps);
+    }
+    let filename = if staged {
+        format!("git-staged{suffix}.patch")
+    } else {
+        format!("git-diff{suffix}.patch")
+    };
+    let empty_err = match (staged, pathspec) {
+        (true, Some(ps)) => format!("no staged git changes to attach for {ps}"),
+        (true, None) => "no staged git changes to attach".to_owned(),
+        (false, Some(ps)) => format!("no unstaged git changes to attach for {ps}"),
+        (false, None) => "no unstaged git changes to attach".to_owned(),
+    };
+    run_git_patch(workspace, &args, &filename, "git diff", &empty_err)
+}
+
+pub(crate) fn normalize_git_rev(rev: &str) -> std::borrow::Cow<'_, str> {
+    if rev.len() >= 4 && rev.is_char_boundary(4) && rev[..4].eq_ignore_ascii_case("head") {
+        let rest = &rev[4..];
+        if rest.is_empty() || matches!(rest.as_bytes()[0], b'~' | b'^' | b'@') {
+            if &rev[..4] == "HEAD" {
+                return std::borrow::Cow::Borrowed(rev);
+            }
+            return std::borrow::Cow::Owned(format!("HEAD{rest}"));
+        }
+    }
+    std::borrow::Cow::Borrowed(rev)
+}
+
+fn resolve_git_commit(workspace: &Path, rev: &str) -> Result<String> {
+    if rev.is_empty() {
+        return Err(ServiceError::invalid("missing git commit id after git:"));
+    }
+    if rev.starts_with('-') || rev.chars().any(char::is_control) {
+        return Err(ServiceError::invalid(format!("invalid git commit: {rev}")));
+    }
+    let normalized = normalize_git_rev(rev);
+    let output = std::process::Command::new("git")
+        .current_dir(workspace)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{normalized}^{{commit}}"),
+        ])
+        .output()
+        .map_err(|e| ServiceError::invalid(format!("git command failed: {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.to_ascii_lowercase().contains("not a git repository") {
+            return Err(ServiceError::invalid("not a git repository"));
+        }
+        return Err(ServiceError::invalid(format!("unknown git commit: {rev}")));
+    }
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if sha.is_empty() || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ServiceError::invalid(format!("unknown git commit: {rev}")));
+    }
+    Ok(sha)
+}
+
+fn git_commit_patch_for_sha(
+    workspace: &Path,
+    full_sha: &str,
+    pathspec: Option<&str>,
+) -> Result<PathBuf> {
+    if let Some(ps) = pathspec {
+        let check = std::process::Command::new("git")
+            .current_dir(workspace)
+            .args([
+                "show",
+                "--name-only",
+                "--format=",
+                "-m",
+                "--first-parent",
+                full_sha,
+                "--",
+                ps,
+            ])
+            .output()
+            .map_err(|e| ServiceError::invalid(format!("git command failed: {e}")))?;
+        if check.status.success() && String::from_utf8_lossy(&check.stdout).trim().is_empty() {
+            return Err(ServiceError::invalid(format!(
+                "git commit produced empty output for {ps}"
+            )));
+        }
+    }
+    let short = &full_sha[..full_sha.len().min(12)];
+    let suffix = pathspec
+        .map(sanitize_pathspec_slug)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("-{s}"))
+        .unwrap_or_default();
+    let filename = format!("git-{short}{suffix}.patch");
+    let mut args = vec![
+        "show",
+        "-m",
+        "--first-parent",
+        "--no-color",
+        "--no-ext-diff",
+        full_sha,
+    ];
+    if let Some(ps) = pathspec {
+        args.push("--");
+        args.push(ps);
+    }
+    let empty_err = match pathspec {
+        Some(ps) => format!("git commit produced empty output for {ps}"),
+        None => "git commit produced empty output".to_owned(),
+    };
+    run_git_patch(workspace, &args, &filename, "git show", &empty_err)
+}
+
+pub fn git_commit_file(workspace: &Path, rev: &str) -> Result<PathBuf> {
+    let full_sha = resolve_git_commit(workspace, rev)?;
+    git_commit_patch_for_sha(workspace, &full_sha, None)
+}
+
+pub use crate::tree_sitter_diff::{git_commit_expanded_file, git_diff_expanded_file};
+
+pub fn cleanup_temp_files(temp_files: &[PathBuf]) {
+    let temp_root = std::env::temp_dir();
+    for path in temp_files {
+        let _ = std::fs::remove_file(path);
+        if let Some(parent) = path.parent() {
+            if parent != temp_root {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum GitPatchKind {
+    Diff,
+    DiffPlus,
+    Staged,
+    StagedPlus,
+    Commit(String),
+    CommitPlus(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct GitPatchTarget {
+    kind: GitPatchKind,
+    pathspec: Option<String>,
+}
+
+fn resolve_git_mention(
+    workspace: &Path,
+    spec: &str,
+    git_cache: &mut HashMap<GitPatchTarget, PathBuf>,
+    temp_files: &mut Vec<PathBuf>,
+    warnings: &mut Vec<String>,
+) -> Result<PathBuf> {
+    let (target_spec, pathspec) = match spec.split_once(char::is_whitespace) {
+        Some((head, tail)) => (head, Some(validate_git_pathspec(tail)?)),
+        None => (spec, None),
+    };
+    let kind = match target_spec {
+        "diff" => GitPatchKind::Diff,
+        "diff+" => GitPatchKind::DiffPlus,
+        "staged" => GitPatchKind::Staged,
+        "staged+" => GitPatchKind::StagedPlus,
+        other => {
+            let mut resolved = None;
+            if let Some(rev) = other.strip_suffix('+') {
+                if !rev.is_empty() {
+                    if let Ok(sha) = resolve_git_commit(workspace, rev) {
+                        resolved = Some(GitPatchKind::CommitPlus(sha));
+                    }
+                }
+            }
+            if let Some(kind) = resolved {
+                kind
+            } else {
+                GitPatchKind::Commit(resolve_git_commit(workspace, other)?)
+            }
+        }
+    };
+    let target = GitPatchTarget { kind, pathspec };
+    if let Some(existing) = git_cache.get(&target) {
+        return Ok(existing.clone());
+    }
+    let ps = target.pathspec.as_deref();
+    let patch = match &target.kind {
+        GitPatchKind::Diff => git_diff_file_with_pathspec(workspace, false, ps)?,
+        GitPatchKind::DiffPlus => crate::tree_sitter_diff::git_diff_expanded_file_with_pathspec(
+            workspace, false, ps, warnings,
+        )?,
+        GitPatchKind::Staged => git_diff_file_with_pathspec(workspace, true, ps)?,
+        GitPatchKind::StagedPlus => crate::tree_sitter_diff::git_diff_expanded_file_with_pathspec(
+            workspace, true, ps, warnings,
+        )?,
+        GitPatchKind::Commit(full_sha) => git_commit_patch_for_sha(workspace, full_sha, ps)?,
+        GitPatchKind::CommitPlus(full_sha) => {
+            crate::tree_sitter_diff::git_commit_expanded_file_with_pathspec(
+                workspace, full_sha, ps, warnings,
+            )?
+        }
+    };
+    git_cache.insert(target, patch.clone());
+    if !temp_files.contains(&patch) {
+        temp_files.push(patch.clone());
+    }
+    Ok(patch)
+}
+
+pub fn prepare(text: &str, workspace: &Path, explicit: &[PathBuf]) -> Result<PreparedInput> {
+    prepare_with_literals(text, workspace, explicit, &[])
+}
+
+#[derive(Debug)]
+struct PreparedBody {
+    text: String,
+    display_text: String,
+    promotions: Vec<Range<usize>>,
+    files: Vec<PathBuf>,
+    warnings: Vec<String>,
+    resolved_mentions: Vec<String>,
+}
+
+/// Pasted ranges only parse explicit `@[...]` attachments (with silent fallback on non-files);
+/// bare `@target` tokens inside pasted ranges remain literal.
+pub fn prepare_with_literals(
+    text: &str,
+    workspace: &Path,
+    explicit: &[PathBuf],
+    literals: &[Range<usize>],
+) -> Result<PreparedInput> {
+    let mut temp_files = Vec::new();
+    match prepare_internal(text, workspace, explicit, literals, &mut temp_files) {
+        Ok(body) => Ok(PreparedInput {
+            text: body.text,
+            display_text: body.display_text,
+            promotions: body.promotions,
+            files: body.files,
+            temp_files,
+            warnings: body.warnings,
+            resolved_mentions: body.resolved_mentions,
+        }),
+        Err(e) => {
+            cleanup_temp_files(&temp_files);
+            Err(e)
+        }
+    }
+}
+
+fn format_rel_mention_path(rel: &Path) -> String {
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => parts.push(seg.to_string_lossy().into_owned()),
+            std::path::Component::ParentDir => parts.push("..".to_owned()),
+            _ => return rel.display().to_string(),
+        }
+    }
+    parts.join("/")
+}
+
+fn normalize_resolved_file_mention(
+    workspace: &Path,
+    raw_path: &str,
+    canonical_file: &Path,
+) -> String {
+    if raw_path.starts_with("~/") {
+        if let Some(canon_home) = home_dir().and_then(|h| h.canonicalize().ok()) {
+            if let Ok(rel) = canonical_file.strip_prefix(&canon_home) {
+                let rel_str = format_rel_mention_path(rel);
+                if !rel_str.is_empty() {
+                    return format!("~/{rel_str}");
+                }
+            }
+        }
+        return raw_path.to_owned();
+    }
+    if let Ok(canon_ws) = workspace.canonicalize() {
+        if let Ok(rel) = canonical_file.strip_prefix(&canon_ws) {
+            let rel_str = format_rel_mention_path(rel);
+            if !rel_str.is_empty() {
+                return rel_str;
+            }
+        }
+    }
+    let raw = Path::new(raw_path);
+    if raw.is_relative() {
+        let cleaned = format_rel_mention_path(raw);
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    canonical_file.display().to_string()
+}
+
+fn push_warning(warnings: &mut Vec<String>, warning: String) {
+    if !warnings.contains(&warning) {
+        warnings.push(warning);
+    }
+}
+
+fn resolve_mention_target(
+    workspace: &Path,
+    path: &str,
+    git_cache: &mut HashMap<GitPatchTarget, PathBuf>,
+    temp_files: &mut Vec<PathBuf>,
+    warnings: &mut Vec<String>,
+) -> Result<PathBuf> {
+    if let Some(spec) = path.strip_prefix("git:") {
+        resolve_git_mention(workspace, spec, git_cache, temp_files, warnings)
+    } else if let Some(spec) = path.strip_prefix("thoughts:") {
+        resolve_thoughts_mention(spec, temp_files)
+    } else {
+        file(workspace, Path::new(path))
+    }
+}
+
+fn prepare_internal(
+    text: &str,
+    workspace: &Path,
+    explicit: &[PathBuf],
+    literals: &[Range<usize>],
+    temp_files: &mut Vec<PathBuf>,
+) -> Result<PreparedBody> {
+    let literal_index_at =
+        |position: usize| literals.iter().position(|range| range.contains(&position));
+    let is_literal = |position: usize| literal_index_at(position).is_some();
+    let mut files = Vec::new();
+    let mut warnings = Vec::new();
+    let mut resolved_mentions = Vec::new();
+    for path in explicit {
+        add(&mut files, file(workspace, path)?)?;
+    }
+    let mut output = String::new();
+    let mut display_text = String::new();
+    let mut promotions = Vec::new();
+    let mut outer_fenced = None;
+    let mut active_paste: Option<usize> = None;
+    let mut paste_fenced = None;
+    let mut line_offset = 0;
+    let mut git_cache = HashMap::new();
+    for line in text.split_inclusive('\n') {
+        let offset = line_offset;
+        line_offset += line.len();
+        let trimmed = line.trim_start();
+        let marker_start = offset + line.len() - trimmed.len();
+        if !(marker_start..marker_start + 3).any(is_literal)
+            && crate::tool_codec::toggle_fence(trimmed, &mut outer_fenced)
+        {
+            output.push_str(line);
+            display_text.push_str(line);
+            continue;
+        }
+        if outer_fenced.is_some() {
+            output.push_str(line);
+            display_text.push_str(line);
+            continue;
+        }
+        let mut pos = 0;
+        if let Some(p_idx) = literal_index_at(marker_start) {
+            if (marker_start..marker_start + 3).all(|p| literal_index_at(p) == Some(p_idx)) {
+                if active_paste != Some(p_idx) {
+                    active_paste = Some(p_idx);
+                    paste_fenced = None;
+                }
+                if crate::tool_codec::toggle_fence(trimmed, &mut paste_fenced) {
+                    let paste_end_in_line =
+                        literals[p_idx].end.saturating_sub(offset).min(line.len());
+                    output.push_str(&line[..paste_end_in_line]);
+                    display_text.push_str(&line[..paste_end_in_line]);
+                    pos = paste_end_in_line;
+                    if pos >= line.len() {
+                        continue;
+                    }
+                }
+            }
+        }
+        let mut outer_inline = false;
+        let mut paste_inline = false;
+        while pos < line.len() {
+            let abs_pos = offset + pos;
+            let cur_paste = literal_index_at(abs_pos);
+            if cur_paste != active_paste {
+                active_paste = cur_paste;
+                paste_fenced = None;
+                paste_inline = false;
+            }
+            let c = line[pos..].chars().next().unwrap();
+            let in_paste = cur_paste.is_some();
+            if in_paste && paste_fenced.is_some() {
+                output.push(c);
+                display_text.push(c);
+                pos += c.len_utf8();
+                continue;
+            }
+            if c == '`' {
+                if in_paste {
+                    paste_inline = !paste_inline;
+                } else {
+                    outer_inline = !outer_inline;
+                }
+                output.push(c);
+                display_text.push(c);
+                pos += 1;
+                continue;
+            }
+            let in_inline = if in_paste { paste_inline } else { outer_inline };
+            if in_inline || c != '@' {
+                output.push(c);
+                display_text.push(c);
+                pos += c.len_utf8();
+                continue;
+            }
+            let before = line[..pos].chars().next_back();
+            // Escaped bracketed mention: `@@[...]` -> literal `@[...]` in both typed and pasted text.
+            if line[pos..].starts_with("@@[") && is_bracketed_mention_boundary(before) {
+                output.push('@');
+                display_text.push('@');
+                pos += 2;
+                continue;
+            }
+            // Escaped bare mention: `@@...` in typed text only.
+            if !in_paste && line[pos..].starts_with("@@") && is_mention_boundary(before) {
+                output.push('@');
+                display_text.push('@');
+                pos += 2;
+                continue;
+            }
+            // Canonical bracketed mention: `@[...]` (both typed and pasted).
+            if line[pos..].starts_with("@[") && is_bracketed_mention_boundary(before) {
+                match parse_bracketed_mention(&line[pos..]) {
+                    Ok(Some((path, end_rel))) => {
+                        let raw_mention = &line[pos..pos + end_rel];
+                        if path.is_empty() {
+                            output.push_str(raw_mention);
+                            display_text.push_str(raw_mention);
+                            pos += end_rel;
+                            continue;
+                        }
+                        let is_virtual_mention =
+                            path.starts_with("git:") || path.starts_with("thoughts:");
+                        match resolve_mention_target(
+                            workspace,
+                            path,
+                            &mut git_cache,
+                            temp_files,
+                            &mut warnings,
+                        ) {
+                            Ok(resolved_path) => {
+                                let mention_display = if is_virtual_mention {
+                                    path.to_owned()
+                                } else {
+                                    normalize_resolved_file_mention(workspace, path, &resolved_path)
+                                };
+                                output.push_str(&format!(
+                                    "[Attached file: {}]",
+                                    resolved_path
+                                        .file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy()
+                                ));
+                                display_text.push_str(raw_mention);
+                                add(&mut files, resolved_path)?;
+                                resolved_mentions.push(mention_display);
+                            }
+                            Err(_) if !is_virtual_mention && is_glob_pattern(path) => {
+                                let glob_res = resolve_glob_files(workspace, path);
+                                if glob_res.total_matched == 0 {
+                                    if !in_paste {
+                                        if glob_res.skipped > 0 {
+                                            push_warning(
+                                                &mut warnings,
+                                                format!(
+                                                    "skipped {} binary or oversized file(s) matching {path}",
+                                                    glob_res.skipped
+                                                ),
+                                            );
+                                        }
+                                        push_warning(
+                                            &mut warnings,
+                                            format!(
+                                                "no files matched {path}; keeping {raw_mention} as prompt text"
+                                            ),
+                                        );
+                                    }
+                                    output.push_str(raw_mention);
+                                    display_text.push_str(raw_mention);
+                                } else if glob_res.total_matched > MAX_FILES {
+                                    if !in_paste {
+                                        push_warning(
+                                            &mut warnings,
+                                            format!(
+                                                "{path} matched {} files (limit {MAX_FILES}); keeping {raw_mention} as prompt text",
+                                                glob_res.total_matched
+                                            ),
+                                        );
+                                    }
+                                    output.push_str(raw_mention);
+                                    display_text.push_str(raw_mention);
+                                } else {
+                                    let new_count = glob_res
+                                        .files
+                                        .iter()
+                                        .filter(|p| !files.contains(p))
+                                        .count();
+                                    let remaining = MAX_FILES.saturating_sub(files.len());
+                                    if new_count > remaining {
+                                        if !in_paste {
+                                            push_warning(
+                                                &mut warnings,
+                                                format!(
+                                                    "{path} matched {new_count} new files (only {remaining} attachment slots left out of {MAX_FILES}); keeping {raw_mention} as prompt text"
+                                                ),
+                                            );
+                                        }
+                                        output.push_str(raw_mention);
+                                        display_text.push_str(raw_mention);
+                                    } else {
+                                        if !in_paste && glob_res.skipped > 0 {
+                                            push_warning(
+                                                &mut warnings,
+                                                format!(
+                                                    "skipped {} binary or oversized file(s) matching {path}",
+                                                    glob_res.skipped
+                                                ),
+                                            );
+                                        }
+                                        let mut tags = Vec::with_capacity(glob_res.files.len());
+                                        for resolved_path in glob_res.files {
+                                            tags.push(format!(
+                                                "[Attached file: {}]",
+                                                resolved_path
+                                                    .file_name()
+                                                    .unwrap_or_default()
+                                                    .to_string_lossy()
+                                            ));
+                                            add(&mut files, resolved_path)?;
+                                        }
+                                        output.push_str(&tags.join(" "));
+                                        display_text.push_str(raw_mention);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                if !in_paste {
+                                    push_warning(
+                                        &mut warnings,
+                                        format!("{e}; keeping {raw_mention} as prompt text"),
+                                    );
+                                }
+                                output.push_str(raw_mention);
+                                display_text.push_str(raw_mention);
+                            }
+                        }
+                        pos += end_rel;
+                        continue;
+                    }
+                    Ok(None) => unreachable!("starts with @["),
+                    Err(msg) => {
+                        if !in_paste {
+                            push_warning(&mut warnings, format!("{msg}; keeping literal @ text"));
+                        }
+                        output.push('@');
+                        display_text.push('@');
+                        pos += 1;
+                        continue;
+                    }
+                }
+            }
+            // Bare `@target` in directly typed text: attach if it exists and promote to `@[target]`.
+            if !in_paste && is_mention_boundary(before) {
+                let mut end_rel = line[pos + 1..]
+                    .find(char::is_whitespace)
+                    .map(|n| 1 + n)
+                    .unwrap_or(line.len() - pos);
+                // Never cross into a pasted range.
+                for (rel_i, _) in line[pos + 1..pos + end_rel].char_indices() {
+                    if is_literal(offset + pos + 1 + rel_i) {
+                        end_rel = 1 + rel_i;
+                        break;
+                    }
+                }
+                let path = &line[pos + 1..pos + end_rel];
+                if path.is_empty() {
+                    output.push('@');
+                    display_text.push('@');
+                    pos += 1;
+                    continue;
+                }
+                let raw_mention = &line[pos..pos + end_rel];
+                let is_virtual_mention = path.starts_with("git:") || path.starts_with("thoughts:");
+                match resolve_mention_target(
+                    workspace,
+                    path,
+                    &mut git_cache,
+                    temp_files,
+                    &mut warnings,
+                ) {
+                    Ok(resolved_path) => {
+                        let mention_display = if is_virtual_mention {
+                            path.to_owned()
+                        } else {
+                            normalize_resolved_file_mention(workspace, path, &resolved_path)
+                        };
+                        output.push_str(&format!(
+                            "[Attached file: {}]",
+                            resolved_path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                        ));
+                        display_text.push_str(&format!("@[{path}]"));
+                        promotions.push(offset + pos..offset + pos + end_rel);
+                        add(&mut files, resolved_path)?;
+                        resolved_mentions.push(mention_display);
+                    }
+                    Err(e) => {
+                        if is_virtual_mention {
+                            push_warning(
+                                &mut warnings,
+                                format!("{e}; keeping {raw_mention} as prompt text"),
+                            );
+                        }
+                        output.push_str(raw_mention);
+                        display_text.push_str(raw_mention);
+                    }
+                }
+                pos += end_rel;
+                continue;
+            }
+            output.push(c);
+            display_text.push(c);
+            pos += c.len_utf8();
+        }
+    }
+    Ok(PreparedBody {
+        text: output,
+        display_text,
+        promotions,
+        files,
+        warnings,
+        resolved_mentions,
+    })
+}
+
+fn resolve_thoughts_mention(spec: &str, temp_files: &mut Vec<PathBuf>) -> Result<PathBuf> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return Err(ServiceError::invalid(
+            "missing thought target after thoughts: (try @thoughts:last or @thoughts:<id>)",
+        ));
+    }
+    let store = crate::store::Store::open(&crate::cli::root())?;
+    let detail = if spec.eq_ignore_ascii_case("last") {
+        let (items, _) = store.list_thoughts(&crate::domain::ListThoughtsFilter {
+            limit: 1,
+            ..Default::default()
+        })?;
+        let first = items
+            .first()
+            .ok_or_else(|| ServiceError::invalid("no stored thoughts found"))?;
+        store.get_thought(&first.id)?
+    } else if let Ok(d) = store.get_thought(spec) {
+        d
+    } else {
+        let (items, _) = store.list_thoughts(&crate::domain::ListThoughtsFilter {
+            conversation_id: Some(spec.to_owned()),
+            limit: 1,
+            ..Default::default()
+        })?;
+        let first = items
+            .first()
+            .ok_or_else(|| ServiceError::invalid(format!("thought '{spec}' not found")))?;
+        store.get_thought(&first.id)?
+    };
+
+    let s = &detail.summary;
+    let mut md = String::new();
+    md.push_str(&format!(
+        "# Thought Record (`{}`)\n\n- **Model**: {} ({})\n- **Conversation**: `{}` · **Step**: {}\n- **Status**: {}\n- **Timing**: thinking {}ms / answer {}ms / tools {}ms\n- **Tokens**: reasoning={}, out={}\n\n",
+        s.id,
+        s.model,
+        s.provider,
+        s.conversation_id,
+        s.step,
+        s.status.as_str(),
+        s.timing.thinking_ms,
+        s.timing.answer_ms,
+        s.timing.tools_ms,
+        s.reasoning_tokens.unwrap_or(0),
+        s.output_tokens.unwrap_or(0),
+    ));
+    match s.status {
+        crate::domain::ThoughtStatus::TempStatsOnly => {
+            md.push_str(
+                "> Recorded in `/temp` mode: quantitative stats only (raw CoT is never persisted).\n",
+            );
+        }
+        crate::domain::ThoughtStatus::Pruned => {
+            md.push_str(
+                "> Raw CoT text was pruned per retention policy; only quantitative stats remain.\n",
+            );
+        }
+        crate::domain::ThoughtStatus::HiddenByProvider => {
+            md.push_str("> Provider did not expose raw CoT text.\n");
+        }
+        crate::domain::ThoughtStatus::Available => {
+            for (idx, block) in detail.blocks.iter().enumerate() {
+                match block {
+                    crate::domain::ThoughtBlock::Plain { text, .. } => {
+                        md.push_str(&format!("## Block {} (plain)\n\n{}\n\n", idx + 1, text));
+                    }
+                    crate::domain::ThoughtBlock::Redacted { data } => {
+                        md.push_str(&format!(
+                            "## Block {} (redacted)\n\n> Encrypted provider payload ({} bytes; omitted from mention).\n\n",
+                            idx + 1,
+                            data.len()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "volvoxcode-thought-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&temp_dir).map_err(ServiceError::storage)?;
+    let filename = format!("thought-{}.md", s.id.chars().take(12).collect::<String>());
+    let out_path = temp_dir.join(filename);
+    std::fs::write(&out_path, md.as_bytes()).map_err(ServiceError::storage)?;
+    temp_files.push(out_path.clone());
+    Ok(out_path)
+}
+
+fn add(files: &mut Vec<PathBuf>, path: PathBuf) -> Result<()> {
+    if !files.contains(&path) {
+        files.push(path);
+    }
+    if files.len() > MAX_FILES {
+        return Err(ServiceError::invalid(format!(
+            "at most {MAX_FILES} attachments per conversation; start /new to attach a different set"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mentions_upload_without_inlining_and_support_spaces_unicode() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("notes \u{2603}.txt"),
+            "SECRET".repeat(10000),
+        )
+        .unwrap();
+        let p = prepare("Read @[notes \u{2603}.txt]", dir.path(), &[]).unwrap();
+        assert_eq!(p.files.len(), 1);
+        assert!(p.text.len() < 150);
+        assert!(!p.text.contains("SECRET"));
+        assert_eq!(p.display_text, "Read @[notes \u{2603}.txt]");
+        assert!(p.promotions.is_empty());
+    }
+    #[test]
+    fn examples_emails_and_escaped_mentions_are_literal() {
+        let text = "mail me@host.test @@literal `@code`\n```\n@no-file\n```\n";
+        let p = prepare(text, Path::new("/tmp"), &[]).unwrap();
+        assert!(p.files.is_empty());
+        assert!(p.text.contains("@literal"));
+        assert!(p.text.contains("@no-file"));
+    }
+    #[test]
+    fn missing_files_directories_and_unclosed_brackets_warn_and_keep_literal_text() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("real.txt"), "file").unwrap();
+
+        let missing = prepare("@[missing]", dir.path(), &[]).unwrap();
+        assert!(missing.files.is_empty());
+        assert_eq!(missing.text, "@[missing]");
+        assert_eq!(missing.display_text, "@[missing]");
+        assert_eq!(missing.warnings.len(), 1);
+        assert!(missing.warnings[0].contains("cannot attach"));
+        assert!(missing.warnings[0].contains("keeping @[missing] as prompt text"));
+
+        let directory = prepare("@[.]", dir.path(), &[]).unwrap();
+        assert!(directory.files.is_empty());
+        assert_eq!(directory.text, "@[.]");
+        assert_eq!(directory.warnings.len(), 1);
+        assert!(directory.warnings[0].contains("regular files"));
+        assert!(directory.warnings[0].contains("keeping @[.] as prompt text"));
+
+        let unclosed = prepare("@[unclosed path", dir.path(), &[]).unwrap();
+        assert!(unclosed.files.is_empty());
+        assert_eq!(unclosed.text, "@[unclosed path");
+        assert_eq!(unclosed.warnings.len(), 1);
+        assert!(unclosed.warnings[0].contains("unclosed bracketed attachment path"));
+
+        let empty = prepare("@[]", dir.path(), &[]).unwrap();
+        assert!(empty.files.is_empty());
+        assert_eq!(empty.text, "@[]");
+        assert!(empty.warnings.is_empty());
+
+        let repeated = prepare("@[missing] and @[missing]", dir.path(), &[]).unwrap();
+        assert!(repeated.files.is_empty());
+        assert_eq!(repeated.text, "@[missing] and @[missing]");
+        assert_eq!(repeated.warnings.len(), 1);
+
+        let mixed = prepare("Read @[real.txt] and @[missing]", dir.path(), &[]).unwrap();
+        assert_eq!(mixed.files.len(), 1);
+        assert_eq!(mixed.text, "Read [Attached file: real.txt] and @[missing]");
+        assert_eq!(mixed.warnings.len(), 1);
+
+        let huge_path = dir.path().join("huge.bin");
+        std::fs::File::create(&huge_path)
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 1)
+            .unwrap();
+        let oversized = prepare("Inspect @[huge.bin]", dir.path(), &[]).unwrap();
+        assert!(oversized.files.is_empty());
+        assert_eq!(oversized.text, "Inspect @[huge.bin]");
+        assert_eq!(oversized.warnings.len(), 1);
+        assert!(oversized.warnings[0].contains("100 MiB"));
+        assert!(oversized.warnings[0].contains("keeping @[huge.bin] as prompt text"));
+
+        assert!(prepare("hi", dir.path(), &[PathBuf::from("missing")]).is_err());
+        assert!(prepare("hi", dir.path(), &[PathBuf::from("huge.bin")]).is_err());
+    }
+    #[test]
+    fn bracketed_mentions_support_nested_brackets_boundaries_punctuation_and_korean_particles() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("real.txt"), "ok").unwrap();
+        std::fs::create_dir_all(dir.path().join("app/users/[id]")).unwrap();
+        std::fs::write(
+            dir.path().join("app/users/[id]/page.tsx"),
+            "export default 1;",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("routes/[[lang]]")).unwrap();
+        std::fs::write(dir.path().join("routes/[[lang]]/+page.svelte"), "<p/>").unwrap();
+
+        let nested = prepare(
+            "Check @[app/users/[id]/page.tsx] and @[routes/[[lang]]/+page.svelte]",
+            dir.path(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(nested.files.len(), 2);
+        assert_eq!(
+            nested.text,
+            "Check [Attached file: page.tsx] and [Attached file: +page.svelte]"
+        );
+
+        let bounded = prepare(
+            "@[real.txt]를 분석해줘 (@[real.txt]) \"@[real.txt]\" @[real.txt], foo@[real.txt]",
+            dir.path(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(bounded.files.len(), 1);
+        assert_eq!(
+            bounded.text,
+            "[Attached file: real.txt]를 분석해줘 ([Attached file: real.txt]) \"[Attached file: real.txt]\" [Attached file: real.txt], foo@[real.txt]"
+        );
+        assert!(bounded.warnings.is_empty());
+    }
+    #[test]
+    fn escaped_bracketed_mentions_and_legacy_quotes_are_literal() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("real.txt"), "ok").unwrap();
+
+        let escaped = prepare("See @@[real.txt] here", dir.path(), &[]).unwrap();
+        assert!(escaped.files.is_empty());
+        assert_eq!(escaped.text, "See @[real.txt] here");
+        assert_eq!(escaped.display_text, "See @[real.txt] here");
+        assert!(escaped.promotions.is_empty());
+        assert!(escaped.warnings.is_empty());
+
+        // Legacy quoted syntax is no longer supported.
+        let legacy = prepare("Read @\"real.txt\" and @'real.txt'", dir.path(), &[]).unwrap();
+        assert!(legacy.files.is_empty());
+        assert_eq!(legacy.text, "Read @\"real.txt\" and @'real.txt'");
+        assert!(legacy.warnings.is_empty());
+    }
+    #[test]
+    fn bare_typed_mentions_promote_when_existing_and_stay_silent_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("real.txt"), "ok").unwrap();
+
+        let ok = prepare("@real.txt please", dir.path(), &[]).unwrap();
+        assert_eq!(ok.files.len(), 1);
+        assert_eq!(ok.text, "[Attached file: real.txt] please");
+        assert_eq!(ok.display_text, "@[real.txt] please");
+        assert_eq!(ok.promotions, vec![0..9]);
+        assert!(ok.warnings.is_empty());
+
+        let silent = prepare(
+            "@missing.txt and @username and foo@real.txt and (@real.txt)",
+            dir.path(),
+            &[],
+        )
+        .unwrap();
+        assert!(silent.files.is_empty());
+        assert_eq!(
+            silent.text,
+            "@missing.txt and @username and foo@real.txt and (@real.txt)"
+        );
+        assert!(silent.promotions.is_empty());
+        assert!(silent.warnings.is_empty());
+
+        // Virtual mentions (`git:`, `thoughts:`) still warn when failing.
+        let bad_virtual = prepare("@git:nope and @thoughts:nope", dir.path(), &[]).unwrap();
+        assert!(bad_virtual.files.is_empty());
+        assert_eq!(bad_virtual.warnings.len(), 2);
+    }
+    #[test]
+    fn pasted_bracketed_mentions_attach_while_bare_and_code_literals_stay_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("real.txt"), "file").unwrap();
+
+        let pasted = "Use @[real.txt], ignore @real.txt, ignore @[a, b], ignore ` @[real.txt] ` and\n```\n@[real.txt]\n```\n";
+        let literal = 0..pasted.len();
+        let prepared =
+            prepare_with_literals(pasted, dir.path(), &[], std::slice::from_ref(&literal)).unwrap();
+        assert_eq!(prepared.files.len(), 1);
+        assert!(prepared.warnings.is_empty());
+        assert_eq!(
+            prepared.text,
+            "Use [Attached file: real.txt], ignore @real.txt, ignore @[a, b], ignore ` @[real.txt] ` and\n```\n@[real.txt]\n```\n"
+        );
+        assert_eq!(prepared.display_text, pasted);
+        assert!(prepared.promotions.is_empty());
+    }
+    #[test]
+    fn find_bracketed_mention_spans_skips_escaped_and_code_blocks() {
+        let text =
+            "A @[a.txt] @@[b.txt] `@[c.txt]` @[app/[id]/p.tsx] @[]\n```\n@[d.txt]\n```\n(@[e.txt])";
+        let spans = find_bracketed_mention_spans(text);
+        let slices: Vec<&str> = spans.into_iter().map(|r| &text[r]).collect();
+        assert_eq!(slices, vec!["@[a.txt]", "@[app/[id]/p.tsx]", "@[e.txt]"]);
+    }
+    #[test]
+    fn pasted_mentions_stay_exact_while_typed_mentions_attach() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("real.txt"), "file").unwrap();
+        let pasted = "@missing @@literal\n@another\n";
+        let text = format!("Read @real.txt\n{pasted}then @real.txt");
+        let start = text.find(pasted).unwrap();
+        let literal = start..start + pasted.len();
+        let prepared =
+            prepare_with_literals(&text, dir.path(), &[], std::slice::from_ref(&literal)).unwrap();
+        assert_eq!(prepared.files.len(), 1);
+        assert_eq!(
+            prepared.text,
+            format!("Read [Attached file: real.txt]\n{pasted}then [Attached file: real.txt]")
+        );
+        assert_eq!(
+            prepared.display_text,
+            format!("Read @[real.txt]\n{pasted}then @[real.txt]")
+        );
+        assert_eq!(prepared.promotions.len(), 2);
+    }
+    #[test]
+    fn pasted_markdown_does_not_disable_subsequent_typed_attachments() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("real.txt"), "file").unwrap();
+        for pasted in ["```\nexample\n", "~~~\nexample\n", "`snippet "] {
+            let text = format!("{pasted}@[real.txt]");
+            let literal = 0..pasted.len();
+            let prepared =
+                prepare_with_literals(&text, dir.path(), &[], std::slice::from_ref(&literal))
+                    .unwrap();
+            assert_eq!(prepared.files.len(), 1);
+            assert_eq!(prepared.text, format!("{pasted}[Attached file: real.txt]"));
+        }
+    }
+    #[test]
+    fn git_diff_unstaged_and_staged_mentions_attach_patch_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        run(&["init"]);
+        run(&["config", "user.name", "test"]);
+        run(&["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.path().join("code.rs"), "fn main() {}\n").unwrap();
+        run(&["add", "code.rs"]);
+        run(&["commit", "-m", "init"]);
+
+        // Modify unstaged
+        std::fs::write(
+            dir.path().join("code.rs"),
+            "fn main() { println!(\"hello\"); }\n",
+        )
+        .unwrap();
+
+        let unstaged = prepare("Review @git:diff please", dir.path(), &[]).unwrap();
+        assert_eq!(unstaged.files.len(), 1);
+        assert_eq!(unstaged.temp_files.len(), 1);
+        assert_eq!(unstaged.files[0], unstaged.temp_files[0]);
+        assert_eq!(unstaged.files[0].file_name().unwrap(), "git-diff.patch");
+        assert_eq!(
+            unstaged.text,
+            "Review [Attached file: git-diff.patch] please"
+        );
+        let patch_content = std::fs::read_to_string(&unstaged.files[0]).unwrap();
+        assert!(patch_content.contains("+fn main() { println!(\"hello\"); }"));
+
+        // Cleanup deletes temp patch and its isolated folder
+        assert!(unstaged.files[0].exists());
+        cleanup_temp_files(&unstaged.temp_files);
+        assert!(!unstaged.files[0].exists());
+
+        // Regular files are NOT in temp_files and are never deleted by cleanup
+        let normal = prepare("Read @code.rs", dir.path(), &[]).unwrap();
+        assert_eq!(normal.files.len(), 1);
+        assert!(normal.temp_files.is_empty());
+        cleanup_temp_files(&normal.temp_files);
+        assert!(dir.path().join("code.rs").exists());
+
+        // Stage the change
+        run(&["add", "code.rs"]);
+
+        let staged = prepare("Commit @git:staged please", dir.path(), &[]).unwrap();
+        assert_eq!(staged.files.len(), 1);
+        assert_eq!(staged.temp_files.len(), 1);
+        assert_eq!(staged.files[0].file_name().unwrap(), "git-staged.patch");
+        assert_eq!(
+            staged.text,
+            "Commit [Attached file: git-staged.patch] please"
+        );
+        cleanup_temp_files(&staged.temp_files);
+        assert!(!staged.files[0].exists());
+
+        // Deduplication in same turn
+        let duplicate = prepare("@git:staged and @git:staged", dir.path(), &[]).unwrap();
+        assert_eq!(duplicate.files.len(), 1);
+        assert_eq!(
+            duplicate.text,
+            "[Attached file: git-staged.patch] and [Attached file: git-staged.patch]"
+        );
+        cleanup_temp_files(&duplicate.temp_files);
+        assert!(!duplicate.files[0].exists());
+    }
+    #[test]
+    fn git_diff_cleans_up_temp_files_if_subsequent_mention_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        run(&["init"]);
+        run(&["config", "user.name", "test"]);
+        run(&["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.path().join("code.rs"), "fn main() {}\n").unwrap();
+        run(&["add", "code.rs"]);
+        run(&["commit", "-m", "init"]);
+
+        // Make an unstaged change so @git:diff would generate a patch
+        std::fs::write(dir.path().join("code.rs"), "fn main() { 1; }\n").unwrap();
+
+        // Missing bracketed file mention emits warning while keeping @git:diff attached
+        let with_missing = prepare("Check @git:diff and @[missing.txt]", dir.path(), &[]).unwrap();
+        assert_eq!(with_missing.files.len(), 1);
+        assert_eq!(with_missing.temp_files.len(), 1);
+        assert_eq!(with_missing.files[0].file_name().unwrap(), "git-diff.patch");
+        assert_eq!(
+            with_missing.text,
+            "Check [Attached file: git-diff.patch] and @[missing.txt]"
+        );
+        assert_eq!(with_missing.warnings.len(), 1);
+        assert!(with_missing.warnings[0].contains("keeping @[missing.txt] as prompt text"));
+        cleanup_temp_files(&with_missing.temp_files);
+        assert!(!with_missing.files[0].exists());
+
+        // Failing @git: mention also warns and keeps @git:nonexistent literal while keeping @git:diff attached
+        let with_bad_git =
+            prepare("Check @git:diff and @git:nonexistent", dir.path(), &[]).unwrap();
+        assert_eq!(with_bad_git.files.len(), 1);
+        assert_eq!(with_bad_git.temp_files.len(), 1);
+        assert_eq!(with_bad_git.files[0].file_name().unwrap(), "git-diff.patch");
+        assert_eq!(
+            with_bad_git.text,
+            "Check [Attached file: git-diff.patch] and @git:nonexistent"
+        );
+        assert_eq!(with_bad_git.warnings.len(), 1);
+        assert!(with_bad_git.warnings[0].contains("unknown git commit"));
+        assert!(with_bad_git.warnings[0].contains("keeping @git:nonexistent as prompt text"));
+        cleanup_temp_files(&with_bad_git.temp_files);
+        assert!(!with_bad_git.files[0].exists());
+
+        // Exceeding MAX_FILES after @git:diff errors cleanly and cleans up prior temp patch files
+        let mut explicit = Vec::new();
+        for i in 0..MAX_FILES {
+            let p = dir.path().join(format!("limit_{i}.txt"));
+            std::fs::write(&p, "x").unwrap();
+            explicit.push(p);
+        }
+        let err = prepare("Check @git:diff", dir.path(), &explicit).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains(&format!("at most {MAX_FILES} attachments")));
+
+        let mut recorded_temps = Vec::new();
+        let err = prepare_internal(
+            "Check @git:diff",
+            dir.path(),
+            &explicit,
+            &[],
+            &mut recorded_temps,
+        )
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains(&format!("at most {MAX_FILES} attachments")));
+        assert_eq!(recorded_temps.len(), 1);
+        assert!(recorded_temps[0].exists());
+        cleanup_temp_files(&recorded_temps);
+        assert!(!recorded_temps[0].exists());
+        assert!(!recorded_temps[0].parent().unwrap().exists());
+    }
+    #[test]
+    fn cleanup_temp_files_safe_with_non_empty_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let file1 = dir.path().join("file1.txt");
+        let file2 = dir.path().join("file2.txt");
+        std::fs::write(&file1, "hello").unwrap();
+        std::fs::write(&file2, "world").unwrap();
+        cleanup_temp_files(std::slice::from_ref(&file1));
+        assert!(!file1.exists());
+        assert!(file2.exists());
+        assert!(dir.path().exists());
+    }
+    #[test]
+    fn git_diff_warns_on_empty_diff_and_non_git_repo_while_direct_helper_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        // Non-git repo: direct helper errors, prompt prepare warns and keeps literal text
+        let err = git_diff_file(dir.path(), false).unwrap_err();
+        assert!(err.to_string().contains("not a git repository"));
+        let non_git_prompt = prepare("@git:diff", dir.path(), &[]).unwrap();
+        assert!(non_git_prompt.files.is_empty());
+        assert!(non_git_prompt.temp_files.is_empty());
+        assert_eq!(non_git_prompt.text, "@git:diff");
+        assert_eq!(non_git_prompt.warnings.len(), 1);
+        assert!(non_git_prompt.warnings[0].contains("not a git repository"));
+        assert!(non_git_prompt.warnings[0].contains("keeping @git:diff as prompt text"));
+
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        run(&["init"]);
+        run(&["config", "user.name", "test"]);
+        run(&["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.path().join("file.txt"), "committed\n").unwrap();
+        run(&["add", "file.txt"]);
+        run(&["commit", "-m", "init"]);
+
+        // Empty diffs: direct helpers error, prompt prepare warns and keeps literal text
+        let err = git_diff_file(dir.path(), false).unwrap_err();
+        assert!(err.to_string().contains("no unstaged git changes"));
+        let clean_diff = prepare("@git:diff", dir.path(), &[]).unwrap();
+        assert!(clean_diff.files.is_empty());
+        assert_eq!(clean_diff.text, "@git:diff");
+        assert_eq!(clean_diff.warnings.len(), 1);
+        assert!(clean_diff.warnings[0].contains("no unstaged git changes"));
+
+        let err = git_diff_file(dir.path(), true).unwrap_err();
+        assert!(err.to_string().contains("no staged git changes"));
+        let clean_staged = prepare("@git:staged", dir.path(), &[]).unwrap();
+        assert!(clean_staged.files.is_empty());
+        assert_eq!(clean_staged.text, "@git:staged");
+        assert_eq!(clean_staged.warnings.len(), 1);
+        assert!(clean_staged.warnings[0].contains("no staged git changes"));
+    }
+
+    #[cfg(feature = "tree-sitter")]
+    #[test]
+    fn git_diff_plus_and_staged_plus_expand_tree_sitter_ast_context_and_warn_on_unsupported_language(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        run(&["init"]);
+        run(&["config", "user.name", "test"]);
+        run(&["config", "user.email", "test@example.com"]);
+
+        let rust_code = "\
+fn helper() -> i32 {
+    1
+}
+
+fn compute(a: i32, b: i32) -> i32 {
+    let x = a;
+    let y = b;
+    x + y
+}
+
+fn other() -> i32 {
+    3
+}
+";
+        let css_code = "\
+.container {
+    margin: 0;
+    padding: 10px;
+}
+";
+        std::fs::write(dir.path().join("math.rs"), rust_code).unwrap();
+        std::fs::write(dir.path().join("styles.css"), css_code).unwrap();
+        run(&["add", "math.rs", "styles.css"]);
+        run(&["commit", "-m", "init"]);
+
+        // Modify unstaged
+        let rust_mod = rust_code.replace("x + y", "x * 2 + y");
+        let css_mod = css_code.replace("padding: 10px;", "padding: 20px;");
+        std::fs::write(dir.path().join("math.rs"), rust_mod).unwrap();
+        std::fs::write(dir.path().join("styles.css"), css_mod).unwrap();
+
+        let unstaged = prepare("Review @git:diff+ please", dir.path(), &[]).unwrap();
+        assert_eq!(unstaged.files.len(), 1);
+        assert_eq!(unstaged.temp_files.len(), 1);
+        assert_eq!(unstaged.files[0], unstaged.temp_files[0]);
+        assert_eq!(unstaged.files[0].file_name().unwrap(), "git-diff+.patch");
+        assert_eq!(
+            unstaged.text,
+            "Review [Attached file: git-diff+.patch] please"
+        );
+
+        let patch_content = std::fs::read_to_string(&unstaged.files[0]).unwrap();
+        // Supported Rust file expanded to include enclosing function `fn compute`
+        assert!(patch_content.contains("fn compute(a: i32, b: i32) -> i32 {"));
+        assert!(patch_content.contains("+    x * 2 + y"));
+        // Unsupported CSS file included via git diff -W fallback
+        assert!(patch_content.contains(".container {"));
+        assert!(patch_content.contains("+    padding: 20px;"));
+        // Warning logged for the unsupported language file
+        assert!(unstaged
+            .warnings
+            .iter()
+            .any(|w| w
+                .contains("unsupported language for 'styles.css'; falling back to git diff -W")));
+
+        cleanup_temp_files(&unstaged.temp_files);
+        assert!(!unstaged.files[0].exists());
+
+        // Stage the changes and test @git:staged+
+        run(&["add", "math.rs", "styles.css"]);
+        let staged = prepare("Commit @git:staged+ please", dir.path(), &[]).unwrap();
+        assert_eq!(staged.files.len(), 1);
+        assert_eq!(staged.temp_files.len(), 1);
+        assert_eq!(staged.files[0].file_name().unwrap(), "git-staged+.patch");
+        assert_eq!(
+            staged.text,
+            "Commit [Attached file: git-staged+.patch] please"
+        );
+        let staged_patch = std::fs::read_to_string(&staged.files[0]).unwrap();
+        assert!(staged_patch.contains("fn compute(a: i32, b: i32) -> i32 {"));
+        assert!(staged_patch.contains("+    x * 2 + y"));
+        assert!(staged_patch.contains("+    padding: 20px;"));
+        assert!(staged
+            .warnings
+            .iter()
+            .any(|w| w
+                .contains("unsupported language for 'styles.css'; falling back to git diff -W")));
+        cleanup_temp_files(&staged.temp_files);
+        assert!(!staged.files[0].exists());
+
+        // Deduplication in same turn
+        let duplicate = prepare("@git:staged+ and @git:staged+", dir.path(), &[]).unwrap();
+        assert_eq!(duplicate.files.len(), 1);
+        assert_eq!(
+            duplicate.text,
+            "[Attached file: git-staged+.patch] and [Attached file: git-staged+.patch]"
+        );
+        cleanup_temp_files(&duplicate.temp_files);
+        assert!(!duplicate.files[0].exists());
+
+        // Non-git repository test
+        let non_git = tempfile::tempdir().unwrap();
+        let non_git_prompt = prepare("@git:diff+", non_git.path(), &[]).unwrap();
+        assert!(non_git_prompt.files.is_empty());
+        assert_eq!(non_git_prompt.text, "@git:diff+");
+        assert!(non_git_prompt.warnings[0].contains("not a git repository"));
+        assert!(non_git_prompt.warnings[0].contains("keeping @git:diff+ as prompt text"));
+
+        // Clean repository test
+        run(&["commit", "-m", "update"]);
+        let clean = prepare("@git:diff+", dir.path(), &[]).unwrap();
+        assert!(clean.files.is_empty());
+        assert_eq!(clean.text, "@git:diff+");
+        assert!(clean.warnings[0].contains("no unstaged git changes"));
+        assert!(clean.warnings[0].contains("keeping @git:diff+ as prompt text"));
+    }
+
+    #[cfg(feature = "tree-sitter")]
+    #[test]
+    fn git_commit_plus_expands_tree_sitter_ast_context_and_warns_on_unsupported_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        run(&["init"]);
+        run(&["config", "user.name", "test"]);
+        run(&["config", "user.email", "test@example.com"]);
+
+        let rust_code = "\
+fn helper() -> i32 {
+    1
+}
+
+fn compute(a: i32, b: i32) -> i32 {
+    let x = a;
+    let y = b;
+    x + y
+}
+
+fn other() -> i32 {
+    3
+}
+";
+        let css_code = "\
+.container {
+    margin: 0;
+    padding: 10px;
+}
+";
+        std::fs::write(dir.path().join("math.rs"), rust_code).unwrap();
+        std::fs::write(dir.path().join("styles.css"), css_code).unwrap();
+        run(&["add", "math.rs", "styles.css"]);
+        run(&["commit", "-m", "init"]);
+
+        // Commit modifications
+        let rust_mod = rust_code.replace("x + y", "x * 2 + y");
+        let css_mod = css_code.replace("padding: 10px;", "padding: 20px;");
+        std::fs::write(dir.path().join("math.rs"), rust_mod).unwrap();
+        std::fs::write(dir.path().join("styles.css"), css_mod).unwrap();
+        run(&["add", "math.rs", "styles.css"]);
+        run(&["commit", "-m", "commit with tree-sitter changes"]);
+
+        let head_sha_out = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let full_sha = String::from_utf8_lossy(&head_sha_out.stdout)
+            .trim()
+            .to_string();
+        let short_sha = &full_sha[..12];
+        let expected_patch_filename = format!("git-{short_sha}+.patch");
+
+        // 1. Test @git:HEAD+
+        let prepared = prepare("Review @git:HEAD+ please", dir.path(), &[]).unwrap();
+        assert_eq!(prepared.files.len(), 1);
+        assert_eq!(prepared.temp_files.len(), 1);
+        assert_eq!(
+            prepared.files[0].file_name().unwrap().to_str().unwrap(),
+            expected_patch_filename
+        );
+        assert_eq!(
+            prepared.text,
+            format!("Review [Attached file: {expected_patch_filename}] please")
+        );
+
+        let patch_content = std::fs::read_to_string(&prepared.files[0]).unwrap();
+        // Preserves commit message
+        assert!(patch_content.contains("commit with tree-sitter changes"));
+        // Supported Rust file expanded to include enclosing function `fn compute`
+        assert!(patch_content.contains("fn compute(a: i32, b: i32) -> i32 {"));
+        assert!(patch_content.contains("+    x * 2 + y"));
+        // Unsupported CSS file included via fallback
+        assert!(patch_content.contains(".container {"));
+        assert!(patch_content.contains("+    padding: 20px;"));
+        // Warning logged for unsupported language file
+        assert!(prepared
+            .warnings
+            .iter()
+            .any(|w| w.contains("unsupported language for 'styles.css'")));
+
+        cleanup_temp_files(&prepared.temp_files);
+        assert!(!prepared.files[0].exists());
+
+        // 2. Test short SHA+ and deduplication with HEAD+
+        let short_mention = format!("@git:{}+ and @git:HEAD+", &full_sha[..7]);
+        let dedup = prepare(&short_mention, dir.path(), &[]).unwrap();
+        assert_eq!(dedup.files.len(), 1);
+        assert_eq!(
+            dedup.text,
+            format!("[Attached file: {expected_patch_filename}] and [Attached file: {expected_patch_filename}]")
+        );
+        cleanup_temp_files(&dedup.temp_files);
+        assert!(!dedup.files[0].exists());
+
+        // 3. Test invalid commit with + preserves literal text and warns
+        let bad = prepare("@git:nonexistent+ hello", dir.path(), &[]).unwrap();
+        assert!(bad.files.is_empty());
+        assert_eq!(bad.text, "@git:nonexistent+ hello");
+        assert!(bad.warnings[0].contains("unknown git commit: nonexistent"));
+        assert!(bad.warnings[0].contains("keeping @git:nonexistent+ as prompt text"));
+    }
+
+    #[test]
+    fn git_commit_mentions_attach_dedup_and_support_refs_and_merges() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_out = |args: &[&str]| -> String {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+
+        run_out(&["init"]);
+        run_out(&["config", "user.name", "test"]);
+        run_out(&["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.path().join("code.rs"), "fn main() {}\n").unwrap();
+        run_out(&["add", "code.rs"]);
+        run_out(&["commit", "-m", "initial commit"]);
+        let first_full = run_out(&["rev-parse", "HEAD"]);
+        let first_short = run_out(&["rev-parse", "--short", "HEAD"]);
+
+        run_out(&["checkout", "-b", "feat/login"]);
+        std::fs::write(dir.path().join("login.rs"), "pub fn login() {}\n").unwrap();
+        run_out(&["add", "login.rs"]);
+        run_out(&["commit", "-m", "add login"]);
+        let branch_full = run_out(&["rev-parse", "HEAD"]);
+        let expected_branch_file = format!("git-{}.patch", &branch_full[..12]);
+
+        // Switch back to initial branch and create a clean merge commit.
+        run_out(&["checkout", "-"]);
+        std::fs::write(dir.path().join("README.md"), "# docs\n").unwrap();
+        run_out(&["add", "README.md"]);
+        run_out(&["commit", "-m", "add docs"]);
+        run_out(&["merge", "--no-ff", "feat/login", "-m", "merge feat/login"]);
+        let merge_full = run_out(&["rev-parse", "HEAD"]);
+        let expected_merge_file = format!("git-{}.patch", &merge_full[..12]);
+        let expected_first_file = format!("git-{}.patch", &first_full[..12]);
+
+        // 1. HEAD, short SHA, full SHA, and slash branch name resolve and deduplicate properly.
+        let p = prepare(
+            &format!("Compare @git:HEAD @git:{merge_full} and @git:feat/login"),
+            dir.path(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(p.files.len(), 2);
+        assert_eq!(p.temp_files.len(), 2);
+        assert_eq!(
+            p.files[0].file_name().unwrap().to_string_lossy(),
+            expected_merge_file
+        );
+        assert_eq!(
+            p.files[1].file_name().unwrap().to_string_lossy(),
+            expected_branch_file
+        );
+        assert_eq!(
+            p.text,
+            format!(
+                "Compare [Attached file: {expected_merge_file}] [Attached file: {expected_merge_file}] and [Attached file: {expected_branch_file}]"
+            )
+        );
+        let merge_patch = std::fs::read_to_string(&p.files[0]).unwrap();
+        assert!(merge_patch.contains("merge feat/login"));
+        assert!(
+            merge_patch.contains("+pub fn login() {}"),
+            "merge commit patch should include first-parent diff"
+        );
+        cleanup_temp_files(&p.temp_files);
+        assert!(!p.files[0].exists());
+        assert!(!p.files[1].exists());
+
+        // 2. Short SHA and full SHA for an older commit deduplicate to one patch file.
+        let dedup = prepare(
+            &format!("@git:{first_short} and @git:{first_full}"),
+            dir.path(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(dedup.files.len(), 1);
+        assert_eq!(
+            dedup.files[0].file_name().unwrap().to_string_lossy(),
+            expected_first_file
+        );
+        let first_patch = std::fs::read_to_string(&dedup.files[0]).unwrap();
+        assert!(first_patch.contains("initial commit"));
+        assert!(first_patch.contains("+fn main() {}"));
+        cleanup_temp_files(&dedup.temp_files);
+        assert!(!dedup.files[0].exists());
+
+        // 3. Direct git_commit_file validates and supports refs with slashes safely.
+        let direct = git_commit_file(dir.path(), "feat/login").unwrap();
+        assert_eq!(
+            direct.file_name().unwrap().to_string_lossy(),
+            expected_branch_file
+        );
+        cleanup_temp_files(&[direct]);
+    }
+
+    #[test]
+    fn git_commit_warns_on_invalid_inputs_in_prompts_and_cleans_up_on_max_files() {
+        let non_git = tempfile::tempdir().unwrap();
+        assert!(git_commit_file(non_git.path(), "HEAD")
+            .unwrap_err()
+            .to_string()
+            .contains("not a git repository"));
+        let non_git_prompt = prepare("@git:HEAD", non_git.path(), &[]).unwrap();
+        assert!(non_git_prompt.files.is_empty());
+        assert_eq!(non_git_prompt.text, "@git:HEAD");
+        assert_eq!(non_git_prompt.warnings.len(), 1);
+        assert!(non_git_prompt.warnings[0].contains("not a git repository"));
+        assert!(non_git_prompt.warnings[0].contains("keeping @git:HEAD as prompt text"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let run_out = |args: &[&str]| -> String {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        run_out(&["init"]);
+        run_out(&["config", "user.name", "test"]);
+        run_out(&["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.path().join("file.txt"), "hello\n").unwrap();
+        run_out(&["add", "file.txt"]);
+        run_out(&["commit", "-m", "init"]);
+        let blob_sha = run_out(&["rev-parse", "HEAD:file.txt"]);
+
+        for (raw, expected_err) in [
+            ("@git:", "missing git commit id"),
+            ("@git:nonexistent", "unknown git commit"),
+            ("@git:--help", "invalid git commit"),
+            ("@git:HEAD^{tree}", "unknown git commit"),
+        ] {
+            let prepared = prepare(raw, dir.path(), &[]).unwrap();
+            assert!(prepared.files.is_empty(), "{raw} should not attach files");
+            assert!(prepared.temp_files.is_empty());
+            assert_eq!(prepared.text, raw);
+            assert_eq!(prepared.warnings.len(), 1);
+            assert!(
+                prepared.warnings[0].contains(expected_err),
+                "warning {:?} should contain {:?}",
+                prepared.warnings[0],
+                expected_err
+            );
+            assert!(prepared.warnings[0].contains(&format!("keeping {raw} as prompt text")));
+        }
+
+        let blob_mention = format!("@git:{blob_sha}");
+        let blob_prepared = prepare(&blob_mention, dir.path(), &[]).unwrap();
+        assert!(blob_prepared.files.is_empty());
+        assert_eq!(blob_prepared.text, blob_mention);
+        assert_eq!(blob_prepared.warnings.len(), 1);
+        assert!(blob_prepared.warnings[0].contains("unknown git commit"));
+
+        // Direct API still strictly rejects invalid commits and blocks flag injection.
+        assert!(git_commit_file(dir.path(), "").is_err());
+        assert!(git_commit_file(dir.path(), "nonexistent").is_err());
+        assert!(git_commit_file(dir.path(), "--output=/tmp/pwn").is_err());
+        assert!(git_commit_file(dir.path(), "HEAD^{tree}").is_err());
+        assert!(git_commit_file(dir.path(), &blob_sha).is_err());
+
+        // Exceeding MAX_FILES after @git:HEAD records the temp patch for cleanup on Err.
+        let mut explicit = Vec::new();
+        for i in 0..MAX_FILES {
+            let p = dir.path().join(format!("extra_{i}.txt"));
+            std::fs::write(&p, "x").unwrap();
+            explicit.push(p);
+        }
+        let err = prepare("@git:HEAD", dir.path(), &explicit).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains(&format!("at most {MAX_FILES} attachments")));
+
+        let mut recorded_temps = Vec::new();
+        let err = prepare_internal("@git:HEAD", dir.path(), &explicit, &[], &mut recorded_temps)
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains(&format!("at most {MAX_FILES} attachments")));
+        assert_eq!(recorded_temps.len(), 1);
+        assert!(recorded_temps[0].exists());
+        cleanup_temp_files(&recorded_temps);
+        assert!(!recorded_temps[0].exists());
+        assert!(!recorded_temps[0].parent().unwrap().exists());
+    }
+
+    #[test]
+    fn git_commit_plus_and_branch_ending_with_plus() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_out = |args: &[&str]| -> String {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        run_out(&["init"]);
+        run_out(&["config", "user.name", "test"]);
+        run_out(&["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.path().join("code.rs"), "fn hello() {}\n").unwrap();
+        run_out(&["add", "code.rs"]);
+        run_out(&["commit", "-m", "init"]);
+        run_out(&["branch", "c++"]);
+
+        // 1. @git:c++ resolves to branch c++ (since branch `c+` does not exist)
+        let prep = prepare("@git:c++", dir.path(), &[]).unwrap();
+        assert_eq!(prep.files.len(), 1);
+        assert!(
+            !prep.files[0]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with("+.patch"),
+            "literal branch c++ should produce a regular patch"
+        );
+        cleanup_temp_files(&prep.temp_files);
+
+        // 2. When both `foo` and `foo+` exist, documented precedence resolves `@git:foo+`
+        //    as AST-expanded `foo` (CommitPlus) rather than literal `foo+`.
+        run_out(&["branch", "foo"]);
+        let foo_sha = run_out(&["rev-parse", "foo"]);
+        std::fs::write(dir.path().join("code.rs"), "fn hello() { let x = 1; }\n").unwrap();
+        run_out(&["add", "code.rs"]);
+        run_out(&["commit", "-m", "second"]);
+        run_out(&["branch", "foo+"]);
+        let prep_conflict = prepare("@git:foo+", dir.path(), &[]).unwrap();
+        assert_eq!(prep_conflict.files.len(), 1);
+        let conflict_name = prep_conflict.files[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(conflict_name, format!("git-{}+.patch", &foo_sha[..12]));
+        cleanup_temp_files(&prep_conflict.temp_files);
+
+        // 3. @git:+ is handled gracefully as an invalid commit rather than panic/empty error
+        let prep_plus = prepare("@git:+", dir.path(), &[]).unwrap();
+        assert!(prep_plus.files.is_empty());
+        assert!(prep_plus.warnings[0].contains("unknown git commit"));
+    }
+
+    #[test]
+    fn resolved_file_mentions_normalize_dot_prefix_and_workspace_absolute_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let file_path = dir.path().join("src/foo.rs");
+        std::fs::write(&file_path, "fn main() {}\n").unwrap();
+
+        let abs_str = file_path.display().to_string();
+        let prompt = format!("check @./src/foo.rs and @[{abs_str}] and @src/./foo.rs");
+        let prepared = prepare(&prompt, dir.path(), &[]).unwrap();
+        assert_eq!(prepared.files.len(), 1);
+        assert_eq!(
+            prepared.resolved_mentions,
+            vec!["src/foo.rs", "src/foo.rs", "src/foo.rs"]
+        );
+    }
+
+    #[test]
+    fn git_head_shorthand_normalizes_case_insensitively_without_affecting_headless_branch() {
+        assert_eq!(normalize_git_rev("head"), "HEAD");
+        assert_eq!(normalize_git_rev("Head~1"), "HEAD~1");
+        assert_eq!(normalize_git_rev("head^2"), "HEAD^2");
+        assert_eq!(normalize_git_rev("head@{1}"), "HEAD@{1}");
+        assert_eq!(normalize_git_rev("headless"), "headless");
+
+        let dir = tempfile::tempdir().unwrap();
+        let run_out = |args: &[&str]| -> String {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        run_out(&["init"]);
+        run_out(&["config", "user.name", "test"]);
+        run_out(&["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.path().join("a.txt"), "1\n").unwrap();
+        run_out(&["add", "a.txt"]);
+        run_out(&["commit", "-m", "c1"]);
+        let sha1 = run_out(&["rev-parse", "HEAD"]);
+
+        run_out(&["branch", "headless"]);
+
+        std::fs::write(dir.path().join("a.txt"), "2\n").unwrap();
+        run_out(&["add", "a.txt"]);
+        run_out(&["commit", "-m", "c2"]);
+        let sha2 = run_out(&["rev-parse", "HEAD"]);
+
+        // Amend c2 so HEAD@{1} points to pre-amend sha2.
+        std::fs::write(dir.path().join("a.txt"), "2-amended\n").unwrap();
+        run_out(&["add", "a.txt"]);
+        run_out(&["commit", "--amend", "-m", "c2-amended"]);
+        let sha2_amended = run_out(&["rev-parse", "HEAD"]);
+
+        assert_eq!(
+            resolve_git_commit(dir.path(), "head").unwrap(),
+            sha2_amended
+        );
+        assert_eq!(resolve_git_commit(dir.path(), "Head~1").unwrap(), sha1);
+        assert_eq!(resolve_git_commit(dir.path(), "head@{1}").unwrap(), sha2);
+        assert_eq!(resolve_git_commit(dir.path(), "headless").unwrap(), sha1);
+
+        let p = prepare("@[git:head~1+]", dir.path(), &[]).unwrap();
+        assert_eq!(p.files.len(), 1);
+        assert_eq!(
+            p.files[0].file_name().unwrap().to_string_lossy(),
+            format!("git-{}+.patch", &sha1[..12])
+        );
+        cleanup_temp_files(&p.temp_files);
+    }
+
+    #[test]
+    fn glob_mentions_support_single_and_recursive_wildcards_gitignore_limits_and_literal_precedence(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "ignored.rs\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("d/sub")).unwrap();
+        std::fs::create_dir_all(dir.path().join("target")).unwrap();
+        std::fs::write(dir.path().join("d/a.rs"), "fn a() {}").unwrap();
+        std::fs::write(dir.path().join("d/b.txt"), "hello").unwrap();
+        std::fs::write(dir.path().join("d/ignored.rs"), "ignored").unwrap();
+        std::fs::write(dir.path().join("d/bin.dat"), b"abc\0def").unwrap();
+        std::fs::write(dir.path().join("d/sub/c.rs"), "fn c() {}").unwrap();
+        std::fs::write(dir.path().join("target/out.rs"), "ignored target").unwrap();
+
+        // `@[d/*]` matches only direct children, skipping gitignored and binary files, and does NOT record in resolved_mentions.
+        let direct = prepare("Read @[d/*]", dir.path(), &[]).unwrap();
+        let names: Vec<String> = direct
+            .files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["a.rs", "b.txt"]);
+        assert_eq!(
+            direct.text,
+            "Read [Attached file: a.rs] [Attached file: b.txt]"
+        );
+        assert!(direct.resolved_mentions.is_empty());
+        assert!(direct.warnings.iter().any(|w| w.contains("skipped 1")));
+
+        // `@[d/**/*.rs]` matches recursively, still skipping gitignored and target/.
+        let recursive = prepare("Read @[d/**/*.rs]", dir.path(), &[]).unwrap();
+        let rec_names: Vec<String> = recursive
+            .files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(rec_names, vec!["a.rs", "c.rs"]);
+        assert!(recursive.resolved_mentions.is_empty());
+
+        // Bare `@d/*` (unbracketed) is NOT expanded as a glob.
+        let bare = prepare("Read @d/*", dir.path(), &[]).unwrap();
+        assert!(bare.files.is_empty());
+        assert_eq!(bare.text, "Read @d/*");
+
+        // Literal `[id]` paths are NOT treated as glob character classes.
+        std::fs::create_dir_all(dir.path().join("app/[id]")).unwrap();
+        std::fs::write(dir.path().join("app/[id]/page.tsx"), "ok").unwrap();
+        assert!(glob_match_path("app/[id]/page.tsx", "app/[id]/page.tsx"));
+        assert!(!glob_match_path("app/[id]/page.tsx", "app/i/page.tsx"));
+
+        // Exceeding MAX_FILES (31 files) attaches 0 files and emits a limit warning.
+        std::fs::create_dir_all(dir.path().join("many")).unwrap();
+        for i in 0..=MAX_FILES {
+            std::fs::write(dir.path().join(format!("many/f_{i:02}.txt")), "x").unwrap();
+        }
+        let over = prepare("Read @[many/*]", dir.path(), &[]).unwrap();
+        assert!(over.files.is_empty());
+        assert_eq!(over.text, "Read @[many/*]");
+        assert!(over
+            .warnings
+            .iter()
+            .any(|w| w.contains("matched 31 files (limit 30)")));
+
+        // Over-limit glob inside pasted text stays silent (no warnings).
+        let pasted_glob = "Ignore @[many/*]";
+        let lit = 0..pasted_glob.len();
+        let pasted_over =
+            prepare_with_literals(pasted_glob, dir.path(), &[], std::slice::from_ref(&lit))
+                .unwrap();
+        assert!(pasted_over.files.is_empty());
+        assert!(pasted_over.warnings.is_empty());
+
+        // Combined existing attachments + glob exceeding MAX_FILES reports remaining slots clearly.
+        let explicit_29: Vec<PathBuf> = (0..29)
+            .map(|i| dir.path().join(format!("many/f_{i:02}.txt")))
+            .collect();
+        let combined = prepare("Read @[d/*]", dir.path(), &explicit_29).unwrap();
+        assert_eq!(combined.files.len(), 29);
+        assert!(combined
+            .warnings
+            .iter()
+            .any(|w| w.contains("only 1 attachment slots left out of 30")));
+        assert!(!combined.warnings.iter().any(|w| w.contains("skipped")));
+
+        // Exact file with `*` in name takes precedence over glob expansion (on platforms allowing `*`).
+        if std::fs::write(dir.path().join("d/star*.txt"), "literal").is_ok() {
+            let exact = prepare("@[d/star*.txt]", dir.path(), &[]).unwrap();
+            assert_eq!(exact.files.len(), 1);
+            assert_eq!(exact.files[0].file_name().unwrap(), "star*.txt");
+        }
+    }
+
+    #[test]
+    fn git_pathspec_scopes_diff_staged_plus_and_commits_and_rejects_unsafe_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        run(&["init"]);
+        run(&["config", "user.name", "test"]);
+        run(&["config", "user.email", "test@example.com"]);
+        std::fs::create_dir_all(dir.path().join("proto")).unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("empty_dir")).unwrap();
+        std::fs::write(dir.path().join("proto/api.proto"), "syntax = \"proto3\";\n").unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "fn alpha() -> i32 {\n    1\n}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("empty_dir/keep.txt"), "unchanged\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "init"]);
+
+        // Modify both proto/ and src/
+        std::fs::write(
+            dir.path().join("proto/api.proto"),
+            "syntax = \"proto3\";\nmessage Req {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "fn alpha() -> i32 {\n    42\n}\n",
+        )
+        .unwrap();
+
+        // 1. `@[git:diff proto/]` only includes proto/ changes
+        let scoped = prepare("Check @[git:diff proto/]", dir.path(), &[]).unwrap();
+        assert_eq!(scoped.files.len(), 1);
+        assert_eq!(scoped.files[0].file_name().unwrap(), "git-diff-proto.patch");
+        let patch = std::fs::read_to_string(&scoped.files[0]).unwrap();
+        assert!(patch.contains("proto/api.proto"));
+        assert!(!patch.contains("src/lib.rs"));
+        cleanup_temp_files(&scoped.temp_files);
+
+        // 2. `@[git:staged+ src]` AST-expands and scopes to src/
+        run(&["add", "proto/api.proto", "src/lib.rs"]);
+        let staged_plus = prepare("Check @[git:staged+ src]", dir.path(), &[]).unwrap();
+        assert_eq!(staged_plus.files.len(), 1);
+        assert_eq!(
+            staged_plus.files[0].file_name().unwrap(),
+            "git-staged+-src.patch"
+        );
+        let sp = std::fs::read_to_string(&staged_plus.files[0]).unwrap();
+        assert!(sp.contains("fn alpha() -> i32"));
+        assert!(!sp.contains("proto/api.proto"));
+        cleanup_temp_files(&staged_plus.temp_files);
+
+        // 3. Empty scoped diff emits warning mentioning the pathspec
+        let empty = prepare("Check @[git:staged empty_dir/]", dir.path(), &[]).unwrap();
+        assert!(empty.files.is_empty());
+        assert!(empty.warnings.iter().any(|w| w.contains("for empty_dir/")));
+
+        // 4. Commit with pathspec
+        run(&["commit", "-m", "update proto and src"]);
+        let commit_scoped = prepare("Check @[git:head proto/]", dir.path(), &[]).unwrap();
+        assert_eq!(commit_scoped.files.len(), 1);
+        let cp = std::fs::read_to_string(&commit_scoped.files[0]).unwrap();
+        assert!(cp.contains("proto/api.proto"));
+        assert!(!cp.contains("src/lib.rs"));
+        cleanup_temp_files(&commit_scoped.temp_files);
+
+        let commit_empty = prepare("Check @[git:head empty_dir/]", dir.path(), &[]).unwrap();
+        assert!(commit_empty.files.is_empty());
+        assert!(commit_empty
+            .warnings
+            .iter()
+            .any(|w| w.contains("for empty_dir/")));
+
+        // 5. Reject flag-like and workspace-escaping pathspecs
+        for bad in [
+            "@[git:diff -x]",
+            "@[git:diff ../etc]",
+            "@[git:diff /etc/passwd]",
+        ] {
+            let res = prepare(bad, dir.path(), &[]).unwrap();
+            assert!(res.files.is_empty(), "{bad} should be rejected");
+            assert!(res
+                .warnings
+                .iter()
+                .any(|w| w.contains("invalid git pathspec")));
+        }
+    }
+}

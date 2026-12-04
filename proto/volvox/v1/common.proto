@@ -1,0 +1,179 @@
+syntax = "proto3";
+package volvox.v1;
+option java_package = "io.volvox.v1";
+option java_multiple_files = true;
+
+// =============================================================================
+// Shared Primitives, Errors, Multimodal Content, Thoughts & Artifacts
+// =============================================================================
+
+message Empty {}
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  INVALID_REQUEST = 1;
+  UNAUTHENTICATED = 2;
+  PERMISSION_DENIED = 3;
+  NOT_FOUND = 4;
+  CONFLICT = 5;
+  UNSUPPORTED_CAPABILITY = 6;
+  RATE_LIMITED = 7;
+  QUEUE_FULL = 8;
+  AUTH_REQUIRED = 9;
+  VERIFICATION_REQUIRED = 10;
+  SUBMISSION_OUTCOME_UNKNOWN = 11;
+  PROVIDER_SESSION_UNAVAILABLE = 12;
+  CANCELLED = 13;
+  DEADLINE_EXCEEDED = 14;
+  STORAGE_FAILURE = 15;
+  INTERNAL = 16;
+  UI_CONTRACT_CHANGED = 17;
+  TRANSPORT_DISCONNECTED = 18;
+  UPLOAD_FAILED = 19;
+  MEDIA_DOWNLOAD_FAILED = 20;
+  TOOL_PROTOCOL_INVALID = 21;
+}
+
+enum RetryHint {
+  RETRY_HINT_UNSPECIFIED = 0;
+  RETRY_HINT_NEVER = 1;
+  RETRY_HINT_AFTER_HUMAN = 2;
+  RETRY_HINT_AFTER_DELAY = 3;
+  RETRY_HINT_AFTER_ADAPTER_UPDATE = 4;
+  RETRY_HINT_AFTER_RECONCILE = 5;
+}
+
+message ErrorDetail {
+  ErrorCode code = 1;
+  string message = 2;
+  int32 grpc_code = 3;
+  string stage = 4;
+  RetryHint retry_hint = 5;
+}
+
+// Multimodal input/output part (text, artifact attachment, or quoted timeline item).
+message ContentPart {
+  oneof kind {
+    string text = 1;
+    ArtifactPart artifact = 2;
+    QuotePart quote = 3;
+  }
+}
+
+message ArtifactPart {
+  string artifact_id = 1;
+  string name = 2;
+  string mime = 3;
+  uint64 size = 4;
+}
+
+message QuotePart {
+  string item_id = 1;
+  string excerpt = 2;
+}
+
+// First-class reasoning model (COT-PLAN.md).
+message PlainThought {
+  string text = 1;
+  optional string signature = 2;
+}
+
+message RedactedThought {
+  string data = 1;
+}
+
+message ThoughtBlock {
+  oneof kind {
+    PlainThought plain = 1;
+    RedactedThought redacted = 2;
+  }
+}
+
+enum ThoughtStatus {
+  THOUGHT_STATUS_UNSPECIFIED = 0;
+  THOUGHT_STATUS_AVAILABLE = 1;
+  THOUGHT_STATUS_HIDDEN_BY_PROVIDER = 2;
+  THOUGHT_STATUS_PRUNED = 3;
+  THOUGHT_STATUS_TEMP_STATS_ONLY = 4;
+}
+
+message StepThought {
+  ThoughtStatus status = 1;
+  repeated ThoughtBlock blocks = 2;
+  uint64 plain_chars = 3;
+  uint32 redacted_count = 4;
+  uint64 redacted_bytes = 5;
+  optional uint64 tokens = 6;
+}
+
+message StepTiming {
+  uint64 thinking_ms = 1;
+  uint64 answer_ms = 2;
+  uint64 tools_ms = 3;
+}
+
+message TokenUsage {
+  uint64 input_tokens = 1;
+  uint64 output_tokens = 2;
+  optional uint64 cached_tokens = 3;
+  optional uint64 reasoning_tokens = 4;
+}
+
+message ModelSelection {
+  string account_id = 1;
+  optional string model = 2;
+  optional string thinking = 3;
+}
+
+// =============================================================================
+// ArtifactService (SHA-256 Content-Addressed Blob Transfer, max 100 MiB)
+// =============================================================================
+
+service ArtifactService {
+  rpc PutArtifact(stream PutArtifactChunk) returns (ArtifactMeta);
+  rpc GetArtifact(ArtifactRef) returns (stream GetArtifactChunk);
+  rpc GetArtifactMeta(ArtifactRef) returns (ArtifactMeta);
+}
+
+message ArtifactRef {
+  string id = 1;
+  optional string scope = 2; // Optional workspace_id or account_id scope
+}
+
+message ArtifactMeta {
+  string id = 1;
+  string scope = 2; // workspace_id or account_id
+  string name = 3;
+  string mime = 4;
+  string sha256 = 5;
+  uint64 size = 6;
+  string origin = 7; // user_upload | channel_media | tool_output | model_generated
+  int64 created_at_ms = 8;
+}
+
+message ArtifactList {
+  repeated ArtifactMeta artifacts = 1;
+}
+
+message PutArtifactHeader {
+  string scope = 1; // workspace_id or account_id
+  string name = 2;  // Basename only; slash, colon, NUL, '.', '..' rejected
+  string mime = 3;
+  string sha256 = 4;
+  uint64 size = 5;
+  string origin = 6;
+}
+
+message PutArtifactChunk {
+  oneof payload {
+    PutArtifactHeader header = 1;
+    bytes data = 2;
+  }
+}
+
+message GetArtifactChunk {
+  oneof payload {
+    ArtifactMeta meta = 1;
+    bytes data = 2;
+  }
+}

@@ -1,0 +1,744 @@
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::agent::sandbox::{
+    self,
+    policy::{ApprovalMode, ExecutionPolicy, ShellCommandRules},
+    shell_parse::strip_leading_env_assignments,
+    shell_policy::{command_prefix_matches, CompiledShellRules},
+};
+
+use super::cancel::CancelToken;
+use super::events::ToolCallRequest;
+
+/// Per-call authorization decision used by [`ToolApprovalPolicy`].
+///
+/// Designed so saved/user-defined permission rules can selectively auto-allow or deny
+/// specific tools and argument patterns while still falling back to interactive batch `Y/N`
+/// confirmation for unapproved calls.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum PermissionDecision {
+    Allow,
+    #[default]
+    Ask,
+    Deny {
+        #[serde(default)]
+        reason: String,
+    },
+}
+
+/// Argument predicate attached to a [`ToolPermissionRule`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolArgMatcher {
+    #[default]
+    Any,
+    PathPrefix {
+        prefix: String,
+    },
+    CommandPrefix {
+        prefix: String,
+    },
+    UrlHost {
+        host: String,
+    },
+    FieldEquals {
+        field: String,
+        value: Value,
+    },
+}
+
+impl ToolArgMatcher {
+    pub fn matches(&self, args: &Value) -> bool {
+        match self {
+            Self::Any => true,
+            Self::PathPrefix { prefix } => {
+                let Some(normalized) = normalize_match_path(prefix) else {
+                    return false;
+                };
+                args.get("path")
+                    .or_else(|| args.get("dir"))
+                    .and_then(Value::as_str)
+                    .and_then(normalize_match_path)
+                    .is_some_and(|candidate| {
+                        has_root_or_prefix(&candidate) == has_root_or_prefix(&normalized)
+                            && candidate.starts_with(&normalized)
+                    })
+            }
+            Self::CommandPrefix { prefix } => args
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(|cmd| {
+                    !contains_shell_metachar(cmd) && command_prefix_matches(cmd, prefix)
+                }),
+            Self::UrlHost { host } => args
+                .get("url")
+                .and_then(Value::as_str)
+                .and_then(|raw| crate::url_lite::Url::parse(raw).ok())
+                .and_then(|url| url.host_str().map(str::to_owned))
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(host.trim())),
+            Self::FieldEquals { field, value } => args.get(field) == Some(value),
+        }
+    }
+}
+
+/// Declarative rule matching a tool name (or `"*"`) and argument predicate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolPermissionRule {
+    pub tool: String,
+    #[serde(default)]
+    pub matcher: ToolArgMatcher,
+    pub decision: PermissionDecision,
+}
+
+impl ToolPermissionRule {
+    pub fn matches(&self, call: &ToolCallRequest) -> bool {
+        if self.tool != "*" && self.tool != call.tool {
+            return false;
+        }
+        if matches!(self.decision, PermissionDecision::Deny { .. }) {
+            if let ToolArgMatcher::CommandPrefix { prefix } = &self.matcher {
+                return call
+                    .args
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|cmd| command_any_segment_matches_prefix(cmd, prefix));
+            }
+        }
+        self.matcher.matches(&call.args)
+    }
+}
+
+/// Policy governing whether tool batches auto-execute, prompt for `Y/N`, or deny.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolApprovalPolicy {
+    pub default_decision: PermissionDecision,
+    #[serde(default)]
+    pub bypass_all: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<ToolPermissionRule>,
+    #[serde(default)]
+    pub shell_rules: ShellCommandRules,
+}
+
+impl Default for ToolApprovalPolicy {
+    fn default() -> Self {
+        Self::auto()
+    }
+}
+
+impl ToolApprovalPolicy {
+    /// Auto-approve all tool calls (`--yolo` or internal non-interactive harness defaults).
+    pub fn auto() -> Self {
+        Self {
+            default_decision: PermissionDecision::Allow,
+            bypass_all: true,
+            rules: Vec::new(),
+            shell_rules: ShellCommandRules::default(),
+        }
+    }
+
+    /// Require explicit batch `Y/N` confirmation before executing tool calls.
+    pub fn ask_all() -> Self {
+        Self {
+            default_decision: PermissionDecision::Ask,
+            bypass_all: false,
+            rules: Vec::new(),
+            shell_rules: ShellCommandRules::default(),
+        }
+    }
+
+    /// Build a [`ToolApprovalPolicy`] from an [`ExecutionPolicy`].
+    pub fn from_execution_policy(policy: &ExecutionPolicy) -> Self {
+        if policy.is_yolo() || policy.approval.mode == ApprovalMode::BypassAll {
+            return Self {
+                default_decision: PermissionDecision::Allow,
+                bypass_all: true,
+                rules: Vec::new(),
+                shell_rules: policy.approval.shell_rules.clone(),
+            };
+        }
+
+        let mut rules = Vec::new();
+        let mut allow_tool = |tool: &str| {
+            if !rules.iter().any(|r: &ToolPermissionRule| r.tool == tool) {
+                rules.push(ToolPermissionRule {
+                    tool: tool.to_owned(),
+                    matcher: ToolArgMatcher::Any,
+                    decision: PermissionDecision::Allow,
+                });
+            }
+        };
+
+        for pack in &policy.approval.auto_approve_packs {
+            for &tool in crate::core::model::tool_names_for_pack(pack) {
+                allow_tool(tool);
+            }
+        }
+
+        if policy.approval.mode == ApprovalMode::AutoInSandbox {
+            // In-boundary file reads/edits, sandboxed `run_shell`, `web_fetch`/`browser_fetch`,
+            // knowledge, interact, and delegate auto-approve when OS sandbox is active.
+            // `start_process` (background daemons) and `browser_control` stay Ask unless explicitly
+            // in `auto_approve_packs`.
+            for &tool in &[
+                "find_files",
+                "grep_search",
+                "read_file",
+                "code_outline",
+                "find_symbol",
+                "find_references",
+                "edit_file",
+                "write_file",
+                "run_shell",
+                "process_output",
+                "stop_process",
+                "web_fetch",
+                "browser_fetch",
+                "search_knowledge",
+                "save_note",
+                "list_notes",
+                "ask_user",
+                "spawn_agent",
+            ] {
+                allow_tool(tool);
+            }
+        }
+
+        let default_decision = match policy.approval.mode {
+            ApprovalMode::NeverAsk => PermissionDecision::Deny {
+                reason: "denied by ApprovalMode::NeverAsk (interactive approval disabled)".into(),
+            },
+            ApprovalMode::AskAll | ApprovalMode::AutoInSandbox => PermissionDecision::Ask,
+            ApprovalMode::BypassAll => PermissionDecision::Allow,
+        };
+
+        Self {
+            default_decision,
+            bypass_all: false,
+            rules,
+            shell_rules: policy.approval.shell_rules.clone(),
+        }
+    }
+
+    pub fn evaluate_call(&self, call: &ToolCallRequest) -> PermissionDecision {
+        let compiled = CompiledShellRules::new(self.shell_rules.clone());
+        self.evaluate_call_with_compiled(call, &compiled)
+    }
+
+    fn evaluate_call_with_compiled(
+        &self,
+        call: &ToolCallRequest,
+        compiled: &CompiledShellRules,
+    ) -> PermissionDecision {
+        if self.bypass_all {
+            return PermissionDecision::Allow;
+        }
+        let matched_rule = self
+            .rules
+            .iter()
+            .find(|rule| rule.matches(call))
+            .map(|rule| rule.decision.clone());
+
+        if sandbox::is_shell_command_tool(&call.tool) {
+            if let Some(cmd) = call.args.get("command").and_then(Value::as_str) {
+                let rule_allows = matches!(matched_rule, Some(PermissionDecision::Allow));
+                if let Some(deny @ PermissionDecision::Deny { .. }) = matched_rule {
+                    let shell_decision =
+                        sandbox::evaluate_shell_command(cmd, compiled, false, false);
+                    return match shell_decision {
+                        PermissionDecision::Deny { .. } => shell_decision,
+                        _ => deny,
+                    };
+                }
+                let decision =
+                    sandbox::evaluate_shell_command(cmd, compiled, self.bypass_all, rule_allows);
+                return match decision {
+                    PermissionDecision::Ask
+                        if matches!(self.default_decision, PermissionDecision::Deny { .. }) =>
+                    {
+                        self.default_decision.clone()
+                    }
+                    other => other,
+                };
+            }
+        }
+        if let Some(decision) = matched_rule {
+            return decision;
+        }
+        self.default_decision.clone()
+    }
+
+    /// Evaluate every call in a step batch. All `Ask` calls are collected into one batch so the
+    /// user reviews and approves or rejects them together in a single `Y/N` decision.
+    pub fn evaluate_batch(&self, calls: &[ToolCallRequest]) -> BatchApprovalPlan {
+        let compiled = CompiledShellRules::new(self.shell_rules.clone());
+        self.evaluate_batch_with_compiled(calls, &compiled)
+    }
+
+    fn evaluate_batch_with_compiled(
+        &self,
+        calls: &[ToolCallRequest],
+        compiled: &CompiledShellRules,
+    ) -> BatchApprovalPlan {
+        let decisions: Vec<PermissionDecision> = calls
+            .iter()
+            .map(|call| self.evaluate_call_with_compiled(call, compiled))
+            .collect();
+        let prompt_indices: Vec<usize> = decisions
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, d)| matches!(d, PermissionDecision::Ask).then_some(idx))
+            .collect();
+        BatchApprovalPlan {
+            decisions,
+            prompt_indices,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RuntimePolicyState {
+    policy: ToolApprovalPolicy,
+    compiled_shell_rules: CompiledShellRules,
+}
+
+/// Thread-safe runtime handle to [`ToolApprovalPolicy`] shared across an agent run,
+/// its supervisor (`RunControl`), and spawned worker sub-agents.
+///
+/// Pre-compiles `shell_rules` regexes once and allows atomic runtime updates when the
+/// user approves a shell command with `[A] Always`.
+#[derive(Debug, Clone)]
+pub struct SharedApprovalPolicy {
+    inner: Arc<RwLock<RuntimePolicyState>>,
+}
+
+impl Default for SharedApprovalPolicy {
+    fn default() -> Self {
+        Self::new(ToolApprovalPolicy::auto())
+    }
+}
+
+impl From<ToolApprovalPolicy> for SharedApprovalPolicy {
+    fn from(policy: ToolApprovalPolicy) -> Self {
+        Self::new(policy)
+    }
+}
+
+impl SharedApprovalPolicy {
+    pub fn new(policy: ToolApprovalPolicy) -> Self {
+        let compiled_shell_rules = CompiledShellRules::new(policy.shell_rules.clone());
+        Self {
+            inner: Arc::new(RwLock::new(RuntimePolicyState {
+                policy,
+                compiled_shell_rules,
+            })),
+        }
+    }
+
+    pub fn evaluate_batch(&self, calls: &[ToolCallRequest]) -> BatchApprovalPlan {
+        let state = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        state
+            .policy
+            .evaluate_batch_with_compiled(calls, &state.compiled_shell_rules)
+    }
+
+    /// Add `remember_shell_allow` prefixes at runtime, ignoring empty entries, duplicates,
+    /// and any entry conflicting with `shell_rules.deny`.
+    pub fn remember_shell_allow(&self, prefixes: &[String]) -> Vec<String> {
+        if prefixes.is_empty() {
+            return Vec::new();
+        }
+        let mut state = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let added = state.compiled_shell_rules.add_allow_prefixes(prefixes);
+        if !added.is_empty() {
+            state.policy.shell_rules = state.compiled_shell_rules.raw().clone();
+        }
+        added
+    }
+
+    pub fn snapshot(&self) -> ToolApprovalPolicy {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .policy
+            .clone()
+    }
+
+    /// Auto-allow the specified tool names for the remainder of this run/session.
+    pub fn allow_tools(&self, tools: &[String]) {
+        if tools.is_empty() {
+            return;
+        }
+        let mut state = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        for tool in tools {
+            if tool.trim().is_empty() {
+                continue;
+            }
+            let already = state.policy.rules.iter().any(|r| {
+                r.tool == *tool
+                    && matches!(r.matcher, ToolArgMatcher::Any)
+                    && matches!(r.decision, PermissionDecision::Allow)
+            });
+            if !already {
+                state.policy.rules.push(ToolPermissionRule {
+                    tool: tool.clone(),
+                    matcher: ToolArgMatcher::Any,
+                    decision: PermissionDecision::Allow,
+                });
+            }
+        }
+    }
+}
+
+/// Resolution outcome for a pending tool approval batch, supporting both uniform
+/// batch approval and per-`call_id` selective approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalOutcome {
+    pub default_approved: bool,
+    pub per_call: HashMap<String, bool>,
+}
+
+impl ApprovalOutcome {
+    pub fn uniform(approved: bool) -> Self {
+        Self {
+            default_approved: approved,
+            per_call: HashMap::new(),
+        }
+    }
+
+    pub fn is_call_approved(&self, call_id: Option<&str>, prompt_position: usize) -> bool {
+        if let Some(cid) = call_id {
+            if let Some(&v) = self.per_call.get(cid) {
+                return v;
+            }
+        }
+        let fallback_id = format!("call_{prompt_position}");
+        if let Some(&v) = self.per_call.get(&fallback_id) {
+            return v;
+        }
+        self.default_approved
+    }
+
+    pub fn any_approved(&self) -> bool {
+        self.default_approved || self.per_call.values().any(|&v| v)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchApprovalPlan {
+    pub decisions: Vec<PermissionDecision>,
+    pub prompt_indices: Vec<usize>,
+}
+
+impl BatchApprovalPlan {
+    pub fn needs_user_approval(&self) -> bool {
+        !self.prompt_indices.is_empty()
+    }
+
+    pub fn prompt_calls(&self, calls: &[ToolCallRequest]) -> Vec<ToolCallRequest> {
+        self.prompt_indices
+            .iter()
+            .filter_map(|&idx| calls.get(idx).cloned())
+            .collect()
+    }
+}
+
+#[derive(Debug, Default)]
+struct GateState {
+    /// `None` = pending user decision, `Some(outcome)` = resolved.
+    entries: HashMap<String, Option<ApprovalOutcome>>,
+}
+
+/// RAII guard returned by [`ToolApprovalGate::register_guard`].
+/// Removes an unresolved `approval_id` on drop (e.g. panic or early return).
+#[derive(Debug)]
+pub struct ApprovalGuard {
+    gate: ToolApprovalGate,
+    approval_id: String,
+}
+
+impl Drop for ApprovalGuard {
+    fn drop(&mut self) {
+        self.gate.unregister(&self.approval_id);
+    }
+}
+
+/// Thread-safe coordinator between blocking agent workers waiting for batch tool approval
+/// and UI/RPC callers submitting `Y/N` decisions or cancellation.
+///
+/// Keyed by unique `approval_id` so concurrent sub-agents never overwrite one another.
+#[derive(Debug, Clone, Default)]
+pub struct ToolApprovalGate {
+    inner: Arc<(Mutex<GateState>, Condvar)>,
+}
+
+impl ToolApprovalGate {
+    /// Register an approval request BEFORE emitting the `ToolApprovalRequested` event
+    /// so a fast responder cannot observe the event before `approval_id` is registered.
+    pub fn register(&self, approval_id: &str) {
+        let (lock, cvar) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.entries.insert(approval_id.to_owned(), None);
+        cvar.notify_all();
+    }
+
+    /// Register an approval request and return an RAII guard that removes it on drop.
+    #[must_use]
+    pub fn register_guard(&self, approval_id: &str) -> ApprovalGuard {
+        self.register(approval_id);
+        ApprovalGuard {
+            gate: self.clone(),
+            approval_id: approval_id.to_owned(),
+        }
+    }
+
+    pub fn unregister(&self, approval_id: &str) {
+        let (lock, cvar) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.entries.remove(approval_id).is_some() {
+            cvar.notify_all();
+        }
+    }
+
+    pub fn pending_count(&self) -> usize {
+        let (lock, _) = &*self.inner;
+        let state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.entries.values().filter(|v| v.is_none()).count()
+    }
+
+    /// Block until `approval_id` is resolved with `Some(true|false)` or `None` if cancelled
+    /// or unregistered.
+    pub fn wait(&self, approval_id: &str, cancel: &CancelToken) -> Option<bool> {
+        self.wait_outcome(approval_id, cancel)
+            .map(|o| o.any_approved())
+    }
+
+    /// Block until `approval_id` is resolved with a full [`ApprovalOutcome`] or `None` if cancelled.
+    pub fn wait_outcome(&self, approval_id: &str, cancel: &CancelToken) -> Option<ApprovalOutcome> {
+        let (lock, cvar) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match state.entries.get(approval_id).cloned() {
+                Some(Some(outcome)) => {
+                    state.entries.remove(approval_id);
+                    return Some(outcome);
+                }
+                None => return None,
+                Some(None) => {}
+            }
+            if cancel.is_cancelled() {
+                state.entries.remove(approval_id);
+                return None;
+            }
+            let (guard, _) = cvar
+                .wait_timeout(state, Duration::from_millis(25))
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+        }
+    }
+
+    /// Deliver a user decision (`approved = true/false`) for a pending `approval_id`.
+    /// Returns `true` if the `approval_id` was currently pending.
+    pub fn resolve(&self, approval_id: &str, approved: bool) -> bool {
+        self.resolve_with(approval_id, approved, || {})
+    }
+
+    /// Atomically validate that `approval_id` is pending, run `on_valid_resolve` BEFORE waking
+    /// waiting workers (e.g. updating shared runtime policy), and record the decision.
+    pub fn resolve_with(
+        &self,
+        approval_id: &str,
+        approved: bool,
+        on_valid_resolve: impl FnOnce(),
+    ) -> bool {
+        self.resolve_outcome_with(
+            approval_id,
+            ApprovalOutcome::uniform(approved),
+            on_valid_resolve,
+        )
+    }
+
+    /// Atomically resolve `approval_id` with per-call approval granularity.
+    pub fn resolve_outcome_with(
+        &self,
+        approval_id: &str,
+        outcome: ApprovalOutcome,
+        on_valid_resolve: impl FnOnce(),
+    ) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = state.entries.get_mut(approval_id) else {
+            return false;
+        };
+        if slot.is_some() {
+            return false;
+        }
+        on_valid_resolve();
+        *slot = Some(outcome);
+        cvar.notify_all();
+        true
+    }
+
+    /// Wake all threads waiting on tool approval (e.g. immediately upon cancellation).
+    pub fn wake_all(&self) {
+        let (lock, cvar) = &*self.inner;
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        cvar.notify_all();
+    }
+}
+
+fn has_root_or_prefix(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(_) | Component::RootDir)
+    )
+}
+
+fn normalize_match_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut components: Vec<Component<'_>> = Vec::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                components.push(comp);
+            }
+            Component::ParentDir => match components.last() {
+                Some(Component::Normal(_)) => {
+                    components.pop();
+                }
+                _ => return None,
+            },
+        }
+    }
+    let mut out = PathBuf::new();
+    for comp in components {
+        out.push(comp.as_os_str());
+    }
+    Some(out)
+}
+
+fn contains_shell_metachar(cmd: &str) -> bool {
+    cmd.bytes()
+        .any(|b| matches!(b, b';' | b'&' | b'|' | b'`' | b'\n' | b'\r' | b'<' | b'>'))
+        || cmd.contains("$(")
+        || cmd.contains("${")
+}
+
+fn command_any_segment_matches_prefix(cmd: &str, prefix: &str) -> bool {
+    cmd.split(|ch| {
+        matches!(
+            ch,
+            ';' | '&' | '|' | '\n' | '\r' | '(' | ')' | '`' | '{' | '}'
+        )
+    })
+    .any(|segment| {
+        command_prefix_matches(segment, prefix)
+            || command_prefix_matches(strip_leading_env_assignments(segment), prefix)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn call(tool: &str) -> ToolCallRequest {
+        ToolCallRequest {
+            call_id: None,
+            tool: tool.to_owned(),
+            args: json!({}),
+        }
+    }
+
+    #[test]
+    fn from_execution_policy_auto_in_sandbox_and_ask_all_work() {
+        let ask_policy = ToolApprovalPolicy::from_execution_policy(&ExecutionPolicy::strict());
+
+        // Read tools auto-approve via auto_approve_packs
+        let read_batch = vec![call("read_file"), call("grep_search"), call("code_outline")];
+        let plan = ask_policy.evaluate_batch(&read_batch);
+        assert!(!plan.needs_user_approval());
+
+        // Edit & shell prompt under strict (AskAll)
+        let mixed_batch = vec![call("read_file"), call("edit_file"), call("run_shell")];
+        let mixed_plan = ask_policy.evaluate_batch(&mixed_batch);
+        assert!(mixed_plan.needs_user_approval());
+        assert_eq!(mixed_plan.prompt_indices, vec![1, 2]);
+        assert_eq!(mixed_plan.decisions[0], PermissionDecision::Allow);
+        assert_eq!(mixed_plan.decisions[1], PermissionDecision::Ask);
+        assert_eq!(mixed_plan.decisions[2], PermissionDecision::Ask);
+
+        // Under default_coding (AskAll), only packs in `auto_approve_packs`
+        // (`fs_read`, `interact`) auto-approve; `edit_file`, `run_shell`, `start_process`,
+        // and `browser_control` prompt for Y/N until explicitly auto-approved.
+        let mut default_exec = ExecutionPolicy::default_coding();
+        assert_eq!(default_exec.approval.mode, ApprovalMode::AskAll);
+        let default_pol = ToolApprovalPolicy::from_execution_policy(&default_exec);
+        let def_plan = default_pol.evaluate_batch(&[
+            call("read_file"),
+            call("edit_file"),
+            call("start_process"),
+            call("browser_control"),
+        ]);
+        assert_eq!(def_plan.prompt_indices, vec![1, 2, 3]);
+        assert_eq!(def_plan.decisions[0], PermissionDecision::Allow);
+        assert_eq!(def_plan.decisions[1], PermissionDecision::Ask);
+
+        // Enabling `auto` for `fs_edit` auto-approves `edit_file`/`write_file` while keeping
+        // unapproved packs prompting; disabling it restores Y/N prompts.
+        default_exec.set_pack_auto_approved(crate::core::model::PACK_FS_EDIT, true);
+        let edit_auto_pol = ToolApprovalPolicy::from_execution_policy(&default_exec);
+        let edit_auto_plan = edit_auto_pol.evaluate_batch(&[
+            call("read_file"),
+            call("edit_file"),
+            call("start_process"),
+            call("browser_control"),
+        ]);
+        assert_eq!(edit_auto_plan.prompt_indices, vec![2, 3]);
+        assert_eq!(edit_auto_plan.decisions[1], PermissionDecision::Allow);
+
+        default_exec.set_pack_auto_approved(crate::core::model::PACK_FS_EDIT, false);
+        let edit_ask_pol = ToolApprovalPolicy::from_execution_policy(&default_exec);
+        assert_eq!(
+            edit_ask_pol.evaluate_call(&call("edit_file")),
+            PermissionDecision::Ask
+        );
+
+        // Under explicit AutoInSandbox, in-boundary edit_file & run_shell auto-approve while
+        // start_process and browser_control still prompt.
+        let mut auto_sandbox_exec = ExecutionPolicy::default_coding();
+        auto_sandbox_exec.approval.mode = ApprovalMode::AutoInSandbox;
+        let auto_sandbox_pol = ToolApprovalPolicy::from_execution_policy(&auto_sandbox_exec);
+        let auto_plan = auto_sandbox_pol.evaluate_batch(&[
+            call("read_file"),
+            call("edit_file"),
+            call("start_process"),
+            call("browser_control"),
+        ]);
+        assert_eq!(auto_plan.prompt_indices, vec![2, 3]);
+
+        // NeverAsk denies unmatched shell commands
+        let ci_pol = ToolApprovalPolicy::from_execution_policy(&ExecutionPolicy::ci_headless());
+        let shell_call = ToolCallRequest {
+            call_id: None,
+            tool: "start_process".into(),
+            args: json!({"command": "echo hi"}),
+        };
+        assert!(matches!(
+            ci_pol.evaluate_call(&shell_call),
+            PermissionDecision::Deny { .. }
+        ));
+    }
+}

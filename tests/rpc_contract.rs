@@ -1,0 +1,3212 @@
+use futures_util::StreamExt;
+use prost::Message as _;
+use serde_json::json;
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use volvoxcode::{
+    agent::CancelToken,
+    domain::*,
+    rpc::{
+        client::{Connection, RpcClient},
+        codec,
+        daemon::{certificate_fingerprint, Options},
+        host::Host,
+        pb, relay, server,
+    },
+    service::{Backend, Emit, Service},
+    store::Store,
+};
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+struct Echo {
+    store: Store,
+    requests: Mutex<Vec<TurnRequest>>,
+    replies: Mutex<std::collections::VecDeque<String>>,
+    events: std::sync::atomic::AtomicUsize,
+    deleted: Mutex<Vec<(String, String)>>,
+    cleared: Mutex<Vec<String>>,
+}
+impl Backend for Echo {
+    fn delete_conversation(
+        &self,
+        account: &Account,
+        session: &Session,
+        _: CancelToken,
+    ) -> Result<()> {
+        self.deleted
+            .lock()
+            .unwrap()
+            .push((account.id.clone(), session.id.clone()));
+        Ok(())
+    }
+    fn clear_web_history(
+        &self,
+        account: &Account,
+        _: CancelToken,
+        progress: &mut dyn FnMut(&str, u32) -> Result<()>,
+    ) -> Result<u32> {
+        self.cleared.lock().unwrap().push(account.id.clone());
+        progress("https://gemini.google.com/app/fixture", 1)?;
+        Ok(1)
+    }
+    fn generate(
+        &self,
+        _: &Account,
+        session: &mut Session,
+        request: &TurnRequest,
+        cancel: CancelToken,
+        emit: Emit<'_>,
+    ) -> Result<TurnResult> {
+        self.requests.lock().unwrap().push(request.clone());
+        if matches!(&request.messages[0].blocks[0], Block::Text { text } if text == "fail before submit")
+        {
+            return Err(ServiceError::invalid("synthetic preparation failure"));
+        }
+        emit("submitted", json!({}))?;
+        if matches!(&request.messages[0].blocks[0], Block::Text { text } if text == "challenge") {
+            return Err(ServiceError::new(
+                ErrorCode::VerificationRequired,
+                "submit",
+                "verification required",
+            ));
+        }
+        if matches!(&request.messages[0].blocks[0], Block::Text { text } if text == "wait for cancellation")
+        {
+            if cancel.sleep_or_cancelled(Duration::from_secs(5)) {
+                return Err(ServiceError::new(
+                    ErrorCode::Cancelled,
+                    "fixture",
+                    "cancelled",
+                ));
+            }
+            return Err(ServiceError::new(
+                ErrorCode::DeadlineExceeded,
+                "fixture",
+                "cancellation did not arrive",
+            ));
+        }
+        for i in 0..self.events.load(std::sync::atomic::Ordering::Relaxed) {
+            if cancel.is_cancelled() {
+                return Err(ServiceError::new(
+                    ErrorCode::Cancelled,
+                    "fixture",
+                    "cancelled",
+                ));
+            }
+            emit("text_delta", json!({"text":format!("{i} ")}))?;
+        }
+        let image = self.store.artifact(
+            &request.account_id,
+            "result.png",
+            "image/png",
+            b"fixture image",
+            "generated",
+        )?;
+        session.remote_turns += 1;
+        Ok(TurnResult {
+            session_id: session.id.clone(),
+            text: self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| "complete".into()),
+            tool_calls: vec![],
+            artifacts: vec![image.id],
+            model: request.model.clone(),
+            elapsed_ms: 1,
+            usage: None,
+            finish_reason: None,
+            thoughts: vec![],
+            timing: StepTiming::default(),
+        })
+    }
+    fn close(&self, _: &Account, _: &Session) -> Result<()> {
+        Ok(())
+    }
+    fn media(&self, account: &Account, _: &Session) -> Result<Vec<String>> {
+        Ok(vec![
+            self.store
+                .artifact(
+                    &account.id,
+                    "result.png",
+                    "image/png",
+                    b"fixture image",
+                    "generated",
+                )?
+                .id,
+        ])
+    }
+}
+fn fixture(root: &Path) -> (Arc<Host>, Arc<Echo>) {
+    let store = Store::open(root).unwrap();
+    store
+        .put(
+            "local",
+            "account",
+            "default",
+            &Account {
+                id: "default".into(),
+                provider: default_provider(),
+                state: "ready".into(),
+                identity: None,
+                label: None,
+                browser: Some(AccountBrowser {
+                    port: volvoxcode::browser_host::DEFAULT_CDP_PORT,
+                    user_data_dir: root.join("profile"),
+                    profile_directory: None,
+                    managed: true,
+                }),
+                api_key_env: None,
+                user_field: None,
+                header_names: Vec::new(),
+                credentials_configured: false,
+            },
+        )
+        .unwrap();
+    store.set_active_account_id("default").unwrap();
+    let echo = Arc::new(Echo {
+        store: store.clone(),
+        requests: Mutex::new(vec![]),
+        replies: Mutex::default(),
+        events: 1.into(),
+        deleted: Mutex::new(Vec::new()),
+        cleared: Mutex::new(Vec::new()),
+    });
+    let host = Host::with_service(
+        Service::new(store, echo.clone()).unwrap(),
+        None,
+        "provider",
+        None,
+    )
+    .unwrap();
+    (host, echo)
+}
+async fn network(
+    host: Arc<Host>,
+    tls: Option<server::TlsIdentity>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "{}://{}",
+        if tls.is_some() { "https" } else { "http" },
+        listener.local_addr().unwrap()
+    );
+    let task = tokio::spawn(async move {
+        server::serve(
+            host,
+            Some(TOKEN.into()),
+            tokio_stream::wrappers::TcpListenerStream::new(listener),
+            tls,
+        )
+        .await
+        .unwrap();
+    });
+    (endpoint, task)
+}
+fn request() -> TurnRequest {
+    serde_json::from_value(json!({"messages":[{"role":"user","blocks":[{"type":"text","text":"Use the native attachment"}]}],"retention":"retain"})).unwrap()
+}
+
+type RecordedBrowserFetch = (String, String, u32, u32, String);
+
+#[derive(Clone, Default)]
+struct UsageFixture {
+    accounts: Vec<pb::Account>,
+    requests: Arc<Mutex<Vec<(String, String)>>>,
+    browser_fetches: Arc<Mutex<Vec<RecordedBrowserFetch>>>,
+    browser_controls: Arc<Mutex<Vec<pb::BrowserControlRequest>>>,
+    screenshots: Arc<Mutex<std::collections::HashMap<String, pb::BrowserScreenshot>>>,
+}
+#[tonic::async_trait]
+impl pb::account_service_server::AccountService for UsageFixture {
+    async fn clear_web_history(
+        &self,
+        _: tonic::Request<pb::AccountRef>,
+    ) -> std::result::Result<tonic::Response<pb::WebHistoryCleanupStatus>, tonic::Status> {
+        Err(tonic::Status::unimplemented("usage fixture"))
+    }
+    async fn get_web_history_cleanup(
+        &self,
+        _: tonic::Request<pb::AccountRef>,
+    ) -> std::result::Result<tonic::Response<pb::WebHistoryCleanupStatus>, tonic::Status> {
+        Err(tonic::Status::unimplemented("usage fixture"))
+    }
+    async fn list_accounts(
+        &self,
+        _: tonic::Request<pb::Empty>,
+    ) -> std::result::Result<tonic::Response<pb::AccountList>, tonic::Status> {
+        Ok(tonic::Response::new(pb::AccountList {
+            accounts: self.accounts.clone(),
+        }))
+    }
+    async fn ensure_provider_account(
+        &self,
+        _: tonic::Request<pb::ProviderRef>,
+    ) -> std::result::Result<tonic::Response<pb::Account>, tonic::Status> {
+        Err(tonic::Status::unimplemented("usage fixture"))
+    }
+    async fn set_active_account(
+        &self,
+        _: tonic::Request<pb::AccountRef>,
+    ) -> std::result::Result<tonic::Response<pb::Account>, tonic::Status> {
+        Err(tonic::Status::unimplemented("usage fixture"))
+    }
+    async fn upsert_account(
+        &self,
+        _: tonic::Request<pb::UpsertAccountRequest>,
+    ) -> std::result::Result<tonic::Response<pb::Account>, tonic::Status> {
+        Err(tonic::Status::unimplemented("usage fixture"))
+    }
+    async fn delete_account(
+        &self,
+        _: tonic::Request<pb::AccountRef>,
+    ) -> std::result::Result<tonic::Response<pb::Empty>, tonic::Status> {
+        Err(tonic::Status::unimplemented("usage fixture"))
+    }
+    async fn attach_browser(
+        &self,
+        _: tonic::Request<pb::AttachBrowserRequest>,
+    ) -> std::result::Result<tonic::Response<pb::AccountSessionStatus>, tonic::Status> {
+        Err(tonic::Status::unimplemented("usage fixture"))
+    }
+    async fn detach_browser(
+        &self,
+        _: tonic::Request<pb::AccountRef>,
+    ) -> std::result::Result<tonic::Response<pb::AccountSessionStatus>, tonic::Status> {
+        Err(tonic::Status::unimplemented("usage fixture"))
+    }
+    async fn open_login(
+        &self,
+        _: tonic::Request<pb::AccountRef>,
+    ) -> std::result::Result<tonic::Response<pb::Empty>, tonic::Status> {
+        Err(tonic::Status::unimplemented("usage fixture"))
+    }
+    async fn set_account_view(
+        &self,
+        _: tonic::Request<pb::SetAccountViewRequest>,
+    ) -> std::result::Result<tonic::Response<pb::AccountSessionStatus>, tonic::Status> {
+        Err(tonic::Status::unimplemented("usage fixture"))
+    }
+    async fn pause_account(
+        &self,
+        _: tonic::Request<pb::AccountRef>,
+    ) -> std::result::Result<tonic::Response<pb::Account>, tonic::Status> {
+        Err(tonic::Status::unimplemented("usage fixture"))
+    }
+    async fn get_account_session(
+        &self,
+        _: tonic::Request<pb::AccountRef>,
+    ) -> std::result::Result<tonic::Response<pb::AccountSessionStatus>, tonic::Status> {
+        Err(tonic::Status::unimplemented("usage fixture"))
+    }
+    async fn get_account_usage(
+        &self,
+        request: tonic::Request<pb::AccountRef>,
+    ) -> std::result::Result<tonic::Response<pb::AccountUsage>, tonic::Status> {
+        assert_eq!(
+            request.metadata().get("authorization").unwrap(),
+            format!("Bearer {TOKEN}").as_str()
+        );
+        let timeout = request
+            .metadata()
+            .get("grpc-timeout")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let id = request.into_inner().account_id;
+        self.requests.lock().unwrap().push((id.clone(), timeout));
+        Ok(tonic::Response::new(pb::AccountUsage {
+            account_id: id.clone(),
+            provider_id: default_provider(),
+            server_id: "quota-browser-fixture".into(),
+            quota: Some(pb::account_usage::Quota::Web(pb::WebUsage {
+                account_id: id,
+                server_id: "quota-browser-fixture".into(),
+                checked_at: 123,
+                plan: Some("Fixture plan".into()),
+                limits: vec![pb::WebUsageLimit {
+                    label: "Weekly limit".into(),
+                    used: Some("0% used".into()),
+                    used_percent: Some(0.0),
+                    reset: Some("Resets next week".into()),
+                    ..Default::default()
+                }],
+                notice: "Exact message and token counts are not shown.".into(),
+                updated_label: "Updated just now".into(),
+                timezone: "Etc/UTC".into(),
+            })),
+            ..Default::default()
+        }))
+    }
+}
+
+#[tonic::async_trait]
+impl pb::browser_service_server::BrowserService for UsageFixture {
+    async fn browser_fetch(
+        &self,
+        request: tonic::Request<pb::BrowserFetchRequest>,
+    ) -> std::result::Result<tonic::Response<pb::BrowserFetchResponse>, tonic::Status> {
+        assert_eq!(
+            request.metadata().get("authorization").unwrap(),
+            format!("Bearer {TOKEN}").as_str()
+        );
+        let timeout = request
+            .metadata()
+            .get("grpc-timeout")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let inner = request.into_inner();
+        self.browser_fetches.lock().unwrap().push((
+            inner.account_id,
+            inner.url.clone(),
+            inner.wait_ms,
+            inner.max_chars,
+            timeout,
+        ));
+        Ok(tonic::Response::new(pb::BrowserFetchResponse {
+            url: inner.url,
+            title: "Remote Chrome Page".into(),
+            text: "Rendered via remote daemon".into(),
+        }))
+    }
+    async fn browser_control(
+        &self,
+        request: tonic::Request<pb::BrowserControlRequest>,
+    ) -> std::result::Result<tonic::Response<pb::BrowserControlResponse>, tonic::Status> {
+        assert_eq!(
+            request.metadata().get("authorization").unwrap(),
+            format!("Bearer {TOKEN}").as_str()
+        );
+        let inner = request.into_inner();
+        self.browser_controls.lock().unwrap().push(inner.clone());
+        let (url, screenshot) = match inner.command.unwrap() {
+            pb::browser_control_request::Command::Open(open) => (open.url, None),
+            pb::browser_control_request::Command::Screenshot(_)
+            | pb::browser_control_request::Command::Type(_) => {
+                let account = if inner.account_id.is_empty() {
+                    "default"
+                } else {
+                    &inner.account_id
+                };
+                (
+                    "https://example.com/reserve".into(),
+                    Some(self.screenshots.lock().unwrap()[account].clone()),
+                )
+            }
+            _ => panic!("unexpected browser command"),
+        };
+        Ok(tonic::Response::new(pb::BrowserControlResponse {
+            session_id: inner.session_id,
+            active_tab_id: "tab_remote_1".into(),
+            page: Some(pb::BrowserSnapshot {
+                tab_id: "tab_remote_1".into(),
+                url,
+                title: "Remote Controlled Page".into(),
+                screenshot,
+                elements: vec![pb::BrowserControlElement {
+                    ref_id: "fresh-ref".into(),
+                    role: "button".into(),
+                    label: "Book".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn web_usage_preserves_optional_values_across_projection_ffi_and_remote_host() {
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let fixture_api = UsageFixture {
+        requests: observed.clone(),
+        ..Default::default()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(pb::account_service_server::AccountServiceServer::new(
+                fixture_api.clone(),
+            ))
+            .add_service(pb::browser_service_server::BrowserServiceServer::new(
+                fixture_api,
+            ))
+            .serve_with_incoming_shutdown(
+                tokio_stream::wrappers::TcpListenerStream::new(listener),
+                async {
+                    let _ = stopped.await;
+                },
+            )
+            .await
+            .unwrap();
+    });
+    let remote = RpcClient::network(&endpoint, TOKEN, None, None)
+        .await
+        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let (local, echo) = fixture(directory.path());
+    let store = local.service.store.clone();
+    let before = store.model_catalog("default").unwrap();
+    let workspace =
+        Host::with_service(local.service.clone(), Some(remote), "workspace", None).unwrap();
+    let client = RpcClient::embedded(workspace.clone(), tokio::runtime::Handle::current()).unwrap();
+    let value = volvoxcode::rpc::workspace_client::presentation(
+        &client,
+        "GET",
+        "/api/accounts/default/usage",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(value["kind"], "web");
+    assert_eq!(value["account_id"], "default");
+    assert_eq!(value["server_id"], "quota-browser-fixture");
+    let usage: pb::WebUsage = serde_json::from_value(value["web"].clone()).unwrap();
+    assert_eq!(usage.account_id, "default");
+    assert_eq!(usage.server_id, "quota-browser-fixture");
+    assert_ne!(usage.server_id, workspace.server_id);
+    assert_eq!(usage.plan.as_deref(), Some("Fixture plan"));
+    assert_eq!(usage.checked_at, 123);
+    assert_eq!(usage.limits[0].used_percent, Some(0.0));
+    assert!(usage.limits[0].remaining.is_none());
+    assert!(usage.limits[0].limit.is_none());
+    assert_eq!(usage.limits[0].reset.as_deref(), Some("Resets next week"));
+    assert_eq!(usage.timezone, "Etc/UTC");
+    assert_eq!(store.model_catalog("default").unwrap(), before);
+    assert_eq!(store.usage().unwrap()["submitted_chars"], 0);
+    assert!(echo.requests.lock().unwrap().is_empty());
+    assert_eq!(
+        *observed.lock().unwrap(),
+        vec![("default".into(), "150000m".into())]
+    );
+    drop(client);
+    workspace.shutdown();
+    stop.send(()).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn web_usage_respects_account_gate_without_changing_login_or_catalog() {
+    let directory = tempfile::tempdir().unwrap();
+    let (host, echo) = fixture(directory.path());
+    let store = &host.service.store;
+    let login = json!({"state":"refreshing","error":""});
+    store
+        .put("local", "account_login", "default", &login)
+        .unwrap();
+    let catalog = store.model_catalog("default").unwrap();
+    let permit = host
+        .service
+        .account_gate("default")
+        .acquire_owned()
+        .await
+        .unwrap();
+    let client = RpcClient::embedded(host.clone(), tokio::runtime::Handle::current()).unwrap();
+    let error = client
+        .get_account_usage(pb::AccountRef {
+            account_id: "default".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::QueueFull);
+    assert!(error.message.contains("/usage"));
+    assert_eq!(store.model_catalog("default").unwrap(), catalog);
+    assert_eq!(
+        store
+            .get::<serde_json::Value>("local", "account_login", "default")
+            .unwrap(),
+        login
+    );
+    assert!(echo.requests.lock().unwrap().is_empty());
+    drop(permit);
+    let error = client
+        .get_account_usage(pb::AccountRef {
+            account_id: "missing-account".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::NotFound);
+    drop(client);
+    host.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn web_usage_runs_concurrently_with_active_turn_while_blocking_login_and_cleanup() {
+    use volvoxcode::provider::{
+        Provider, ProviderCapabilities, ProviderContext, ProviderInfo, ProviderRegistry,
+        WebProvider,
+    };
+
+    struct UsageFixtureProvider;
+    impl Provider for UsageFixtureProvider {
+        fn info(&self) -> ProviderInfo {
+            ProviderInfo {
+                id: "usage-fixture".into(),
+                name: "Usage Fixture".into(),
+                version: "v1".into(),
+                transport: ProviderTransport::Web,
+                kind: "web_provider".into(),
+                endpoint: None,
+                default_model: "fixture".into(),
+                source: "test".into(),
+                inline_prompt_chars: volvoxcode::provider::DEFAULT_INLINE_PROMPT_CHARS,
+                capabilities: ProviderCapabilities {
+                    web_usage: true,
+                    ..Default::default()
+                },
+                auth_mode: AuthMode::Browser,
+                preset: None,
+                context_window: None,
+                warnings: Vec::new(),
+                allow_anonymous: false,
+            }
+        }
+        fn as_web(&self) -> Option<&dyn WebProvider> {
+            Some(self)
+        }
+        fn discover_models(
+            &self,
+            _: &ProviderContext<'_>,
+            _: &Account,
+            _: CancelToken,
+        ) -> Result<ModelCatalogRecord> {
+            Ok(ModelCatalogRecord::default())
+        }
+        fn generate(
+            &self,
+            _: &ProviderContext<'_>,
+            _: &Account,
+            session: &mut Session,
+            _: &TurnRequest,
+            _: CancelToken,
+            _: Emit<'_>,
+        ) -> Result<TurnResult> {
+            Ok(TurnResult {
+                session_id: session.id.clone(),
+                text: "ok".into(),
+                tool_calls: vec![],
+                artifacts: vec![],
+                model: None,
+                elapsed_ms: 1,
+                usage: None,
+                finish_reason: None,
+                thoughts: vec![],
+                timing: StepTiming::default(),
+            })
+        }
+        fn close_session(&self, _: &ProviderContext<'_>, _: &Account, _: &Session) -> Result<()> {
+            Ok(())
+        }
+    }
+    impl WebProvider for UsageFixtureProvider {
+        fn info(&self) -> ProviderInfo {
+            Provider::info(self)
+        }
+        fn read_usage(
+            &self,
+            _: &ProviderContext<'_>,
+            _: &AccountBrowser,
+            account: &Account,
+            _: CancelToken,
+        ) -> Result<WebUsageReport> {
+            Ok(WebUsageReport {
+                account_id: account.id.clone(),
+                checked_at: 42,
+                ..Default::default()
+            })
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    store
+        .put(
+            "local",
+            "account",
+            "default",
+            &Account {
+                id: "default".into(),
+                provider: "usage-fixture".into(),
+                state: "ready".into(),
+                identity: None,
+                label: None,
+                browser: Some(AccountBrowser {
+                    port: volvoxcode::browser_host::DEFAULT_CDP_PORT,
+                    user_data_dir: directory.path().join("profile"),
+                    profile_directory: None,
+                    managed: true,
+                }),
+                api_key_env: None,
+                user_field: None,
+                header_names: Vec::new(),
+                credentials_configured: false,
+            },
+        )
+        .unwrap();
+    let providers = ProviderRegistry::with_builtins();
+    providers.register(Arc::new(UsageFixtureProvider)).unwrap();
+    let echo = Arc::new(Echo {
+        store: store.clone(),
+        requests: Mutex::new(vec![]),
+        replies: Mutex::default(),
+        events: 1.into(),
+        deleted: Mutex::new(Vec::new()),
+        cleared: Mutex::new(Vec::new()),
+    });
+    let host = Host::with_service_and_providers(
+        Service::new(store.clone(), echo).unwrap(),
+        None,
+        "provider",
+        None,
+        providers,
+    )
+    .unwrap();
+    let client = RpcClient::embedded(host.clone(), tokio::runtime::Handle::current()).unwrap();
+
+    // 1. Holding account_gate (simulating an ongoing conversation turn) must NOT block GetUsage.
+    let turn_permit = host
+        .service
+        .account_gate("default")
+        .acquire_owned()
+        .await
+        .unwrap();
+    let report = client
+        .get_account_usage(pb::AccountRef {
+            account_id: "default".into(),
+        })
+        .await
+        .expect("usage query must run concurrently while a turn holds account_gate");
+    assert_eq!(report.account_id, "default");
+    let Some(pb::account_usage::Quota::Web(web)) = report.quota else {
+        panic!("expected web quota");
+    };
+    assert_eq!(web.checked_at, 42);
+    drop(turn_permit);
+
+    // 2. Active bulk history cleanup MUST still reject GetUsage with QueueFull.
+    store
+        .put(
+            "local",
+            "web_history_cleanup",
+            "default",
+            &WebHistoryCleanupState {
+                account_id: "default".into(),
+                state: "running".into(),
+                deleted: 1,
+                error: String::new(),
+                started_at: 1,
+                updated_at: 1,
+            },
+        )
+        .unwrap();
+    let err = client
+        .get_account_usage(pb::AccountRef {
+            account_id: "default".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::QueueFull);
+
+    drop(client);
+    host.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn browser_fetch_relays_across_ffi_and_remote_host_and_enforces_account_gate() {
+    let fetches = Arc::new(Mutex::new(Vec::new()));
+    let fixture_api = UsageFixture {
+        browser_fetches: fetches.clone(),
+        ..Default::default()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(pb::account_service_server::AccountServiceServer::new(
+                fixture_api.clone(),
+            ))
+            .add_service(pb::browser_service_server::BrowserServiceServer::new(
+                fixture_api,
+            ))
+            .serve_with_incoming_shutdown(
+                tokio_stream::wrappers::TcpListenerStream::new(listener),
+                async {
+                    let _ = stopped.await;
+                },
+            )
+            .await
+            .unwrap();
+    });
+    let remote = RpcClient::network(&endpoint, TOKEN, None, None)
+        .await
+        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let (local, echo) = fixture(directory.path());
+    let workspace =
+        Host::with_service(local.service.clone(), Some(remote), "workspace", None).unwrap();
+    let client = RpcClient::embedded(workspace.clone(), tokio::runtime::Handle::current()).unwrap();
+
+    let ws_client =
+        volvoxcode::rpc::workspace_client::Client::for_workspace(directory.path()).unwrap();
+    let cancel = CancelToken::new();
+    let resp = ws_client
+        .browser_fetch("default", "https://example.com/app", 750, 4096, &cancel)
+        .unwrap();
+    assert_eq!(resp.url, "https://example.com/app");
+    assert_eq!(resp.title, "Remote Chrome Page");
+    assert_eq!(resp.text, "Rendered via remote daemon");
+    assert!(echo.requests.lock().unwrap().is_empty());
+    assert_eq!(
+        *fetches.lock().unwrap(),
+        vec![(
+            "default".into(),
+            "https://example.com/app".into(),
+            750,
+            4096,
+            "90000000u".into(),
+        )]
+    );
+
+    let ctrl_resp = ws_client
+        .browser_control(
+            volvoxcode::browser_control::request(
+                &json!({"action":"open","url":"https://example.com/reserve","max_chars":4096}),
+                "default",
+                "rpc-contract",
+            )
+            .unwrap(),
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(ctrl_resp.session_id, "rpc-contract");
+    assert_eq!(ctrl_resp.active_tab_id, "tab_remote_1");
+    let page = ctrl_resp.page.unwrap();
+    assert_eq!(page.title, "Remote Controlled Page");
+    assert_eq!(page.url, "https://example.com/reserve");
+    assert_eq!(page.elements[0].ref_id, "fresh-ref");
+
+    drop(ws_client);
+    drop(client);
+    workspace.shutdown();
+    stop.send(()).unwrap();
+    task.await.unwrap();
+
+    // Local browser host path is decoupled from the Gemini account gate while still enforcing
+    // missing account and SSRF validation even when a Gemini turn holds the account gate.
+    let local_client =
+        RpcClient::embedded(local.clone(), tokio::runtime::Handle::current()).unwrap();
+    let permit = local
+        .service
+        .account_gate("default")
+        .acquire_owned()
+        .await
+        .unwrap();
+    let err = local_client
+        .browser_fetch(pb::BrowserFetchRequest {
+            account_id: "default".into(),
+            url: "http://127.0.0.1:9222/json/list".into(),
+            wait_ms: 0,
+            max_chars: 1000,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    drop(permit);
+
+    let err = local_client
+        .browser_fetch(pb::BrowserFetchRequest {
+            account_id: "missing-account".into(),
+            url: "https://example.com/".into(),
+            wait_ms: 0,
+            max_chars: 1000,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound);
+
+    drop(local_client);
+    local.shutdown();
+}
+
+async fn connection_status(host: &Arc<Host>) -> pb::ProviderConnection {
+    let bytes = host
+        .dispatch("/volvox.v1.PlatformService/GetStatus", Vec::new())
+        .await
+        .unwrap();
+    pb::HostStatus::decode(bytes.as_slice())
+        .unwrap()
+        .provider_connection
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cache_rpc_previews_and_cleans_both_hosts_and_reports_partial_failure() {
+    let browser_dir = tempfile::tempdir().unwrap();
+    let local_dir = tempfile::tempdir().unwrap();
+    let (browser, _) = fixture(browser_dir.path());
+    let (local, _) = fixture(local_dir.path());
+    let (endpoint, server_task) = network(browser.clone(), None).await;
+    let remote = RpcClient::network(&endpoint, TOKEN, None, None)
+        .await
+        .unwrap();
+    let workspace =
+        Host::with_service(local.service.clone(), Some(remote), "workspace", None).unwrap();
+    let client = RpcClient::embedded(workspace.clone(), tokio::runtime::Handle::current()).unwrap();
+    let mut expired = Vec::new();
+    for store in [&browser.service.store, &workspace.service.store] {
+        let mut artifact = store
+            .artifact(
+                "default",
+                "expired.png",
+                "image/png",
+                b"expired pixels",
+                "browser",
+            )
+            .unwrap();
+        artifact.created_at -= 8 * 86_400_000;
+        store
+            .put("default", "artifact", &artifact.id, &artifact)
+            .unwrap();
+        expired.push(artifact.id);
+    }
+    let original = client
+        .manage_cache(pb::CacheRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(original.stores.len(), 2);
+    assert_eq!(original.stores[0].role, "workspace");
+    assert_eq!(original.stores[1].role, "provider");
+    for report in &original.stores {
+        let stats = report.stats.as_ref().unwrap();
+        assert_eq!(stats.retention_days, 7);
+        assert_eq!(stats.eligible_artifacts, 1);
+        assert_eq!(stats.reclaimable_bytes, 14);
+        assert_eq!(stats.last_cleanup, 0);
+    }
+    let preview = client
+        .manage_cache(pb::CacheRequest {
+            prune: true,
+            dry_run: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(preview, original);
+    for (store, id) in [
+        (&browser.service.store, &expired[0]),
+        (&workspace.service.store, &expired[1]),
+    ] {
+        assert_eq!(
+            store.artifact_bytes("default", id).unwrap().1,
+            b"expired pixels"
+        );
+    }
+    // The CLI and TUI use this same borrowed workspace client.
+    let borrowed =
+        volvoxcode::rpc::workspace_client::Client::for_workspace(local_dir.path()).unwrap();
+    let cleaned = borrowed
+        .cache(volvoxcode::store::cache::Options {
+            prune: true,
+            ..Default::default()
+        })
+        .unwrap();
+    for report in cleaned.stores {
+        let stats = report.stats.unwrap();
+        assert!(stats.pruned && stats.last_cleanup > 0);
+        assert_eq!(stats.reclaimed_bytes, 14);
+        assert_eq!(stats.blob_bytes, 0);
+    }
+    assert!(browser
+        .service
+        .store
+        .artifact_path("default", &expired[0])
+        .is_err());
+    assert!(workspace
+        .service
+        .store
+        .artifact_path("default", &expired[1])
+        .is_err());
+    let unauthorized = RpcClient::network(&endpoint, "incorrect-token", None, None)
+        .await
+        .unwrap();
+    let disconnected =
+        Host::with_service(local.service.clone(), Some(unauthorized), "workspace", None).unwrap();
+    let bytes = disconnected
+        .dispatch(
+            "/volvox.v1.PlatformService/ManageCache",
+            pb::CacheRequest {
+                prune: true,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    let partial = pb::CacheReport::decode(bytes.as_slice()).unwrap();
+    assert!(partial.stores[0].stats.as_ref().unwrap().pruned);
+    assert!(!partial.stores[1].error.is_empty());
+    assert!(partial.stores[1].stats.is_none());
+    assert!(client
+        .manage_cache(pb::CacheRequest {
+            days: 3651,
+            prune: true,
+            ..Default::default()
+        })
+        .await
+        .is_err());
+    drop(borrowed);
+    client.close().await.unwrap();
+    disconnected.shutdown();
+    browser.shutdown();
+    server_task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owned_host_automatically_cleans_expired_unreferenced_files_on_startup() {
+    let directory = tempfile::tempdir().unwrap();
+    let (fixture, _) = fixture(directory.path());
+    let store = &fixture.service.store;
+    let mut image = store
+        .artifact("default", "old.png", "image/png", b"old image", "browser")
+        .unwrap();
+    image.created_at -= 8 * 86_400_000;
+    store.put("default", "artifact", &image.id, &image).unwrap();
+    let host = Host::with_service(
+        fixture.service.clone(),
+        None,
+        "provider",
+        Some(Host::lease(directory.path()).unwrap()),
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while store.artifact_path("default", &image.id).is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        store
+            .get::<serde_json::Value>("local", "maintenance", "cache")
+            .unwrap()["last_cleanup"]
+            .as_i64()
+            .unwrap()
+            > 0
+    );
+    host.shutdown();
+}
+
+#[tokio::test]
+async fn every_network_method_authenticates_before_work() {
+    let root = tempfile::tempdir().unwrap();
+    let (host, _) = fixture(root.path());
+    let (endpoint, task) = network(host.clone(), None).await;
+    let channel = tonic::transport::Endpoint::from_shared(endpoint.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    // Exercise every declared runtime + artifact RPC, including streaming methods.
+    let mut service = "";
+    let mut count = 0;
+    for source in [
+        include_str!("../proto/volvox/v1/runtime.proto"),
+        include_str!("../proto/volvox/v1/common.proto"),
+    ] {
+        for line in source.lines().map(str::trim) {
+            if let Some(name) = line.strip_prefix("service ") {
+                service = name.split_whitespace().next().unwrap();
+            }
+            if let Some(method) = line.strip_prefix("rpc ") {
+                let method = method.split('(').next().unwrap();
+                let path: tonic::codegen::http::uri::PathAndQuery =
+                    format!("/volvox.v1.{service}/{method}").parse().unwrap();
+                for token in [None, Some("incorrect")] {
+                    let mut grpc = tonic::client::Grpc::new(channel.clone());
+                    grpc.ready().await.unwrap();
+                    let mut request = tonic::Request::new(pb::Empty {});
+                    if let Some(token) = token {
+                        request
+                            .metadata_mut()
+                            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+                    }
+                    let codec = tonic::codec::ProstCodec::<pb::Empty, pb::Empty>::default();
+                    let error = if matches!(method, "WatchTurnEvents" | "GetArtifact") {
+                        grpc.server_streaming(request, path.clone(), codec)
+                            .await
+                            .err()
+                            .unwrap()
+                    } else if method == "PutArtifact" {
+                        let stream_req =
+                            tonic::Request::new(futures_util::stream::empty::<pb::Empty>());
+                        let mut stream_req = stream_req;
+                        if let Some(token) = token {
+                            stream_req.metadata_mut().insert(
+                                "authorization",
+                                format!("Bearer {token}").parse().unwrap(),
+                            );
+                        }
+                        grpc.client_streaming(stream_req, path.clone(), codec)
+                            .await
+                            .err()
+                            .unwrap()
+                    } else {
+                        grpc.unary(request, path.clone(), codec)
+                            .await
+                            .err()
+                            .unwrap()
+                    };
+                    assert_eq!(error.code(), tonic::Code::Unauthenticated, "{path}");
+                }
+                count += 1;
+            }
+        }
+    }
+    assert!(count >= 30, "expected >= 30 runtime RPCs, got {count}");
+    let client = RpcClient::network(&endpoint, TOKEN, None, None)
+        .await
+        .unwrap();
+    let mode_err = client
+        .set_account_view(pb::SetAccountViewRequest {
+            account_id: "default".into(),
+            mode: pb::AccountViewMode::Hidden as i32,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(mode_err.code, ErrorCode::InvalidRequest);
+    let unspecified_err = client
+        .set_account_view(pb::SetAccountViewRequest {
+            account_id: "default".into(),
+            mode: pb::AccountViewMode::Unspecified as i32,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(unspecified_err.code, ErrorCode::InvalidRequest);
+    let info = client.get_info(pb::Empty {}).await.unwrap();
+    assert_eq!(info.role, "provider");
+    assert!(info
+        .services
+        .iter()
+        .any(|s| s == "volvox.v1.WorkspaceService"));
+    assert!(client
+        .workspace()
+        .list_workspaces(pb::ListWorkspacesRequest::default())
+        .await
+        .is_ok());
+    host.shutdown();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn tls_requires_trust_and_matching_server_name() {
+    let root = tempfile::tempdir().unwrap();
+    let (host, _) = fixture(root.path());
+    let options = Options {
+        root: root.path().into(),
+        listen: "127.0.0.1:0".into(),
+        self_signed: true,
+        names: vec!["daemon.example".into()],
+        ..Default::default()
+    };
+    let cert = root.path().join("tls/ca-certificate.pem");
+    let leaf_cert = root.path().join("tls/certificate.pem");
+    let identity = options.identity().unwrap();
+    let first = std::fs::read(&cert).unwrap();
+    let first_leaf = std::fs::read(&leaf_cert).unwrap();
+    let der = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        std::str::from_utf8(&first)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with("---"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    let pin = digest(&der);
+    assert_eq!(certificate_fingerprint(&first).unwrap(), pin);
+    options.identity().unwrap();
+    assert_eq!(first, std::fs::read(&cert).unwrap());
+    assert_eq!(first_leaf, std::fs::read(&leaf_cert).unwrap());
+    let (endpoint, task) = network(host.clone(), identity.clone()).await;
+    assert!(RpcClient::network(&endpoint, TOKEN, None, None)
+        .await
+        .is_err());
+    assert!(
+        RpcClient::network(&endpoint, TOKEN, Some(&cert), Some("wrong.example"))
+            .await
+            .is_err()
+    );
+    let client = RpcClient::network(&endpoint, TOKEN, Some(&cert), Some("daemon.example"))
+        .await
+        .unwrap();
+    assert_eq!(
+        client.get_info(pb::Empty {}).await.unwrap().role,
+        "provider"
+    );
+    let pinned = RpcClient::network_pinned(&endpoint, TOKEN, None, None, Some(&pin))
+        .await
+        .unwrap();
+    assert_eq!(
+        pinned.get_info(pb::Empty {}).await.unwrap().role,
+        "provider"
+    );
+
+    // Hot-reloading a new leaf signed by the same internal CA keeps existing and
+    // newly reconnecting CA-pinned clients working without interruption.
+    options.rotate_leaf(identity.as_ref().unwrap()).unwrap();
+    let rotated_leaf = std::fs::read(&leaf_cert).unwrap();
+    assert_ne!(rotated_leaf, first_leaf);
+    assert_eq!(first, std::fs::read(&cert).unwrap());
+    assert_eq!(
+        pinned.get_info(pb::Empty {}).await.unwrap().role,
+        "provider"
+    );
+    let pinned_after_rotate = RpcClient::network_pinned(
+        &endpoint,
+        TOKEN,
+        Some(&cert),
+        Some("daemon.example"),
+        Some(&pin),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        pinned_after_rotate
+            .get_info(pb::Empty {})
+            .await
+            .unwrap()
+            .role,
+        "provider"
+    );
+    assert!(
+        RpcClient::network_pinned(&endpoint, TOKEN, None, None, Some(&"00".repeat(32)),)
+            .await
+            .is_err()
+    );
+    assert!(
+        RpcClient::network_pinned(&endpoint, TOKEN, None, Some("wrong.example"), Some(&pin),)
+            .await
+            .is_err()
+    );
+    let wrong = RpcClient::network(&endpoint, "wrong-token", Some(&cert), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        wrong.get_info(pb::Empty {}).await.unwrap_err().code,
+        ErrorCode::AuthRequired
+    );
+    host.shutdown();
+    task.await.unwrap();
+
+    let regenerated = Options {
+        regenerate_tls: true,
+        ..options
+    }
+    .identity()
+    .unwrap();
+    let renewed_pin = certificate_fingerprint(&std::fs::read(&cert).unwrap()).unwrap();
+    assert_ne!(renewed_pin, pin);
+    let renewed_root = tempfile::tempdir().unwrap();
+    let (renewed_host, _) = fixture(renewed_root.path());
+    let (endpoint, task) = network(renewed_host.clone(), regenerated).await;
+    assert!(
+        RpcClient::network_pinned(&endpoint, TOKEN, None, None, Some(&pin))
+            .await
+            .is_err()
+    );
+    let client = RpcClient::network_pinned(&endpoint, TOKEN, None, None, Some(&renewed_pin))
+        .await
+        .unwrap();
+    assert_eq!(
+        client.get_info(pb::Empty {}).await.unwrap().role,
+        "provider"
+    );
+    renewed_host.shutdown();
+    task.await.unwrap();
+}
+
+#[test]
+fn daemon_subcommand_exposes_help_without_starting_a_host() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("server");
+    let daemon_output = std::process::Command::new(env!("CARGO_BIN_EXE_vxc"))
+        .args(["daemon", "--help"])
+        .env("VOLVOXCODE_HOME", root.path())
+        .output()
+        .unwrap();
+    assert!(
+        daemon_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&daemon_output.stderr)
+    );
+    let daemon_help = String::from_utf8(daemon_output.stdout).unwrap();
+    assert!(daemon_help.contains("vxc daemon"), "{daemon_help}");
+    assert!(!daemon_help.contains("--ipc"), "{daemon_help}");
+    assert!(!daemon_help.contains("--listen"), "{daemon_help}");
+    assert!(!daemon_help.contains("--token"), "{daemon_help}");
+    assert!(!state.exists());
+
+    let server_output = std::process::Command::new(env!("CARGO_BIN_EXE_vxc"))
+        .args(["server", "--help"])
+        .env("VOLVOXCODE_HOME", root.path())
+        .output()
+        .unwrap();
+    assert!(
+        server_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&server_output.stderr)
+    );
+    let server_help = String::from_utf8(server_output.stdout).unwrap();
+    assert!(server_help.contains("vxc server"), "{server_help}");
+    assert!(server_help.contains("--token"), "{server_help}");
+    assert!(server_help.contains("--state-dir"), "{server_help}");
+    assert!(!server_help.contains("--token-file"), "{server_help}");
+    assert!(!state.exists());
+}
+
+#[test]
+fn daemon_token_and_option_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = Options {
+        root: dir.path().into(),
+        ..Default::default()
+    };
+    let generated = options.network_token().unwrap();
+    assert_eq!(generated.len(), 64);
+    assert_eq!(options.network_token().unwrap(), generated);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("token")).unwrap(),
+        generated
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(dir.path().join("token"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    let explicit = Options {
+        root: dir.path().into(),
+        token: Some(TOKEN.into()),
+        ..Default::default()
+    };
+    assert_eq!(explicit.network_token().unwrap(), TOKEN);
+    assert_eq!(options.network_token().unwrap(), generated);
+    for token in ["short".into(), "x".repeat(4097), format!("{TOKEN} ")] {
+        let invalid = Options {
+            token: Some(token),
+            ..Default::default()
+        };
+        assert!(invalid.network_token().is_err());
+    }
+    let parse = |args: &[&str]| {
+        Options::parse(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+    };
+    let defaults = parse(&[]).unwrap();
+    assert_eq!(defaults.listen, "0.0.0.0:0");
+    assert!(defaults.self_signed);
+    assert!(defaults.token.is_none());
+    assert!(parse(&["127.0.0.1:0"]).unwrap().self_signed);
+    for args in [
+        vec!["--ipc", "--token", TOKEN],
+        vec!["--tls-cert", "cert"],
+        vec!["--token-file", "file"],
+        vec!["--insecure-http", "127.0.0.1:0"],
+        vec!["--token", TOKEN, "--insecure-http", "0.0.0.0:50051"],
+        vec!["--ipc", "--insecure-http"],
+        vec![
+            "--tls-self-signed",
+            "--tls-cert",
+            "cert",
+            "--tls-key",
+            "key",
+        ],
+    ] {
+        assert!(parse(&args).is_err());
+    }
+}
+
+async fn artifact_contract(client: &RpcClient) {
+    let info = client.get_info(pb::Empty {}).await.unwrap();
+    assert_eq!(info.max_artifact_bytes, MAX_ARTIFACT_BYTES as u32);
+
+    let data = b"private bytes that must never be expanded into a prompt".to_vec();
+    let a = client
+        .put_artifact_bytes("default", "sample file.txt", "text/plain", data.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .put_artifact_bytes("default", "sample file.txt", "text/plain", data.clone())
+            .await
+            .unwrap()
+            .id,
+        a.id
+    );
+    let downloaded = client
+        .get_artifact_bytes(pb::ArtifactRef {
+            scope: Some("default".into()),
+            id: a.id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(downloaded.data, data);
+
+    // Zero-byte and multi-chunk (> 256 KiB) artifacts stream identically.
+    let empty = client
+        .put_artifact_bytes(
+            "default",
+            "empty.bin",
+            "application/octet-stream",
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty.size, 0);
+    let downloaded_empty = client
+        .get_artifact_bytes(pb::ArtifactRef {
+            scope: Some("default".into()),
+            id: empty.id,
+        })
+        .await
+        .unwrap();
+    assert!(downloaded_empty.data.is_empty());
+
+    let multi_chunk: Vec<u8> = (0..(600 * 1024)).map(|i| (i % 251) as u8).collect();
+    let chunked = client
+        .put_artifact_bytes(
+            "default",
+            "chunked.bin",
+            "application/octet-stream",
+            multi_chunk.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chunked.size, multi_chunk.len() as u64);
+    let downloaded_chunked = client
+        .get_artifact_bytes(pb::ArtifactRef {
+            scope: Some("default".into()),
+            id: chunked.id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(downloaded_chunked.data, multi_chunk);
+
+    for name in ["", ".", "../secret", "C:\\secret.txt", "..", "a/b", "a\\b"] {
+        let chunk = pb::PutArtifactChunk {
+            payload: Some(pb::put_artifact_chunk::Payload::Header(
+                pb::PutArtifactHeader {
+                    scope: "default".into(),
+                    origin: "user_upload".into(),
+                    name: name.into(),
+                    mime: "text/plain".into(),
+                    sha256: digest(&data),
+                    size: data.len() as u64,
+                },
+            )),
+        };
+        assert_eq!(
+            client
+                .put_artifact_stream(futures_util::stream::iter([chunk]))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidRequest
+        );
+    }
+
+    let bad_sha = pb::PutArtifactChunk {
+        payload: Some(pb::put_artifact_chunk::Payload::Header(
+            pb::PutArtifactHeader {
+                scope: "default".into(),
+                origin: "user_upload".into(),
+                name: "sample.txt".into(),
+                mime: "text/plain".into(),
+                sha256: "bad".into(),
+                size: data.len() as u64,
+            },
+        )),
+    };
+    assert_eq!(
+        client
+            .put_artifact_stream(futures_util::stream::iter([bad_sha]))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidRequest
+    );
+
+    let too_large = pb::PutArtifactChunk {
+        payload: Some(pb::put_artifact_chunk::Payload::Header(
+            pb::PutArtifactHeader {
+                scope: "default".into(),
+                origin: "user_upload".into(),
+                name: "too-big.bin".into(),
+                mime: "application/octet-stream".into(),
+                sha256: "00".repeat(32),
+                size: MAX_ARTIFACT_BYTES + 1,
+            },
+        )),
+    };
+    assert_eq!(
+        client
+            .put_artifact_stream(futures_util::stream::iter([too_large]))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidRequest
+    );
+
+    // Malformed chunk sequences are rejected.
+    let malformed_cases: Vec<Vec<pb::PutArtifactChunk>> = vec![
+        vec![],
+        vec![pb::PutArtifactChunk {
+            payload: Some(pb::put_artifact_chunk::Payload::Data(b"orphan".to_vec())),
+        }],
+        vec![
+            pb::PutArtifactChunk {
+                payload: Some(pb::put_artifact_chunk::Payload::Header(
+                    pb::PutArtifactHeader {
+                        scope: "default".into(),
+                        origin: "user_upload".into(),
+                        name: "dup.txt".into(),
+                        mime: "text/plain".into(),
+                        sha256: digest(b"hi"),
+                        size: 2,
+                    },
+                )),
+            },
+            pb::PutArtifactChunk {
+                payload: Some(pb::put_artifact_chunk::Payload::Header(
+                    pb::PutArtifactHeader {
+                        scope: "default".into(),
+                        origin: "user_upload".into(),
+                        name: "dup.txt".into(),
+                        mime: "text/plain".into(),
+                        sha256: digest(b"hi"),
+                        size: 2,
+                    },
+                )),
+            },
+        ],
+        vec![
+            pb::PutArtifactChunk {
+                payload: Some(pb::put_artifact_chunk::Payload::Header(
+                    pb::PutArtifactHeader {
+                        scope: "default".into(),
+                        origin: "user_upload".into(),
+                        name: "short.txt".into(),
+                        mime: "text/plain".into(),
+                        sha256: digest(b"hello"),
+                        size: 5,
+                    },
+                )),
+            },
+            pb::PutArtifactChunk {
+                payload: Some(pb::put_artifact_chunk::Payload::Data(b"he".to_vec())),
+            },
+        ],
+        vec![
+            pb::PutArtifactChunk {
+                payload: Some(pb::put_artifact_chunk::Payload::Header(
+                    pb::PutArtifactHeader {
+                        scope: "default".into(),
+                        origin: "user_upload".into(),
+                        name: "long.txt".into(),
+                        mime: "text/plain".into(),
+                        sha256: digest(b"he"),
+                        size: 2,
+                    },
+                )),
+            },
+            pb::PutArtifactChunk {
+                payload: Some(pb::put_artifact_chunk::Payload::Data(b"hello".to_vec())),
+            },
+        ],
+        vec![
+            pb::PutArtifactChunk {
+                payload: Some(pb::put_artifact_chunk::Payload::Header(
+                    pb::PutArtifactHeader {
+                        scope: "default".into(),
+                        origin: "user_upload".into(),
+                        name: "wronghash.txt".into(),
+                        mime: "text/plain".into(),
+                        sha256: "ff".repeat(32),
+                        size: 2,
+                    },
+                )),
+            },
+            pb::PutArtifactChunk {
+                payload: Some(pb::put_artifact_chunk::Payload::Data(b"hi".to_vec())),
+            },
+        ],
+        vec![
+            pb::PutArtifactChunk {
+                payload: Some(pb::put_artifact_chunk::Payload::Header(
+                    pb::PutArtifactHeader {
+                        scope: "default".into(),
+                        origin: "user_upload".into(),
+                        name: "empty-chunk.txt".into(),
+                        mime: "text/plain".into(),
+                        sha256: digest(b"hi"),
+                        size: 2,
+                    },
+                )),
+            },
+            pb::PutArtifactChunk {
+                payload: Some(pb::put_artifact_chunk::Payload::Data(Vec::new())),
+            },
+            pb::PutArtifactChunk {
+                payload: Some(pb::put_artifact_chunk::Payload::Data(b"hi".to_vec())),
+            },
+        ],
+    ];
+    for chunks in malformed_cases {
+        assert_eq!(
+            client
+                .put_artifact_stream(futures_util::stream::iter(chunks))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidRequest
+        );
+    }
+
+    assert_eq!(
+        client
+            .get_turn(pb::TurnRef {
+                id: "missing".into()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
+    let error = match client
+        .watch_turn_events(pb::TurnEventCursor {
+            turn_id: "missing".into(),
+            after: 0,
+        })
+        .await
+    {
+        Err(error) => error,
+        Ok(mut stream) => stream.next().await.unwrap().unwrap_err(),
+    };
+    assert_eq!(error.code, ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn human_challenge_retains_the_tab_session_and_pauses_only_its_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, _) = fixture(dir.path());
+    let mut other: Account = host
+        .service
+        .store
+        .get("local", "account", "default")
+        .unwrap();
+    other.id = "other".into();
+    host.service
+        .store
+        .put("local", "account", "other", &other)
+        .unwrap();
+    let mut input = request();
+    input.messages = vec![Message::user("challenge")];
+    input.retention = SessionRetention::Ephemeral;
+    let id = host.service.submit_async(input).await.unwrap();
+    let run = host.service.wait(&id).await.unwrap();
+    assert_eq!(run.state, "awaiting_human");
+    assert_eq!(run.error.unwrap().retry, "after_human");
+    let sessions = host
+        .service
+        .store
+        .list::<Session>("local", "session")
+        .unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].state, SessionState::AwaitingHuman);
+    let account: Account = host
+        .service
+        .store
+        .get("local", "account", "default")
+        .unwrap();
+    assert_eq!(account.state, "awaiting_human");
+    let other: Account = host.service.store.get("local", "account", "other").unwrap();
+    assert_eq!(other.state, "ready");
+    let events = host.service.store.events(&id, 0).unwrap();
+    let human = events.iter().find(|e| e.kind == "human_required").unwrap();
+    assert_eq!(human.data["submission_may_have_occurred"], true);
+    host.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn streamed_events_resume_without_cancelling_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, echo) = fixture(dir.path());
+    echo.events.store(600, std::sync::atomic::Ordering::Relaxed);
+    let (endpoint, task) = network(host.clone(), None).await;
+    let client = RpcClient::network(&endpoint, TOKEN, None, None)
+        .await
+        .unwrap();
+    artifact_contract(&client).await;
+    let run = client
+        .create_turn(codec::request_to(request()))
+        .await
+        .unwrap();
+    let cursor = pb::TurnEventCursor {
+        turn_id: run.id.clone(),
+        after: 0,
+    };
+    let mut stream = client.watch_turn_events(cursor.clone()).await.unwrap();
+    let first = stream.next().await.unwrap().unwrap();
+    drop(stream);
+    let mut rest = client
+        .watch_turn_events(pb::TurnEventCursor {
+            after: first.sequence,
+            ..cursor
+        })
+        .await
+        .unwrap();
+    let mut previous = first.sequence;
+    let mut deltas = usize::from(first.kind == "text_delta");
+    while let Some(event) = tokio::time::timeout(Duration::from_secs(10), rest.next())
+        .await
+        .unwrap()
+    {
+        let event = event.unwrap();
+        assert!(event.sequence > previous);
+        previous = event.sequence;
+        deltas += usize::from(event.kind == "text_delta");
+    }
+    assert_eq!(deltas, 600);
+    assert_eq!(client.get_turn(run).await.unwrap().state, "completed");
+    host.shutdown();
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_allocates_a_new_key_after_a_known_failed_turn() {
+    let browser_dir = tempfile::tempdir().unwrap();
+    let local_dir = tempfile::tempdir().unwrap();
+    let (browser, echo) = fixture(browser_dir.path());
+    let client = RpcClient::embedded(browser.clone(), tokio::runtime::Handle::current()).unwrap();
+    let store = Store::open(local_dir.path()).unwrap();
+    let account: Account = browser
+        .service
+        .store
+        .get("local", "account", "default")
+        .unwrap();
+    store.put("local", "account", "default", &account).unwrap();
+    let backend = Arc::new(relay::Relay {
+        client: client.clone(),
+        runtime: tokio::runtime::Handle::current(),
+        store: store.clone(),
+        peer: browser.server_id.clone(),
+    });
+    let workspace = Service::new(store, backend).unwrap();
+    let mut request = TurnRequest::text("first");
+    request.retention = SessionRetention::Retain;
+    let run = workspace
+        .wait(&workspace.submit(request).unwrap())
+        .await
+        .unwrap();
+    let session = run.result.unwrap().session_id;
+    for prompt in ["fail before submit", "fail before submit", "new prompt"] {
+        let mut request = TurnRequest::text(prompt);
+        request.retention = SessionRetention::Retain;
+        request.session_id = Some(session.clone());
+        let run = workspace
+            .wait(&workspace.submit(request).unwrap())
+            .await
+            .unwrap();
+        if prompt == "fail before submit" {
+            assert_eq!(run.error.unwrap().message, "synthetic preparation failure");
+        } else {
+            assert_eq!(run.state, "completed");
+        }
+    }
+    let keys: std::collections::HashSet<_> = echo
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request.idempotency_key.clone().unwrap())
+        .collect();
+    // Identical retry text must run again too, rather than replaying an old failure.
+    assert_eq!(keys.len(), 4);
+    browser.shutdown();
+    client.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn separate_hosts_transfer_bytes_and_keep_session_identities_distinct() {
+    let browser_dir = tempfile::tempdir().unwrap();
+    let local_dir = tempfile::tempdir().unwrap();
+    let (browser, echo) = fixture(browser_dir.path());
+    let options = Options {
+        root: browser_dir.path().into(),
+        listen: "127.0.0.1:0".into(),
+        self_signed: true,
+        ..Default::default()
+    };
+    let identity = options.identity().unwrap();
+    let pin = certificate_fingerprint(
+        &std::fs::read(browser_dir.path().join("tls/ca-certificate.pem")).unwrap(),
+    )
+    .unwrap();
+    let (endpoint, task) = network(browser.clone(), identity).await;
+    let workspace = relay::workspace(
+        local_dir.path(),
+        Connection::Grpc {
+            endpoint: endpoint.clone(),
+            token: TOKEN.into(),
+            ca_file: None,
+            server_name: None,
+            tls_pin: Some(pin),
+        },
+    )
+    .await
+    .unwrap();
+    let connected = connection_status(&workspace).await;
+    assert_eq!(connected.transport, "grpc");
+    assert_eq!(connected.endpoint, endpoint);
+    assert_eq!(connected.server_id, browser.server_id);
+    assert!(connected.connected);
+    assert!(connected.error.is_empty());
+
+    // Editing saved settings must not misreport the live workspace's peer.
+    let unused_token = "synthetic-unused-token-32-characters";
+    std::fs::write(
+        local_dir.path().join("connection.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "connection": {
+                "transport": "grpc",
+                "endpoint": "https://other.example:50051",
+                "token": unused_token,
+                "ca_file": null,
+                "server_name": null,
+                "tls_pin": "11".repeat(32)
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(connection_status(&workspace).await, connected);
+    let artifact = workspace
+        .service
+        .store
+        .artifact(
+            "default",
+            "native.txt",
+            "text/plain",
+            b"NATIVE_ONLY",
+            "input",
+        )
+        .unwrap();
+    let mut input = request();
+    input.artifacts.push(artifact.id);
+    let run = workspace.service.submit_async(input).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let value = workspace.service.snapshot(&run).unwrap();
+            if let Some(error) = value.error {
+                panic!("{error:?}");
+            }
+            if let Some(result) = value.result {
+                break result;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.text, "complete");
+    let seen = echo.requests.lock().unwrap()[0].clone();
+    assert!(!serde_json::to_string(&seen.messages)
+        .unwrap()
+        .contains("NATIVE_ONLY"));
+    assert_eq!(
+        browser
+            .service
+            .store
+            .artifact_bytes("default", &seen.artifacts[0])
+            .unwrap()
+            .1,
+        b"NATIVE_ONLY"
+    );
+    assert_eq!(
+        workspace
+            .service
+            .store
+            .artifact_bytes("default", &result.artifacts[0])
+            .unwrap()
+            .1,
+        b"fixture image"
+    );
+    let local: Session = workspace
+        .service
+        .store
+        .get("local", "session", &result.session_id)
+        .unwrap();
+    assert_ne!(local.remote_session_id.as_ref().unwrap(), &local.id);
+    let media = workspace.service.recover_media(&local.id).await.unwrap();
+    assert_eq!(media.len(), 1);
+    workspace.service.close_session(&local.id).await.unwrap();
+    let remote: Session = browser
+        .service
+        .store
+        .get(
+            "local",
+            "session",
+            local.remote_session_id.as_ref().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(remote.state, SessionState::Closed);
+    let original_peer: serde_json::Value = workspace
+        .service
+        .store
+        .get(&local.id, "remote", "turn")
+        .unwrap();
+    let mut wrong_peer = original_peer.clone();
+    wrong_peer["server_id"] = json!("a-different-browser-daemon");
+    workspace
+        .service
+        .store
+        .put(&local.id, "remote", "turn", &wrong_peer)
+        .unwrap();
+    assert!(workspace
+        .service
+        .delete_conversation(&local.id)
+        .await
+        .unwrap_err()
+        .message
+        .contains("different browser daemon"));
+    assert!(echo.deleted.lock().unwrap().is_empty());
+    workspace
+        .service
+        .store
+        .put(&local.id, "remote", "turn", &original_peer)
+        .unwrap();
+    workspace
+        .service
+        .delete_conversation(&local.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        echo.deleted.lock().unwrap().as_slice(),
+        &[("default".into(), remote.id.clone())]
+    );
+    assert_eq!(
+        workspace
+            .service
+            .store
+            .get::<Session>("local", "session", &local.id)
+            .unwrap()
+            .state,
+        SessionState::Deleted
+    );
+    assert_eq!(
+        browser
+            .service
+            .store
+            .get::<Session>("local", "session", &remote.id)
+            .unwrap()
+            .state,
+        SessionState::Deleted
+    );
+    let request = pb::AccountRef {
+        account_id: "default".into(),
+    }
+    .encode_to_vec();
+    let queued = pb::WebHistoryCleanupStatus::decode(
+        workspace
+            .dispatch("/volvox.v1.AccountService/ClearWebHistory", request.clone())
+            .await
+            .unwrap()
+            .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(queued.account_id, "default");
+    let completed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let status = pb::WebHistoryCleanupStatus::decode(
+                workspace
+                    .dispatch(
+                        "/volvox.v1.AccountService/GetWebHistoryCleanup",
+                        request.clone(),
+                    )
+                    .await
+                    .unwrap()
+                    .as_slice(),
+            )
+            .unwrap();
+            if status.state == "completed" {
+                break status;
+            }
+            assert_ne!(status.state, "failed", "{}", status.error);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(completed.deleted, 1);
+    assert_eq!(echo.cleared.lock().unwrap().as_slice(), &["default"]);
+    // A workspace that missed the bulk-status poll must reject a deleted
+    // remote continuation before submitting a delta as a fresh conversation.
+    let mut stale = local.clone();
+    stale.id = "stale-continuation".into();
+    stale.state = SessionState::Ready;
+    workspace
+        .service
+        .store
+        .put("local", "session", &stale.id, &stale)
+        .unwrap();
+    workspace
+        .service
+        .store
+        .put(&stale.id, "remote", "turn", &original_peer)
+        .unwrap();
+    let mut continuation = TurnRequest::text("only the new delta");
+    continuation.session_id = Some(stale.id.clone());
+    continuation.retention = SessionRetention::Retain;
+    let stale_run = workspace.service.submit_async(continuation).await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(error) = workspace.service.snapshot(&stale_run).unwrap().error {
+                break error;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(error.message.contains("was deleted on the browser daemon"));
+    assert_eq!(
+        workspace
+            .service
+            .store
+            .get::<Session>("local", "session", &stale.id)
+            .unwrap()
+            .state,
+        SessionState::Deleted
+    );
+    assert_eq!(
+        echo.requests.lock().unwrap().len(),
+        1,
+        "a delta must never be replayed as a fresh request"
+    );
+
+    // Partial failure invalidates only this workspace's old batch scope.
+    let mut old = local.clone();
+    old.id = "partial-old".into();
+    old.state = SessionState::Ready;
+    old.last_used = 0;
+    old.remote_session_id = Some("remote-still-ready".into());
+    let mut newer = old.clone();
+    newer.id = "new-after-batch".into();
+    newer.last_used = now_ms() + 60_000;
+    for session in [&old, &newer] {
+        workspace
+            .service
+            .store
+            .put("local", "session", &session.id, session)
+            .unwrap();
+        workspace
+            .service
+            .store
+            .put(&session.id, "remote", "turn", &original_peer)
+            .unwrap();
+    }
+    let mut still_ready = remote.clone();
+    still_ready.id = "remote-still-ready".into();
+    still_ready.state = SessionState::Ready;
+    browser
+        .service
+        .store
+        .put("local", "session", &still_ready.id, &still_ready)
+        .unwrap();
+    let mut partial = completed.clone();
+    partial.state = "failed".into();
+    partial.error = "synthetic partial failure".into();
+    browser
+        .service
+        .store
+        .put("local", "web_history_cleanup", "default", &partial)
+        .unwrap();
+    workspace
+        .dispatch(
+            "/volvox.v1.AccountService/GetWebHistoryCleanup",
+            request.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        workspace
+            .service
+            .store
+            .get::<Session>("local", "session", &old.id)
+            .unwrap()
+            .state,
+        SessionState::Invalidated
+    );
+    assert_eq!(
+        workspace
+            .service
+            .store
+            .get::<Session>("local", "session", &newer.id)
+            .unwrap()
+            .state,
+        SessionState::Ready
+    );
+
+    // Another workspace has no local cutoff. Synchronize exact remote deleted
+    // identities, including on startup with an old completed status.
+    let observer_dir = tempfile::tempdir().unwrap();
+    let (observer_base, _) = fixture(observer_dir.path());
+    let observer = Host::with_service(
+        observer_base.service.clone(),
+        workspace.remote.clone(),
+        "workspace",
+        None,
+    )
+    .unwrap();
+    let mut seen_deleted = local.clone();
+    seen_deleted.id = "observer-deleted".into();
+    seen_deleted.state = SessionState::Ready;
+    let mut seen_ready = newer.clone();
+    seen_ready.id = "observer-ready".into();
+    let mut other_host = seen_deleted.clone();
+    other_host.id = "observer-other-host".into();
+    for session in [&seen_deleted, &seen_ready, &other_host] {
+        observer
+            .service
+            .store
+            .put("local", "session", &session.id, session)
+            .unwrap();
+        observer
+            .service
+            .store
+            .put(&session.id, "remote", "turn", &original_peer)
+            .unwrap();
+    }
+    observer
+        .service
+        .store
+        .put(&other_host.id, "remote", "turn", &wrong_peer)
+        .unwrap();
+    for state in ["failed", "interrupted", "completed"] {
+        partial.state = state.into();
+        browser
+            .service
+            .store
+            .put("local", "web_history_cleanup", "default", &partial)
+            .unwrap();
+        observer
+            .dispatch(
+                "/volvox.v1.AccountService/GetWebHistoryCleanup",
+                request.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            observer
+                .service
+                .store
+                .get::<Session>("local", "session", &seen_deleted.id)
+                .unwrap()
+                .state,
+            SessionState::Deleted
+        );
+        assert_eq!(
+            observer
+                .service
+                .store
+                .get::<Session>("local", "session", &seen_ready.id)
+                .unwrap()
+                .state,
+            SessionState::Ready
+        );
+        assert_eq!(
+            observer
+                .service
+                .store
+                .get::<Session>("local", "session", &other_host.id)
+                .unwrap()
+                .state,
+            SessionState::Ready
+        );
+    }
+    // Conservative invalidation must not suppress later actual deletion.
+    workspace
+        .service
+        .delete_conversation(&old.id)
+        .await
+        .unwrap();
+    assert!(echo
+        .deleted
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, session)| session == "remote-still-ready"));
+    observer.shutdown();
+    browser.shutdown();
+    task.await.unwrap();
+    let disconnected = tokio::time::timeout(Duration::from_secs(3), connection_status(&workspace))
+        .await
+        .expect("status must bound its probe of a stopped daemon");
+    assert!(!disconnected.connected);
+    assert_eq!(disconnected.transport, connected.transport);
+    assert_eq!(disconnected.endpoint, connected.endpoint);
+    assert_eq!(disconnected.server_id, connected.server_id);
+    assert!(!disconnected.error.is_empty());
+    assert!(!disconnected.error.contains(TOKEN));
+    assert!(!disconnected.error.contains(unused_token));
+    workspace.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn static_module_unary_stream_and_cancellation_use_generated_api() {
+    let directory = tempfile::tempdir().unwrap();
+    let (fixture_host, echo) = fixture(directory.path());
+    let host = Host::with_service(
+        fixture_host.service.clone(),
+        None,
+        "provider",
+        Some(Host::lease(directory.path()).unwrap()),
+    )
+    .unwrap();
+    drop(fixture_host);
+    let client = RpcClient::embedded(host.clone(), tokio::runtime::Handle::current()).unwrap();
+    assert_eq!(
+        client.get_info(pb::Empty {}).await.unwrap().role,
+        "provider"
+    );
+    assert!(client
+        .get_catalog(pb::AccountRef {
+            account_id: "default".into()
+        })
+        .await
+        .unwrap()
+        .models
+        .is_empty());
+    artifact_contract(&client).await;
+    assert!(client
+        .workspace()
+        .list_workspaces(pb::ListWorkspacesRequest::default())
+        .await
+        .is_ok());
+    echo.events.store(600, std::sync::atomic::Ordering::Relaxed);
+    let run = client
+        .create_turn(codec::request_to(request()))
+        .await
+        .unwrap();
+    let mut events = client
+        .watch_turn_events(pb::TurnEventCursor {
+            turn_id: run.id.clone(),
+            after: 0,
+        })
+        .await
+        .unwrap();
+    let mut deltas = 0;
+    while let Some(event) = tokio::time::timeout(Duration::from_secs(10), events.next())
+        .await
+        .unwrap()
+    {
+        if event.unwrap().kind == "text_delta" {
+            deltas += 1;
+        }
+    }
+    assert_eq!(deltas, 600);
+    drop(events);
+    assert_eq!(client.get_turn(run).await.unwrap().state, "completed");
+
+    let mut waiting = request();
+    waiting.messages = vec![Message::user("wait for cancellation")];
+    let run = client
+        .create_turn(codec::request_to(waiting))
+        .await
+        .unwrap();
+    client.cancel_turn(run.clone()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if client.get_turn(run.clone()).await.unwrap().state == "cancelled" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(Host::lease(directory.path()).is_err());
+    drop(host);
+    client.close().await.unwrap();
+    // A closed client clone must not keep the embedded runtime's state leased.
+    drop(Host::lease(directory.path()).unwrap());
+    drop(client);
+    // Static module teardown releases the state lease without unloading a file.
+    drop(Host::lease(directory.path()).unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn embedded_workspace_services_and_borrowed_clients_are_root_scoped() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let mut clients = Vec::new();
+    let mut identities = Vec::new();
+    for root in [first.path(), second.path()] {
+        let (browser, echo) = fixture(root);
+        echo.events.store(0, std::sync::atomic::Ordering::Relaxed);
+        let workspace =
+            Host::with_service(browser.service.clone(), None, "workspace", None).unwrap();
+        let id = workspace.server_id.clone();
+        let client = RpcClient::embedded(workspace, tokio::runtime::Handle::current()).unwrap();
+        let info = client.get_info(pb::Empty {}).await.unwrap();
+        assert_eq!(info.role, "workspace");
+        assert!(info
+            .services
+            .iter()
+            .any(|service| service.ends_with("WorkspaceService")));
+        assert!(client
+            .session()
+            .list_sessions(pb::ListSessionsRequest::default())
+            .await
+            .unwrap()
+            .sessions
+            .is_empty());
+        let borrowed_root = root.to_path_buf();
+        let borrowed = tokio::task::spawn_blocking(move || {
+            volvoxcode::rpc::workspace_client::Client::for_workspace(&borrowed_root)
+                .unwrap()
+                .request("GET", "/health", None)
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(borrowed["server_id"], id);
+        // Exercise the Core orchestrator's session run too: it must use this exact
+        // workspace's embedded Host instead of starting a new runtime/daemon.
+        let project = root.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let ws = client
+            .workspace()
+            .resolve_local_workspace(pb::ResolveLocalWorkspaceRequest {
+                root_path: project.to_string_lossy().into_owned(),
+                create_if_missing: true,
+            })
+            .await
+            .unwrap();
+        let session = client
+            .session()
+            .create_session(pb::CreateSessionRequest {
+                workspace_id: ws.id.clone(),
+                profile_id: Some("coding".into()),
+                isolation: pb::SessionIsolation::SharedDir as i32,
+                policy_override: Some({
+                    let mut p = volvoxcode::agent::sandbox::ExecutionPolicy::read_only();
+                    p.capabilities.enabled_packs = vec!["fs_read".into()];
+                    p.approval.auto_approve_packs = vec!["fs_read".into()];
+                    p.to_proto()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let task = format!("Complete the synthetic task for {id}");
+        client
+            .session()
+            .send_input(pb::SendInputRequest {
+                session_id: session.id.clone(),
+                idempotency_key: format!("idem-{id}"),
+                origin: Some(pb::InputOrigin {
+                    channel_id: "test".into(),
+                    actor_id: "tester".into(),
+                    actor_name: "Tester".into(),
+                    external_message_id: None,
+                }),
+                parts: vec![pb::ContentPart {
+                    kind: Some(pb::content_part::Kind::Text(task.clone())),
+                }],
+                busy_policy: pb::BusyPolicy::Reject as i32,
+                model_override: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let s = client
+                    .session()
+                    .get_session(pb::SessionRef {
+                        id: session.id.clone(),
+                    })
+                    .await
+                    .unwrap();
+                if s.status == pb::SessionStatus::Idle as i32 && s.last_seq >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let page = client
+            .session()
+            .get_timeline(pb::GetTimelineRequest {
+                session_id: session.id.clone(),
+                before_seq: None,
+                after_seq: None,
+                limit: 20,
+            })
+            .await
+            .unwrap();
+        let reply_text = page
+            .items
+            .iter()
+            .find_map(|item| match &item.body {
+                Some(pb::timeline_item::Body::AssistantMessage(a)) => {
+                    a.parts.iter().find_map(|p| match &p.kind {
+                        Some(pb::content_part::Kind::Text(t)) => Some(t.as_str()),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        assert_eq!(reply_text, "complete");
+        let requests = echo.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].artifacts.len(), 1);
+        let (prompt_file, bytes) = echo
+            .store
+            .artifact_bytes(&requests[0].account_id, &requests[0].artifacts[0])
+            .unwrap();
+        let prompt = String::from_utf8(bytes).unwrap();
+        assert!(prompt.contains(&task), "prompt artifact missing task");
+        assert!(
+            prompt.contains("[TOOLS]"),
+            "prompt artifact missing [TOOLS]"
+        );
+        assert!(
+            matches!(&requests[0].messages[0].blocks[0], Block::Text { text }
+                if text.contains(&prompt_file.name) && !text.contains(&task) && text.len() < 1_000)
+        );
+        identities.push(id);
+        clients.push(client);
+    }
+    assert_ne!(identities[0], identities[1]);
+    for client in clients {
+        client.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn provider_service_registers_persists_binds_accounts_and_unregisters_at_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let server_dir = dir.path().join("server");
+    let providers_dir = dir.path().join("providers");
+    let host = Host::provider_with_providers_dir(&server_dir, Some(&providers_dir)).unwrap();
+    let client = RpcClient::embedded(host.clone(), tokio::runtime::Handle::current()).unwrap();
+
+    let initial = client.list_providers(pb::Empty {}).await.unwrap();
+    assert_eq!(initial.providers.len(), 3);
+    for id in ["gemini-web", "claude-web", "chatgpt-web"] {
+        assert!(initial
+            .providers
+            .iter()
+            .any(|p| p.id == id && p.source == "builtin"));
+    }
+    let initial_status = client.get_status(pb::Empty {}).await.unwrap();
+    assert!(
+        initial_status.accounts.is_empty(),
+        "fresh host should not auto-create a default gemini-web account"
+    );
+    assert_eq!(initial_status.active_account_id, None);
+
+    let registered = client
+        .upsert_provider(pb::UpsertProviderRequest {
+            provider: Some(pb::ProviderSpec {
+                id: "test-claude-web".into(),
+                name: "Claude Web".into(),
+                version: "v1".into(),
+                default_model: Some("claude-web-default".into()),
+                capabilities: Some(pb::ProviderCapabilities {
+                    browser_auth: true,
+                    temporary_sessions: false,
+                    web_usage: true,
+                    ..Default::default()
+                }),
+                config: Some(pb::provider_spec::Config::Web(pb::WebProviderConfig {
+                    entry_url: "https://claude.ai/".into(),
+                    allowed_origins: vec!["https://claude.ai".into()],
+                    auth_url_substrings: vec!["/login".into(), "auth.anthropic.com".into()],
+                    chat_url_prefixes: vec!["https://claude.ai/chat/".into()],
+                    reusable_path_prefixes: vec!["/new".into(), "/chat/".into()],
+                    usage_url: Some("https://claude.ai/settings/usage".into()),
+                    observer_binding: Some("volvoxcodeCdpChanged".into()),
+                    requires_models_control: false,
+                    inline_prompt_chars: Some(1234),
+                    ..Default::default()
+                })),
+            }),
+            ensure_default_account: false,
+            initial_credentials: None,
+            set_active: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(registered.id, "test-claude-web");
+    assert_eq!(registered.default_model, "claude-web-default");
+
+    let fetched = client
+        .get_provider(pb::ProviderRef {
+            id: "test-claude-web".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(fetched.name, "Claude Web");
+    assert_eq!(fetched.endpoint.as_deref(), Some("https://claude.ai/"));
+
+    // Verify EnsureProviderAccount idempotently creates the provider's managed browser profile and initial account.
+    let ensured = client
+        .ensure_provider_account(pb::ProviderRef {
+            id: "test-claude-web".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(ensured.provider, "test-claude-web");
+    assert_eq!(ensured.id, "test-claude");
+
+    let rest_ensured = volvoxcode::rpc::workspace_client::presentation(
+        &client,
+        "POST",
+        "/api/providers/test-claude-web/ensure-account",
+        Some(&json!({})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rest_ensured["id"].as_str(), Some(ensured.id.as_str()));
+
+    // ListAccounts returns the ensured account and GetAccountSession reports its isolated profile directory.
+    let listed = client
+        .list_accounts(pb::Empty {})
+        .await
+        .unwrap()
+        .accounts
+        .into_iter()
+        .filter(|a| a.provider == "test-claude-web")
+        .collect::<Vec<_>>();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, ensured.id);
+    assert_eq!(listed[0].state, "auth_required");
+
+    let claude_browser = client
+        .get_account_session(pb::AccountRef {
+            account_id: ensured.id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(claude_browser.account_id, ensured.id);
+    assert!(claude_browser.user_data_dir.contains(&ensured.id));
+
+    // SetActiveAccount switches the runtime default active account and is reflected in HostStatus.
+    let active = client
+        .set_active_account(pb::AccountRef {
+            account_id: ensured.id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(active.id, ensured.id);
+
+    let status = client.get_status(pb::Empty {}).await.unwrap();
+    assert!(status.providers.iter().any(|p| p.id == "test-claude-web"));
+    assert!(status.providers.iter().any(|p| p.id == "gemini-web"));
+    assert_eq!(
+        status.active_account_id.as_deref(),
+        Some(ensured.id.as_str())
+    );
+    let claude_status = status.accounts.iter().find(|a| a.id == ensured.id).unwrap();
+    assert_eq!(claude_status.provider, "test-claude-web");
+    assert!(claude_status.active);
+    assert!(claude_status
+        .browser
+        .as_ref()
+        .is_some_and(|b| b.user_data_dir.contains(&ensured.id)));
+
+    let catalog = client
+        .refresh_catalog(pb::AccountRef {
+            account_id: ensured.id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(catalog.provider, "test-claude-web");
+    assert_eq!(catalog.models[0].mode_id, "claude-web-default");
+
+    let via_rest =
+        volvoxcode::rpc::workspace_client::presentation(&client, "GET", "/api/providers", None)
+            .await
+            .unwrap();
+    assert!(via_rest
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["id"] == "test-claude-web"));
+
+    client.close().await.unwrap();
+    drop(host);
+
+    // Persisted runtime manifest survives reopening the browser host with all manifest fields intact.
+    let reopened = Host::provider_with_providers_dir(&server_dir, Some(&providers_dir)).unwrap();
+    let stored_manifest: volvoxcode::provider::ProviderManifest = reopened
+        .service
+        .store
+        .get(
+            "local",
+            volvoxcode::provider::registry::PROVIDER_STORE_KIND,
+            "test-claude-web",
+        )
+        .unwrap();
+    assert_eq!(stored_manifest.inline_prompt_chars, Some(1234));
+    assert_eq!(
+        stored_manifest.auth_url_substrings,
+        vec!["/login", "auth.anthropic.com"]
+    );
+    assert_eq!(
+        stored_manifest.chat_url_prefixes,
+        vec!["https://claude.ai/chat/"]
+    );
+    assert_eq!(
+        stored_manifest.reusable_path_prefixes,
+        vec!["/new", "/chat/"]
+    );
+    assert_eq!(
+        stored_manifest.usage_url.as_deref(),
+        Some("https://claude.ai/settings/usage")
+    );
+    assert_eq!(
+        stored_manifest.observer_binding.as_deref(),
+        Some("volvoxcodeCdpChanged")
+    );
+    let reopened_client =
+        RpcClient::embedded(reopened.clone(), tokio::runtime::Handle::current()).unwrap();
+    let persisted = reopened_client.list_providers(pb::Empty {}).await.unwrap();
+    assert!(persisted
+        .providers
+        .iter()
+        .any(|p| p.id == "test-claude-web" && p.endpoint.as_deref() == Some("https://claude.ai/")));
+
+    reopened_client
+        .delete_provider(pb::DeleteProviderRequest {
+            id: "test-claude-web".into(),
+            cascade_accounts: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened_client
+            .get_provider(pb::ProviderRef {
+                id: "test-claude-web".into(),
+            })
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
+    reopened_client.close().await.unwrap();
+    drop(reopened);
+
+    // Unregistered provider stays removed across reload.
+    let final_host = Host::provider_with_providers_dir(&server_dir, Some(&providers_dir)).unwrap();
+    let final_client =
+        RpcClient::embedded(final_host.clone(), tokio::runtime::Handle::current()).unwrap();
+    let final_list = final_client.list_providers(pb::Empty {}).await.unwrap();
+    assert!(!final_list
+        .providers
+        .iter()
+        .any(|p| p.id == "test-claude-web"));
+    final_client.close().await.unwrap();
+}
+
+fn sha256_file(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    use std::{fmt::Write as _, io::Read};
+
+    let mut file = std::fs::File::open(path).unwrap();
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let mut out = String::with_capacity(64);
+    for b in hasher.finalize() {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_streaming_artifacts_exceed_unary_limit_across_transports_and_clean_up_failures() {
+    use std::io::Write;
+
+    let temp = tempfile::tempdir().unwrap();
+    let src_50mib = temp.path().join("payload-50mib.bin");
+    let target_len = 50 * 1024 * 1024usize;
+    {
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&src_50mib).unwrap());
+        let block: Vec<u8> = (0..=255u8).cycle().take(64 * 1024).collect();
+        let mut remaining = target_len;
+        while remaining > 0 {
+            let chunk = remaining.min(block.len());
+            out.write_all(&block[..chunk]).unwrap();
+            remaining -= chunk;
+        }
+        out.flush().unwrap();
+    }
+    let expected_hash = sha256_file(&src_50mib);
+
+    let net_dir = temp.path().join("net-host");
+    std::fs::create_dir_all(&net_dir).unwrap();
+    let (host, _) = fixture(&net_dir);
+    let options = Options {
+        root: net_dir.clone(),
+        listen: "127.0.0.1:0".into(),
+        self_signed: true,
+        ..Default::default()
+    };
+    let identity = options.identity().unwrap();
+    let pin =
+        certificate_fingerprint(&std::fs::read(net_dir.join("tls/ca-certificate.pem")).unwrap())
+            .unwrap();
+    let (endpoint, task) = network(host.clone(), identity).await;
+    let net_client = RpcClient::network_pinned(&endpoint, TOKEN, None, None, Some(&pin))
+        .await
+        .unwrap();
+
+    // 50 MiB (> 48 MiB unary MAX_MESSAGE) streams cleanly over TLS gRPC.
+    let uploaded_net = net_client
+        .put_artifact_file(
+            "default",
+            &src_50mib,
+            "payload-50mib.bin",
+            "application/octet-stream",
+        )
+        .await
+        .unwrap();
+    assert_eq!(uploaded_net.size, target_len as u64);
+    assert_eq!(uploaded_net.sha256, expected_hash);
+
+    let download_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&download_dir).unwrap();
+    let existing = download_dir.join("existing.bin");
+    std::fs::write(&existing, b"keep-me").unwrap();
+    let overwrite_err = net_client
+        .get_artifact_to_file(
+            pb::ArtifactRef {
+                scope: Some("default".into()),
+                id: uploaded_net.id.clone(),
+            },
+            &existing,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(overwrite_err.code, ErrorCode::StorageFailure);
+    assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
+
+    let downloaded_net = download_dir.join("net-50mib.bin");
+    let got_net = net_client
+        .get_artifact_to_file(
+            pb::ArtifactRef {
+                scope: Some("default".into()),
+                id: uploaded_net.id.clone(),
+            },
+            &downloaded_net,
+        )
+        .await
+        .unwrap();
+    assert_eq!(got_net.size, target_len as u64);
+    assert_eq!(sha256_file(&downloaded_net), expected_hash);
+
+    // 100 MiB + 1 rejects before streaming.
+    let too_big = temp.path().join("too-big.bin");
+    std::fs::File::create(&too_big)
+        .unwrap()
+        .set_len(MAX_ARTIFACT_BYTES + 1)
+        .unwrap();
+    assert_eq!(
+        net_client
+            .put_artifact_file(
+                "default",
+                &too_big,
+                "too-big.bin",
+                "application/octet-stream",
+            )
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidRequest
+    );
+
+    // Same-length disk corruption on multi-chunk artifact fails download cleanly and leaves no temp file.
+    let multi: Vec<u8> = (0..(600 * 1024)).map(|i| (i % 199) as u8).collect();
+    let stored_multi = net_client
+        .put_artifact_bytes(
+            "default",
+            "corrupt-multi.bin",
+            "application/octet-stream",
+            multi.clone(),
+        )
+        .await
+        .unwrap();
+    let (_, corrupt_path) = host
+        .service
+        .store
+        .artifact_path("default", &stored_multi.id)
+        .unwrap();
+    let mut flipped = multi;
+    flipped[500 * 1024] ^= 0xff;
+    std::fs::write(&corrupt_path, &flipped).unwrap();
+
+    let failed_dest = download_dir.join("corrupted.bin");
+    let corrupt_err = net_client
+        .get_artifact_to_file(
+            pb::ArtifactRef {
+                scope: Some("default".into()),
+                id: stored_multi.id,
+            },
+            &failed_dest,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(corrupt_err.code, ErrorCode::StorageFailure);
+    assert!(!failed_dest.exists());
+    let leftover_download_tmps: Vec<_> = std::fs::read_dir(&download_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".volvoxcode-tmp-")
+        })
+        .collect();
+    assert!(leftover_download_tmps.is_empty());
+
+    // Zero leftover staging blobs on the server after failed/malformed uploads.
+    let leftover_server_tmps: Vec<_> = std::fs::read_dir(net_dir.join("blobs"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("tmp_"))
+        .collect();
+    assert!(leftover_server_tmps.is_empty());
+    let leftover_staging: Vec<_> = std::fs::read_dir(net_dir.join("blobs").join(".tmp"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert!(leftover_staging.is_empty());
+
+    // Nonexistent destination parent directory fails fast before streaming download.
+    let missing_parent_dest = download_dir.join("does-not-exist").join("out.bin");
+    let missing_parent_err = net_client
+        .get_artifact_to_file(
+            pb::ArtifactRef {
+                scope: Some("default".into()),
+                id: uploaded_net.id.clone(),
+            },
+            &missing_parent_dest,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(missing_parent_err.code, ErrorCode::StorageFailure);
+
+    // Mid-stream append to local source file rejects and never commits a partial artifact on server.
+    for (label, initial) in [
+        ("append-empty.bin", Vec::new()),
+        (
+            "append-multi.bin",
+            (0..(600 * 1024))
+                .map(|i| (i % 173) as u8)
+                .collect::<Vec<_>>(),
+        ),
+    ] {
+        let src_append = temp.path().join(label);
+        std::fs::write(&src_append, &initial).unwrap();
+        let initial_hash = sha256_file(&src_append);
+        let opened = std::fs::File::open(&src_append).unwrap();
+        {
+            use std::io::Write as _;
+            let mut appender = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&src_append)
+                .unwrap();
+            appender.write_all(b"trailing-bytes").unwrap();
+        }
+        let append_err = net_client
+            .put_artifact_verified_file(
+                "default",
+                label,
+                "application/octet-stream",
+                &initial_hash,
+                initial.len() as u64,
+                opened,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(append_err.code, ErrorCode::StorageFailure);
+        let committed: Vec<Artifact> = host
+            .service
+            .store
+            .list("default", "artifact")
+            .unwrap()
+            .into_iter()
+            .filter(|a: &Artifact| a.name == label)
+            .collect();
+        assert!(committed.is_empty(), "{label} must not commit on append");
+    }
+    let post_append_staging: Vec<_> = std::fs::read_dir(net_dir.join("blobs").join(".tmp"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert!(post_append_staging.is_empty());
+
+    // Relay multi-chunk streaming transfer & local corruption detection over TLS gRPC.
+    let relay_local_dir = temp.path().join("relay-local");
+    std::fs::create_dir_all(&relay_local_dir).unwrap();
+    let workspace = relay::workspace(
+        &relay_local_dir,
+        Connection::Grpc {
+            endpoint: endpoint.clone(),
+            token: TOKEN.into(),
+            ca_file: None,
+            server_name: None,
+            tls_pin: Some(pin),
+        },
+    )
+    .await
+    .unwrap();
+    let relay_payload: Vec<u8> = (0..(700 * 1024)).map(|i| (i % 241) as u8).collect();
+    let local_art = workspace
+        .service
+        .store
+        .artifact(
+            "default",
+            "relay-multi.bin",
+            "application/octet-stream",
+            &relay_payload,
+            "input",
+        )
+        .unwrap();
+    let mut relay_req = request();
+    relay_req.artifacts.push(local_art.id.clone());
+    let run_id = workspace.service.submit_async(relay_req).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let value = workspace.service.snapshot(&run_id).unwrap();
+            if let Some(error) = value.error {
+                panic!("{error:?}");
+            }
+            if let Some(result) = value.result {
+                break result;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.text, "complete");
+    let (_, relay_corrupt_path) = workspace
+        .service
+        .store
+        .artifact_path("default", &local_art.id)
+        .unwrap();
+    let mut tampered_local = relay_payload;
+    tampered_local[0] ^= 0xff;
+    std::fs::write(&relay_corrupt_path, &tampered_local).unwrap();
+    let mut bad_relay_req = request();
+    bad_relay_req.artifacts.push(local_art.id);
+    let bad_run_id = workspace.service.submit_async(bad_relay_req).await.unwrap();
+    let failed_turn = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let value = workspace.service.snapshot(&bad_run_id).unwrap();
+            if !value.is_active() {
+                break value;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(failed_turn.state, "failed");
+    assert_eq!(failed_turn.error.unwrap().code, ErrorCode::StorageFailure);
+
+    workspace.shutdown();
+    drop(workspace);
+    drop(net_client);
+    host.shutdown();
+    task.await.unwrap();
+
+    // 50 MiB streams cleanly over Embedded Synurang FFI as well.
+    let ffi_dir = temp.path().join("ffi-host");
+    std::fs::create_dir_all(&ffi_dir).unwrap();
+    let (ffi_host, _) = fixture(&ffi_dir);
+    let ffi_client =
+        RpcClient::embedded(ffi_host.clone(), tokio::runtime::Handle::current()).unwrap();
+    let uploaded_ffi = ffi_client
+        .put_artifact_file(
+            "default",
+            &src_50mib,
+            "payload-50mib.bin",
+            "application/octet-stream",
+        )
+        .await
+        .unwrap();
+    assert_eq!(uploaded_ffi.size, target_len as u64);
+    assert_eq!(uploaded_ffi.sha256, expected_hash);
+    let downloaded_ffi = download_dir.join("ffi-50mib.bin");
+    let got_ffi = ffi_client
+        .get_artifact_to_file(
+            pb::ArtifactRef {
+                scope: Some("default".into()),
+                id: uploaded_ffi.id,
+            },
+            &downloaded_ffi,
+        )
+        .await
+        .unwrap();
+    assert_eq!(got_ffi.size, target_len as u64);
+    assert_eq!(sha256_file(&downloaded_ffi), expected_hash);
+
+    // Aborted/cancelled FFI client stream leaves no staging leftovers under blobs/.tmp.
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+    let stall_stream = futures_util::stream::once(async move {
+        pb::PutArtifactChunk {
+            payload: Some(pb::put_artifact_chunk::Payload::Header(
+                pb::PutArtifactHeader {
+                    scope: "default".into(),
+                    origin: "user_upload".into(),
+                    name: "stalled.bin".into(),
+                    mime: "application/octet-stream".into(),
+                    sha256: digest(&[0xaa; 1024]),
+                    size: 1024,
+                },
+            )),
+        }
+    })
+    .chain(futures_util::stream::once(async move {
+        let _ = gate_tx.send(());
+        futures_util::future::pending::<pb::PutArtifactChunk>().await
+    }));
+    let mut upload_fut = Box::pin(ffi_client.put_artifact_stream(stall_stream));
+    tokio::select! {
+        res = &mut upload_fut => panic!("stalled stream finished unexpectedly: {res:?}"),
+        _ = gate_rx => {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    drop(upload_fut);
+    let mut ffi_staging_cleared = false;
+    for _ in 0..40 {
+        let empty = std::fs::read_dir(ffi_dir.join("blobs").join(".tmp"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .next()
+            .is_none();
+        if empty {
+            ffi_staging_cleared = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        ffi_staging_cleared,
+        "aborted FFI upload left staging files under blobs/.tmp"
+    );
+
+    ffi_client.close().await.unwrap();
+    drop(ffi_host);
+}
+
+#[tokio::test]
+async fn download_stream_rejects_invalid_name_and_empty_data_chunk() {
+    use tokio_stream::wrappers::ReceiverStream;
+
+    enum Mode {
+        InvalidName,
+        EmptyDataChunk,
+    }
+    struct MaliciousArtifactServer {
+        mode: std::sync::Arc<std::sync::Mutex<Mode>>,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    #[tonic::async_trait]
+    impl pb::artifact_service_server::ArtifactService for MaliciousArtifactServer {
+        async fn put_artifact(
+            &self,
+            _request: tonic::Request<tonic::Streaming<pb::PutArtifactChunk>>,
+        ) -> std::result::Result<tonic::Response<pb::ArtifactMeta>, tonic::Status> {
+            Err(tonic::Status::unimplemented("not used"))
+        }
+        async fn get_artifact_meta(
+            &self,
+            _request: tonic::Request<pb::ArtifactRef>,
+        ) -> std::result::Result<tonic::Response<pb::ArtifactMeta>, tonic::Status> {
+            Err(tonic::Status::unimplemented("not used"))
+        }
+        type GetArtifactStream =
+            ReceiverStream<std::result::Result<pb::GetArtifactChunk, tonic::Status>>;
+        async fn get_artifact(
+            &self,
+            request: tonic::Request<pb::ArtifactRef>,
+        ) -> std::result::Result<tonic::Response<Self::GetArtifactStream>, tonic::Status> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let target = request.into_inner();
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let payload = b"ok".to_vec();
+            let name = match *self.mode.lock().unwrap() {
+                Mode::InvalidName => "../evil.txt",
+                Mode::EmptyDataChunk => "valid.txt",
+            };
+            let include_empty = matches!(*self.mode.lock().unwrap(), Mode::EmptyDataChunk);
+            let art = pb::ArtifactMeta {
+                id: target.id,
+                scope: target.scope.unwrap_or_else(|| "default".into()),
+                sha256: digest(&payload),
+                mime: "text/plain".into(),
+                name: name.into(),
+                size: payload.len() as u64,
+                origin: "model_generated".into(),
+                created_at_ms: now_ms(),
+            };
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(Ok(pb::GetArtifactChunk {
+                        payload: Some(pb::get_artifact_chunk::Payload::Meta(art)),
+                    }))
+                    .await;
+                if include_empty {
+                    let _ = tx
+                        .send(Ok(pb::GetArtifactChunk {
+                            payload: Some(pb::get_artifact_chunk::Payload::Data(Vec::new())),
+                        }))
+                        .await;
+                }
+                let _ = tx
+                    .send(Ok(pb::GetArtifactChunk {
+                        payload: Some(pb::get_artifact_chunk::Payload::Data(payload)),
+                    }))
+                    .await;
+            });
+            Ok(tonic::Response::new(ReceiverStream::new(rx)))
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let mode = Arc::new(Mutex::new(Mode::InvalidName));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server_mode = mode.clone();
+    let server_calls = calls.clone();
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(pb::artifact_service_server::ArtifactServiceServer::new(
+                MaliciousArtifactServer {
+                    mode: server_mode,
+                    calls: server_calls,
+                },
+            ))
+            .serve_with_incoming_shutdown(
+                tokio_stream::wrappers::TcpListenerStream::new(listener),
+                async {
+                    let _ = stopped.await;
+                },
+            )
+            .await
+            .unwrap();
+    });
+    let client = RpcClient::network(&endpoint, TOKEN, None, None)
+        .await
+        .unwrap();
+    let local_store = Store::open(&temp.path().join("local-store")).unwrap();
+    let dest_dir = temp.path().join("dest");
+    std::fs::create_dir_all(&dest_dir).unwrap();
+    let target = pb::ArtifactRef {
+        scope: Some("default".into()),
+        id: "art_1".into(),
+    };
+
+    let trailing_sep = format!("{}/", dest_dir.display());
+    for invalid_dest in ["", ".", "..", "/", &trailing_sep] {
+        assert_eq!(
+            client
+                .get_artifact_to_file(target.clone(), std::path::Path::new(invalid_dest))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidRequest,
+            "expected InvalidRequest for {invalid_dest:?}"
+        );
+    }
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "invalid destination path must fail before opening RPC stream"
+    );
+
+    for expected_mode in [Mode::InvalidName, Mode::EmptyDataChunk] {
+        *mode.lock().unwrap() = expected_mode;
+        assert_eq!(
+            client
+                .get_artifact_bytes(target.clone())
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidRequest
+        );
+        let dest_file = dest_dir.join("out.txt");
+        assert_eq!(
+            client
+                .get_artifact_to_file(target.clone(), &dest_file)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidRequest
+        );
+        assert!(!dest_file.exists());
+        assert_eq!(
+            client
+                .download_artifact_to_store(&local_store, "default", "art_1", "remote")
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidRequest
+        );
+    }
+
+    let tmps: Vec<_> = std::fs::read_dir(&dest_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert!(tmps.is_empty());
+
+    drop(client);
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}

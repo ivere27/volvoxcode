@@ -1,0 +1,83 @@
+//! Model transport contract for the agent loop.
+use crate::domain::{Message, StepTiming, ThoughtBlock, TokenUsage, ToolCall, ToolDefinition};
+
+/// Structured model step input carrying typed messages, JSON Schema tools, and a text fallback.
+#[derive(Debug, Clone)]
+pub struct AgentStepRequest {
+    /// 1-based step index in the current agent run.
+    pub step: usize,
+    /// Incremental messages for this step (e.g. initial `[System, User]`, or `[Tool, ...]`).
+    pub messages: Vec<Message>,
+    /// Optional full compacted message history sent after context compaction or in stateless mode.
+    pub compacted_messages: Option<Vec<Message>>,
+    /// Declared tools in JSON Schema format (non-empty when native tools are active).
+    pub tools: Vec<ToolDefinition>,
+    /// True on step 1 of an agent run.
+    pub is_first_step: bool,
+    /// Rendered plain-text fallback prompt for text-only / Web providers and mock backends.
+    pub fallback_prompt: String,
+}
+
+/// Structured model step output carrying prose text, native tool calls, thoughts, timing, and token usage.
+#[derive(Debug, Clone, Default)]
+pub struct AgentStepResponse {
+    pub text: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub thoughts: Vec<ThoughtBlock>,
+    pub timing: StepTiming,
+    pub usage: Option<TokenUsage>,
+    pub finish_reason: Option<String>,
+}
+
+pub trait AgentBackend: Send {
+    fn set_events(&mut self, _events: super::EventSink) {}
+    fn set_cancel(&mut self, _cancel: super::CancelToken) {}
+    fn retry_safe(&self) -> bool {
+        false
+    }
+    /// Whether this backend supports native JSON Schema `tools[]` and `Role::Tool` roundtrips.
+    fn supports_native_tools(&mut self) -> bool {
+        false
+    }
+    /// Optional context window size (in tokens) reported by the underlying provider.
+    fn context_window(&mut self) -> Option<u32> {
+        None
+    }
+    fn add_artifacts(&mut self, artifacts: &[String]) -> Result<(), String> {
+        if artifacts.is_empty() {
+            Ok(())
+        } else {
+            Err("backend does not support attachments".into())
+        }
+    }
+    /// Replace ephemeral tool images for the next model call, without retaining user files.
+    fn set_step_artifacts(&mut self, artifacts: &[String]) -> Result<(), String> {
+        if artifacts.is_empty() {
+            Ok(())
+        } else {
+            Err("backend does not support tool images".into())
+        }
+    }
+    fn reset_session(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn ask_step(
+        &mut self,
+        prompt: &str,
+        is_first_step: bool,
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<String, String>;
+
+    /// Execute one structured agent step. Defaults to delegating to `ask_step` with `fallback_prompt`.
+    fn ask_structured(
+        &mut self,
+        req: &AgentStepRequest,
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<AgentStepResponse, String> {
+        let text = self.ask_step(&req.fallback_prompt, req.is_first_step, on_chunk)?;
+        Ok(AgentStepResponse {
+            text,
+            ..Default::default()
+        })
+    }
+}

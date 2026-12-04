@@ -1,0 +1,123 @@
+syntax = "proto3";
+package volvox.v1;
+option java_package = "io.volvox.v1";
+option java_multiple_files = true;
+
+import "volvox/v1/common.proto";
+
+// =============================================================================
+// Multi-Channel Routing, Adapters & Delivery Cursors
+// =============================================================================
+
+service ChannelService {
+  rpc RegisterChannel(RegisterChannelRequest) returns (Channel);
+  rpc HeartbeatChannel(ChannelRef) returns (Channel);
+  rpc UnregisterChannel(ChannelRef) returns (Empty);
+  rpc ListChannels(Empty) returns (ChannelList);
+  rpc UpsertBinding(UpsertBindingRequest) returns (ChannelBinding);
+  rpc ListBindings(ListBindingsRequest) returns (ChannelBindingList);
+  rpc DeleteBinding(BindingRef) returns (Empty);
+
+  // Called by channel adapters after delivering events externally to prevent loss/duplicates.
+  // Tracked per (binding_id, session_id) so multi-session bindings never overwrite each other.
+  rpc AckDelivery(AckDeliveryRequest) returns (Empty);
+}
+
+enum ChannelKind {
+  CHANNEL_KIND_UNSPECIFIED = 0;
+  CHANNEL_KIND_TUI = 1;
+  CHANNEL_KIND_APP = 2;
+  CHANNEL_KIND_TELEGRAM = 3;
+  CHANNEL_KIND_SLACK = 4;
+  CHANNEL_KIND_DISCORD = 5;
+  CHANNEL_KIND_WEBHOOK = 6;
+  CHANNEL_KIND_CLI = 7;
+}
+
+enum RoutingPolicy {
+  ROUTING_POLICY_UNSPECIFIED = 0;
+  ROUTING_POLICY_FIXED_SESSION = 1;
+  ROUTING_POLICY_WORKSPACE_THREAD_PER_SESSION = 2;
+  ROUTING_POLICY_SWITCHABLE_INBOX = 3;
+}
+
+message ChannelCapabilities {
+  bool streaming_deltas = 1;
+  bool message_edit = 2;
+  bool interactive_buttons = 3;
+  bool threads = 4;
+  bool media_upload = 5;
+  uint32 max_message_chars = 6;
+}
+
+message Channel {
+  string id = 1;
+  ChannelKind kind = 2;
+  string display_name = 3;
+  ChannelCapabilities capabilities = 4;
+  bool online = 5;
+  int64 last_seen_ms = 6;
+}
+
+message RegisterChannelRequest {
+  string id = 1;
+  ChannelKind kind = 2;
+  string display_name = 3;
+  ChannelCapabilities capabilities = 4;
+}
+
+message ChannelRef {
+  string id = 1;
+}
+
+message ChannelList {
+  repeated Channel channels = 1;
+}
+
+message BindingRef {
+  string id = 1;
+}
+
+message ChannelBinding {
+  string id = 1;
+  string channel_id = 2;
+  string external_chat_id = 3;
+  optional string external_thread_id = 4;
+  RoutingPolicy routing_policy = 5;
+  string workspace_id = 6;
+  optional string session_id = 7;
+  repeated string allowed_actor_ids = 8; // Default-deny whitelist for external actors
+  bool allow_approvals = 9;
+  int64 last_delivered_seq = 10;
+  int64 updated_at_ms = 11;
+  // Per-session delivery cursors keyed by session_id (populated for multi-session bindings).
+  map<string, int64> session_delivered_seqs = 12;
+}
+
+message UpsertBindingRequest {
+  optional string id = 1;
+  string channel_id = 2;
+  string external_chat_id = 3;
+  optional string external_thread_id = 4;
+  RoutingPolicy routing_policy = 5;
+  string workspace_id = 6;
+  optional string session_id = 7;
+  repeated string allowed_actor_ids = 8;
+  bool allow_approvals = 9;
+}
+
+message ListBindingsRequest {
+  optional string channel_id = 1;
+  optional string workspace_id = 2;
+  optional string session_id = 3;
+}
+
+message ChannelBindingList {
+  repeated ChannelBinding bindings = 1;
+}
+
+message AckDeliveryRequest {
+  string binding_id = 1;
+  int64 delivered_seq = 2;
+  string session_id = 3;
+}
