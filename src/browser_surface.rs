@@ -658,9 +658,10 @@ mod win32_surface {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, STILL_ACTIVE},
         System::Threading::{
-            GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
-            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+            GetCurrentThreadId, GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW,
+            TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
         },
+        UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
         UI::Input::KeyboardAndMouse::{
             SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
             MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
@@ -668,14 +669,19 @@ mod win32_surface {
             MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
         },
         UI::WindowsAndMessaging::{
-            EnumWindows, GetClassNameW, GetSystemMetrics, GetWindow, GetWindowLongPtrW,
-            GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-            IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow, SetLayeredWindowAttributes,
-            SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_OWNER, HWND_BOTTOM,
-            HWND_TOP, LWA_ALPHA, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            DispatchMessageW, EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW,
+            GetMessageW, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect,
+            GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+            IsWindowVisible, IsZoomed, PeekMessageW, PostThreadMessageW, SetForegroundWindow,
+            SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+            TranslateMessage, CHILDID_SELF, EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, GA_PARENT,
+            GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_BOTTOM, HWND_TOP, LWA_ALPHA, MSG, OBJID_WINDOW,
+            PM_NOREMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
             SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-            WS_EX_TRANSPARENT,
+            SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, WINEVENT_OUTOFCONTEXT, WM_QUIT,
+            WM_USER, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_LAYERED,
+            WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+            WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
         },
     };
 
@@ -916,8 +922,63 @@ mod win32_surface {
     }
 
     pub fn list_chrome_windows_with_titles(pid: u32) -> Vec<WinChromeWindow> {
+        list_chrome_windows_with_titles_in(pid, None)
+    }
+
+    /// Collects direct `Chrome_WidgetWin_1` children of `parent` owned by `pid` (windows the
+    /// Hub has already embedded via `embed_hwnd`).
+    fn collect_embedded_chrome_windows(pid: u32, parent: HWND) -> Vec<isize> {
+        struct ChildCtx {
+            pid: u32,
+            parent: HWND,
+            handles: Vec<isize>,
+        }
+        unsafe extern "system" fn child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = &mut *(lparam as *mut ChildCtx);
+            if GetAncestor(hwnd, GA_PARENT) != ctx.parent {
+                return 1;
+            }
+            let mut win_pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut win_pid);
+            if win_pid != ctx.pid {
+                return 1;
+            }
+            let mut class_buf = [0u16; 64];
+            let len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+            if len <= 0
+                || String::from_utf16_lossy(&class_buf[..len as usize]) != "Chrome_WidgetWin_1"
+            {
+                return 1;
+            }
+            ctx.handles.push(hwnd as isize);
+            1
+        }
+        let mut ctx = ChildCtx {
+            pid,
+            parent,
+            handles: Vec::new(),
+        };
+        unsafe {
+            EnumChildWindows(
+                parent,
+                Some(child_proc),
+                &mut ctx as *mut ChildCtx as LPARAM,
+            );
+        }
+        ctx.handles
+    }
+
+    /// Lists top-level Chrome windows of `pid` plus those already embedded in `parent`.
+    pub fn list_chrome_windows_with_titles_in(
+        pid: u32,
+        parent: Option<isize>,
+    ) -> Vec<WinChromeWindow> {
         let mut handles = collect_chrome_windows(pid, false);
+        if let Some(p) = parent {
+            handles.extend(collect_embedded_chrome_windows(pid, p as HWND));
+        }
         handles.sort_unstable();
+        handles.dedup();
         handles
             .into_iter()
             .enumerate()
@@ -956,10 +1017,33 @@ mod win32_surface {
             .collect()
     }
 
+    /// Returns true if `raw` is an unowned top-level `Chrome_WidgetWin_1` window (not yet
+    /// embedded as a `WS_CHILD`).
+    pub fn is_top_level_chrome_window(raw: isize) -> bool {
+        let hwnd = raw as HWND;
+        unsafe {
+            if hwnd.is_null() || IsWindow(hwnd) == 0 {
+                return false;
+            }
+            if (GetWindowLongPtrW(hwnd, GWL_STYLE) & (WS_CHILD as isize)) != 0 {
+                return false;
+            }
+            if !GetWindow(hwnd, GW_OWNER).is_null() {
+                return false;
+            }
+            let mut class_buf = [0u16; 64];
+            let len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+            len > 0 && String::from_utf16_lossy(&class_buf[..len as usize]) == "Chrome_WidgetWin_1"
+        }
+    }
+
     pub fn cloak_hwnd(raw: isize) {
         let hwnd = raw as HWND;
         unsafe {
             if IsWindow(hwnd) == 0 {
+                return;
+            }
+            if (GetWindowLongPtrW(hwnd, GWL_STYLE) & (WS_CHILD as isize)) != 0 {
                 return;
             }
             let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -969,6 +1053,283 @@ mod win32_surface {
                 | (WS_EX_TRANSPARENT as isize);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, cloaked_ex);
             SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+            SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
+    fn cloak_all_top_level_chrome_windows(pid: u32) {
+        if pid == 0 {
+            return;
+        }
+        unsafe extern "system" fn sweep_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let target_pid = lparam as u32;
+            let mut win_pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut win_pid);
+            if win_pid == target_pid && is_top_level_chrome_window(hwnd as isize) {
+                cloak_hwnd(hwnd as isize);
+            }
+            1
+        }
+        unsafe {
+            EnumWindows(Some(sweep_proc), pid as LPARAM);
+        }
+    }
+
+    unsafe extern "system" fn launch_cloak_event_proc(
+        _hook: HWINEVENTHOOK,
+        _event: u32,
+        hwnd: HWND,
+        id_object: i32,
+        id_child: i32,
+        _event_thread: u32,
+        _event_time: u32,
+    ) {
+        if hwnd.is_null() || id_object != OBJID_WINDOW || id_child != CHILDID_SELF as i32 {
+            return;
+        }
+        if is_top_level_chrome_window(hwnd as isize) {
+            cloak_hwnd(hwnd as isize);
+        }
+    }
+
+    /// RAII guard that hooks `EVENT_OBJECT_CREATE` / `EVENT_OBJECT_SHOW` for a freshly spawned
+    /// Chrome `pid` so its top-level `Chrome_WidgetWin_1` is cloaked (`WS_EX_TOOLWINDOW` +
+    /// `WS_EX_LAYERED` alpha=0) *before* its first frame or taskbar button can appear.
+    pub struct WinLaunchCloakGuard {
+        thread_id: u32,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl WinLaunchCloakGuard {
+        pub fn start(pid: u32) -> Self {
+            if pid == 0 {
+                return Self {
+                    thread_id: 0,
+                    handle: None,
+                };
+            }
+            let (tx, rx) = std::sync::mpsc::sync_channel::<u32>(1);
+            let handle = std::thread::Builder::new()
+                .name("vxc-win-cloak-guard".into())
+                .spawn(move || unsafe {
+                    let mut msg: MSG = std::mem::zeroed();
+                    // Force message queue creation before sending our thread ID to the parent.
+                    PeekMessageW(
+                        &mut msg,
+                        std::ptr::null_mut(),
+                        WM_USER,
+                        WM_USER,
+                        PM_NOREMOVE,
+                    );
+                    let hook = SetWinEventHook(
+                        EVENT_OBJECT_CREATE,
+                        EVENT_OBJECT_SHOW,
+                        std::ptr::null_mut(),
+                        Some(launch_cloak_event_proc),
+                        pid,
+                        0,
+                        WINEVENT_OUTOFCONTEXT,
+                    );
+                    // Sweep any window already created in the tiny gap after CreateProcess.
+                    cloak_all_top_level_chrome_windows(pid);
+                    let _ = tx.send(GetCurrentThreadId());
+                    while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    if !hook.is_null() {
+                        UnhookWinEvent(hook);
+                    }
+                })
+                .ok();
+            let thread_id = if handle.is_some() {
+                rx.recv_timeout(std::time::Duration::from_millis(250))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            Self { thread_id, handle }
+        }
+    }
+
+    impl Drop for WinLaunchCloakGuard {
+        fn drop(&mut self) {
+            if self.thread_id != 0 {
+                unsafe {
+                    PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+                }
+            }
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    pub fn start_launch_cloak_guard(pid: u32) -> WinLaunchCloakGuard {
+        WinLaunchCloakGuard::start(pid)
+    }
+
+    fn original_styles() -> &'static Mutex<HashMap<isize, (isize, isize)>> {
+        static MAP: OnceLock<Mutex<HashMap<isize, (isize, isize)>>> = OnceLock::new();
+        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Reparents a Chrome top-level window into `parent` as a borderless child (single
+    /// taskbar entry) and positions it at client coords `(x, y, w, h)`. `front` raises it.
+    pub fn embed_hwnd(
+        raw: isize,
+        parent: isize,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        front: bool,
+    ) -> bool {
+        let hwnd = raw as HWND;
+        let parent_hwnd = parent as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return false;
+            }
+            let z = if front { HWND_TOP } else { HWND_BOTTOM };
+            if GetAncestor(hwnd, GA_PARENT) != parent_hwnd {
+                if IsZoomed(hwnd) != 0 || IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let clean_ex = (ex
+                    & !((WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED) as isize))
+                    | (WS_EX_APPWINDOW as isize);
+                if let Ok(mut map) = original_styles().lock() {
+                    map.entry(raw)
+                        .or_insert((style & !(WS_CHILD as isize), clean_ex));
+                }
+                let child_style = (style
+                    & !((WS_POPUP
+                        | WS_CAPTION
+                        | WS_THICKFRAME
+                        | WS_SYSMENU
+                        | WS_MINIMIZEBOX
+                        | WS_MAXIMIZEBOX) as isize))
+                    | ((WS_CHILD | WS_CLIPSIBLINGS) as isize);
+                let child_ex = ex
+                    & !((WS_EX_APPWINDOW | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED)
+                        as isize);
+                let was_layered = (ex & (WS_EX_LAYERED as isize)) != 0;
+
+                // Keep any existing WS_EX_LAYERED (alpha=0) cloak intact while reparenting and
+                // moving into the Hub viewport so Chrome never flashes opaque at its old coords.
+                SetWindowLongPtrW(hwnd, GWL_STYLE, child_style);
+                if SetParent(hwnd, parent_hwnd).is_null() {
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+                    return false;
+                }
+                SetWindowPos(
+                    hwnd,
+                    z,
+                    x,
+                    y,
+                    w.max(1),
+                    h.max(1),
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+                if was_layered {
+                    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+                }
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, child_ex);
+                SetWindowPos(
+                    hwnd,
+                    z,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+                return true;
+            }
+            SetWindowPos(
+                hwnd,
+                z,
+                x,
+                y,
+                w.max(1),
+                h.max(1),
+                SWP_SHOWWINDOW | SWP_NOACTIVATE,
+            );
+            true
+        }
+    }
+
+    /// Detaches an embedded Chrome window back to a cloaked top-level window without flashing
+    /// on screen or in the taskbar.
+    pub fn detach_and_cloak_hwnd(raw: isize) {
+        let hwnd = raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            let saved = original_styles()
+                .lock()
+                .ok()
+                .and_then(|mut m| m.remove(&raw));
+            let (style, orig_ex) = saved.unwrap_or_else(|| {
+                let cur = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                (
+                    (cur & !((WS_CHILD | WS_POPUP) as isize)) | (WS_OVERLAPPEDWINDOW as isize),
+                    GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | (WS_EX_APPWINDOW as isize),
+                )
+            });
+            let cloaked_ex = (orig_ex & !(WS_EX_APPWINDOW as isize))
+                | (WS_EX_TOOLWINDOW as isize)
+                | (WS_EX_LAYERED as isize)
+                | (WS_EX_TRANSPARENT as isize);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, cloaked_ex);
+            SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+            SetParent(hwnd, std::ptr::null_mut());
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+            SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
+    /// Detaches an embedded Chrome window back to a top-level window with its original styles.
+    pub fn detach_hwnd(raw: isize) {
+        let hwnd = raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            let saved = original_styles()
+                .lock()
+                .ok()
+                .and_then(|mut m| m.remove(&raw));
+            SetParent(hwnd, std::ptr::null_mut());
+            let (style, ex) = saved.unwrap_or_else(|| {
+                let cur = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                (
+                    (cur & !((WS_CHILD | WS_POPUP) as isize)) | (WS_OVERLAPPEDWINDOW as isize),
+                    GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | (WS_EX_APPWINDOW as isize),
+                )
+            });
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
             SetWindowPos(
                 hwnd,
                 HWND_BOTTOM,
@@ -1155,9 +1516,14 @@ pub fn windows_clear_cache(port: u16) {
 
 #[cfg(target_os = "windows")]
 pub use win32_surface::{
-    cloak_hwnd as windows_cloak_hwnd, get_hwnd_rect as windows_get_hwnd_rect,
+    cloak_hwnd as windows_cloak_hwnd, detach_and_cloak_hwnd as windows_detach_and_cloak_hwnd,
+    detach_hwnd as windows_detach_hwnd, embed_hwnd as windows_embed_hwnd,
+    get_hwnd_rect as windows_get_hwnd_rect,
+    is_top_level_chrome_window as windows_is_top_level_chrome_window,
     list_chrome_windows_with_titles as windows_list_chrome_windows,
-    uncloak_and_dock_hwnd as windows_uncloak_and_dock_hwnd, WinChromeWindow,
+    list_chrome_windows_with_titles_in as windows_list_chrome_windows_in,
+    start_launch_cloak_guard as windows_start_launch_cloak_guard,
+    uncloak_and_dock_hwnd as windows_uncloak_and_dock_hwnd, WinChromeWindow, WinLaunchCloakGuard,
 };
 
 // ============================================================================
