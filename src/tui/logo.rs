@@ -1153,11 +1153,7 @@ fn eval_cleavage(pose: &mut VolvoxPose, u: f64) {
             } else {
                 -1.0
             };
-            let sy = if matches!(k, 0 | 1 | 2 | 3) {
-                -1.0
-            } else {
-                1.0
-            };
+            let sy = if matches!(k, 0..=3) { -1.0 } else { 1.0 };
             let theta = (k as f64 + 0.5) * (TAU / CELLS as f64);
             let ox = 3.2 * theta.cos();
             let oy = -3.2 * theta.sin();

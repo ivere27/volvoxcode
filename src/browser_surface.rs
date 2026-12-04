@@ -434,7 +434,7 @@ pub const HUB_ICON_ICNS: &[u8] = include_bytes!("../assets/icons/volvox.icns");
 /// Extracts the PNG payload from a multi-size ICO matching `target_size` (or the closest
 /// available frame if an exact match is absent).
 pub fn ico_png_frame(ico: &[u8], target_size: u32) -> Option<&[u8]> {
-    if ico.len() < 6 || &ico[0..4] != &[0, 0, 1, 0] {
+    if ico.len() < 6 || ico[0..4] != [0, 0, 1, 0] {
         return None;
     }
     let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
@@ -455,7 +455,7 @@ pub fn ico_png_frame(ico: &[u8], target_size: u32) -> Option<&[u8]> {
             continue;
         }
         let payload = &ico[offset..offset + size];
-        if payload.len() < 8 || &payload[..8] != &[137, 80, 78, 71, 13, 10, 26, 10] {
+        if payload.len() < 8 || payload[..8] != [137, 80, 78, 71, 13, 10, 26, 10] {
             continue;
         }
         let diff = w.abs_diff(target_size);
@@ -473,7 +473,7 @@ pub fn png_to_net_wm_icon_words(png: &[u8]) -> Option<Vec<u32>> {
     use flate2::read::ZlibDecoder;
     use std::io::Read;
 
-    if png.len() < 8 || &png[..8] != &[137, 80, 78, 71, 13, 10, 26, 10] {
+    if png.len() < 8 || png[..8] != [137, 80, 78, 71, 13, 10, 26, 10] {
         return None;
     }
     let mut pos = 8usize;
