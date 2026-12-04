@@ -3277,24 +3277,10 @@ impl State {
                     }
                     self.conversation_id = None;
                     self.conversation_temporary = None;
-                    self.pending_temporary = None;
                     self.reset_temporary_to_preference();
                     self.files.clear();
-                    self.in_chars = 0;
-                    self.out_chars = 0;
-                    self.in_tokens = 0;
-                    self.out_tokens = 0;
-                    self.active_model = None;
                     self.phase = "ready".into();
-                    self.copy_response.clear();
-                    self.subagents.clear();
-                    self.tool_approvals.clear();
-                    self.answered_approvals.clear();
-                    self.inspector_zoom = false;
-                    self.inspector_zoom_scroll = 0;
-                    self.reset_scroll();
-                    self.clear_selection();
-                    self.clear_painted_regions();
+                    self.reset_conversation_state();
                     if command == "/clear" {
                         self.transcript.clear();
                         self.tool_blocks.clear();
