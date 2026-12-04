@@ -3,6 +3,7 @@ pub mod bench;
 pub mod build;
 pub mod generate;
 pub mod github;
+pub mod icons;
 pub mod publish;
 
 pub(crate) fn next_flag_value<'a>(

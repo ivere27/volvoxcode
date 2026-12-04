@@ -124,6 +124,7 @@ message ProviderConnection {
   string server_id = 3;
   bool connected = 4;
   string error = 5;
+  optional uint32 connected_clients = 6;
 }
 
 message AccountStatus {

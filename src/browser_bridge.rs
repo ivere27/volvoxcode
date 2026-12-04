@@ -631,6 +631,18 @@ pub fn run_viewer(cfg: &ViewerConfig) -> Result<(), String> {
         open_windows.len(),
     );
     set_window_title(&host_conn, host_win, net_wm_name, utf8_string, &title);
+    if let Ok(net_wm_icon) = intern_atom(&host_conn, b"_NET_WM_ICON") {
+        let icon_words = crate::browser_surface::hub_net_wm_icon_data();
+        if !icon_words.is_empty() {
+            let _ = host_conn.change_property32(
+                PropMode::REPLACE,
+                host_win,
+                net_wm_icon,
+                AtomEnum::CARDINAL,
+                &icon_words,
+            );
+        }
+    }
     let _ = set_fixed_size_hints(&host_conn, host_win, view_w, host_win_h);
 
     let mut host_shm_seg: Option<shm::Seg> = None;

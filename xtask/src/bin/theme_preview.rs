@@ -14,6 +14,10 @@
 //!   q / Esc / Ctrl-C                   : quit
 
 #[allow(dead_code)]
+#[path = "../../../src/tui/logo.rs"]
+mod logo;
+
+#[allow(dead_code)]
 #[path = "../../../src/tui/theme.rs"]
 mod theme;
 
@@ -30,18 +34,11 @@ use std::{
     fs,
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use theme::{Theme, ThemeCatalog};
 
 const REPO_THEMES_JSON: &str = "src/tui/themes.json";
-
-const fn rgb(hex: u32) -> Color {
-    Color::Rgb {
-        r: (hex >> 16) as u8,
-        g: (hex >> 8) as u8,
-        b: hex as u8,
-    }
-}
 
 #[derive(Clone)]
 struct Span {
@@ -318,7 +315,7 @@ fn main() -> io::Result<()> {
                 std::process::exit(1);
             });
         let mut out = io::stdout();
-        render_fullscreen(&mut out, &catalog, idx, 128, 42, false, None)?;
+        render_fullscreen(&mut out, &catalog, idx, 128, 42, false, None, 0)?;
         queue!(out, ResetColor, Print("\n"))?;
         out.flush()?;
         return Ok(());
@@ -331,7 +328,7 @@ fn main() -> io::Result<()> {
             .iter()
             .position(|t| t.id == "volvox")
             .unwrap_or(0);
-        render_fullscreen(&mut out, &catalog, idx, 128, 42, false, None)?;
+        render_fullscreen(&mut out, &catalog, idx, 128, 42, false, None, 0)?;
         queue!(out, ResetColor, Print("\n"))?;
         out.flush()?;
         return Ok(());
@@ -343,77 +340,116 @@ fn main() -> io::Result<()> {
         .or_else(|| catalog.themes.iter().position(|t| t.id == "volvox"))
         .unwrap_or(0);
     let mut status_notice: Option<String> = None;
+    let anim_started = Instant::now();
+    let mut last_tick: Option<u128> = None;
+    let mut needs_redraw = true;
+    let mut last_size = (0usize, 0usize);
 
     terminal::enable_raw_mode()?;
     let _guard = TermGuard;
     let mut out = io::stdout();
+    let mut frame_buf: Vec<u8> = Vec::with_capacity(32 * 1024);
     execute!(out, EnterAlternateScreen, cursor::Hide)?;
     let mut last_osc_bg: Option<Color> = None;
 
     loop {
-        let (cols, rows) = terminal::size().unwrap_or((120, 40));
-        let cur_bg = catalog.themes[selected].background;
-        if last_osc_bg != Some(cur_bg) {
-            sync_terminal_bg(&mut out, cur_bg)?;
-            last_osc_bg = Some(cur_bg);
+        let elapsed_ms = anim_started.elapsed().as_millis();
+        let tick = elapsed_ms / logo::LOGO_FRAME_MS;
+        if needs_redraw {
+            let (cols, rows) = terminal::size().unwrap_or((120, 40));
+            last_size = (cols as usize, rows as usize);
+            let cur_bg = catalog.themes[selected].background;
+            if last_osc_bg != Some(cur_bg) {
+                sync_terminal_bg(&mut out, cur_bg)?;
+                last_osc_bg = Some(cur_bg);
+            }
+            frame_buf.clear();
+            render_fullscreen(
+                &mut frame_buf,
+                &catalog,
+                selected,
+                last_size.0,
+                last_size.1,
+                true,
+                status_notice.as_deref(),
+                elapsed_ms,
+            )?;
+            out.write_all(&frame_buf)?;
+            out.flush()?;
+            last_tick = Some(tick);
+            needs_redraw = false;
+        } else if last_tick != Some(tick) {
+            // Fast path: repaint only the bottom Volvox Animation Gallery rows in-place.
+            frame_buf.clear();
+            render_gallery_patch(
+                &mut frame_buf,
+                &catalog.themes[selected],
+                last_size.0,
+                last_size.1,
+                elapsed_ms,
+            )?;
+            if !frame_buf.is_empty() {
+                out.write_all(&frame_buf)?;
+                out.flush()?;
+            }
+            last_tick = Some(tick);
         }
-        render_fullscreen(
-            &mut out,
-            &catalog,
-            selected,
-            cols as usize,
-            rows as usize,
-            true,
-            status_notice.as_deref(),
-        )?;
-        out.flush()?;
+
+        if !event::poll(Duration::from_millis(40))? {
+            continue;
+        }
 
         match event::read()? {
-            Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
-                KeyCode::Char('q') | KeyCode::Esc => break,
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
-                KeyCode::Char('r') => {
-                    let current_id = catalog.themes[selected].id.clone();
-                    catalog = load_preview_catalog(&extra_paths);
-                    selected = catalog
-                        .themes
-                        .iter()
-                        .position(|t| t.id == current_id)
-                        .unwrap_or(0);
-                    status_notice = Some(if let Some(w) = catalog.warnings.first() {
-                        format!("Reload warning: {w}")
-                    } else if catalog.loaded_files.is_empty() {
-                        "Reloaded (embedded themes.json)".into()
-                    } else {
-                        format!("Reloaded {} file(s)", catalog.loaded_files.len())
-                    });
-                }
-                KeyCode::Up | KeyCode::Char('k') | KeyCode::Left | KeyCode::Char('h') => {
-                    status_notice = None;
-                    selected = if selected == 0 {
-                        catalog.themes.len() - 1
-                    } else {
-                        selected - 1
-                    };
-                }
-                KeyCode::Down
-                | KeyCode::Char('j')
-                | KeyCode::Right
-                | KeyCode::Char('l')
-                | KeyCode::Tab => {
-                    status_notice = None;
-                    selected = (selected + 1) % catalog.themes.len();
-                }
-                KeyCode::Char(c @ '1'..='9') => {
-                    status_notice = None;
-                    let idx = (c as usize) - ('1' as usize);
-                    if idx < catalog.themes.len() {
-                        selected = idx;
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                needs_redraw = true;
+                match key.code {
+                    KeyCode::Char('q') | KeyCode::Esc => break,
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
+                    KeyCode::Char('r') => {
+                        let current_id = catalog.themes[selected].id.clone();
+                        catalog = load_preview_catalog(&extra_paths);
+                        selected = catalog
+                            .themes
+                            .iter()
+                            .position(|t| t.id == current_id)
+                            .unwrap_or(0);
+                        status_notice = Some(if let Some(w) = catalog.warnings.first() {
+                            format!("Reload warning: {w}")
+                        } else if catalog.loaded_files.is_empty() {
+                            "Reloaded (embedded themes.json)".into()
+                        } else {
+                            format!("Reloaded {} file(s)", catalog.loaded_files.len())
+                        });
                     }
+                    KeyCode::Up | KeyCode::Char('k') | KeyCode::Left | KeyCode::Char('h') => {
+                        status_notice = None;
+                        selected = if selected == 0 {
+                            catalog.themes.len() - 1
+                        } else {
+                            selected - 1
+                        };
+                    }
+                    KeyCode::Down
+                    | KeyCode::Char('j')
+                    | KeyCode::Right
+                    | KeyCode::Char('l')
+                    | KeyCode::Tab => {
+                        status_notice = None;
+                        selected = (selected + 1) % catalog.themes.len();
+                    }
+                    KeyCode::Char(c @ '1'..='9') => {
+                        status_notice = None;
+                        let idx = (c as usize) - ('1' as usize);
+                        if idx < catalog.themes.len() {
+                            selected = idx;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
-            Event::Resize(_, _) => {}
+            }
+            Event::Resize(_, _) => {
+                needs_redraw = true;
+            }
             _ => {}
         }
     }
@@ -425,69 +461,41 @@ fn build_left_pane(t: &Theme) -> Vec<Line> {
     let bg = t.background;
     let s = &t.syntax;
 
-    // Exact Volvox algae startup banner colors from src/tui/reducer.rs
-    let membrane_top = rgb(0x3BB873);
-    let membrane = rgb(0x2E9E62);
-    let membrane_bottom = rgb(0x237D4E);
-    let colony_lime = rgb(0x88C938);
-    let colony_emerald = rgb(0x26A65B);
-    let colony_deep = rgb(0x1B7A4C);
-    let spore = rgb(0x6CBF64);
-
-    vec![
-        // Startup banner
+    let info_rows: [Vec<Span>; 4] = [
         vec![
-            Span::new("   ", t.text, bg),
-            Span::new("⡠⠔⠊⠉⠉⠑⠢⢄", membrane_top, bg).bold(),
-            Span::new("      ", t.text, bg),
             Span::new("volvoxcode X.Y.Z", t.text, bg).bold(),
             Span::new(" (ui)", t.muted, bg),
         ],
-        vec![
-            Span::new("  ", t.text, bg),
-            Span::new("⡰⠁", membrane, bg),
-            Span::new(" ", t.text, bg),
-            Span::new("⠛", colony_lime, bg).bold(),
-            Span::new(" ", t.text, bg),
-            Span::new("⠂", spore, bg),
-            Span::new(" ", t.text, bg),
-            Span::new("⠶", colony_emerald, bg).bold(),
-            Span::new("⠈⢆", membrane, bg),
-            Span::new("     ", t.text, bg),
-            Span::new("provider · default", t.muted, bg),
-        ],
-        vec![
-            Span::new("  ", t.text, bg),
-            Span::new("⡇", membrane, bg),
-            Span::new(" ", t.text, bg),
-            Span::new("⠄", spore, bg),
-            Span::new(" ", t.text, bg),
-            Span::new("⣤", colony_deep, bg).bold(),
-            Span::new(" ", t.text, bg),
-            Span::new("⠛", colony_lime, bg).bold(),
-            Span::new(" ", t.text, bg),
-            Span::new("⠐", spore, bg),
-            Span::new("⢸", membrane, bg),
-            Span::new("     ", t.text, bg),
-            Span::new("volvox-coder (high)", t.text, bg),
-        ],
-        vec![
-            Span::new("  ", t.text, bg),
-            Span::new("⠱⡀", membrane_bottom, bg),
-            Span::new(" ", t.text, bg),
-            Span::new("⠶", colony_emerald, bg).bold(),
-            Span::new(" ", t.text, bg),
-            Span::new("⠐", spore, bg),
-            Span::new(" ", t.text, bg),
-            Span::new("⠂", colony_lime, bg).bold(),
-            Span::new("⢀⠎", membrane_bottom, bg),
-            Span::new("     ", t.text, bg),
-            Span::new("~/workspace/volvox-demo", t.muted, bg),
-        ],
-        vec![
-            Span::new("   ", t.text, bg),
-            Span::new("⠑⠢⢄⣀⣀⡠⠔⠊", membrane_bottom, bg),
-        ],
+        vec![Span::new("provider · default", t.muted, bg)],
+        vec![Span::new("volvox-coder (high)", t.text, bg)],
+        vec![Span::new("~/workspace/volvox-demo", t.muted, bg)],
+    ];
+    let total_banner_rows = logo::LOGO_ROWS.len().max(info_rows.len());
+    let empty_logo_pad = " ".repeat(logo::LOGO_WIDTH);
+
+    let mut lines: Vec<Line> = Vec::with_capacity(total_banner_rows + 36);
+    for idx in 0..total_banner_rows {
+        let mut line = vec![Span::new("  ", t.text, bg)];
+        if let Some(logo_row) = logo::LOGO_ROWS.get(idx) {
+            for seg in *logo_row {
+                let fg = match seg.style.rgb {
+                    Some((r, g, b)) => Color::Rgb { r, g, b },
+                    None => t.text,
+                };
+                let span = Span::new(seg.text, fg, bg);
+                line.push(if seg.style.bold { span.bold() } else { span });
+            }
+        } else {
+            line.push(Span::new(empty_logo_pad.clone(), t.text, bg));
+        }
+        if let Some(info_spans) = info_rows.get(idx) {
+            line.push(Span::new("     ", t.text, bg));
+            line.extend(info_spans.iter().cloned());
+        }
+        lines.push(line);
+    }
+
+    lines.extend([
         vec![],
         // User prompt (English default)
         vec![
@@ -756,7 +764,8 @@ fn build_left_pane(t: &Theme) -> Vec<Line> {
             Span::new("sandbox denied outbound connect to ", t.text, bg),
             Span::new("example.invalid:443", t.danger, bg),
         ],
-    ]
+    ]);
+    lines
 }
 
 /// Readable foreground for a solid colored pill: prefers the theme background
@@ -977,6 +986,105 @@ fn build_right_pane(t: &Theme, catalog: &ThemeCatalog, selected: usize) -> Vec<L
     lines
 }
 
+const GALLERY_HEIGHT: usize = 7; // 1 divider + 1 label row + 5 logo rows
+
+/// Returns the starting screen row of the Volvox Animation Gallery if the terminal
+/// is tall enough to show it above the pinned 3-row footer.
+fn gallery_start_row(height: usize) -> Option<usize> {
+    if height < 26 {
+        None
+    } else {
+        Some(height - 3 - GALLERY_HEIGHT)
+    }
+}
+
+/// Builds the 6 dynamic rows of the gallery: 1 label row + 5 logo rows showing
+/// 1 auto-transitioning Volvox + all individual Volvox behaviors side-by-side.
+fn build_gallery_dynamic_rows(t: &Theme, elapsed_ms: u128) -> Vec<Line> {
+    let bg = t.background;
+    let auto_mode = logo::current_auto_behavior(elapsed_ms);
+    let mut frames: Vec<Vec<Vec<logo::OwnedLogoSpan>>> =
+        Vec::with_capacity(1 + logo::ALL_BEHAVIORS.len());
+    frames.push(logo::render_animated_logo(elapsed_ms));
+    for &b in &logo::ALL_BEHAVIORS {
+        frames.push(logo::render_behavior_logo(b, elapsed_ms));
+    }
+
+    let mut label_line = vec![
+        Span::new("  ", t.text, bg),
+        Span::new(
+            format!("{:<12}", format!("Auto·{}", auto_mode.label())),
+            t.accent,
+            bg,
+        )
+        .bold(),
+        Span::new(" │  ", t.subtle, bg),
+    ];
+    for (idx, &b) in logo::ALL_BEHAVIORS.iter().enumerate() {
+        let is_active = b == auto_mode;
+        let lbl = format!("{:<10}", b.label());
+        label_line.push(if is_active {
+            Span::new(lbl, t.highlight, bg).bold()
+        } else {
+            Span::new(lbl, t.muted, bg)
+        });
+        if idx + 1 < logo::ALL_BEHAVIORS.len() {
+            label_line.push(Span::new("  ", t.text, bg));
+        }
+    }
+
+    let mut rows = Vec::with_capacity(1 + logo::LOGO_HEIGHT);
+    rows.push(label_line);
+    for r in 0..logo::LOGO_HEIGHT {
+        let mut line = vec![Span::new("  ", t.text, bg)];
+        for (slot, frame) in frames.iter().enumerate() {
+            if let Some(logo_row) = frame.get(r) {
+                for seg in logo_row {
+                    let fg = match seg.style.rgb {
+                        Some((cr, cg, cb)) => Color::Rgb {
+                            r: cr,
+                            g: cg,
+                            b: cb,
+                        },
+                        None => t.text,
+                    };
+                    let span = Span::new(seg.text.as_str(), fg, bg);
+                    line.push(if seg.style.bold { span.bold() } else { span });
+                }
+            }
+            if slot == 0 {
+                line.push(Span::new("   │  ", t.subtle, bg));
+            } else if slot < frames.len() - 1 {
+                line.push(Span::new("  ", t.text, bg));
+            }
+        }
+        rows.push(line);
+    }
+    rows
+}
+
+/// Fast partial repaint of only the 6 dynamic gallery rows (labels + 5 logo rows).
+fn render_gallery_patch<W: Write>(
+    w: &mut W,
+    t: &Theme,
+    width: usize,
+    height: usize,
+    elapsed_ms: u128,
+) -> io::Result<()> {
+    let Some(start_y) = gallery_start_row(height) else {
+        return Ok(());
+    };
+    let width = width.max(40);
+    let bg = t.background;
+    let dyn_rows = build_gallery_dynamic_rows(t, elapsed_ms);
+    for (offset, line) in dyn_rows.iter().enumerate() {
+        queue!(w, cursor::MoveTo(0, (start_y + 1 + offset) as u16))?;
+        write_clipped_line(w, line, width, bg)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_fullscreen<W: Write>(
     w: &mut W,
     catalog: &ThemeCatalog,
@@ -985,6 +1093,7 @@ fn render_fullscreen<W: Write>(
     height: usize,
     interactive: bool,
     status_notice: Option<&str>,
+    elapsed_ms: u128,
 ) -> io::Result<()> {
     let t = &catalog.themes[selected];
     let bg = t.background;
@@ -1037,8 +1146,10 @@ fn render_fullscreen<W: Write>(
     // Row 2: Top divider
     frame.push(vec![Span::new(&divider, t.subtle, bg)]);
 
-    // Body rows (fills exact available height between header and pinned footer)
-    let body_rows = height.saturating_sub(6);
+    // Body rows (fills exact available height between header and optional gallery + pinned footer)
+    let show_gallery = gallery_start_row(height).is_some();
+    let gallery_h = if show_gallery { GALLERY_HEIGHT } else { 0 };
+    let body_rows = height.saturating_sub(6 + gallery_h);
     let left_lines = build_left_pane(t);
     let right_lines = build_right_pane(t, catalog, selected);
     let split = width >= 96;
@@ -1116,6 +1227,11 @@ fn render_fullscreen<W: Write>(
         for r in 0..body_rows {
             frame.push(stacked.get(r).cloned().unwrap_or_default());
         }
+    }
+
+    if show_gallery {
+        frame.push(vec![Span::new(&divider, t.subtle, bg)]);
+        frame.extend(build_gallery_dynamic_rows(t, elapsed_ms));
     }
 
     // Bottom 3 pinned rows: divider + composer + status footer

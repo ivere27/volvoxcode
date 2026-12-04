@@ -387,6 +387,7 @@ impl State {
             || self.deleting_conversation.is_some()
             || self.clearing_web_history
             || self.phase == "loading"
+            || self.shortcuts_open
     }
 
     #[cfg(test)]

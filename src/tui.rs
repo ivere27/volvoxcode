@@ -8,6 +8,7 @@ mod highlight;
 mod input_loop;
 mod inspector;
 mod layout;
+mod logo;
 mod markdown;
 mod mentions;
 mod model_picker;
@@ -1895,39 +1896,17 @@ mod tests {
         let mut frame = Vec::new();
         state.render_frame(&mut frame, 100, 24).unwrap();
         let rendered = String::from_utf8(frame).unwrap();
-        assert!(rendered.contains("⡠⠔⠊⠉⠉⠑⠢⢄"));
-        assert!(rendered.contains("⠑⠢⢄⣀⣀⡠⠔⠊"));
+        let sample_logo_text = super::logo::LOGO_ROWS
+            .iter()
+            .flat_map(|row| row.iter())
+            .find(|span| !span.text.trim().is_empty())
+            .expect("non-empty logo span")
+            .text;
+        assert!(rendered.contains(sample_logo_text));
         assert!(rendered.contains(&expected_version));
         assert!(rendered.contains(&format!("({commit})")));
         assert!(rendered.contains("Gemini Web · default"));
         assert!(rendered.contains("/tmp/fixture-proj"));
-
-        // Logo uses theme-independent RGB colors regardless of the active theme.
-        let membrane_top_ansi = format!(
-            "{}",
-            crossterm::style::SetForegroundColor(crossterm::style::Color::Rgb {
-                r: 0x3B,
-                g: 0xB8,
-                b: 0x73,
-            })
-        );
-        let colony_lime_ansi = format!(
-            "{}",
-            crossterm::style::SetForegroundColor(crossterm::style::Color::Rgb {
-                r: 0x88,
-                g: 0xC9,
-                b: 0x38,
-            })
-        );
-        assert!(rendered.contains(&membrane_top_ansi));
-        assert!(rendered.contains(&colony_lime_ansi));
-
-        state.theme = super::theme::find("catppuccin-latte").unwrap();
-        let mut latte_frame = Vec::new();
-        state.render_frame(&mut latte_frame, 100, 24).unwrap();
-        let latte_rendered = String::from_utf8(latte_frame).unwrap();
-        assert!(latte_rendered.contains(&membrane_top_ansi));
-        assert!(latte_rendered.contains(&colony_lime_ansi));
     }
 
     #[test]
@@ -7264,7 +7243,31 @@ mod tests {
         assert!(state.shortcuts_open);
         assert!(state.editor.text.is_empty());
 
-        // 3. Wide terminal renders 2-column grid with vertical divider `│` and all sections.
+        // 3. Wide terminal renders 2-column grid with vertical divider `│`, all sections,
+        //    and the animated Volvox logo + version/commit/status block.
+        assert!(state.needs_animation());
+        assert_ne!(
+            super::logo::render_animated_logo(0),
+            super::logo::render_animated_logo(600)
+        );
+        for &behavior in &super::logo::ALL_BEHAVIORS {
+            assert_eq!(super::logo::render_behavior_logo(behavior, 1200).len(), 5);
+        }
+        let pin = crate::domain::digest(b"abc");
+        state.status = json!({
+            "runtime": { "uptime_ms": 3_723_000, "connected_clients": 3 },
+            "provider_connection": {
+                "transport": "grpc",
+                "endpoint": "https://hub.example:8787",
+                "connected": true,
+                "connected_clients": 2,
+                "tls_pin": pin
+            }
+        });
+        state.last_status_at = Some(Instant::now());
+        assert!(state
+            .daemon_details()
+            .contains("Connected hosts: 2 (includes this host)"));
         let mut out = Vec::new();
         state
             .render_frame(&mut out, 120, 30)
@@ -7278,6 +7281,17 @@ mod tests {
         assert!(wide.contains("Quick Commands"));
         assert!(wide.contains("Esc / ? close"));
         assert!(wide.contains('│'));
+        assert!(wide.contains(&format!(
+            "volvoxcode {}",
+            crate::build_info::display_version()
+        )));
+        assert!(wide.contains("1h 02m 03s"));
+        assert!(wide.contains("responding"));
+        assert!(wide.contains("3 TUIs"));
+        assert!(wide.contains("remote hub.example:8787"));
+        assert!(wide.contains("🦍🐆🦇🐪"));
+        assert!(wide.contains("connected"));
+        assert!(wide.contains("2 hosts"));
 
         // 4. Plain keys inside overlay do not leak into the composer.
         super::input_loop::handle_input(

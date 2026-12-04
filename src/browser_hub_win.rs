@@ -33,11 +33,12 @@ use windows_sys::Win32::{
     UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
     UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_MENU},
     UI::WindowsAndMessaging::{
-        AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetMessageW, GetWindowThreadProcessId, KillTimer, LoadCursorW, PostQuitMessage,
-        RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowTextW, ShowWindow,
-        TranslateMessage, CHILDID_SELF, CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_CREATE,
-        EVENT_OBJECT_SHOW, IDC_ARROW, MSG, OBJID_WINDOW, SIZE_MINIMIZED, SW_SHOW,
+        AdjustWindowRectEx, CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW,
+        DestroyWindow, DispatchMessageW, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId,
+        KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
+        SetWindowTextW, ShowWindow, TranslateMessage, CHILDID_SELF, CS_HREDRAW, CS_VREDRAW,
+        EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, HICON, IDC_ARROW, LR_DEFAULTCOLOR, MSG,
+        OBJID_WINDOW, SIZE_MINIMIZED, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_SHOW,
         WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_PAINT, WM_SIZE,
         WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
     },
@@ -45,14 +46,14 @@ use windows_sys::Win32::{
 
 use crate::browser_surface::{
     clear_hub_viewer_pid_if_matches_in, format_hub_title, hub_header_hit_test, hub_tab_width,
-    list_hub_entries_in, take_hub_focus_request_in, take_hub_stop_request_in, truncate_tab_label,
-    windows_cloak_hwnd, windows_detach_and_cloak_hwnd, windows_embed_hwnd,
+    ico_png_frame, list_hub_entries_in, take_hub_focus_request_in, take_hub_stop_request_in,
+    truncate_tab_label, windows_cloak_hwnd, windows_detach_and_cloak_hwnd, windows_embed_hwnd,
     windows_is_top_level_chrome_window, windows_list_chrome_windows_in, write_hub_viewer_pid_in,
     BrowserHubEntry, HubHeaderClick, WinChromeWindow, HUB_ACCOUNT_BAR_HEIGHT,
     HUB_COLOR_ACCOUNT_ACCENT, HUB_COLOR_ACCOUNT_ACTIVE, HUB_COLOR_ACCOUNT_BG,
     HUB_COLOR_ACCOUNT_INACTIVE, HUB_COLOR_BORDER, HUB_COLOR_TEXT_ACTIVE, HUB_COLOR_TEXT_INACTIVE,
     HUB_COLOR_WORKER_ACCENT, HUB_COLOR_WORKER_ACTIVE, HUB_COLOR_WORKER_BG,
-    HUB_COLOR_WORKER_INACTIVE, HUB_HEADER_HEIGHT, VIEWER_SUBCOMMAND,
+    HUB_COLOR_WORKER_INACTIVE, HUB_HEADER_HEIGHT, HUB_ICON_ICO, VIEWER_SUBCOMMAND,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -841,6 +842,22 @@ unsafe extern "system" fn hub_win_event_proc(
     }
 }
 
+unsafe fn load_embedded_hicon(cx: i32, cy: i32) -> HICON {
+    let target = cx.max(cy).max(16) as u32;
+    let Some(png) = ico_png_frame(HUB_ICON_ICO, target) else {
+        return std::ptr::null_mut();
+    };
+    CreateIconFromResourceEx(
+        png.as_ptr(),
+        png.len() as u32,
+        1,
+        0x0003_0000,
+        cx,
+        cy,
+        LR_DEFAULTCOLOR,
+    )
+}
+
 fn run_hub_loop(home: PathBuf, seed: BrowserHubEntry, discover_hub: bool) -> Result<(), String> {
     let mut entries = if discover_hub {
         list_hub_entries_in(&home)
@@ -862,6 +879,10 @@ fn run_hub_loop(home: PathBuf, seed: BrowserHubEntry, discover_hub: bool) -> Res
     unsafe {
         let hinstance = GetModuleHandleW(std::ptr::null());
         let class_name = to_wide("VolvoxCodeBrowserHubClass");
+        let hicon_big =
+            load_embedded_hicon(GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON));
+        let hicon_small =
+            load_embedded_hicon(GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
@@ -869,12 +890,12 @@ fn run_hub_loop(home: PathBuf, seed: BrowserHubEntry, discover_hub: bool) -> Res
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinstance,
-            hIcon: std::ptr::null_mut(),
+            hIcon: hicon_big,
             hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
             hbrBackground: CreateSolidBrush(rgb_to_colorref(HUB_COLOR_WORKER_BG)),
             lpszMenuName: std::ptr::null(),
             lpszClassName: class_name.as_ptr(),
-            hIconSm: std::ptr::null_mut(),
+            hIconSm: hicon_small,
         };
         RegisterClassExW(&wc);
 

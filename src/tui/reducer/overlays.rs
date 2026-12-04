@@ -96,8 +96,7 @@ impl State {
             .painted_layout
             .map(|l| usize::from(l.transcript.len))
             .unwrap_or(16);
-        let (total_rows, visible_rows) =
-            crate::tui::render::shortcuts_panel_metrics(width, avail_rows);
+        let (total_rows, visible_rows) = self.shortcuts_panel_metrics(width, avail_rows);
         let max_scroll = total_rows.saturating_sub(visible_rows);
         self.shortcuts_scroll = match to_edge {
             Some(true) => 0,

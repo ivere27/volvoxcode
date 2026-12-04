@@ -42,7 +42,7 @@ use crate::browser_surface::{
     HUB_COLOR_ACCOUNT_ACCENT, HUB_COLOR_ACCOUNT_ACTIVE, HUB_COLOR_ACCOUNT_BG,
     HUB_COLOR_ACCOUNT_INACTIVE, HUB_COLOR_BORDER, HUB_COLOR_TEXT_ACTIVE, HUB_COLOR_TEXT_INACTIVE,
     HUB_COLOR_WORKER_ACCENT, HUB_COLOR_WORKER_ACTIVE, HUB_COLOR_WORKER_BG,
-    HUB_COLOR_WORKER_INACTIVE, HUB_HEADER_HEIGHT, VIEWER_SUBCOMMAND,
+    HUB_COLOR_WORKER_INACTIVE, HUB_HEADER_HEIGHT, HUB_ICON_ICNS, VIEWER_SUBCOMMAND,
 };
 
 type Id = *mut c_void;
@@ -1632,6 +1632,28 @@ fn run_macos_hub(home: PathBuf, seed: BrowserHubEntry, discover_hub: bool) -> Re
         let app = msg0_id(cls("NSApplication"), "sharedApplication");
         // NSApplicationActivationPolicyAccessory = 1 (no extra Dock icon for the 60px header bar).
         msg1_void_i64(app, "setActivationPolicy:", 1);
+        // Set transparent Volvox app icon (used in Mission Control / dialogs / Switcher).
+        let data_with_bytes: extern "C" fn(Id, Sel, *const c_void, usize) -> Id =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let icon_data = data_with_bytes(
+            cls("NSData"),
+            sel("dataWithBytes:length:"),
+            HUB_ICON_ICNS.as_ptr() as *const c_void,
+            HUB_ICON_ICNS.len(),
+        );
+        if !icon_data.is_null() {
+            let init_with_data: extern "C" fn(Id, Sel, Id) -> Id =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let icon_img = init_with_data(
+                msg0_id(cls("NSImage"), "alloc"),
+                sel("initWithData:"),
+                icon_data,
+            );
+            if !icon_img.is_null() {
+                msg1_void_id(app, "setApplicationIconImage:", icon_img);
+                msg0_void(icon_img, "release");
+            }
+        }
 
         let visible = main_screen_visible_frame();
         let header_h = f64::from(HUB_HEADER_HEIGHT);

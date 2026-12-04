@@ -494,6 +494,7 @@ where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + PeerAddress + Unpin + Send + 'static,
 {
     let active_clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    host.attach_active_clients(active_clients.clone());
     if let Some(identity) = tls {
         let acceptor = identity.acceptor()?;
         let active = active_clients.clone();

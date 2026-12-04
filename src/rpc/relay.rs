@@ -395,6 +395,7 @@ pub(crate) async fn workspace_with_provider(
         server_id: info.server_id.clone(),
         connected: true,
         error: String::new(),
+        connected_clients: None,
     };
     let previous = store.get::<String>("local", "host", "provider_peer").ok();
     if previous.as_deref() != Some(&info.server_id) {
