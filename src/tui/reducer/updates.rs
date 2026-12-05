@@ -389,10 +389,31 @@ impl State {
                 self.apply_status(status);
                 self.open_account_login_picker();
             }
-            Update::WebUsage(value) => {
-                if self.active.is_none() && self.pending.is_none() && self.phase == "loading" {
-                    self.phase = "ready".into();
+            Update::UsageResult {
+                account_id,
+                seq,
+                outcome,
+            } => {
+                let is_current =
+                    self.active_usage_seq == Some(seq) && account_id == self.options.account;
+                if !is_current {
+                    return false;
                 }
+                self.active_usage_seq = None;
+                match *outcome {
+                    crate::tui::worker::UsageOutcome::Web(value) => {
+                        return self.update(Update::WebUsage(value));
+                    }
+                    crate::tui::worker::UsageOutcome::Api(report) => {
+                        return self.update(Update::ApiUsage(report));
+                    }
+                    crate::tui::worker::UsageOutcome::Error(error) => {
+                        return self.update(Update::WebUsageError(error));
+                    }
+                }
+            }
+            Update::WebUsage(value) => {
+                self.finish_loading_if_idle();
                 let display_label = (value["account_id"].as_str()
                     == Some(self.options.account.as_str()))
                 .then(|| self.account_display_label());
@@ -409,9 +430,7 @@ impl State {
                 }
             }
             Update::ApiUsage(report) => {
-                if self.active.is_none() && self.pending.is_none() && self.phase == "loading" {
-                    self.phase = "ready".into();
-                }
+                self.finish_loading_if_idle();
                 let provider_name = self.provider_display_name(&report.provider_id).to_owned();
                 let account_label = if report.account_id == self.options.account {
                     self.account_display_label()
@@ -728,9 +747,7 @@ impl State {
         self.active_refresh = None;
         match (kind, result) {
             (crate::tui::worker::RefreshKind::Models, Ok(capability)) => {
-                if self.active.is_none() {
-                    self.phase = "ready".into();
-                }
+                self.finish_loading_if_idle();
                 self.cache_account_catalog(&account_id, &capability);
                 self.catalog = capability;
                 if self.catalog["models"].as_array().is_none_or(Vec::is_empty) {
@@ -743,9 +760,7 @@ impl State {
                 }
             }
             (crate::tui::worker::RefreshKind::AccountSession, Ok(session)) => {
-                if self.active.is_none() && self.phase == "loading" {
-                    self.phase = "ready".into();
-                }
+                self.finish_loading_if_idle();
                 self.log_account_session(&session);
             }
             (_, Err(error)) => self.error(&error),

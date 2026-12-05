@@ -1631,16 +1631,21 @@ pub fn read_web_usage_with_identity(
         json!({"enabled": true}),
     );
     let script = (config.resolve_script)("usage.js")?;
-    let mut page_present = false;
+    let mut page_present_since: Option<Instant> = None;
     loop {
         cancel.check()?;
-        if Instant::now() >= deadline {
-            return Err(if page_present {
+        let now = Instant::now();
+        if page_present_since.is_some_and(|since| {
+            now.saturating_duration_since(since) >= crate::account::WEB_USAGE_DOM_GRACE
+        }) || (now >= deadline && page_present_since.is_some())
+        {
+            return Err(
                 "UI contract changed: the usage page did not expose supported usage counters"
-            } else {
-                "deadline exceeded: web account usage page was not ready; show the browser window and try /usage again"
-            }
-            .into());
+                    .into(),
+            );
+        }
+        if now >= deadline {
+            return Err("deadline exceeded: web account usage page was not ready; show the browser window and try /usage again".into());
         }
         let loc_eval = match cdp.call(
             "Runtime.evaluate",
@@ -1651,6 +1656,7 @@ pub fn read_web_usage_with_identity(
         ) {
             Ok(v) => v,
             Err(err) if is_nav_context_error(&err) => {
+                page_present_since = None;
                 if cancel.sleep_or_cancelled(Duration::from_millis(jitter_u64(160, 260))) {
                     return Err("cancelled".into());
                 }
@@ -1673,6 +1679,7 @@ pub fn read_web_usage_with_identity(
             ) {
                 Ok(v) => v,
                 Err(err) if is_nav_context_error(&err) => {
+                    page_present_since = None;
                     if cancel.sleep_or_cancelled(Duration::from_millis(jitter_u64(160, 260))) {
                         return Err("cancelled".into());
                     }
@@ -1684,7 +1691,11 @@ pub fn read_web_usage_with_identity(
                 return Err("UI contract changed: usage adapter JavaScript failed".into());
             }
             let value = &result["result"]["value"];
-            page_present |= value["page_present"] == true;
+            if value["page_present"] == true {
+                page_present_since.get_or_insert_with(Instant::now);
+            } else {
+                page_present_since = None;
+            }
             match value["state"].as_str() {
                 Some("ready") => {
                     let identity = value["identity"]
@@ -1704,6 +1715,8 @@ pub fn read_web_usage_with_identity(
                 }
                 _ => (),
             }
+        } else {
+            page_present_since = None;
         }
         if cancel.sleep_or_cancelled(Duration::from_millis(jitter_u64(160, 260))) {
             return Err("cancelled".into());

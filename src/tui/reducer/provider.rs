@@ -165,7 +165,8 @@ impl State {
         self.options.account = account_id.to_owned();
         self.options.provider = Some(provider_id.to_owned());
         self.options.provider_name = Some(provider_name.to_owned());
-        self.active_refresh = None;
+        let had_refresh = self.active_refresh.take().is_some();
+        let had_usage = self.active_usage_seq.take().is_some();
         self.options.overrides.insert("account".into());
         self.options.overrides.insert("provider".into());
         self.options.overrides.remove("model");
@@ -192,6 +193,12 @@ impl State {
         self.load_history();
 
         if let Some(sink) = sink {
+            if had_refresh {
+                self.send(sink, Command::CancelModels);
+            }
+            if had_usage {
+                self.send(sink, Command::CancelUsage);
+            }
             self.send(sink, Command::SetActiveAccount(account_id.to_owned()));
             if !self.is_api_provider(provider_id) {
                 self.send(

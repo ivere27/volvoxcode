@@ -1904,7 +1904,10 @@ impl State {
             };
             let suffix = if self.active.is_some() {
                 " · Esc: interrupt"
-            } else if self.active_refresh.is_some() {
+            } else if self.pending.is_none()
+                && self.phase == "loading"
+                && (self.active_refresh.is_some() || self.active_usage_seq.is_some())
+            {
                 " · Esc: cancel"
             } else {
                 ""

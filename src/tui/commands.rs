@@ -2905,22 +2905,36 @@ impl State {
                     } else if !self.has_provider() {
                         self.log_no_provider_guide(false);
                     } else if self.is_api_provider(self.provider_id()) {
+                        let seq = self.next_usage_seq();
                         if self.active.is_none() && self.pending.is_none() {
                             self.phase = "loading".into();
                         }
                         self.log("Checking provider usage…");
-                        self.send(sink, Command::Usage(self.options.account.clone()));
+                        self.send(
+                            sink,
+                            Command::Usage {
+                                account: self.options.account.clone(),
+                                seq,
+                            },
+                        );
                     } else if self.clearing_web_history
                         || self.deleting_conversation.is_some()
                         || self.login_in_progress()
                     {
                         self.log("Finish sign-in or cleanup before checking web account usage.");
                     } else {
+                        let seq = self.next_usage_seq();
                         if self.active.is_none() && self.pending.is_none() {
                             self.phase = "loading".into();
                         }
                         self.log("Checking web account usage limits…");
-                        self.send(sink, Command::Usage(self.options.account.clone()));
+                        self.send(
+                            sink,
+                            Command::Usage {
+                                account: self.options.account.clone(),
+                                seq,
+                            },
+                        );
                     }
                 }
                 "/provider" => {
