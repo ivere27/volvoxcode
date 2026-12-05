@@ -405,7 +405,7 @@ impl State {
                         return self.update(Update::WebUsage(value));
                     }
                     crate::tui::worker::UsageOutcome::Api(report) => {
-                        return self.update(Update::ApiUsage(report));
+                        return self.update(Update::ApiUsage(*report));
                     }
                     crate::tui::worker::UsageOutcome::Error(error) => {
                         return self.update(Update::WebUsageError(error));

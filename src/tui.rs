@@ -8440,7 +8440,7 @@ mod tests {
         state.update(Update::UsageResult {
             account_id: "acct-1".into(),
             seq: seq1,
-            outcome: Box::new(super::worker::UsageOutcome::Api(
+            outcome: Box::new(super::worker::UsageOutcome::Api(Box::new(
                 super::usage::ApiUsageReport {
                     provider_id: "openai".into(),
                     account_id: "acct-1".into(),
@@ -8449,7 +8449,7 @@ mod tests {
                     quota_lines: Vec::new(),
                     quota_note: Some("stale api".into()),
                 },
-            )),
+            ))),
         });
         assert!(!state.logs().contains("stale usage timeout"));
         assert!(!state.logs().contains("stale api"));

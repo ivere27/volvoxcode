@@ -23,7 +23,7 @@ pub(super) enum RefreshKind {
 
 pub(super) enum UsageOutcome {
     Web(Value),
-    Api(super::usage::ApiUsageReport),
+    Api(Box<super::usage::ApiUsageReport>),
     Error(String),
 }
 
@@ -1216,17 +1216,43 @@ pub(super) async fn worker(client: Client, rx: mpsc::Receiver<Command>, tx: mpsc
                                             UsageOutcome::Web(json!(web))
                                         }
                                         Some(pb::account_usage::Quota::Api(api)) => {
-                                            UsageOutcome::Api(super::usage::ApiUsageReport {
-                                                provider_id: if api.provider_id.is_empty() {
-                                                    usage.provider_id
-                                                } else {
-                                                    api.provider_id
+                                            UsageOutcome::Api(Box::new(
+                                                super::usage::ApiUsageReport {
+                                                    provider_id: if api.provider_id.is_empty() {
+                                                        usage.provider_id
+                                                    } else {
+                                                        api.provider_id
+                                                    },
+                                                    account_id: if api.account_id.is_empty() {
+                                                        usage.account_id
+                                                    } else {
+                                                        api.account_id
+                                                    },
+                                                    by_provider: usage
+                                                        .by_provider
+                                                        .into_iter()
+                                                        .map(codec::scoped_usage_from)
+                                                        .collect(),
+                                                    total: usage
+                                                        .total
+                                                        .map(codec::usage_from)
+                                                        .unwrap_or_default(),
+                                                    quota_lines: api
+                                                        .lines
+                                                        .into_iter()
+                                                        .map(|l| QuotaLine {
+                                                            label: l.label,
+                                                            value: l.value,
+                                                        })
+                                                        .collect(),
+                                                    quota_note: api.note,
                                                 },
-                                                account_id: if api.account_id.is_empty() {
-                                                    usage.account_id
-                                                } else {
-                                                    api.account_id
-                                                },
+                                            ))
+                                        }
+                                        None => UsageOutcome::Api(Box::new(
+                                            super::usage::ApiUsageReport {
+                                                provider_id: usage.provider_id,
+                                                account_id: usage.account_id,
                                                 by_provider: usage
                                                     .by_provider
                                                     .into_iter()
@@ -1236,32 +1262,10 @@ pub(super) async fn worker(client: Client, rx: mpsc::Receiver<Command>, tx: mpsc
                                                     .total
                                                     .map(codec::usage_from)
                                                     .unwrap_or_default(),
-                                                quota_lines: api
-                                                    .lines
-                                                    .into_iter()
-                                                    .map(|l| QuotaLine {
-                                                        label: l.label,
-                                                        value: l.value,
-                                                    })
-                                                    .collect(),
-                                                quota_note: api.note,
-                                            })
-                                        }
-                                        None => UsageOutcome::Api(super::usage::ApiUsageReport {
-                                            provider_id: usage.provider_id,
-                                            account_id: usage.account_id,
-                                            by_provider: usage
-                                                .by_provider
-                                                .into_iter()
-                                                .map(codec::scoped_usage_from)
-                                                .collect(),
-                                            total: usage
-                                                .total
-                                                .map(codec::usage_from)
-                                                .unwrap_or_default(),
-                                            quota_lines: Vec::new(),
-                                            quota_note: None,
-                                        }),
+                                                quota_lines: Vec::new(),
+                                                quota_note: None,
+                                            },
+                                        )),
                                     },
                                     Err(error) => UsageOutcome::Error(error.to_string()),
                                 };
