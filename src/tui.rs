@@ -2244,29 +2244,69 @@ mod tests {
 
         state.editor.set("/usage".into());
         assert!(!state.submit(&mut tx));
-        assert!(matches!(rx.try_recv().unwrap(), Command::Usage(account) if account == "claude"));
+        let seq1 = match rx.try_recv().unwrap() {
+            Command::Usage { account, seq } if account == "claude" => seq,
+            _ => panic!("expected Command::Usage"),
+        };
         assert_eq!(state.phase, "generating");
         assert!(state.logs().contains("Checking web account usage limits"));
 
         // Usage failure during an active turn must keep active phase & pending draft intact.
-        state.update(Update::WebUsageError("temporary scrape error".into()));
+        state.update(Update::UsageResult {
+            account_id: "claude".into(),
+            seq: seq1,
+            outcome: Box::new(super::worker::UsageOutcome::Error(
+                "temporary scrape error".into(),
+            )),
+        });
         assert_eq!(state.phase, "generating");
         assert!(state.pending.is_some());
         assert!(state.web_usage_stale);
         assert!(state.logs().contains("! temporary scrape error"));
 
         // Successful usage update during an active turn keeps active phase & pending draft intact.
-        state.update(Update::WebUsage(json!({
-            "account_id": "claude",
-            "checked_at": 1000,
-            "windows": [
-                {"label": "Session", "percent_used": 20.0, "resets_at": "15:00"}
-            ]
-        })));
+        state.editor.set("/usage".into());
+        assert!(!state.submit(&mut tx));
+        let seq2 = match rx.try_recv().unwrap() {
+            Command::Usage { account, seq } if account == "claude" => seq,
+            _ => panic!("expected Command::Usage"),
+        };
+        assert_ne!(seq1, seq2);
+        state.update(Update::UsageResult {
+            account_id: "claude".into(),
+            seq: seq2,
+            outcome: Box::new(super::worker::UsageOutcome::Web(json!({
+                "account_id": "claude",
+                "checked_at": 1000,
+                "windows": [
+                    {"label": "Session", "percent_used": 20.0, "resets_at": "15:00"}
+                ]
+            }))),
+        });
         assert_eq!(state.phase, "generating");
         assert!(state.pending.is_some());
         assert!(!state.web_usage_stale);
         assert!(state.web_usage.is_some());
+
+        // If a usage request was started during an active turn and the turn finishes first,
+        // Esc/Ctrl+C must NOT intercept when phase is "ready" (no loading spinner shown).
+        state.editor.set("/usage".into());
+        assert!(!state.submit(&mut tx));
+        let _seq3 = match rx.try_recv().unwrap() {
+            Command::Usage { account, seq } if account == "claude" => seq,
+            _ => panic!("expected Command::Usage"),
+        };
+        state.active = None;
+        state.pending = None;
+        state.phase = "ready".into();
+        super::input_loop::handle_input(
+            &mut state,
+            event::Event::Key(event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            &mut tx,
+        )
+        .unwrap();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(state.phase, "ready");
 
         // Still blocks during bulk history cleanup or active sign-in.
         state.clearing_web_history = true;
@@ -8329,6 +8369,199 @@ mod tests {
         .unwrap();
         assert_eq!(state.phase, "loading");
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn usage_loading_can_be_cancelled_with_esc_and_ignores_stale_results() {
+        let mut state = State::new(PromptOptions {
+            account: "acct-1".into(),
+            ..Default::default()
+        });
+        state.update(Update::Status(json!({
+            "active": "acct-1",
+            "accounts": [
+                {"id": "acct-1", "provider": "gemini-web", "provider_kind": "web"}
+            ]
+        })));
+        let (mut tx, rx) = mpsc::sync_channel(8);
+
+        state.editor.set("/usage".into());
+        assert!(!state.submit(&mut tx));
+        assert_eq!(state.phase, "loading");
+        let seq1 = match rx.try_recv().unwrap() {
+            Command::Usage { account, seq } => {
+                assert_eq!(account, "acct-1");
+                seq
+            }
+            _ => panic!("expected Command::Usage"),
+        };
+        assert_eq!(state.active_usage_seq, Some(seq1));
+        assert!(state.active_refresh.is_none());
+
+        let mut out = Vec::new();
+        state.render_frame(&mut out, 100, 24).unwrap();
+        let hint_text: String = state
+            .painted_hint
+            .iter()
+            .flat_map(|line| line.iter().map(|s| s.text.as_str()))
+            .collect();
+        assert!(
+            hint_text.contains("loading...") && hint_text.contains("Esc: cancel"),
+            "expected loading... · Esc: cancel hint, got: {hint_text:?}"
+        );
+
+        super::input_loop::handle_input(
+            &mut state,
+            event::Event::Key(event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            &mut tx,
+        )
+        .unwrap();
+        assert_eq!(state.phase, "ready");
+        assert!(state.active_usage_seq.is_none());
+        assert!(matches!(rx.try_recv().unwrap(), Command::CancelUsage));
+        assert!(state.logs().contains("Usage check cancelled."));
+
+        // Stale UsageResult (Error, Web, Api) from cancelled request must be ignored.
+        state.update(Update::UsageResult {
+            account_id: "acct-1".into(),
+            seq: seq1,
+            outcome: Box::new(super::worker::UsageOutcome::Error(
+                "stale usage timeout".into(),
+            )),
+        });
+        state.update(Update::UsageResult {
+            account_id: "acct-1".into(),
+            seq: seq1,
+            outcome: Box::new(super::worker::UsageOutcome::Web(json!({
+                "account_id": "acct-1",
+                "limits": [{"label": "Current usage", "used_percent": 50.0}]
+            }))),
+        });
+        state.update(Update::UsageResult {
+            account_id: "acct-1".into(),
+            seq: seq1,
+            outcome: Box::new(super::worker::UsageOutcome::Api(Box::new(
+                super::usage::ApiUsageReport {
+                    provider_id: "openai".into(),
+                    account_id: "acct-1".into(),
+                    by_provider: Vec::new(),
+                    total: Default::default(),
+                    quota_lines: Vec::new(),
+                    quota_note: Some("stale api".into()),
+                },
+            ))),
+        });
+        assert!(!state.logs().contains("stale usage timeout"));
+        assert!(!state.logs().contains("stale api"));
+        assert!(!state.web_usage_stale);
+        assert!(state.web_usage.is_none());
+
+        // Consecutive /usage calls: older seq and mismatched account_id are ignored, latest succeeds.
+        state.editor.set("/usage".into());
+        assert!(!state.submit(&mut tx));
+        let seq2 = match rx.try_recv().unwrap() {
+            Command::Usage { seq, .. } => seq,
+            _ => panic!("expected Command::Usage"),
+        };
+        state.editor.set("/usage".into());
+        assert!(!state.submit(&mut tx));
+        let seq3 = match rx.try_recv().unwrap() {
+            Command::Usage { seq, .. } => seq,
+            _ => panic!("expected Command::Usage"),
+        };
+        assert_ne!(seq2, seq3);
+
+        state.update(Update::UsageResult {
+            account_id: "acct-1".into(),
+            seq: seq2,
+            outcome: Box::new(super::worker::UsageOutcome::Error("superseded seq2".into())),
+        });
+        state.update(Update::UsageResult {
+            account_id: "other-acct".into(),
+            seq: seq3,
+            outcome: Box::new(super::worker::UsageOutcome::Error(
+                "wrong account result".into(),
+            )),
+        });
+        assert_eq!(state.phase, "loading");
+        assert!(!state.logs().contains("superseded seq2"));
+        assert!(!state.logs().contains("wrong account result"));
+
+        state.update(Update::UsageResult {
+            account_id: "acct-1".into(),
+            seq: seq3,
+            outcome: Box::new(super::worker::UsageOutcome::Web(json!({
+                "account_id": "acct-1",
+                "limits": [{"label": "Current usage", "used_percent": 10.0}]
+            }))),
+        });
+        assert_eq!(state.phase, "ready");
+        assert!(state.active_usage_seq.is_none());
+        assert!(state.web_usage.is_some());
+
+        // Concurrent /usage and /model: phase stays "loading" until both complete or are cancelled.
+        state.editor.set("/usage".into());
+        assert!(!state.submit(&mut tx));
+        let usage_seq = match rx.try_recv().unwrap() {
+            Command::Usage { seq, .. } => seq,
+            _ => panic!("expected Command::Usage"),
+        };
+        state.editor.set("/model".into());
+        assert!(!state.submit(&mut tx));
+        let model_seq = match rx.try_recv().unwrap() {
+            Command::Models { seq, .. } => seq,
+            _ => panic!("expected Command::Models"),
+        };
+        assert_eq!(state.phase, "loading");
+
+        // Completing usage while model refresh is still active keeps phase == "loading".
+        state.update(Update::UsageResult {
+            account_id: "acct-1".into(),
+            seq: usage_seq,
+            outcome: Box::new(super::worker::UsageOutcome::Error("usage failed".into())),
+        });
+        assert_eq!(state.phase, "loading");
+        assert!(state.active_usage_seq.is_none());
+        assert_eq!(
+            state.active_refresh,
+            Some((model_seq, super::worker::RefreshKind::Models))
+        );
+
+        // Start another /usage while model refresh is active, then cancel both sequentially with Esc.
+        state.editor.set("/usage".into());
+        assert!(!state.submit(&mut tx));
+        let _usage_seq2 = match rx.try_recv().unwrap() {
+            Command::Usage { seq, .. } => seq,
+            _ => panic!("expected Command::Usage"),
+        };
+        super::input_loop::handle_input(
+            &mut state,
+            event::Event::Key(event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            &mut tx,
+        )
+        .unwrap();
+        assert!(matches!(rx.try_recv().unwrap(), Command::CancelModels));
+        assert_eq!(state.phase, "loading");
+        assert!(state.active_refresh.is_none());
+        assert!(state.active_usage_seq.is_some());
+
+        super::input_loop::handle_input(
+            &mut state,
+            event::Event::Key(event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            &mut tx,
+        )
+        .unwrap();
+        assert!(matches!(rx.try_recv().unwrap(), Command::CancelUsage));
+        assert_eq!(state.phase, "ready");
+        assert!(state.active_usage_seq.is_none());
+
+        // Non-loading phase (e.g. "submitting") must still recover to "ready" on error()
+        // even when a background usage check is in flight.
+        state.active_usage_seq = Some(999);
+        state.phase = "submitting".into();
+        state.error("submission failed");
+        assert_eq!(state.phase, "ready");
+        state.active_usage_seq = None;
     }
 
     #[test]

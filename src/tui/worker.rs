@@ -21,6 +21,12 @@ pub(super) enum RefreshKind {
     AccountSession,
 }
 
+pub(super) enum UsageOutcome {
+    Web(Value),
+    Api(Box<super::usage::ApiUsageReport>),
+    Error(String),
+}
+
 pub(super) enum Update {
     Status(Value),
     StatusReport(Option<Value>),
@@ -45,6 +51,11 @@ pub(super) enum Update {
     WebUsage(Value),
     WebUsageError(String),
     ApiUsage(super::usage::ApiUsageReport),
+    UsageResult {
+        account_id: String,
+        seq: u64,
+        outcome: Box<UsageOutcome>,
+    },
     Cache(crate::rpc::pb::CacheReport, crate::store::cache::Options),
     CacheError(String),
     AccountSession(Value),
@@ -181,6 +192,7 @@ pub(super) enum Command {
         seq: u64,
     },
     CancelModels,
+    CancelUsage,
     PrefetchModels(String),
     Providers(Option<String>),
     TestProvider(String),
@@ -215,7 +227,10 @@ pub(super) enum Command {
         label: String,
     },
     RemoveAccount(String),
-    Usage(String),
+    Usage {
+        account: String,
+        seq: u64,
+    },
     AccountSession {
         account_id: String,
         action: String,
@@ -871,6 +886,7 @@ pub(super) async fn worker(client: Client, rx: mpsc::Receiver<Command>, tx: mpsc
     let mut status_fast = true;
     let mut next_status_at = Instant::now();
     let mut models_task = None::<tokio::task::JoinHandle<()>>;
+    let mut usage_task = None::<tokio::task::JoinHandle<()>>;
 
     loop {
         tokio::select! {
@@ -1180,11 +1196,15 @@ pub(super) async fn worker(client: Client, rx: mpsc::Receiver<Command>, tx: mpsc
                             };
                             let _ = tx.send(update).await;
                         }
-                        Command::Usage(account) => {
+                        Command::Usage { account, seq } => {
+                            if let Some(handle) = usage_task.take() {
+                                handle.abort();
+                            }
                             let client = client.clone();
                             let tx = tx.clone();
-                            tokio::spawn(async move {
-                                let update = match client
+                            usage_task = Some(tokio::spawn(async move {
+                                let account_id = account.clone();
+                                let outcome = match client
                                     .rpc
                                     .get_account_usage(pb::AccountRef {
                                         account_id: account,
@@ -1193,20 +1213,46 @@ pub(super) async fn worker(client: Client, rx: mpsc::Receiver<Command>, tx: mpsc
                                 {
                                     Ok(usage) => match usage.quota {
                                         Some(pb::account_usage::Quota::Web(web)) => {
-                                            Update::WebUsage(json!(web))
+                                            UsageOutcome::Web(json!(web))
                                         }
                                         Some(pb::account_usage::Quota::Api(api)) => {
-                                            Update::ApiUsage(super::usage::ApiUsageReport {
-                                                provider_id: if api.provider_id.is_empty() {
-                                                    usage.provider_id
-                                                } else {
-                                                    api.provider_id
+                                            UsageOutcome::Api(Box::new(
+                                                super::usage::ApiUsageReport {
+                                                    provider_id: if api.provider_id.is_empty() {
+                                                        usage.provider_id
+                                                    } else {
+                                                        api.provider_id
+                                                    },
+                                                    account_id: if api.account_id.is_empty() {
+                                                        usage.account_id
+                                                    } else {
+                                                        api.account_id
+                                                    },
+                                                    by_provider: usage
+                                                        .by_provider
+                                                        .into_iter()
+                                                        .map(codec::scoped_usage_from)
+                                                        .collect(),
+                                                    total: usage
+                                                        .total
+                                                        .map(codec::usage_from)
+                                                        .unwrap_or_default(),
+                                                    quota_lines: api
+                                                        .lines
+                                                        .into_iter()
+                                                        .map(|l| QuotaLine {
+                                                            label: l.label,
+                                                            value: l.value,
+                                                        })
+                                                        .collect(),
+                                                    quota_note: api.note,
                                                 },
-                                                account_id: if api.account_id.is_empty() {
-                                                    usage.account_id
-                                                } else {
-                                                    api.account_id
-                                                },
+                                            ))
+                                        }
+                                        None => UsageOutcome::Api(Box::new(
+                                            super::usage::ApiUsageReport {
+                                                provider_id: usage.provider_id,
+                                                account_id: usage.account_id,
                                                 by_provider: usage
                                                     .by_provider
                                                     .into_iter()
@@ -1216,37 +1262,26 @@ pub(super) async fn worker(client: Client, rx: mpsc::Receiver<Command>, tx: mpsc
                                                     .total
                                                     .map(codec::usage_from)
                                                     .unwrap_or_default(),
-                                                quota_lines: api
-                                                    .lines
-                                                    .into_iter()
-                                                    .map(|l| QuotaLine {
-                                                        label: l.label,
-                                                        value: l.value,
-                                                    })
-                                                    .collect(),
-                                                quota_note: api.note,
-                                            })
-                                        }
-                                        None => Update::ApiUsage(super::usage::ApiUsageReport {
-                                            provider_id: usage.provider_id,
-                                            account_id: usage.account_id,
-                                            by_provider: usage
-                                                .by_provider
-                                                .into_iter()
-                                                .map(codec::scoped_usage_from)
-                                                .collect(),
-                                            total: usage
-                                                .total
-                                                .map(codec::usage_from)
-                                                .unwrap_or_default(),
-                                            quota_lines: Vec::new(),
-                                            quota_note: None,
-                                        }),
+                                                quota_lines: Vec::new(),
+                                                quota_note: None,
+                                            },
+                                        )),
                                     },
-                                    Err(error) => Update::WebUsageError(error.to_string()),
+                                    Err(error) => UsageOutcome::Error(error.to_string()),
                                 };
-                                let _ = tx.send(update).await;
-                            });
+                                let _ = tx
+                                    .send(Update::UsageResult {
+                                        account_id,
+                                        seq,
+                                        outcome: Box::new(outcome),
+                                    })
+                                    .await;
+                            }));
+                        }
+                        Command::CancelUsage => {
+                            if let Some(handle) = usage_task.take() {
+                                handle.abort();
+                            }
                         }
                         Command::Models {
                             account,

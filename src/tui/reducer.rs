@@ -245,6 +245,7 @@ pub(super) struct State {
     pub last_ctrl_c: Option<Instant>,
     pub refresh_seq: u64,
     pub active_refresh: Option<(u64, super::worker::RefreshKind)>,
+    pub active_usage_seq: Option<u64>,
 }
 
 impl State {
@@ -362,6 +363,7 @@ impl State {
             last_ctrl_c: None,
             refresh_seq: 0,
             active_refresh: None,
+            active_usage_seq: None,
         }
     }
 
@@ -462,22 +464,49 @@ impl State {
         self.refresh_seq
     }
 
-    pub(super) fn cancel_loading(&mut self, sink: &mut dyn EffectSink) -> bool {
-        if self.active.is_some() || self.pending.is_some() {
-            return false;
-        }
-        let Some((_, kind)) = self.active_refresh.take() else {
-            return false;
-        };
-        self.send(sink, Command::CancelModels);
-        if self.phase == "loading" {
+    pub(super) fn next_usage_seq(&mut self) -> u64 {
+        self.refresh_seq = self.refresh_seq.wrapping_add(1).max(1);
+        self.active_usage_seq = Some(self.refresh_seq);
+        self.refresh_seq
+    }
+
+    pub(super) fn finish_loading_if_idle(&mut self) {
+        if self.active.is_none()
+            && self.pending.is_none()
+            && self.phase == "loading"
+            && self.active_refresh.is_none()
+            && self.active_usage_seq.is_none()
+        {
             self.phase = "ready".into();
         }
-        match kind {
-            super::worker::RefreshKind::Models => self.log("Model refresh cancelled."),
-            super::worker::RefreshKind::AccountSession => self.log("Account refresh cancelled."),
+    }
+
+    pub(super) fn cancel_loading(&mut self, sink: &mut dyn EffectSink) -> bool {
+        if self.active.is_some() || self.pending.is_some() || self.phase != "loading" {
+            return false;
         }
-        true
+        if let Some((_, kind)) = self.active_refresh.take() {
+            self.send(sink, Command::CancelModels);
+            if self.active_usage_seq.is_none() {
+                self.phase = "ready".into();
+            }
+            match kind {
+                super::worker::RefreshKind::Models => self.log("Model refresh cancelled."),
+                super::worker::RefreshKind::AccountSession => {
+                    self.log("Account refresh cancelled.")
+                }
+            }
+            return true;
+        }
+        if self.active_usage_seq.take().is_some() {
+            self.send(sink, Command::CancelUsage);
+            if self.active_refresh.is_none() {
+                self.phase = "ready".into();
+            }
+            self.log("Usage check cancelled.");
+            return true;
+        }
+        false
     }
 
     pub(super) fn error(&mut self, error: &str) {
@@ -494,7 +523,11 @@ impl State {
         }
         if self.active.is_none() {
             self.pending_temporary = None;
-            self.phase = "ready".into();
+            if self.phase != "loading"
+                || (self.active_refresh.is_none() && self.active_usage_seq.is_none())
+            {
+                self.phase = "ready".into();
+            }
         }
     }
 

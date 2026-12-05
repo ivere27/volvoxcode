@@ -11,6 +11,7 @@ use std::time::Duration;
 pub(crate) mod login;
 pub(crate) const MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const WEB_USAGE_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const WEB_USAGE_DOM_GRACE: Duration = Duration::from_secs(15);
 pub(crate) const BROWSER_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) fn browser_tool_tab(
