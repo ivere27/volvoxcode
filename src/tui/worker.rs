@@ -100,6 +100,7 @@ pub(in crate::tui) enum RpcMode {
 pub(in crate::tui) enum Update {
     Status(pb::HostStatus),
     StatusDisconnected,
+    GlobalStreamConnected(bool),
     Rpc {
         tag: RpcTag,
         result: std::result::Result<Box<RpcResponse>, String>,
@@ -308,6 +309,7 @@ pub(in crate::tui) async fn worker(
     let mut reconnect_delay = STREAM_RECONNECT_MIN;
     let mut global_seq = 0i64;
     let mut global_stream = open_global_stream(&client, 0).await.ok();
+    let _ = tx.try_send(Update::GlobalStreamConnected(global_stream.is_some()));
     let mut global_reconnect_at = if global_stream.is_none() {
         Some(Instant::now() + STREAM_RECONNECT_MAX)
     } else {
@@ -327,6 +329,7 @@ pub(in crate::tui) async fn worker(
                 let Some(command) = maybe_cmd else {
                     break;
                 };
+                let global_connected = global_stream.is_some();
                 let result: Result<()> = async {
                     match command {
                         Command::Rpc { tag, req, mode } => {
@@ -380,6 +383,7 @@ pub(in crate::tui) async fn worker(
                                                         active.is_some(),
                                                         status_fast,
                                                         history_poll.is_some(),
+                                                        global_connected,
                                                     );
                                                 Ok(RpcResponse::GetStatus(status))
                                             }
@@ -390,6 +394,7 @@ pub(in crate::tui) async fn worker(
                                                         active.is_some(),
                                                         status_fast,
                                                         history_poll.is_some(),
+                                                        global_connected,
                                                     );
                                                 Err("status unavailable".into())
                                             }
@@ -1018,7 +1023,16 @@ pub(in crate::tui) async fn worker(
                     }
                     Some(Err(_)) | None => {
                         global_stream = None;
+                        let _ = tx.try_send(Update::GlobalStreamConnected(false));
                         global_reconnect_at = Some(Instant::now() + STREAM_RECONNECT_MAX);
+                        let fallback_deadline = Instant::now()
+                            + status_poll_interval(
+                                active.is_some(),
+                                status_fast,
+                                history_poll.is_some(),
+                                false,
+                            );
+                        next_status_at = next_status_at.min(fallback_deadline);
                     }
                 }
             }
@@ -1030,7 +1044,11 @@ pub(in crate::tui) async fn worker(
             } => {
                 global_reconnect_at = None;
                 match open_global_stream(&client, global_seq).await {
-                    Ok(stream) => global_stream = Some(stream),
+                    Ok(stream) => {
+                        global_stream = Some(stream);
+                        let _ = tx.try_send(Update::GlobalStreamConnected(true));
+                        next_status_at = Instant::now();
+                    }
                     Err(_) => global_reconnect_at = Some(Instant::now() + STREAM_RECONNECT_MAX),
                 }
             }
@@ -1146,7 +1164,12 @@ pub(in crate::tui) async fn worker(
                     }
                 }
                 next_status_at = Instant::now()
-                    + status_poll_interval(active.is_some(), status_fast, history_poll.is_some());
+                    + status_poll_interval(
+                        active.is_some(),
+                        status_fast,
+                        history_poll.is_some(),
+                        global_stream.is_some(),
+                    );
             }
         }
     }
@@ -1171,19 +1194,27 @@ mod tests {
     #[test]
     fn status_poll_is_fast_only_while_something_is_pending() {
         assert_eq!(
-            status_poll_interval(false, false, false),
+            status_poll_interval(false, false, false, false),
             Duration::from_secs(3)
         );
         assert_eq!(
-            status_poll_interval(true, false, false),
+            status_poll_interval(false, false, false, true),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            status_poll_interval(true, false, false, true),
             Duration::from_secs(1)
         );
         assert_eq!(
-            status_poll_interval(false, true, false),
+            status_poll_interval(false, true, false, true),
             Duration::from_secs(1)
         );
         assert_eq!(
-            status_poll_interval(false, false, true),
+            status_poll_interval(false, false, true, true),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            status_poll_interval(true, false, false, false),
             Duration::from_secs(1)
         );
         assert!(status_needs_fast_poll(&pb::HostStatus {

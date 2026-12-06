@@ -1,13 +1,14 @@
 //! Terminal raw-mode lifecycle, effect sink, and interactive event loop.
 use super::{
     clipboard,
+    dirty::DirtyFlags,
     features::complete,
     highlight::HighlightWorker,
-    layout::FrameLayout,
+    layout,
     mentions::MentionSearchHandle,
     platform,
     preferences::Preferences,
-    reducer::{Activity, EffectSink, State},
+    reducer::{Activity, EffectSink, FocusTarget, State},
     theme,
     worker::{worker, Command, RpcTag, Update},
 };
@@ -23,10 +24,7 @@ use crossterm::{
 };
 use std::{
     io::{self, IsTerminal, Write},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -47,20 +45,22 @@ impl Terminal {
             terminal::DisableLineWrap,
             event::EnableBracketedPaste,
             event::EnableMouseCapture,
+            event::EnableFocusChange,
             cursor::Show
         )
         .map_err(ServiceError::storage)?;
         Ok(guard)
     }
 
-    /// Called from the main loop's `INPUT_MODE_REFRESH` interval.
+    /// Restore mouse/paste/focus reporting on `FocusGained`, `Resize`, or idle resume.
     fn refresh_input_modes(&mut self) -> Result<()> {
-        // An emulator reset can disable mouse reporting without notifying the
-        // child process. Restore input modes while idle as well as during work.
+        // An emulator reset can disable mouse/paste reporting without notifying
+        // the child process. Restoring on focus/resize/resume avoids idle timers.
         execute!(
             io::stdout(),
             event::EnableBracketedPaste,
-            event::EnableMouseCapture
+            event::EnableMouseCapture,
+            event::EnableFocusChange
         )
         .map_err(ServiceError::storage)
     }
@@ -73,6 +73,7 @@ impl Drop for Terminal {
             io::stdout(),
             terminal::EnableLineWrap,
             style::ResetColor,
+            event::DisableFocusChange,
             event::DisableMouseCapture,
             event::DisableBracketedPaste,
             terminal::LeaveAlternateScreen,
@@ -136,10 +137,8 @@ impl EffectSink for TerminalSink<'_> {
     }
 }
 
-/// Re-enable mouse/paste reporting this often (emulator resets drop them silently).
-const INPUT_MODE_REFRESH: Duration = Duration::from_millis(500);
-/// Upper bound on how long the input thread blocks before re-checking shutdown.
-const INPUT_POLL: Duration = Duration::from_millis(200);
+/// Re-enable mouse/paste/focus modes on the first input after this idle gap.
+const IDLE_MODE_REFRESH_GAP: Duration = Duration::from_secs(30);
 /// Minimum gap between repaints caused by background updates (~30 fps).
 /// Keyboard/mouse input always repaints immediately.
 const UPDATE_FRAME: Duration = Duration::from_millis(33);
@@ -151,18 +150,355 @@ const DRAG_FRAME: Duration = Duration::from_millis(50);
 const WORKER_GRACE: Duration = Duration::from_secs(1);
 
 fn is_ignored_input(input: &Input) -> bool {
-    matches!(
-        input,
-        Input::Mouse(mouse)
-            if !matches!(
-                mouse.kind,
-                MouseEventKind::ScrollUp
-                    | MouseEventKind::ScrollDown
-                    | MouseEventKind::Down(MouseButton::Left)
-                    | MouseEventKind::Drag(MouseButton::Left)
-                    | MouseEventKind::Up(MouseButton::Left)
-            )
-    )
+    matches!(input, Input::FocusLost)
+        || matches!(
+            input,
+            Input::Mouse(mouse)
+                if !matches!(
+                    mouse.kind,
+                    MouseEventKind::ScrollUp
+                        | MouseEventKind::ScrollDown
+                        | MouseEventKind::Down(MouseButton::Left)
+                        | MouseEventKind::Drag(MouseButton::Left)
+                        | MouseEventKind::Up(MouseButton::Left)
+                )
+        )
+}
+
+/// Drain all buffered and immediately readable events from crossterm's singleton
+/// reader without blocking while idle. Returns `None` if shutdown/error stops the
+/// reader, or `Some(saw_resize)` once the input buffer is fully drained.
+fn drain_crossterm_events(
+    stop: &AtomicBool,
+    input_tx: &tokio::sync::mpsc::Sender<io::Result<Input>>,
+) -> Option<bool> {
+    let mut saw_resize = false;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        // crossterm's `use-dev-tty` source exits early on `Duration::ZERO` without
+        // checking its internal parser queue; 1ms drains buffered events immediately
+        // (0ms per event) and only waits 1ms once both parser & tty are empty.
+        match event::poll(Duration::from_millis(1)) {
+            Ok(true) => match event::read() {
+                Ok(input) => {
+                    if matches!(input, Input::Resize(_, _)) {
+                        saw_resize = true;
+                    }
+                    if stop.load(Ordering::Relaxed) || input_tx.blocking_send(Ok(input)).is_err() {
+                        return None;
+                    }
+                }
+                Err(err) => {
+                    let _ = input_tx.blocking_send(Err(err));
+                    return None;
+                }
+            },
+            Ok(false) => return Some(saw_resize),
+            Err(err) => {
+                let _ = input_tx.blocking_send(Err(err));
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+mod input_reader {
+    use super::{drain_crossterm_events, terminal, AtomicBool, Input, Ordering};
+    use std::{
+        fs::OpenOptions,
+        io::{self, Read, Write},
+        os::unix::{io::AsRawFd, net::UnixStream},
+        sync::Arc,
+        thread,
+    };
+
+    pub(super) struct InputReaderHandle {
+        stop: Arc<AtomicBool>,
+        wake_tx: Option<UnixStream>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl InputReaderHandle {
+        pub(super) fn spawn(
+            input_tx: tokio::sync::mpsc::Sender<io::Result<Input>>,
+        ) -> io::Result<Self> {
+            let (mut wake_rx, wake_tx) = UnixStream::pair()?;
+            wake_rx.set_nonblocking(true)?;
+            wake_tx.set_nonblocking(true)?;
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_reader = Arc::clone(&stop);
+
+            let thread = thread::Builder::new()
+                .name("tui-input-reader".into())
+                .spawn(move || {
+                    // Match crossterm's `tty_fd()` selection: STDIN when it is a tty,
+                    // otherwise `/dev/tty`. Holding `_owned_tty` keeps the fd valid.
+                    let (tty_fd, _owned_tty) = if unsafe { libc::isatty(libc::STDIN_FILENO) == 1 } {
+                        (libc::STDIN_FILENO, None)
+                    } else {
+                        match OpenOptions::new().read(true).write(true).open("/dev/tty") {
+                            Ok(file) => (file.as_raw_fd(), Some(file)),
+                            Err(err) => {
+                                let _ = input_tx.blocking_send(Err(err));
+                                return;
+                            }
+                        }
+                    };
+
+                    // Initialize crossterm's singleton reader (and its SIGWINCH self-pipe)
+                    // once up front and flush any already-buffered startup input.
+                    if drain_crossterm_events(&stop_reader, &input_tx).is_none() {
+                        return;
+                    }
+
+                    let wake_fd = wake_rx.as_raw_fd();
+                    let mut wake_buf = [0u8; 64];
+
+                    while !stop_reader.load(Ordering::Relaxed) {
+                        let mut fds = [
+                            libc::pollfd {
+                                fd: tty_fd,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                            libc::pollfd {
+                                fd: wake_fd,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                        ];
+                        let rc =
+                            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+                        if rc < 0 {
+                            let err = io::Error::last_os_error();
+                            if err.kind() == io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            let _ = input_tx.blocking_send(Err(err));
+                            break;
+                        }
+
+                        let mut woke_for_resize = false;
+                        let mut woke_for_stop = false;
+                        if fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                            loop {
+                                match wake_rx.read(&mut wake_buf) {
+                                    Ok(0) => {
+                                        woke_for_stop = true;
+                                        break;
+                                    }
+                                    Ok(n) => {
+                                        for &b in &wake_buf[..n] {
+                                            if b == b'Q' {
+                                                woke_for_stop = true;
+                                            } else if b == b'R' {
+                                                woke_for_resize = true;
+                                            }
+                                        }
+                                    }
+                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                                    Err(_) => {
+                                        woke_for_stop = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if fds[1].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+                                woke_for_stop = true;
+                            }
+                        }
+                        if woke_for_stop || stop_reader.load(Ordering::Relaxed) {
+                            break;
+                        }
+
+                        if fds[0].revents & libc::POLLIN != 0 || woke_for_resize {
+                            let Some(saw_resize) = drain_crossterm_events(&stop_reader, &input_tx)
+                            else {
+                                break;
+                            };
+                            if woke_for_resize && !saw_resize {
+                                if let Ok((w, h)) = terminal::size() {
+                                    if input_tx.blocking_send(Ok(Input::Resize(w, h))).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        if fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                            break;
+                        }
+                    }
+                })?;
+
+            Ok(Self {
+                stop,
+                wake_tx: Some(wake_tx),
+                thread: Some(thread),
+            })
+        }
+
+        pub(super) fn wake_resize(&self) {
+            if let Some(mut tx) = self.wake_tx.as_ref() {
+                let _ = tx.write(b"R");
+            }
+        }
+
+        pub(super) fn shutdown(mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(mut tx) = self.wake_tx.take() {
+                let _ = tx.write(b"Q");
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    impl Drop for InputReaderHandle {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(mut tx) = self.wake_tx.take() {
+                let _ = tx.write(b"Q");
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod input_reader {
+    use super::{drain_crossterm_events, AtomicBool, Input, Ordering};
+    use std::{fs::OpenOptions, io, os::windows::io::AsRawHandle, ptr, sync::Arc, thread};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
+        System::{
+            Console::{GetStdHandle, STD_INPUT_HANDLE},
+            Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE},
+        },
+    };
+
+    struct SendHandle(HANDLE);
+    unsafe impl Send for SendHandle {}
+
+    /// RAII wrapper around a Win32 event handle so early errors (such as a failed
+    /// `thread::Builder::spawn`) never leak the kernel handle.
+    struct EventHandle(HANDLE);
+
+    impl EventHandle {
+        fn new_manual_reset() -> io::Result<Self> {
+            let handle = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(handle))
+        }
+
+        fn signal(&self) {
+            if !self.0.is_null() {
+                unsafe {
+                    SetEvent(self.0);
+                }
+            }
+        }
+    }
+
+    impl Drop for EventHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+                self.0 = ptr::null_mut();
+            }
+        }
+    }
+
+    pub(super) struct InputReaderHandle {
+        stop: Arc<AtomicBool>,
+        stop_event: EventHandle,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl InputReaderHandle {
+        pub(super) fn spawn(
+            input_tx: tokio::sync::mpsc::Sender<io::Result<Input>>,
+        ) -> io::Result<Self> {
+            let stop_event = EventHandle::new_manual_reset()?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_reader = Arc::clone(&stop);
+            let event_for_thread = SendHandle(stop_event.0);
+
+            let thread = thread::Builder::new()
+                .name("tui-input-reader".into())
+                .spawn(move || {
+                    let event_handle = event_for_thread.0;
+                    // Match `crossterm_winapi::Handle::current_in_handle()` by opening
+                    // `CONIN$` directly when available, falling back to STD_INPUT_HANDLE.
+                    let owned_conin = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open("CONIN$")
+                        .ok();
+                    let conin = owned_conin
+                        .as_ref()
+                        .map(|f| f.as_raw_handle() as HANDLE)
+                        .unwrap_or_else(|| unsafe { GetStdHandle(STD_INPUT_HANDLE) });
+                    if conin.is_null() || conin == INVALID_HANDLE_VALUE {
+                        let _ = input_tx.blocking_send(Err(io::Error::last_os_error()));
+                        return;
+                    }
+                    if drain_crossterm_events(&stop_reader, &input_tx).is_none() {
+                        return;
+                    }
+                    let handles = [conin, event_handle];
+                    while !stop_reader.load(Ordering::Relaxed) {
+                        let wait =
+                            unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+                        if wait == WAIT_OBJECT_0 {
+                            if drain_crossterm_events(&stop_reader, &input_tx).is_none() {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                })?;
+
+            Ok(Self {
+                stop,
+                stop_event,
+                thread: Some(thread),
+            })
+        }
+
+        pub(super) fn wake_resize(&self) {}
+
+        pub(super) fn shutdown(mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            self.stop_event.signal();
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    impl Drop for InputReaderHandle {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            self.stop_event.signal();
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
 }
 
 const FRAME_BUF_INIT_CAP: usize = 16 * 1024;
@@ -206,338 +542,21 @@ pub(super) fn handle_input(
             if had_selection && key.code == KeyCode::Esc {
                 return Ok(false);
             }
-            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-            if state.handle_overlay_key(key, sink) {
-                return Ok(false);
+            let editor_rev_before = state.composer.editor.rev;
+            let result = handle_key_event(state, key, sink);
+            if state.composer.editor.rev != editor_rev_before {
+                state.dirty |= DirtyFlags::COMPOSER;
             }
-            let alt = key.modifiers.contains(KeyModifiers::ALT);
-            // Ctrl+O opens fullscreen Inspector overlay (works even with draft text in composer).
-            if ctrl && !alt && matches!(key.code, KeyCode::Char('o' | 'O')) {
-                state.toggle_inspector_zoom();
-                return Ok(false);
-            }
-            if !ctrl
-                && !alt
-                && key.code == KeyCode::Char('?')
-                && key.kind == event::KeyEventKind::Press
-                && state.can_open_shortcuts()
-            {
-                state.open_shortcuts();
-                return Ok(false);
-            }
-            if !state.turn.tool_approvals.is_empty()
-                && state.composer.editor.text.is_empty()
-                && !state.has_overlay()
-                && state.composer.completion.is_none()
-                && state.composer.mention.is_none()
-                && !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-            {
-                match key.code {
-                    KeyCode::Char(ch @ ('y' | 'Y' | 'n' | 'N')) => {
-                        if key.kind == event::KeyEventKind::Press {
-                            state.respond_tool_approval(matches!(ch, 'y' | 'Y'), sink);
-                        }
-                        return Ok(false);
-                    }
-                    KeyCode::Char('a' | 'A')
-                        if state
-                            .turn
-                            .tool_approvals
-                            .front()
-                            .is_some_and(|a| !a.shell_allow_prefixes.is_empty()) =>
-                    {
-                        if key.kind == event::KeyEventKind::Press {
-                            state.respond_tool_approval_always(sink);
-                        }
-                        return Ok(false);
-                    }
-                    _ => {}
-                }
-            }
-            // Priority 2: Tool Inspector Alt+* shortcuts MUST precede catch-all Char/Up/Down/PgUp/PgDn.
-            if alt && !ctrl {
-                match key.code {
-                    KeyCode::Char(ch @ ('y' | 'Y' | 'n' | 'N'))
-                        if !state.turn.tool_approvals.is_empty()
-                            && key.kind == event::KeyEventKind::Press =>
-                    {
-                        state.respond_tool_approval(matches!(ch, 'y' | 'Y'), sink);
-                        return Ok(false);
-                    }
-                    KeyCode::Char('a' | 'A')
-                        if state
-                            .turn
-                            .tool_approvals
-                            .front()
-                            .is_some_and(|a| !a.shell_allow_prefixes.is_empty())
-                            && key.kind == event::KeyEventKind::Press =>
-                    {
-                        state.respond_tool_approval_always(sink);
-                        return Ok(false);
-                    }
-                    KeyCode::Char('i' | 'I') => {
-                        state.toggle_inspector_mode();
-                        return Ok(false);
-                    }
-                    KeyCode::Char('l' | 'L') => {
-                        state.toggle_inspector_follow();
-                        return Ok(false);
-                    }
-                    KeyCode::Char('T') => {
-                        state.toggle_thoughts_display_global();
-                        return Ok(false);
-                    }
-                    KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                        state.toggle_thoughts_display_global();
-                        return Ok(false);
-                    }
-                    KeyCode::Char('t') => {
-                        state.tool_blocks.toggle_latest_thought();
-                        return Ok(false);
-                    }
-                    KeyCode::Up => {
-                        state.scroll_focused_inspector(true, 3);
-                        return Ok(false);
-                    }
-                    KeyCode::Down => {
-                        state.scroll_focused_inspector(false, 3);
-                        return Ok(false);
-                    }
-                    KeyCode::PageUp => {
-                        state.scroll_focused_inspector(true, 10);
-                        return Ok(false);
-                    }
-                    KeyCode::PageDown => {
-                        state.scroll_focused_inspector(false, 10);
-                        return Ok(false);
-                    }
-                    _ => {}
-                }
-            }
-            if is_shift_tab(&key) {
-                if key.kind == event::KeyEventKind::Press {
-                    state.toggle_agent_mode();
-                }
-                return Ok(false);
-            }
-            match key.code {
-                KeyCode::Char('c') if ctrl => {
-                    if let Some(id) = &state.turn.active {
-                        state.send(
-                            sink,
-                            Command::rpc(
-                                RpcTag::FireAndForget,
-                                RpcRequest::CancelRun(pb::CancelRunRequest {
-                                    session_id: id.clone(),
-                                    run_id: None,
-                                }),
-                            ),
-                        );
-                        state.activity = Activity::Cancelling;
-                    } else if state.turn.pending.is_some() {
-                        state.log("Submission in progress. Ctrl+D exits once queued.");
-                    } else if state.cancel_loading(sink) {
-                        return Ok(false);
-                    } else if state.composer.editor.text.is_empty()
-                        && state
-                            .composer
-                            .last_ctrl_c
-                            .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
-                    {
-                        return Ok(true);
-                    } else {
-                        state.composer.saved_draft = state.composer.editor.draft();
-                        state.composer.editor.set(String::new());
-                        state.composer.files.clear();
-                        state.clear_mention();
-                        state.composer.last_ctrl_c = Some(Instant::now());
-                        state.log("Press Ctrl+C again to exit.");
-                    }
-                }
-                KeyCode::Char('d') if ctrl => {
-                    if state.composer.editor.text.is_empty() {
-                        if state.turn.pending.is_some() {
-                            state.session.exit_requested = true;
-                            state.log("Finishing submission before stopping…");
-                        } else {
-                            return Ok(true);
-                        }
-                    } else {
-                        state.composer.editor.delete();
-                    }
-                }
-                KeyCode::Char('a') if ctrl => state.composer.editor.home(),
-                KeyCode::Char('e') if ctrl => state.composer.editor.end(),
-                KeyCode::Char('u') if ctrl => state.composer.editor.kill_before(),
-                KeyCode::Char('k') if ctrl => state.composer.editor.kill_after(),
-                KeyCode::Char('w') if ctrl => state.composer.editor.delete_word(),
-                KeyCode::Char('v') if ctrl => match clipboard::read_text() {
-                    Ok(text) => state.paste(&text),
-                    Err(error) => state.log(&error),
-                },
-                KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::ALT) => {
-                    state.composer.editor.expand_paste();
-                }
-                KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::ALT) => {
-                    state.composer.editor.word_left();
-                }
-                KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::ALT) => {
-                    state.composer.editor.word_right();
-                }
-                KeyCode::Esc => {
-                    if state.composer.mention.is_some() {
-                        state.dismiss_mention();
-                        return Ok(false);
-                    }
-                    if state.composer.completion.is_some()
-                        || state.composer.completion_cycle.is_some()
-                    {
-                        state.composer.completion = None;
-                        state.composer.completion_cycle = None;
-                        return Ok(false);
-                    }
-                    if let Some(id) = &state.turn.active {
-                        state.send(
-                            sink,
-                            Command::rpc(
-                                RpcTag::FireAndForget,
-                                RpcRequest::CancelRun(pb::CancelRunRequest {
-                                    session_id: id.clone(),
-                                    run_id: None,
-                                }),
-                            ),
-                        );
-                        state.activity = Activity::Cancelling;
-                    } else if state.cancel_loading(sink) {
-                        return Ok(false);
-                    }
-                }
-                KeyCode::Enter
-                    if key
-                        .modifiers
-                        .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
-                {
-                    state.composer.editor.insert("\n");
-                }
-                KeyCode::Char('j') if ctrl => {
-                    state.composer.editor.insert("\n");
-                }
-                KeyCode::Enter => {
-                    if state.select_mention(sink) {
-                        state.composer.completion = None;
-                        return Ok(false);
-                    }
-                    if state.submit(sink) {
-                        return Ok(true);
-                    }
-                }
-                KeyCode::Char(c) if !ctrl => {
-                    state.composer.editor.insert(&c.to_string());
-                }
-                KeyCode::Left
-                    if key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    state.composer.editor.word_left();
-                }
-                KeyCode::Right
-                    if key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    state.composer.editor.word_right();
-                }
-                KeyCode::Left => {
-                    if key.modifiers.is_empty()
-                        && state.composer.editor.text.is_empty()
-                        && state.composer.mention.is_none()
-                        && state.composer.completion.is_none()
-                        && !state.tool_blocks.is_empty()
-                    {
-                        state.select_prev_next_tool(false);
-                    } else {
-                        state.composer.editor.left();
-                    }
-                }
-                KeyCode::Right => {
-                    if key.modifiers.is_empty()
-                        && state.composer.editor.text.is_empty()
-                        && state.composer.mention.is_none()
-                        && state.composer.completion.is_none()
-                        && !state.tool_blocks.is_empty()
-                    {
-                        state.select_prev_next_tool(true);
-                    } else {
-                        state.composer.editor.right();
-                    }
-                }
-                KeyCode::Home => state.composer.editor.home(),
-                KeyCode::End => state.composer.editor.end(),
-                KeyCode::Backspace
-                    if key
-                        .modifiers
-                        .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
-                {
-                    state.composer.editor.delete_block_backward();
-                }
-                KeyCode::Backspace => state.composer.editor.backspace(),
-                KeyCode::Delete => state.composer.editor.delete(),
-                KeyCode::Tab => {
-                    if !state.tab_complete_mention(sink) {
-                        state.tab_complete_command();
-                    }
-                }
-                KeyCode::Up | KeyCode::Down => {
-                    if state.composer.mention.is_some() && key.modifiers.is_empty() {
-                        state.move_mention(key.code == KeyCode::Up);
-                        return Ok(false);
-                    }
-                    let (width, _) = terminal::size().map_err(ServiceError::storage)?;
-                    let down = key.code == KeyCode::Down;
-                    if !state
-                        .composer
-                        .editor
-                        .vertical(down, FrameLayout::editor_width(usize::from(width)))
-                    {
-                        if down {
-                            state.next_input();
-                        } else {
-                            state.previous_input();
-                        }
-                    }
-                }
-                KeyCode::PageUp | KeyCode::PageDown => {
-                    let (width, height) = terminal::size().map_err(ServiceError::storage)?;
-                    state.scroll_transcript(
-                        key.code == KeyCode::PageUp,
-                        10,
-                        width.into(),
-                        height.into(),
-                    );
-                }
-                _ => {}
-            }
-            if key.code != KeyCode::Tab {
-                state.composer.completion_cycle = None;
-            }
-            state.refresh_mention(sink);
-            state.composer.completion = if state.composer.mention.is_some() {
-                None
-            } else {
-                complete(&state.composer.editor, &state.session.options.workspace)
-                    .filter(|c| !c.values.is_empty())
-            };
+            return result;
         }
         Input::Paste(text) => {
             state.clear_selection();
             state.frame.last_click = None;
             state.frame.clipboard_notice = None;
-            if !state.handle_overlay_paste(&text, sink) {
+            if !state.handle_overlay_paste(&text, sink) && !state.is_inspector_zoom() {
                 state.composer.completion_cycle = None;
                 state.paste(&text);
+                state.dirty |= DirtyFlags::COMPOSER;
             }
         }
         Input::Mouse(mouse) => {
@@ -563,9 +582,342 @@ pub(super) fn handle_input(
             state.clear_selection();
             state.frame.last_click = None;
             state.clear_painted_regions();
+            state.dirty |= DirtyFlags::ALL;
         }
         _ => {}
     }
+    Ok(false)
+}
+
+fn handle_key_event(
+    state: &mut State,
+    key: event::KeyEvent,
+    sink: &mut dyn EffectSink,
+) -> Result<bool> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if state.handle_overlay_key(key, sink) {
+        state.dirty |= DirtyFlags::OVERLAY;
+        return Ok(false);
+    }
+    if let FocusTarget::Pane(pane) = state.focus {
+        if state.handle_workspace_pane_key(pane, key, sink) {
+            return Ok(false);
+        }
+    }
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    // Ctrl+O opens fullscreen Inspector overlay (works even with draft text in composer).
+    if ctrl && !alt && matches!(key.code, KeyCode::Char('o' | 'O')) {
+        state.toggle_inspector_zoom();
+        return Ok(false);
+    }
+    if !ctrl
+        && !alt
+        && key.code == KeyCode::Char('?')
+        && key.kind == event::KeyEventKind::Press
+        && state.can_open_shortcuts()
+    {
+        state.open_shortcuts();
+        return Ok(false);
+    }
+    if !state.turn.tool_approvals.is_empty()
+        && state.composer.editor.text.is_empty()
+        && !state.has_overlay()
+        && state.composer.completion.is_none()
+        && state.composer.mention.is_none()
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        match key.code {
+            KeyCode::Char(ch @ ('y' | 'Y' | 'n' | 'N')) => {
+                if key.kind == event::KeyEventKind::Press {
+                    state.respond_tool_approval(matches!(ch, 'y' | 'Y'), sink);
+                }
+                return Ok(false);
+            }
+            KeyCode::Char('a' | 'A')
+                if state
+                    .turn
+                    .tool_approvals
+                    .front()
+                    .is_some_and(|a| !a.shell_allow_prefixes.is_empty()) =>
+            {
+                if key.kind == event::KeyEventKind::Press {
+                    state.respond_tool_approval_always(sink);
+                }
+                return Ok(false);
+            }
+            _ => {}
+        }
+    }
+    // Priority 2: Tool Inspector Alt+* shortcuts MUST precede catch-all Char/Up/Down/PgUp/PgDn.
+    if alt && !ctrl {
+        match key.code {
+            KeyCode::Char(ch @ ('y' | 'Y' | 'n' | 'N'))
+                if !state.turn.tool_approvals.is_empty()
+                    && key.kind == event::KeyEventKind::Press =>
+            {
+                state.respond_tool_approval(matches!(ch, 'y' | 'Y'), sink);
+                return Ok(false);
+            }
+            KeyCode::Char('a' | 'A')
+                if state
+                    .turn
+                    .tool_approvals
+                    .front()
+                    .is_some_and(|a| !a.shell_allow_prefixes.is_empty())
+                    && key.kind == event::KeyEventKind::Press =>
+            {
+                state.respond_tool_approval_always(sink);
+                return Ok(false);
+            }
+            KeyCode::Char('i' | 'I') => {
+                state.toggle_inspector_mode();
+                return Ok(false);
+            }
+            KeyCode::Char('l' | 'L') => {
+                state.toggle_inspector_follow();
+                return Ok(false);
+            }
+            KeyCode::Char('T') => {
+                state.toggle_thoughts_display_global();
+                return Ok(false);
+            }
+            KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                state.toggle_thoughts_display_global();
+                return Ok(false);
+            }
+            KeyCode::Char('t') => {
+                state.tool_blocks.toggle_latest_thought();
+                return Ok(false);
+            }
+            KeyCode::Up => {
+                state.scroll_focused_inspector(true, 3);
+                return Ok(false);
+            }
+            KeyCode::Down => {
+                state.scroll_focused_inspector(false, 3);
+                return Ok(false);
+            }
+            KeyCode::PageUp => {
+                state.scroll_focused_inspector(true, 10);
+                return Ok(false);
+            }
+            KeyCode::PageDown => {
+                state.scroll_focused_inspector(false, 10);
+                return Ok(false);
+            }
+            _ => {}
+        }
+    }
+    if is_shift_tab(&key) {
+        if key.kind == event::KeyEventKind::Press {
+            state.toggle_agent_mode();
+        }
+        return Ok(false);
+    }
+    match key.code {
+        KeyCode::Char('c') if ctrl => {
+            if let Some(id) = &state.turn.active {
+                state.send(
+                    sink,
+                    Command::rpc(
+                        RpcTag::FireAndForget,
+                        RpcRequest::CancelRun(pb::CancelRunRequest {
+                            session_id: id.clone(),
+                            run_id: None,
+                        }),
+                    ),
+                );
+                state.activity = Activity::Cancelling;
+            } else if state.turn.pending.is_some() {
+                state.log("Submission in progress. Ctrl+D exits once queued.");
+            } else if state.cancel_loading(sink) {
+                return Ok(false);
+            } else if state.composer.editor.text.is_empty()
+                && state
+                    .composer
+                    .last_ctrl_c
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+            {
+                return Ok(true);
+            } else {
+                state.composer.saved_draft = state.composer.editor.draft();
+                state.composer.editor.set(String::new());
+                state.composer.files.clear();
+                state.clear_mention();
+                state.composer.last_ctrl_c = Some(Instant::now());
+                state.log("Press Ctrl+C again to exit.");
+            }
+        }
+        KeyCode::Char('d') if ctrl => {
+            if state.composer.editor.text.is_empty() {
+                if state.turn.pending.is_some() {
+                    state.session.exit_requested = true;
+                    state.log("Finishing submission before stopping…");
+                } else {
+                    return Ok(true);
+                }
+            } else {
+                state.composer.editor.delete();
+            }
+        }
+        KeyCode::Char('a') if ctrl => state.composer.editor.home(),
+        KeyCode::Char('e') if ctrl => state.composer.editor.end(),
+        KeyCode::Char('u') if ctrl => state.composer.editor.kill_before(),
+        KeyCode::Char('k') if ctrl => state.composer.editor.kill_after(),
+        KeyCode::Char('w') if ctrl => state.composer.editor.delete_word(),
+        KeyCode::Char('v') if ctrl => match clipboard::read_text() {
+            Ok(text) => state.paste(&text),
+            Err(error) => state.log(&error),
+        },
+        KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::ALT) => {
+            state.composer.editor.expand_paste();
+        }
+        KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::ALT) => {
+            state.composer.editor.word_left();
+        }
+        KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::ALT) => {
+            state.composer.editor.word_right();
+        }
+        KeyCode::Esc => {
+            if state.composer.mention.is_some() {
+                state.dismiss_mention();
+                return Ok(false);
+            }
+            if state.composer.completion.is_some() || state.composer.completion_cycle.is_some() {
+                state.composer.completion = None;
+                state.composer.completion_cycle = None;
+                state.dirty |= DirtyFlags::LAYOUT | DirtyFlags::COMPLETION;
+                return Ok(false);
+            }
+            if let Some(id) = &state.turn.active {
+                state.send(
+                    sink,
+                    Command::rpc(
+                        RpcTag::FireAndForget,
+                        RpcRequest::CancelRun(pb::CancelRunRequest {
+                            session_id: id.clone(),
+                            run_id: None,
+                        }),
+                    ),
+                );
+                state.activity = Activity::Cancelling;
+            } else if state.cancel_loading(sink) {
+                return Ok(false);
+            }
+        }
+        KeyCode::Enter
+            if key
+                .modifiers
+                .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
+        {
+            state.composer.editor.insert("\n");
+        }
+        KeyCode::Char('j') if ctrl => {
+            state.composer.editor.insert("\n");
+        }
+        KeyCode::Enter => {
+            if state.select_mention(sink) {
+                state.composer.completion = None;
+                return Ok(false);
+            }
+            if state.submit(sink) {
+                return Ok(true);
+            }
+        }
+        KeyCode::Char(c) if !ctrl => {
+            state.composer.editor.insert(&c.to_string());
+        }
+        KeyCode::Left
+            if key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            state.composer.editor.word_left();
+        }
+        KeyCode::Right
+            if key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            state.composer.editor.word_right();
+        }
+        KeyCode::Left => {
+            if key.modifiers.is_empty()
+                && state.composer.editor.text.is_empty()
+                && state.composer.mention.is_none()
+                && state.composer.completion.is_none()
+                && !state.tool_blocks.is_empty()
+            {
+                state.select_prev_next_tool(false);
+            } else {
+                state.composer.editor.left();
+            }
+        }
+        KeyCode::Right => {
+            if key.modifiers.is_empty()
+                && state.composer.editor.text.is_empty()
+                && state.composer.mention.is_none()
+                && state.composer.completion.is_none()
+                && !state.tool_blocks.is_empty()
+            {
+                state.select_prev_next_tool(true);
+            } else {
+                state.composer.editor.right();
+            }
+        }
+        KeyCode::Home => state.composer.editor.home(),
+        KeyCode::End => state.composer.editor.end(),
+        KeyCode::Backspace
+            if key
+                .modifiers
+                .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+        {
+            state.composer.editor.delete_block_backward();
+        }
+        KeyCode::Backspace => state.composer.editor.backspace(),
+        KeyCode::Delete => state.composer.editor.delete(),
+        KeyCode::Tab => {
+            if !state.tab_complete_mention(sink) {
+                state.tab_complete_command();
+            }
+        }
+        KeyCode::Up | KeyCode::Down => {
+            if state.composer.mention.is_some() && key.modifiers.is_empty() {
+                state.move_mention(key.code == KeyCode::Up);
+                return Ok(false);
+            }
+            let (width, _) = terminal::size().map_err(ServiceError::storage)?;
+            let down = key.code == KeyCode::Down;
+            if !state
+                .composer
+                .editor
+                .vertical(down, layout::editor_width(usize::from(width)))
+            {
+                if down {
+                    state.next_input();
+                } else {
+                    state.previous_input();
+                }
+            }
+        }
+        KeyCode::PageUp | KeyCode::PageDown => {
+            let (width, height) = terminal::size().map_err(ServiceError::storage)?;
+            state.scroll_transcript(key.code == KeyCode::PageUp, 10, width.into(), height.into());
+        }
+        _ => {}
+    }
+    if key.code != KeyCode::Tab {
+        state.composer.completion_cycle = None;
+    }
+    state.refresh_mention(sink);
+    state.composer.completion = if state.composer.mention.is_some() {
+        None
+    } else {
+        complete(&state.composer.editor, &state.session.options.workspace)
+            .filter(|c| !c.values.is_empty())
+    };
     Ok(false)
 }
 
@@ -712,51 +1064,30 @@ pub fn run_with_client(mut options: PromptOptions, client: Client) -> Result<()>
         initial = false;
     }
 
-    let stop_input = Arc::new(AtomicBool::new(false));
-    let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<io::Result<Input>>(64);
-    let stop_reader = Arc::clone(&stop_input);
-    // crossterm's level-triggered reader (`use-dev-tty`) drains paste bursts
-    // without another keypress (#1142). A bounded poll (instead of a bare
-    // blocking read) lets shutdown stop and join this thread, so it never keeps
-    // crossterm's global event reader or swallows input after the TUI exits.
-    let reader = std::thread::spawn(move || {
-        while !stop_reader.load(Ordering::Relaxed) {
-            match event::poll(INPUT_POLL) {
-                Ok(false) => continue,
-                Ok(true) => {}
-                Err(err) => {
-                    let _ = input_tx.blocking_send(Err(err));
-                    break;
-                }
-            }
-            match event::read() {
-                Ok(input) => {
-                    if stop_reader.load(Ordering::Relaxed)
-                        || input_tx.blocking_send(Ok(input)).is_err()
-                    {
-                        break;
-                    }
-                }
-                Err(err) => {
-                    let _ = input_tx.blocking_send(Err(err));
-                    break;
-                }
-            }
-        }
-    });
+    // Declare `reader` before `input_rx` so that even during a panic unwind,
+    // `input_rx` drops first (unblocking any in-flight `blocking_send`), then
+    // `reader` wakes and joins cleanly before `terminal` restores raw mode.
+    let reader;
+    let mut input_rx;
+    {
+        let (input_tx, rx) = tokio::sync::mpsc::channel::<io::Result<Input>>(64);
+        reader = input_reader::InputReaderHandle::spawn(input_tx).map_err(ServiceError::storage)?;
+        input_rx = rx;
+    }
 
     let loop_result: Result<()> = runtime.block_on(async {
+        #[cfg(unix)]
+        let mut sigwinch =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
+                .map_err(ServiceError::storage)?;
+
         // `dirty`: something changed; `urgent`: user input, repaint immediately.
         let mut dirty = true;
         let mut urgent = true;
         let mut last_render = Instant::now();
+        let mut last_input_at = Instant::now();
         let mut last_osc_bg: Option<style::Color> = None;
         let mut frame_buf = Vec::with_capacity(FRAME_BUF_INIT_CAP);
-        let mut mode_refresh = tokio::time::interval_at(
-            tokio::time::Instant::now() + INPUT_MODE_REFRESH,
-            INPUT_MODE_REFRESH,
-        );
-        mode_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             while let Ok(update) = updates.try_recv() {
@@ -787,7 +1118,8 @@ pub fn run_with_client(mut options: PromptOptions, client: Client) -> Result<()>
             }
 
             let dragging = state.frame.selection_drag.is_some();
-            let animating = state.needs_animation() || state.mention_loading();
+            let anim_flags = state.animated_dirty_flags();
+            let animating = !anim_flags.is_empty();
             let deadline = [
                 dirty.then(|| last_render + UPDATE_FRAME),
                 animating.then(|| last_render + ANIMATION_FRAME),
@@ -799,8 +1131,17 @@ pub fn run_with_client(mut options: PromptOptions, client: Client) -> Result<()>
             .map(tokio::time::Instant::from_std);
 
             tokio::select! {
-                _ = mode_refresh.tick() => {
-                    terminal.refresh_input_modes()?;
+                _ = async {
+                    #[cfg(unix)]
+                    {
+                        let _ = sigwinch.recv().await;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    reader.wake_resize();
                 }
                 _ = async {
                     match deadline {
@@ -813,6 +1154,7 @@ pub fn run_with_client(mut options: PromptOptions, client: Client) -> Result<()>
                         urgent = true;
                     }
                     if animating && last_render.elapsed() >= ANIMATION_FRAME {
+                        state.dirty |= anim_flags;
                         dirty = true;
                     }
                 }
@@ -837,6 +1179,17 @@ pub fn run_with_client(mut options: PromptOptions, client: Client) -> Result<()>
                         if is_ignored_input(&input) {
                             return Ok(false);
                         }
+                        if matches!(input, Input::FocusGained) {
+                            terminal.refresh_input_modes()?;
+                            last_input_at = Instant::now();
+                            return Ok(false);
+                        }
+                        if matches!(input, Input::Resize(_, _))
+                            || last_input_at.elapsed() >= IDLE_MODE_REFRESH_GAP
+                        {
+                            terminal.refresh_input_modes()?;
+                        }
+                        last_input_at = Instant::now();
                         dirty = true;
                         urgent = true;
                         handle_input(&mut state, input, &mut sink)
@@ -863,10 +1216,9 @@ pub fn run_with_client(mut options: PromptOptions, client: Client) -> Result<()>
         Ok(())
     });
 
-    stop_input.store(true, Ordering::Relaxed);
     drop(input_rx);
-    // Bounded by INPUT_POLL; must finish before raw mode is disabled.
-    let _ = reader.join();
+    // Wakes blocking reader immediately via wake pipe / stop event before raw mode ends.
+    reader.shutdown();
     drop(terminal);
     state.highlights.detach_worker();
     drop(mention_search);

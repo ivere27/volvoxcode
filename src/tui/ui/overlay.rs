@@ -14,8 +14,9 @@ use crate::{
             resume::ResumeOverlay,
             theme::ThemePickerOverlay,
         },
-        provider_form::ProviderFormState,
-        reducer::{EffectSink, State},
+        layout::{PaneId, Placement, Rect},
+        provider_form::{self, ProviderFormState},
+        reducer::{EffectSink, FocusTarget, State},
         thoughts_view::{ThoughtsAction, ThoughtsViewState},
         ui::simple_menu::{list_nav_key, PickerAction, SimpleMenu},
         worker::{Command, RpcTag},
@@ -41,7 +42,6 @@ pub(in crate::tui) enum Overlay {
     ProviderForm(Box<ProviderFormState>),
     Thoughts(Box<ThoughtsViewState>),
     Shortcuts { scroll: usize },
-    InspectorZoom { scroll: usize },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,7 +60,6 @@ enum OverlayKind {
     ProviderForm,
     Thoughts,
     Shortcuts,
-    InspectorZoom,
 }
 
 impl Overlay {
@@ -80,7 +79,37 @@ impl Overlay {
             Self::ProviderForm(_) => OverlayKind::ProviderForm,
             Self::Thoughts(_) => OverlayKind::Thoughts,
             Self::Shortcuts { .. } => OverlayKind::Shortcuts,
-            Self::InspectorZoom { .. } => OverlayKind::InspectorZoom,
+        }
+    }
+
+    pub(in crate::tui) fn placement(
+        &self,
+        workspace: Rect,
+        shortcuts_total_rows: usize,
+    ) -> Placement {
+        match self {
+            Self::Picker(menu) => menu.placement(),
+            Self::Models(models) => models.placement(workspace),
+            Self::Theme(picker) => picker.placement(workspace),
+            Self::Inspector(modal) => modal.placement(),
+            Self::Permissions(modal) => modal.placement(),
+            Self::Providers(modal) => modal.placement(),
+            Self::Accounts(modal) => modal.placement(),
+            Self::Resume(modal) => modal.placement(),
+            Self::AccountAdd(prompt) => prompt.placement(),
+            Self::AccountRename(prompt) => prompt.placement(),
+            Self::HistoryClear(hc) => hc.placement(),
+            Self::ProviderForm(form) => provider_form::provider_form_placement(form, workspace),
+            Self::Thoughts(_) => Placement::WorkspaceFull,
+            Self::Shortcuts { .. } => {
+                if workspace.h < 2 || shortcuts_total_rows == 0 {
+                    Placement::BottomAnchored { max_h: 0 }
+                } else {
+                    Placement::BottomAnchored {
+                        max_h: (1 + shortcuts_total_rows).min(usize::from(workspace.h)) as u16,
+                    }
+                }
+            }
         }
     }
 
@@ -96,15 +125,14 @@ impl Overlay {
     }
 
     pub(in crate::tui) fn blocks_background_mouse(&self) -> bool {
-        // Fullscreen InspectorZoom owns mouse selection & badge clicks inside the zoomed pane.
-        !matches!(self, Self::InspectorZoom { .. })
+        true
     }
 
     /// Single source of truth for whether tool approval hint bar, clickable
     /// `[Y]/[A]/[N]` buttons, and `Y/N/A` approval hotkeys are active while this
     /// overlay is open.
     pub(in crate::tui) fn allows_tool_approval(&self) -> bool {
-        matches!(self, Self::InspectorZoom { .. } | Self::Shortcuts { .. })
+        matches!(self, Self::Shortcuts { .. })
     }
 
     pub(in crate::tui) fn needs_animation(&self) -> bool {
@@ -134,8 +162,7 @@ impl Overlay {
             | Self::Providers(_)
             | Self::Accounts(_)
             | Self::Resume(_)
-            | Self::Shortcuts { .. }
-            | Self::InspectorZoom { .. } => None,
+            | Self::Shortcuts { .. } => None,
         }
     }
 }
@@ -156,19 +183,20 @@ impl State {
     }
 
     pub(in crate::tui) fn is_inspector_zoom(&self) -> bool {
-        matches!(self.overlay, Some(Overlay::InspectorZoom { .. }))
+        self.layout.zoomed_pane == Some(PaneId::Inspector)
     }
 
     pub(in crate::tui) fn inspector_zoom_scroll(&self) -> usize {
-        match self.overlay {
-            Some(Overlay::InspectorZoom { scroll }) => scroll,
-            _ => 0,
+        if self.is_inspector_zoom() {
+            self.inspector_zoom_scroll
+        } else {
+            0
         }
     }
 
     pub(in crate::tui) fn set_inspector_zoom_scroll(&mut self, next: usize) {
-        if let Some(Overlay::InspectorZoom { scroll }) = self.overlay.as_mut() {
-            *scroll = next;
+        if self.is_inspector_zoom() {
+            self.inspector_zoom_scroll = next;
         }
     }
 
@@ -332,7 +360,6 @@ impl State {
             OverlayKind::ProviderForm => self.provider_form_key(key, sink),
             OverlayKind::Thoughts => self.handle_thoughts_key(key, sink),
             OverlayKind::Shortcuts => self.handle_shortcuts_key(key, ctrl, alt, sink),
-            OverlayKind::InspectorZoom => self.handle_inspector_zoom_key(key, ctrl, alt, sink),
         }
         true
     }
@@ -357,7 +384,7 @@ impl State {
         }
     }
 
-    fn handle_inspector_zoom_key(
+    pub(in crate::tui) fn handle_inspector_zoom_key(
         &mut self,
         key: event::KeyEvent,
         ctrl: bool,
@@ -365,8 +392,8 @@ impl State {
         sink: &mut dyn EffectSink,
     ) {
         match key.code {
-            KeyCode::Esc => self.overlay = None,
-            KeyCode::Char('o' | 'O') if ctrl && !alt => self.overlay = None,
+            KeyCode::Esc => self.exit_zoom(),
+            KeyCode::Char('o' | 'O') if ctrl && !alt => self.exit_zoom(),
             KeyCode::Left if !ctrl && !alt => {
                 self.select_prev_next_tool(false);
             }
@@ -398,6 +425,20 @@ impl State {
                 }
             }
             _ => {}
+        }
+    }
+
+    pub(in crate::tui) fn exit_zoom(&mut self) {
+        if self.layout.zoomed_pane.take().is_some() {
+            self.layout.bump_rev();
+            self.inspector_zoom_scroll = 0;
+            if matches!(self.focus, FocusTarget::Pane(PaneId::Inspector)) {
+                self.focus = FocusTarget::Composer;
+            }
+            self.clear_selection();
+            self.dirty |= crate::tui::dirty::DirtyFlags::LAYOUT
+                | crate::tui::dirty::DirtyFlags::WORKSPACE
+                | crate::tui::dirty::DirtyFlags::HINT;
         }
     }
 
@@ -526,8 +567,7 @@ impl State {
                 | Overlay::Permissions(_)
                 | Overlay::Providers(_)
                 | Overlay::Accounts(_)
-                | Overlay::Resume(_)
-                | Overlay::InspectorZoom { .. },
+                | Overlay::Resume(_),
             ) => {
                 // Consume paste while modal is open so text never leaks silently into the composer.
                 true
@@ -575,10 +615,6 @@ impl State {
                 if self.turn.deleting_conversation.is_none() {
                     r.move_selection(up);
                 }
-                true
-            }
-            Some(Overlay::InspectorZoom { .. }) => {
-                self.scroll_zoom_overlay(up, 3, None);
                 true
             }
             Some(Overlay::Shortcuts { .. }) => {
@@ -686,40 +722,43 @@ mod tests {
         state.overlay = Some(Overlay::Picker(SimpleMenu::new("Pick", Vec::new(), 0)));
         let mut out = Vec::new();
         state.render_frame(&mut out, 100, 24).unwrap();
-        let picker_hint: String = state
+        let hint_rect = state
             .frame
-            .hint
-            .iter()
-            .flat_map(|line| line.iter().map(|s| s.text.as_str()))
-            .collect();
+            .layout()
+            .and_then(|l| l.pane(PaneId::Hint))
+            .expect("hint pane");
+        let picker_hint = state.frame.renderer.grid_row_text(hint_rect.y);
         assert!(!picker_hint.contains("[Y] Approve"), "got: {picker_hint:?}");
-        assert!(state.frame.approval_buttons.is_none());
+        assert!(!(0..hint_rect.w).any(|col| matches!(
+            state.frame.hit_map().hit_click(col, hint_rect.y),
+            Some(
+                crate::tui::hit_map::HitAction::ApprovalApprove
+                    | crate::tui::hit_map::HitAction::ApprovalAlways
+                    | crate::tui::hit_map::HitAction::ApprovalReject
+            )
+        )));
 
         // 2. Shortcuts overlay allows both Y/N hotkeys AND clickable [Y]/[N] buttons consistently.
         state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
         out.clear();
         state.render_frame(&mut out, 100, 24).unwrap();
-        let shortcuts_hint: String = state
-            .frame
-            .hint
-            .iter()
-            .flat_map(|line| line.iter().map(|s| s.text.as_str()))
-            .collect();
+        let shortcuts_hint = state.frame.renderer.grid_row_text(hint_rect.y);
         assert!(
             shortcuts_hint.contains("[Y] Approve"),
             "got: {shortcuts_hint:?}"
         );
-        let hb = state
-            .frame
-            .approval_buttons
-            .expect("Shortcuts overlay exposes clickable approval hitbox");
-        let (y_start, _) = hb.approve.expect("[Y] hitbox");
+        let y_col = (0..hint_rect.w)
+            .find(|&col| {
+                state.frame.hit_map().hit_click(col, hint_rect.y)
+                    == Some(crate::tui::hit_map::HitAction::ApprovalApprove)
+            })
+            .expect("Shortcuts overlay exposes clickable [Y] ApprovalApprove hitbox");
         crate::tui::input_loop::handle_input(
             &mut state,
             Event::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
-                column: y_start + 1,
-                row: hb.row,
+                column: y_col + 1,
+                row: hint_rect.y,
                 modifiers: KeyModifiers::NONE,
             }),
             &mut tx,

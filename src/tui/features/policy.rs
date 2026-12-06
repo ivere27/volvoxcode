@@ -6,22 +6,22 @@ use crate::{
         PACK_BROWSER, PACK_DELEGATE, PACK_FS_EDIT, PACK_FS_READ, PACK_INTERACT, PACK_KNOWLEDGE,
         PACK_SHELL,
     },
-    domain::Result,
     tui::{
-        layout::FrameLayout,
+        canvas::Canvas,
+        hit_map::HitMap,
+        layout::{Placement, Rect},
         reducer::{EffectSink, State},
         theme::Theme,
         ui::{
             overlay::Overlay,
             simple_menu::{
-                list_nav_key, move_index, render_simple_list, PickerAction, SimpleMenu,
-                SimpleMenuItem,
+                list_nav_key, move_index, render_simple_list, simple_list_placement, PickerAction,
+                SimpleMenu, SimpleMenuItem,
             },
         },
     },
 };
 use crossterm::event::{self, KeyCode};
-use std::io::Write;
 
 pub(super) const SPEC_PERMISSIONS: CommandSpec = CommandSpec {
     name: "/permissions",
@@ -153,16 +153,30 @@ impl PermissionsOverlay {
         }
     }
 
+    pub(in crate::tui) fn placement(&self) -> Placement {
+        simple_list_placement(PERMISSION_ORDER.len())
+    }
+
     pub(in crate::tui) fn render(
         &self,
-        out: &mut impl Write,
-        layout: FrameLayout,
+        canvas: &mut Canvas<'_>,
+        rect: Rect,
+        hit_map: &mut HitMap,
         theme: &Theme,
-    ) -> Result<()> {
+    ) -> Option<(u16, u16)> {
         let title = self.title();
         let owned = self.row_labels();
         let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-        render_simple_list(&title, false, &refs, self.selected, out, layout, theme)
+        render_simple_list(
+            &title,
+            false,
+            &refs,
+            self.selected,
+            canvas,
+            rect,
+            hit_map,
+            theme,
+        )
     }
 }
 

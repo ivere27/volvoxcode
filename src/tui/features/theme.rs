@@ -1,27 +1,19 @@
 //! Terminal color theme picker (`/theme`) with live preview, Esc restore, and wide split preview.
 use super::CommandSpec;
-use crate::{
-    domain::{Result, ServiceError},
-    tui::{
-        layout::FrameLayout,
-        markdown::{self, Face},
-        reducer::{EffectSink, State},
-        theme::{self, Theme},
-        transcript::clip,
-        ui::{
-            overlay::Overlay,
-            simple_menu::{list_nav_key, move_index, render_simple_list},
-        },
+use crate::tui::{
+    canvas::{Canvas, StyleBits},
+    hit_map::HitMap,
+    layout::{Placement, Rect},
+    markdown::{self, Face},
+    reducer::{EffectSink, State},
+    theme::{self, Theme},
+    transcript::clip,
+    ui::{
+        overlay::Overlay,
+        simple_menu::{list_nav_key, move_index, render_simple_list, simple_list_placement},
     },
 };
-use crossterm::{
-    cursor,
-    event::{self, KeyCode},
-    queue,
-    style::{self, Stylize},
-};
-use std::io::Write;
-use unicode_width::UnicodeWidthStr;
+use crossterm::event::{self, KeyCode};
 
 pub(super) const SPEC: CommandSpec = CommandSpec {
     name: "/theme",
@@ -46,29 +38,55 @@ impl ThemePickerOverlay {
         self.themes.get(self.selected).cloned()
     }
 
+    pub(in crate::tui) fn placement(&self, workspace: Rect) -> Placement {
+        if workspace.w >= 68 {
+            const PREVIEW_ROWS: usize = 6;
+            let max = usize::from(workspace.h).min(8);
+            if max == 0 {
+                return Placement::BottomAnchored { max_h: 0 };
+            }
+            let content_rows = self.themes.len().max(PREVIEW_ROWS).min(max);
+            Placement::BottomAnchored {
+                max_h: (content_rows + 1) as u16,
+            }
+        } else {
+            simple_list_placement(self.themes.len())
+        }
+    }
+
     pub(in crate::tui) fn render(
         &self,
+        canvas: &mut Canvas<'_>,
+        rect: Rect,
+        hit_map: &mut HitMap,
         active_theme: &Theme,
-        out: &mut impl Write,
-        layout: FrameLayout,
-    ) -> Result<()> {
-        let w = usize::from(layout.width);
-        let anchor = layout.transcript.end();
-        let top_bound = layout.transcript.start + u16::from(layout.header.len > 0);
-        let avail_total = usize::from(anchor.saturating_sub(top_bound));
-        let max = avail_total.min(8);
-        if max == 0 {
-            return Ok(());
+    ) -> Option<(u16, u16)> {
+        if rect.is_empty() {
+            return None;
         }
+        let w = usize::from(rect.w);
         if w >= 68 {
-            const PREVIEW_ROWS: usize = 6;
-            let content_rows = self.themes.len().max(PREVIEW_ROWS).min(max);
+            let content_rows = usize::from(rect.h.saturating_sub(1)).min(8);
+            if content_rows == 0 {
+                return None;
+            }
+            canvas.clear(active_theme.text.into(), active_theme.background.into());
             let start = self.selected.saturating_sub(content_rows.saturating_sub(1));
             let visible: Vec<_> = self.themes.iter().skip(start).take(content_rows).collect();
             let has_footer_hint = visible.len() < content_rows;
-            let top = anchor.saturating_sub((content_rows + 1) as u16);
             let left_w = (w * 36 / 100).clamp(24, 34);
             let preview_w = w.saturating_sub(left_w + 1);
+            let left_w_u16 = left_w as u16;
+            let preview_w_u16 = preview_w as u16;
+
+            canvas.draw_vline(
+                left_w_u16,
+                0,
+                rect.h,
+                '│',
+                active_theme.subtle.into(),
+                active_theme.background.into(),
+            );
 
             let header_text = clip(
                 if has_footer_hint {
@@ -78,66 +96,52 @@ impl ThemePickerOverlay {
                 },
                 left_w,
             );
-            let header_pad = " ".repeat(left_w.saturating_sub(header_text.width()));
-            queue!(
-                out,
-                cursor::MoveTo(0, top),
-                style::Print(
-                    format!("{header_text}{header_pad}")
-                        .with(active_theme.accent)
-                        .on(active_theme.background)
-                ),
-                style::Print("│".with(active_theme.subtle).on(active_theme.background))
-            )
-            .map_err(ServiceError::storage)?;
-            render_theme_preview_row(active_theme, out, 0, preview_w, true)?;
+            canvas.draw_str(
+                0,
+                0,
+                &header_text,
+                active_theme.accent.into(),
+                active_theme.background.into(),
+                StyleBits::NONE,
+            );
+            {
+                let mut preview_c = canvas.sub(Rect::new(left_w_u16 + 1, 0, preview_w_u16, 1));
+                render_theme_preview_row(active_theme, &mut preview_c, 0, preview_w, true);
+            }
 
             for row_idx in 0..content_rows {
-                queue!(out, cursor::MoveTo(0, top + 1 + row_idx as u16))
-                    .map_err(ServiceError::storage)?;
+                let y = 1 + row_idx as u16;
                 if let Some(theme_item) = visible.get(row_idx) {
                     let selected = start + row_idx == self.selected;
                     let text = clip(
                         &format!(" {} {}", if selected { "›" } else { " " }, theme_item.name),
                         left_w,
                     );
-                    let pad = " ".repeat(left_w.saturating_sub(text.width()));
-                    let cell = format!("{text}{pad}");
-                    queue!(
-                        out,
-                        style::Print(if selected {
-                            cell.with(active_theme.selected_text)
-                                .on(active_theme.selected_background)
-                        } else {
-                            cell.with(active_theme.text).on(active_theme.background)
-                        })
-                    )
-                    .map_err(ServiceError::storage)?;
-                } else {
-                    let hint = if row_idx + 1 == content_rows {
-                        clip(" Enter select · Esc cancel", left_w)
-                    } else {
-                        String::new()
-                    };
-                    let pad = " ".repeat(left_w.saturating_sub(hint.width()));
-                    queue!(
-                        out,
-                        style::Print(
-                            format!("{hint}{pad}")
-                                .with(active_theme.muted)
-                                .on(active_theme.background)
+                    let (fg, bg) = if selected {
+                        (
+                            active_theme.selected_text.into(),
+                            active_theme.selected_background.into(),
                         )
-                    )
-                    .map_err(ServiceError::storage)?;
+                    } else {
+                        (active_theme.text.into(), active_theme.background.into())
+                    };
+                    canvas.fill_rect(Rect::new(0, y, left_w_u16, 1), ' ', fg, bg, StyleBits::NONE);
+                    canvas.draw_str(0, y, &text, fg, bg, StyleBits::NONE);
+                } else if row_idx + 1 == content_rows {
+                    let hint = clip(" Enter select · Esc cancel", left_w);
+                    canvas.draw_str(
+                        0,
+                        y,
+                        &hint,
+                        active_theme.muted.into(),
+                        active_theme.background.into(),
+                        StyleBits::NONE,
+                    );
                 }
-                queue!(
-                    out,
-                    style::Print("│".with(active_theme.subtle).on(active_theme.background))
-                )
-                .map_err(ServiceError::storage)?;
-                render_theme_preview_row(active_theme, out, row_idx, preview_w, false)?;
+                let mut preview_c = canvas.sub(Rect::new(left_w_u16 + 1, y, preview_w_u16, 1));
+                render_theme_preview_row(active_theme, &mut preview_c, row_idx, preview_w, false);
             }
-            return Ok(());
+            return None;
         }
 
         let labels: Vec<&str> = self.themes.iter().map(|t| t.name.as_str()).collect();
@@ -146,8 +150,9 @@ impl ThemePickerOverlay {
             true,
             &labels,
             self.selected,
-            out,
-            layout,
+            canvas,
+            rect,
+            hit_map,
             active_theme,
         )
     }
@@ -155,13 +160,13 @@ impl ThemePickerOverlay {
 
 fn render_theme_preview_row(
     theme: &Theme,
-    out: &mut impl Write,
+    canvas: &mut Canvas<'_>,
     row: usize,
     width: usize,
     is_header: bool,
-) -> Result<()> {
+) {
     if width == 0 {
-        return Ok(());
+        return;
     }
     let id_suffix = format!(" ({})", theme.id);
     let parts: Vec<(&str, Face)> = if is_header {
@@ -344,9 +349,7 @@ fn render_theme_preview_row(
         .into_iter()
         .next()
         .unwrap_or_default();
-    markdown::write_clipped_padded_line(out, &line, false, width, width, theme)
-        .map_err(ServiceError::storage)?;
-    Ok(())
+    canvas.draw_line_padded(0, 0, &line, theme, false, width as u16);
 }
 
 fn run_theme(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> bool {

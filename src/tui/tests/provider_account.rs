@@ -884,11 +884,16 @@ fn switch_provider_resets_scroll_anchor_and_selection() {
     state
         .render_frame(&mut out, 80, 16)
         .expect("scrolled render");
-    let layout = state.frame.layout.unwrap();
+    let transcript_rect = state
+        .frame
+        .layout()
+        .unwrap()
+        .pane(crate::tui::layout::PaneId::Transcript)
+        .unwrap();
     state.transcript_mouse(event::MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: 0,
-        row: layout.transcript.start,
+        row: transcript_rect.y,
         modifiers: KeyModifiers::NONE,
     });
     assert!(state.frame.selection.is_some());
@@ -1452,12 +1457,14 @@ fn tui_model_refresh_can_be_cancelled_with_esc_and_ctrl_c() {
 
     let mut out = Vec::new();
     state.render_frame(&mut out, 100, 24).unwrap();
-    let hint_text: String = state
+    let hint_y = state
         .frame
-        .hint
-        .iter()
-        .flat_map(|line| line.iter().map(|s| s.text.as_str()))
-        .collect();
+        .layout()
+        .unwrap()
+        .pane(crate::tui::layout::PaneId::Hint)
+        .unwrap()
+        .y;
+    let hint_text = state.frame.renderer.grid_row_text(hint_y);
     assert!(
         hint_text.contains("loading...") && hint_text.contains("Esc: cancel"),
         "expected loading... · Esc: cancel hint, got: {hint_text:?}"
@@ -1591,12 +1598,14 @@ fn usage_loading_can_be_cancelled_with_esc_and_ignores_stale_results() {
 
     let mut out = Vec::new();
     state.render_frame(&mut out, 100, 24).unwrap();
-    let hint_text: String = state
+    let hint_y = state
         .frame
-        .hint
-        .iter()
-        .flat_map(|line| line.iter().map(|s| s.text.as_str()))
-        .collect();
+        .layout()
+        .unwrap()
+        .pane(crate::tui::layout::PaneId::Hint)
+        .unwrap()
+        .y;
+    let hint_text = state.frame.renderer.grid_row_text(hint_y);
     assert!(
         hint_text.contains("loading...") && hint_text.contains("Esc: cancel"),
         "expected loading... · Esc: cancel hint, got: {hint_text:?}"

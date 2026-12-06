@@ -1,10 +1,11 @@
 //! Model and thinking-level picker (`/model`), slider rendering, and model preference persistence.
 use super::CommandSpec;
 use crate::{
-    domain::{Result, ServiceError},
     rpc::{client::RpcRequest, pb},
     tui::{
-        layout::FrameLayout,
+        canvas::{Canvas, StyleBits},
+        hit_map::HitMap,
+        layout::{Placement, Rect},
         markdown::{self, Face, Span},
         model_picker::{self, ModelChoice},
         reducer::{Activity, EffectSink, State},
@@ -17,14 +18,7 @@ use crate::{
         worker::{Command, RefreshKind, RpcTag},
     },
 };
-use crossterm::{
-    cursor,
-    event::{self, KeyCode},
-    queue,
-    style::{self, Stylize},
-    terminal::{self, ClearType},
-};
-use std::io::Write;
+use crossterm::event::{self, KeyCode};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(super) const SPEC: CommandSpec = CommandSpec {
@@ -57,19 +51,40 @@ impl ModelPickerOverlay {
         }
     }
 
+    pub(in crate::tui) fn placement(&self, workspace: Rect) -> Placement {
+        let w = usize::from(workspace.w);
+        let avail_total = usize::from(workspace.h);
+        if avail_total == 0 {
+            return Placement::BottomAnchored { max_h: 0 };
+        }
+        let selected_model = self.items.get(self.selected).map(|i| &i.choice);
+        let allow_two_rows = avail_total >= 5;
+        let thinking_rows = selected_model
+            .map(|m| model_thinking_rows(m, w, allow_two_rows))
+            .unwrap_or_default();
+        let has_divider = !thinking_rows.is_empty() && avail_total >= thinking_rows.len() + 3;
+        let footer_rows = usize::from(has_divider) + thinking_rows.len();
+        let list_cap = avail_total.saturating_sub(1 + footer_rows).clamp(1, 8);
+        let visible_count = self.items.len().min(list_cap);
+        Placement::BottomAnchored {
+            max_h: (1 + visible_count + footer_rows) as u16,
+        }
+    }
+
     pub(in crate::tui) fn render(
         &self,
-        out: &mut impl Write,
-        layout: FrameLayout,
+        canvas: &mut Canvas<'_>,
+        rect: Rect,
+        _hit_map: &mut HitMap,
         theme: &Theme,
-    ) -> Result<()> {
-        let w = usize::from(layout.width);
-        let anchor = layout.transcript.end();
-        let top_bound = layout.transcript.start + u16::from(layout.header.len > 0);
-        let avail_total = usize::from(anchor.saturating_sub(top_bound));
-        if avail_total.min(8) == 0 {
-            return Ok(());
+    ) -> Option<(u16, u16)> {
+        if rect.is_empty() {
+            return None;
         }
+        let w = usize::from(rect.w);
+        let avail_total = usize::from(rect.h);
+        canvas.clear(theme.text.into(), theme.background.into());
+
         let selected_model = self.items.get(self.selected).map(|i| &i.choice);
         let allow_two_rows = avail_total >= 5;
         let thinking_rows = selected_model
@@ -82,17 +97,15 @@ impl ModelPickerOverlay {
         let start = self
             .selected
             .saturating_sub(visible_count.saturating_sub(1));
-        let total_height = 1 + visible_count + footer_rows;
-        let top = anchor.saturating_sub(total_height as u16);
 
-        queue!(
-            out,
-            cursor::MoveTo(0, top),
-            style::SetBackgroundColor(theme.background),
-            terminal::Clear(ClearType::CurrentLine),
-            style::Print(clip(&format!(" {}", self.title), w).with(theme.accent))
-        )
-        .map_err(ServiceError::storage)?;
+        canvas.draw_str(
+            0,
+            0,
+            &clip(&format!(" {}", self.title), w),
+            theme.accent.into(),
+            theme.background.into(),
+            StyleBits::NONE,
+        );
 
         for (i, item) in self
             .items
@@ -101,7 +114,7 @@ impl ModelPickerOverlay {
             .take(visible_count)
             .enumerate()
         {
-            let y = top + 1 + i as u16;
+            let y = 1 + i as u16;
             let is_selected = start + i == self.selected;
             let is_current = item.choice.is_current;
             let marker = if is_selected { "›" } else { " " };
@@ -111,58 +124,28 @@ impl ModelPickerOverlay {
                 format!(" {marker} {}", item.label)
             };
             let text = clip(&label_text, w);
-            queue!(
-                out,
-                cursor::MoveTo(0, y),
-                style::SetBackgroundColor(theme.background),
-                terminal::Clear(ClearType::CurrentLine),
-                style::Print(if is_selected {
-                    text.with(theme.selected_text).on(theme.selected_background)
-                } else if is_current {
-                    text.with(theme.accent).on(theme.background)
-                } else {
-                    text.with(theme.text).on(theme.background)
-                })
-            )
-            .map_err(ServiceError::storage)?;
+            let (fg, bg) = if is_selected {
+                (theme.selected_text.into(), theme.selected_background.into())
+            } else if is_current {
+                (theme.accent.into(), theme.background.into())
+            } else {
+                (theme.text.into(), theme.background.into())
+            };
+            canvas.draw_str(0, y, &text, fg, bg, StyleBits::NONE);
         }
 
-        let mut footer_y = top + 1 + visible_count as u16;
+        let mut footer_y = 1 + visible_count as u16;
         if has_divider {
-            queue!(
-                out,
-                cursor::MoveTo(0, footer_y),
-                style::SetBackgroundColor(theme.background),
-                terminal::Clear(ClearType::CurrentLine)
-            )
-            .map_err(ServiceError::storage)?;
             footer_y += 1;
         }
         for row_line in &thinking_rows {
-            let rendered_w: usize = row_line.iter().map(|s| s.text.width()).sum();
-            queue!(out, cursor::MoveTo(0, footer_y)).map_err(ServiceError::storage)?;
-            markdown::write_line(out, row_line, theme).map_err(ServiceError::storage)?;
-            let safe_w = State::safe_row_width(footer_y, layout.width, layout.height);
-            if safe_w > rendered_w {
-                queue!(
-                    out,
-                    style::Print(
-                        " ".repeat(safe_w - rendered_w)
-                            .with(theme.muted)
-                            .on(theme.background)
-                    )
-                )
-                .map_err(ServiceError::storage)?;
+            if footer_y >= rect.h {
+                break;
             }
-            queue!(
-                out,
-                style::SetBackgroundColor(theme.background),
-                terminal::Clear(ClearType::UntilNewLine)
-            )
-            .map_err(ServiceError::storage)?;
+            canvas.draw_line_padded(0, footer_y, row_line, theme, false, rect.w);
             footer_y += 1;
         }
-        Ok(())
+        None
     }
 }
 

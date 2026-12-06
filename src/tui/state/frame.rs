@@ -1,8 +1,10 @@
-//! Last painted terminal regions, mouse hitboxes, divider dragging, and text selection.
+//! Frame renderer ownership, lightweight geometry metadata, divider dragging, and on-demand selection.
 use crate::tui::{
-    inspector::{BlockId, PaintedInspectorPane, PaintedToolBlock},
-    layout::FrameLayout,
-    markdown, selection,
+    hit_map::HitMap,
+    inspector::{BlockId, InlineBlockMeta, InspectorPaneMeta},
+    layout::{DividerHitbox, PaneId, Rect, SolvedLayout},
+    render::FrameRenderer,
+    selection,
     transcript::TranscriptLines,
 };
 use std::time::Instant;
@@ -12,6 +14,13 @@ pub(in crate::tui) struct LastClick {
     pub at: Instant,
     pub column: u16,
     pub row: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(in crate::tui) enum FocusTarget {
+    #[default]
+    Composer,
+    Pane(PaneId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,87 +44,95 @@ pub(in crate::tui) struct SelectionDrag {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ApprovalButtonsHitbox {
-    pub row: u16,
-    pub approve: Option<(u16, u16)>,
-    pub always: Option<(u16, u16)>,
-    pub reject: Option<(u16, u16)>,
+pub(in crate::tui) enum ActiveDividerDrag {
+    Split(DividerHitbox),
+    InlineInspector { parent_rect: Rect },
 }
 
-pub(in crate::tui) struct PaintedFrame {
-    pub transcript: Vec<markdown::Line>,
+/// Runtime frame state owned by `State`.
+///
+/// Stores ZERO per-frame `Vec<markdown::Line>` copies; text selection builds
+/// its `Selection` snapshot on demand once upon mouse-down.
+pub(in crate::tui) struct FrameState {
+    pub renderer: FrameRenderer,
+    /// O(1) `Rc` reference to `Transcript`'s incremental wrap cache (zero copying).
     pub all_transcript: TranscriptLines,
     pub transcript_start: usize,
     pub effective_scroll: usize,
-    pub hint: Vec<markdown::Line>,
-    pub composer: Vec<markdown::Line>,
-    pub subagents: Vec<markdown::Line>,
-    pub footer: Vec<markdown::Line>,
-    pub blocks: Vec<PaintedToolBlock>,
-    pub inspector: Option<PaintedInspectorPane>,
+    pub editor_from: usize,
+    pub blocks: Vec<InlineBlockMeta>,
+    pub inspector: Option<InspectorPaneMeta>,
     pub inline_inspector_target: Option<BlockId>,
     pub size: (u16, u16),
-    pub layout: Option<FrameLayout>,
-    pub scroll_bottom_button: Option<(u16, u16, u16)>,
-    pub approval_buttons: Option<ApprovalButtonsHitbox>,
-    pub divider_drag: bool,
+    pub active_drag: Option<ActiveDividerDrag>,
     pub selection: Option<selection::Selection>,
     pub selection_target: SelectionTarget,
     pub selection_drag: Option<SelectionDrag>,
+    pub selection_rev: u64,
     pub last_click: Option<LastClick>,
     pub clipboard_notice: Option<String>,
 }
 
-impl Default for PaintedFrame {
+impl Default for FrameState {
     fn default() -> Self {
         Self {
-            transcript: Vec::new(),
+            renderer: FrameRenderer::default(),
             all_transcript: TranscriptLines::default(),
             transcript_start: 0,
             effective_scroll: 0,
-            hint: Vec::new(),
-            composer: Vec::new(),
-            subagents: Vec::new(),
-            footer: Vec::new(),
+            editor_from: 0,
             blocks: Vec::new(),
             inspector: None,
             inline_inspector_target: None,
             size: (0, 0),
-            layout: None,
-            scroll_bottom_button: None,
-            approval_buttons: None,
-            divider_drag: false,
+            active_drag: None,
             selection: None,
             selection_target: SelectionTarget::Transcript,
             selection_drag: None,
+            selection_rev: 0,
             last_click: None,
             clipboard_notice: None,
         }
     }
 }
 
-impl PaintedFrame {
+impl FrameState {
+    #[inline]
+    pub(in crate::tui) fn layout(&self) -> Option<&SolvedLayout> {
+        self.renderer.layout()
+    }
+
+    #[inline]
+    pub(in crate::tui) fn hit_map(&self) -> &HitMap {
+        self.renderer.hit_map()
+    }
+
+    #[inline]
+    pub(in crate::tui) fn bump_selection_rev(&mut self) {
+        self.selection_rev = self.selection_rev.wrapping_add(1);
+    }
+
     pub(in crate::tui) fn clear_selection(&mut self) {
+        let had = self.selection.is_some()
+            || self.selection_drag.is_some()
+            || self.inline_inspector_target.is_some();
         self.selection = None;
         self.selection_drag = None;
         self.inline_inspector_target = None;
+        if had {
+            self.bump_selection_rev();
+        }
     }
 
     pub(in crate::tui) fn clear_regions(&mut self) {
-        self.transcript.clear();
         self.all_transcript.clear();
         self.transcript_start = 0;
         self.effective_scroll = 0;
-        self.hint.clear();
-        self.composer.clear();
-        self.subagents.clear();
-        self.footer.clear();
+        self.editor_from = 0;
         self.blocks.clear();
         self.inspector = None;
         self.inline_inspector_target = None;
-        self.divider_drag = false;
-        self.layout = None;
-        self.scroll_bottom_button = None;
-        self.approval_buttons = None;
+        self.active_drag = None;
+        self.renderer.reset();
     }
 }

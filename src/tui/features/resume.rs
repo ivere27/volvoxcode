@@ -1,21 +1,22 @@
 //! Conversation resume & deletion (`/resume`) with self-contained delete confirmation state.
 use super::CommandSpec;
 use crate::{
-    domain::{ConversationSummary, Result},
+    domain::ConversationSummary,
     tui::{
-        layout::FrameLayout,
+        canvas::Canvas,
+        hit_map::HitMap,
+        layout::{Placement, Rect},
         reducer::{Activity, EffectSink, State},
         theme::Theme,
         transcript::clip,
         ui::{
             overlay::Overlay,
-            simple_menu::{list_nav_key, move_index, render_simple_list},
+            simple_menu::{list_nav_key, move_index, render_simple_list, simple_list_placement},
         },
         worker::{Command, Update},
     },
 };
 use crossterm::event::{self, KeyCode, KeyModifiers};
-use std::io::Write;
 
 pub(super) const SPEC: CommandSpec = CommandSpec {
     name: "/resume",
@@ -49,12 +50,21 @@ impl ResumeOverlay {
         move_index(&mut self.selected, self.entries.len(), up);
     }
 
+    pub(in crate::tui) fn placement(&self) -> Placement {
+        if self.confirm_delete.is_some() {
+            simple_list_placement(2)
+        } else {
+            simple_list_placement(self.entries.len())
+        }
+    }
+
     pub(in crate::tui) fn render(
         &self,
-        out: &mut impl Write,
-        layout: FrameLayout,
+        canvas: &mut Canvas<'_>,
+        rect: Rect,
+        hit_map: &mut HitMap,
         theme: &Theme,
-    ) -> Result<()> {
+    ) -> Option<(u16, u16)> {
         if let Some((_, label, idx)) = &self.confirm_delete {
             let del_label = format!("Delete: {label}");
             let labels = ["Cancel", del_label.as_str()];
@@ -63,8 +73,9 @@ impl ResumeOverlay {
                 false,
                 &labels,
                 *idx,
-                out,
-                layout,
+                canvas,
+                rect,
+                hit_map,
                 theme,
             );
         }
@@ -74,8 +85,9 @@ impl ResumeOverlay {
             true,
             &labels,
             self.selected,
-            out,
-            layout,
+            canvas,
+            rect,
+            hit_map,
             theme,
         )
     }

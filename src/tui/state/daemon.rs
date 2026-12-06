@@ -1,6 +1,6 @@
 //! Cached daemon/host proto snapshots, model catalog, usage, and peer workspace alerts.
 use crate::rpc::pb;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +26,7 @@ pub(in crate::tui) struct DaemonState {
     pub peer_alerts: Vec<WorkspaceAlert>,
     pub last_status_at: Option<Instant>,
     pub status_disconnected: bool,
+    pub global_stream_connected: bool,
     pub remote_tls_pin: Option<String>,
     pub remote_tls_endpoint: Option<String>,
     pub last_login_status: Option<pb::LoginStatus>,
@@ -36,6 +37,17 @@ pub(in crate::tui) struct DaemonState {
 }
 
 impl DaemonState {
+    /// Stale threshold adapts to the worker's idle polling mode:
+    /// 60s while `global_stream` is healthy (45s idle healthcheck),
+    /// 5s in fallback 3s polling mode.
+    pub(in crate::tui) fn status_stale_after(&self) -> Duration {
+        if self.global_stream_connected {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_secs(5)
+        }
+    }
+
     pub(in crate::tui) fn cache_account_catalog(
         &mut self,
         account_id: &str,

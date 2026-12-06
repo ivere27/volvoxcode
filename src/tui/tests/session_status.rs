@@ -589,6 +589,16 @@ fn runtime_health_separates_ipc_from_browser_and_marks_old_data() {
         .runtime_details()
         .contains("Local daemon: status is stale"));
     assert!(state.runtime_details().contains("last known values"));
+
+    // With global_stream connected (45s idle healthcheck), an 8s-old reply is healthy,
+    // while a >60s reply is marked stale.
+    apply(&mut state, Update::GlobalStreamConnected(true));
+    assert!(state.runtime_details().contains("Local daemon: responding"));
+    state.daemon.last_status_at = Some(Instant::now() - Duration::from_secs(65));
+    assert!(state
+        .runtime_details()
+        .contains("Local daemon: status is stale"));
+    apply(&mut state, Update::GlobalStreamConnected(false));
     apply(
         &mut state,
         Update::Rpc {
@@ -1041,7 +1051,11 @@ fn cancelled_run_stream_shrink_clears_deficit_and_stays_in_live_tail() {
     assert_eq!(state.frame.effective_scroll, 0);
     assert_eq!(state.scroll.anchor_deficit, None);
     assert!(!state.scroll.has_unread_below);
-    assert!(state.frame.scroll_bottom_button.is_none());
+    assert!(state
+        .frame
+        .hit_map()
+        .rect_for_action(crate::tui::hit_map::HitAction::ScrollToBottom)
+        .is_none());
 
     // Subsequent logs (e.g. /status or /help) must NOT pop scroll > 0 from a stale deficit.
     for i in 1..=25 {
@@ -1075,7 +1089,13 @@ fn steady_state_repaint_avoids_full_screen_clear_and_clears_only_on_resize() {
         !s2.contains("\x1b[J") && !s2.contains("\x1b[2J"),
         "steady-state repaint must update rows in place without full-screen clear"
     );
-    assert!(s2.contains("\x1b[K"));
+    assert!(
+        s2.contains("second line"),
+        "steady-state cell diff must emit the newly added line"
+    );
+    let grid_after = state.frame.renderer.grid_text();
+    assert!(grid_after.contains("initial line"));
+    assert!(grid_after.contains("second line"));
 
     // Resizing terminal dimensions triggers clean full-screen clear once.
     let mut frame3 = Vec::new();
@@ -1224,10 +1244,21 @@ fn idle_hint_renders_full_solid_rule_and_preserves_copy_badge_and_contextual_hin
 
     // 1. Idle state: full-width solid horizontal rule using SUBTLE face, no /help or key hints.
     state.render_frame(&mut out, 80, 20).expect("idle frame");
-    assert_eq!(state.frame.hint.len(), 1);
-    assert_eq!(state.frame.hint[0].len(), 1);
-    assert_eq!(state.frame.hint[0][0].text, "─".repeat(80));
-    assert_eq!(state.frame.hint[0][0].face, markdown::Face::SUBTLE);
+    let hint_rect = state
+        .frame
+        .layout()
+        .unwrap()
+        .pane(crate::tui::layout::PaneId::Hint)
+        .unwrap();
+    assert_eq!(hint_rect.h, 1);
+    assert_eq!(
+        state.frame.renderer.grid_row_text(hint_rect.y),
+        "─".repeat(80)
+    );
+    assert_eq!(
+        state.frame.renderer.grid().get(0, hint_rect.y).unwrap().fg,
+        crate::tui::canvas::PackedColor::from_color(state.theme.subtle)
+    );
 
     // 2. Idle state with clipboard copy badge: rule fills left side, followed by space + badge.
     state.frame.clipboard_notice = Some("Copied 12 chars".into());
@@ -1235,17 +1266,23 @@ fn idle_hint_renders_full_solid_rule_and_preserves_copy_badge_and_contextual_hin
     state
         .render_frame(&mut out, 80, 20)
         .expect("idle frame with copy badge");
-    let hint_text: String = state.frame.hint[0]
-        .iter()
-        .map(|span| span.text.as_str())
-        .collect();
+    let hint_text = state.frame.renderer.grid_row_text(hint_rect.y);
     assert_eq!(hint_text.chars().count(), 80);
     assert!(hint_text.starts_with("────"));
     assert!(hint_text.ends_with(" ✓ Copied 12 chars "));
-    assert_eq!(state.frame.hint[0][0].face, markdown::Face::SUBTLE);
     assert_eq!(
-        state.frame.hint[0].last().unwrap().face,
-        markdown::Face::HIGHLIGHT
+        state.frame.renderer.grid().get(0, hint_rect.y).unwrap().fg,
+        crate::tui::canvas::PackedColor::from_color(state.theme.subtle)
+    );
+    assert_eq!(
+        state
+            .frame
+            .renderer
+            .grid()
+            .get(hint_rect.w - 3, hint_rect.y)
+            .unwrap()
+            .fg,
+        crate::tui::canvas::PackedColor::from_color(state.theme.highlight)
     );
 
     // 3. Non-idle contextual hint (e.g. attached file) replaces the idle rule.
@@ -1258,10 +1295,7 @@ fn idle_hint_renders_full_solid_rule_and_preserves_copy_badge_and_contextual_hin
     state
         .render_frame(&mut out, 80, 20)
         .expect("contextual hint frame");
-    let file_hint: String = state.frame.hint[0]
-        .iter()
-        .map(|span| span.text.as_str())
-        .collect();
+    let file_hint = state.frame.renderer.grid_row_text(hint_rect.y);
     assert!(file_hint.contains("1 file(s): notes.md"));
     assert!(!file_hint.contains('─'));
 }

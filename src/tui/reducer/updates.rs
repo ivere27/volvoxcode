@@ -150,6 +150,10 @@ impl State {
         match update {
             Update::Status(status) => return self.apply_status(status),
             Update::StatusDisconnected => return self.handle_status_disconnected(),
+            Update::GlobalStreamConnected(connected) => {
+                self.daemon.global_stream_connected = connected;
+                return false;
+            }
             Update::Rpc { tag, result } => return self.handle_rpc_result(tag, result, sink),
             Update::ProviderCandidateProbed {
                 seq,

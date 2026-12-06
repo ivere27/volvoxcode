@@ -1,16 +1,12 @@
 //! Reusable single-axis list picker and shared overlay list renderer.
-use crate::{
-    domain::*,
-    tui::{layout::FrameLayout, theme::Theme, transcript::clip},
+use crate::tui::{
+    canvas::{Canvas, StyleBits},
+    hit_map::HitMap,
+    layout::{Placement, Rect},
+    theme::Theme,
+    transcript::clip,
 };
-use crossterm::{
-    cursor,
-    event::{self, KeyCode, KeyModifiers},
-    queue,
-    style::{self, Stylize},
-    terminal::{self, ClearType},
-};
-use std::io::Write;
+use crossterm::event::{self, KeyCode, KeyModifiers};
 
 /// Recognizes vertical list navigation keys shared by all picker/menu overlays.
 /// Returns `Some(true)` for up (`Up`, `k`, `Shift+Tab`) and `Some(false)` for
@@ -44,6 +40,13 @@ pub(in crate::tui) fn move_index(selected: &mut usize, len: usize, up: bool) {
     } else {
         selected.saturating_add(1).min(len - 1)
     };
+}
+
+/// Declarative bottom-anchored placement for a simple vertical list overlay.
+pub(in crate::tui) fn simple_list_placement(item_count: usize) -> Placement {
+    Placement::BottomAnchored {
+        max_h: (item_count.min(8) + 1) as u16,
+    }
 }
 
 /// A single row in a `SimpleMenu`.
@@ -89,20 +92,26 @@ impl<T> SimpleMenu<T> {
         Some(self.items.remove(idx).value)
     }
 
+    pub(in crate::tui) fn placement(&self) -> Placement {
+        simple_list_placement(self.items.len())
+    }
+
     pub(in crate::tui) fn render(
         &self,
-        out: &mut impl Write,
-        layout: FrameLayout,
+        canvas: &mut Canvas<'_>,
+        rect: Rect,
+        hit_map: &mut HitMap,
         theme: &Theme,
-    ) -> Result<()> {
+    ) -> Option<(u16, u16)> {
         let labels: Vec<&str> = self.items.iter().map(|i| i.label.as_str()).collect();
         render_simple_list(
             &self.title,
             self.show_default_hints,
             &labels,
             self.selected,
-            out,
-            layout,
+            canvas,
+            rect,
+            hit_map,
             theme,
         )
     }
@@ -141,55 +150,53 @@ pub(in crate::tui) enum PickerAction {
 }
 
 /// Shared bottom-anchored list renderer used by simple pickers and feature list overlays.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::tui) fn render_simple_list(
     title: &str,
     show_default_hints: bool,
     labels: &[&str],
     selected: usize,
-    out: &mut impl Write,
-    layout: FrameLayout,
+    canvas: &mut Canvas<'_>,
+    rect: Rect,
+    _hit_map: &mut HitMap,
     theme: &Theme,
-) -> Result<()> {
-    let w = usize::from(layout.width);
-    let anchor = layout.transcript.end();
-    let top_bound = layout.transcript.start + u16::from(layout.header.len > 0);
-    let avail_total = usize::from(anchor.saturating_sub(top_bound));
-    let max = avail_total.min(8);
-    if max == 0 {
-        return Ok(());
+) -> Option<(u16, u16)> {
+    if rect.is_empty() {
+        return None;
     }
-    let start = selected.saturating_sub(max.saturating_sub(1));
-    let top = anchor.saturating_sub((labels.len().min(max) + 1) as u16);
+    let w = usize::from(rect.w);
+    canvas.clear(theme.text.into(), theme.background.into());
+
     let hint = if show_default_hints {
         " · ↑↓ select · Enter · Esc"
     } else {
         ""
     };
-    queue!(
-        out,
-        cursor::MoveTo(0, top),
-        style::SetBackgroundColor(theme.background),
-        terminal::Clear(ClearType::CurrentLine),
-        style::Print(clip(&format!(" {title}{hint}"), w).with(theme.accent))
-    )
-    .map_err(ServiceError::storage)?;
+    let header = clip(&format!(" {title}{hint}"), w);
+    canvas.draw_str(
+        0,
+        0,
+        &header,
+        theme.accent.into(),
+        theme.background.into(),
+        StyleBits::NONE,
+    );
 
+    let max = usize::from(rect.h.saturating_sub(1)).min(8);
+    if max == 0 {
+        return None;
+    }
+    let start = selected.saturating_sub(max.saturating_sub(1));
     for (i, label) in labels.iter().skip(start).take(max).enumerate() {
         let is_selected = start + i == selected;
         let marker = if is_selected { "›" } else { " " };
         let text = clip(&format!(" {marker} {label}"), w);
-        queue!(
-            out,
-            cursor::MoveTo(0, top + 1 + i as u16),
-            style::SetBackgroundColor(theme.background),
-            terminal::Clear(ClearType::CurrentLine),
-            style::Print(if is_selected {
-                text.with(theme.selected_text).on(theme.selected_background)
-            } else {
-                text.with(theme.text).on(theme.background)
-            })
-        )
-        .map_err(ServiceError::storage)?;
+        let (fg, bg) = if is_selected {
+            (theme.selected_text.into(), theme.selected_background.into())
+        } else {
+            (theme.text.into(), theme.background.into())
+        };
+        canvas.draw_str(0, 1 + i as u16, &text, fg, bg, StyleBits::NONE);
     }
-    Ok(())
+    None
 }

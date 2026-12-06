@@ -1,24 +1,22 @@
 //! Tool Inspector configuration (`/inspector`), interactive live-preview modal,
 //! and fullscreen Inspector zoom overlay key handling.
 use super::CommandSpec;
-use crate::{
-    domain::Result,
-    tui::{
-        layout::{
-            AfterTurnPolicy, FrameLayout, InspectorConfig, InspectorMode, INSPECTOR_MAX_WIDTH_PCT,
-            INSPECTOR_MIN_WIDTH_PCT,
-        },
-        markdown::Face,
-        reducer::{EffectSink, State},
-        theme::Theme,
-        ui::{
-            overlay::Overlay,
-            simple_menu::{list_nav_key, move_index, render_simple_list},
-        },
+use crate::tui::{
+    canvas::Canvas,
+    hit_map::HitMap,
+    layout::{
+        AfterTurnPolicy, InspectorConfig, InspectorMode, Placement, Rect, INSPECTOR_MAX_WIDTH_PCT,
+        INSPECTOR_MIN_WIDTH_PCT,
+    },
+    markdown::Face,
+    reducer::{EffectSink, State},
+    theme::Theme,
+    ui::{
+        overlay::Overlay,
+        simple_menu::{list_nav_key, move_index, render_simple_list, simple_list_placement},
     },
 };
 use crossterm::event::{self, KeyCode};
-use std::io::Write;
 
 pub(super) const SPEC: CommandSpec = CommandSpec {
     name: "/inspector",
@@ -107,12 +105,17 @@ impl InspectorOverlay {
         ]
     }
 
+    pub(in crate::tui) fn placement(&self) -> Placement {
+        simple_list_placement(FIELDS.len())
+    }
+
     pub(in crate::tui) fn render(
         &self,
-        out: &mut impl Write,
-        layout: FrameLayout,
+        canvas: &mut Canvas<'_>,
+        rect: Rect,
+        hit_map: &mut HitMap,
         theme: &Theme,
-    ) -> Result<()> {
+    ) -> Option<(u16, u16)> {
         let owned = self.row_labels();
         let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
         render_simple_list(
@@ -120,8 +123,9 @@ impl InspectorOverlay {
             false,
             &refs,
             self.selected,
-            out,
-            layout,
+            canvas,
+            rect,
+            hit_map,
             theme,
         )
     }

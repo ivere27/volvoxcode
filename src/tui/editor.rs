@@ -126,6 +126,7 @@ impl Draft {
 pub(super) struct Editor {
     pub text: String,
     pub cursor: usize,
+    pub rev: u64,
     pastes: Vec<Paste>,
     preferred_column: Option<usize>,
 }
@@ -194,6 +195,10 @@ impl Layout {
     }
 }
 impl Editor {
+    #[inline]
+    fn bump_rev(&mut self) {
+        self.rev = self.rev.wrapping_add(1);
+    }
     pub fn set(&mut self, text: String) {
         self.restore(Draft::plain(text));
     }
@@ -207,6 +212,7 @@ impl Editor {
         self.cursor = clean.len();
         self.text = clean;
         self.preferred_column = None;
+        self.bump_rev();
     }
     pub fn draft(&self) -> Draft {
         Draft {
@@ -270,6 +276,7 @@ impl Editor {
         self.text.replace_range(range.clone(), text);
         self.cursor = range.start + inserted;
         self.preferred_column = None;
+        self.bump_rev();
         true
     }
     fn folded_before(&self) -> Option<Range<usize>> {
@@ -286,35 +293,59 @@ impl Editor {
     }
     pub fn left(&mut self) {
         self.preferred_column = None;
+        let prev = self.cursor;
         if let Some(range) = self.folded_before() {
             self.cursor = range.start;
         } else if let Some((i, _)) = self.text[..self.cursor].char_indices().next_back() {
             self.cursor = i;
         }
+        if self.cursor != prev {
+            self.bump_rev();
+        }
     }
     pub fn right(&mut self) {
         self.preferred_column = None;
+        let prev = self.cursor;
         if let Some(range) = self.folded_after() {
             self.cursor = range.end;
         } else if let Some(c) = self.text[self.cursor..].chars().next() {
             self.cursor += c.len_utf8();
         }
+        if self.cursor != prev {
+            self.bump_rev();
+        }
     }
     pub fn word_left(&mut self) {
+        let prev = self.cursor;
         self.cursor = self.previous_block_boundary();
         self.preferred_column = None;
+        if self.cursor != prev {
+            self.bump_rev();
+        }
     }
     pub fn word_right(&mut self) {
+        let prev = self.cursor;
         self.cursor = self.next_block_boundary();
         self.preferred_column = None;
+        if self.cursor != prev {
+            self.bump_rev();
+        }
     }
     pub fn home(&mut self) {
+        let prev = self.cursor;
         self.cursor = 0;
         self.preferred_column = None;
+        if self.cursor != prev {
+            self.bump_rev();
+        }
     }
     pub fn end(&mut self) {
+        let prev = self.cursor;
         self.cursor = self.text.len();
         self.preferred_column = None;
+        if self.cursor != prev {
+            self.bump_rev();
+        }
     }
     pub fn backspace(&mut self) {
         let end = self.cursor;
@@ -463,6 +494,7 @@ impl Editor {
         {
             paste.folded = false;
             self.preferred_column = None;
+            self.bump_rev();
             return true;
         }
         false
@@ -604,7 +636,10 @@ impl Editor {
                 .max_by_key(|(byte, _, col)| (*col, *byte))
                 .or_else(|| candidates.iter().min_by_key(|(byte, _, col)| (*col, *byte)))
             {
-                self.cursor = point.0;
+                if self.cursor != point.0 {
+                    self.cursor = point.0;
+                    self.bump_rev();
+                }
                 return true;
             }
             // A narrow terminal can wrap a block's label over several rows.

@@ -107,7 +107,7 @@ impl State {
     }
 
     pub(in crate::tui) fn mention_panel_rows(&self) -> usize {
-        if self.has_overlay() {
+        if self.has_overlay() || self.is_inspector_zoom() {
             return 0;
         }
         self.composer
@@ -168,12 +168,15 @@ impl State {
                 .unwrap_or_default()
                 .to_owned();
             self.composer.mention_dismissed = Some((m.start, prefix));
+            self.dirty |=
+                crate::tui::dirty::DirtyFlags::LAYOUT | crate::tui::dirty::DirtyFlags::COMPLETION;
         }
     }
 
     pub(in crate::tui) fn move_mention(&mut self, up: bool) {
         if let Some(m) = self.composer.mention.as_mut() {
             m.move_selection(up);
+            self.dirty |= crate::tui::dirty::DirtyFlags::COMPLETION;
         }
     }
 
@@ -206,6 +209,9 @@ impl State {
         let insertion = matched.format_insertion(trailing_space);
         self.composer.editor.replace(start..replace_end, &insertion);
         self.composer.mention_dismissed = None;
+        self.dirty |= crate::tui::dirty::DirtyFlags::LAYOUT
+            | crate::tui::dirty::DirtyFlags::COMPOSER
+            | crate::tui::dirty::DirtyFlags::COMPLETION;
         if matched.kind == MentionKind::Dir {
             self.refresh_mention(sink);
         } else {
@@ -278,36 +284,37 @@ impl State {
         mouse: event::MouseEvent,
         sink: &mut dyn EffectSink,
     ) -> bool {
-        let Some(layout) = self.frame.layout else {
+        let Some(comp_rect) = self
+            .frame
+            .layout()
+            .and_then(|l| l.pane(crate::tui::layout::PaneId::Completion))
+        else {
             return false;
         };
-        if !layout.completion.contains(mouse.row) || self.composer.mention.is_none() {
+        if !comp_rect.contains(mouse.column, mouse.row) || self.composer.mention.is_none() {
             return false;
         }
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
             self.clear_selection();
             self.frame.last_click = None;
             self.frame.clipboard_notice = None;
-            let rel = usize::from(mouse.row - layout.completion.start);
-            let total_rows = usize::from(layout.completion.len);
-            if rel >= 1 {
-                let item_offset = rel - 1;
+            if let Some(crate::tui::hit_map::HitAction::MentionItem(idx)) =
+                self.frame.hit_map().hit_click(mouse.column, mouse.row)
+            {
                 let picked = self.composer.mention.as_ref().and_then(|m| {
-                    let (visible, local_offset) = m.visible_window(total_rows);
-                    visible.get(item_offset).cloned().map(|matched| {
-                        (
-                            m.start,
-                            m.end,
-                            m.scroll + local_offset + item_offset,
-                            matched,
-                        )
-                    })
+                    m.matches
+                        .get(idx)
+                        .cloned()
+                        .map(|matched| (m.start, m.end, idx, matched))
                 });
                 if let Some((start, end, idx, matched)) = picked {
                     if let Some(m) = self.composer.mention.as_mut() {
                         m.selected = idx;
                     }
                     self.apply_mention_match(start, end, &matched, sink);
+                    self.dirty |= crate::tui::dirty::DirtyFlags::LAYOUT
+                        | crate::tui::dirty::DirtyFlags::COMPOSER
+                        | crate::tui::dirty::DirtyFlags::COMPLETION;
                 }
             }
         }

@@ -1,6 +1,7 @@
-use super::State;
+use super::{FocusTarget, State};
 use crate::tui::{
-    layout::{HorizontalSplit, InspectorMode},
+    dirty::DirtyFlags,
+    layout::{preset, InspectorMode, PaneId, Rect},
     ui::overlay::Overlay,
 };
 
@@ -21,13 +22,26 @@ impl State {
     }
 
     pub(in crate::tui) fn toggle_inspector_zoom(&mut self) {
-        if self.is_inspector_zoom() {
-            self.overlay = None;
+        if self.layout.zoomed_pane.is_some() {
+            self.exit_zoom();
+            self.dirty |= DirtyFlags::LAYOUT | DirtyFlags::WORKSPACE | DirtyFlags::HINT;
+        } else if let FocusTarget::Pane(pane) = self.focus {
+            if pane.is_workspace() {
+                self.layout.zoomed_pane = Some(pane);
+                self.layout.bump_rev();
+                self.clear_selection();
+                self.dirty |= DirtyFlags::LAYOUT | DirtyFlags::WORKSPACE | DirtyFlags::HINT;
+            }
         } else if self.tool_blocks.focused_block().is_some() {
-            self.overlay = Some(Overlay::InspectorZoom { scroll: 0 });
+            self.close_shortcuts();
+            self.layout.zoomed_pane = Some(PaneId::Inspector);
+            self.layout.bump_rev();
+            self.focus = FocusTarget::Pane(PaneId::Inspector);
+            self.inspector_zoom_scroll = 0;
             self.clear_selection();
-        } else if self.is_shortcuts_open() {
-            self.overlay = None;
+            self.dirty |= DirtyFlags::LAYOUT | DirtyFlags::WORKSPACE | DirtyFlags::HINT;
+        } else {
+            self.close_shortcuts();
         }
     }
 
@@ -43,6 +57,7 @@ impl State {
         }
         self.tool_blocks.clear_standalone_thought_overrides();
         self.tool_blocks.bump_layout_rev();
+        self.dirty |= DirtyFlags::WORKSPACE;
         let detail = match next {
             ThoughtsDisplayMode::Expanded => "always expanded for current & future turns",
             _ => "compact 1-line summary for current & future turns",
@@ -56,6 +71,7 @@ impl State {
     pub(in crate::tui) fn can_open_shortcuts(&self) -> bool {
         self.composer.editor.text.is_empty()
             && !self.has_overlay()
+            && !self.is_inspector_zoom()
             && self.turn.tool_approvals.is_empty()
             && self.composer.completion.is_none()
             && self.composer.mention.is_none()
@@ -68,11 +84,13 @@ impl State {
     pub(in crate::tui) fn open_shortcuts(&mut self) {
         self.overlay = Some(Overlay::Shortcuts { scroll: 0 });
         self.clear_selection();
+        self.dirty |= DirtyFlags::OVERLAY | DirtyFlags::FOOTER;
     }
 
     pub(in crate::tui) fn close_shortcuts(&mut self) {
         if self.is_shortcuts_open() {
             self.overlay = None;
+            self.dirty |= DirtyFlags::OVERLAY | DirtyFlags::FOOTER;
         }
     }
 
@@ -87,13 +105,13 @@ impl State {
         };
         let width = self
             .frame
-            .layout
-            .map(|l| usize::from(l.width))
+            .layout()
+            .map(|l| usize::from(l.workspace.w))
             .unwrap_or_else(|| usize::from(self.frame.size.0.max(80)));
         let avail_rows = self
             .frame
-            .layout
-            .map(|l| usize::from(l.transcript.len))
+            .layout()
+            .map(|l| usize::from(l.workspace.h))
             .unwrap_or(16);
         let (total_rows, visible_rows) = self.shortcuts_panel_metrics(width, avail_rows);
         let max_scroll = total_rows.saturating_sub(visible_rows);
@@ -111,6 +129,7 @@ impl State {
         };
         if let Some(Overlay::Shortcuts { scroll }) = self.overlay.as_mut() {
             *scroll = next;
+            self.dirty |= DirtyFlags::OVERLAY;
         }
     }
 
@@ -118,6 +137,7 @@ impl State {
         let changed = self.tool_blocks.select_prev_next(next);
         if changed {
             self.set_inspector_zoom_scroll(0);
+            self.dirty |= DirtyFlags::WORKSPACE;
         }
         changed
     }
@@ -126,6 +146,7 @@ impl State {
         let changed = self.tool_blocks.toggle_follow();
         if changed {
             self.set_inspector_zoom_scroll(0);
+            self.dirty |= DirtyFlags::WORKSPACE;
         }
         changed
     }
@@ -134,40 +155,36 @@ impl State {
         let Some(block_id) = self.tool_blocks.focused_id() else {
             return;
         };
-        let (total, body_rows) = if let Some(pane) = self
-            .frame
-            .inspector
-            .as_ref()
-            .filter(|p| p.block_id == block_id)
-        {
-            (pane.detail_lines.len(), pane.body_rows)
-        } else if let Some(pb) = self
-            .frame
-            .blocks
-            .iter()
-            .find(|p| p.block_id == block_id && p.inspector_detail_lines.is_some())
-        {
-            (
-                pb.inspector_detail_lines.as_ref().map_or(0, |d| d.len()),
-                pb.inspector_body_rows,
-            )
-        } else {
-            let width = self.frame.size.0.max(80);
-            let split = HorizontalSplit::compute(width, &self.layout.inspector);
-            let right_w = split.map_or(usize::from(width), |s| usize::from(s.right.len));
-            let detail = self.tool_blocks.detail_lines(
-                block_id,
-                right_w.saturating_sub(1).max(1),
-                &self.highlights,
-            );
-            let rows = self.frame.layout.map_or(10, |l| {
-                usize::from(l.transcript.len).saturating_sub(2).max(1)
-            });
-            (detail.len(), rows)
-        };
+        let (total, body_rows) =
+            if let Some(pane) = self.frame.inspector.filter(|p| p.block_id == block_id) {
+                (pane.total_lines, pane.body_rows)
+            } else if let Some(meta) = self
+                .frame
+                .blocks
+                .iter()
+                .find_map(|p| (p.block_id == block_id).then_some(p.inspector).flatten())
+            {
+                (meta.total_lines, meta.body_rows)
+            } else {
+                let width = self.frame.size.0.max(80);
+                let split =
+                    preset::inline_split_rects(Rect::new(0, 0, width, 24), &self.layout.inspector);
+                let right_w = split.map_or(usize::from(width), |(_, _, r)| usize::from(r.w));
+                let detail = self.tool_blocks.detail_lines(
+                    block_id,
+                    right_w.saturating_sub(1).max(1),
+                    &self.highlights,
+                );
+                let rows = self
+                    .frame
+                    .layout()
+                    .map_or(10, |l| usize::from(l.workspace.h).saturating_sub(2).max(1));
+                (detail.len(), rows)
+            };
         let max_scroll = total.saturating_sub(body_rows.max(1));
         self.tool_blocks
             .scroll_block(block_id, up, lines, max_scroll);
+        self.dirty |= DirtyFlags::WORKSPACE;
     }
 
     pub(in crate::tui) fn scroll_zoom_overlay(
@@ -179,8 +196,8 @@ impl State {
         let Some(block_id) = self.tool_blocks.focused_id() else {
             return;
         };
-        let (total, body_rows) = if let Some(pane) = self.frame.inspector.as_ref() {
-            (pane.detail_lines.len(), pane.body_rows)
+        let (total, body_rows) = if let Some(pane) = self.frame.inspector {
+            (pane.total_lines, pane.body_rows)
         } else {
             let width = self.frame.size.0.max(80);
             let detail = self.tool_blocks.detail_lines(
@@ -188,9 +205,10 @@ impl State {
                 usize::from(width).saturating_sub(2).max(1),
                 &self.highlights,
             );
-            let rows = self.frame.layout.map_or(16, |l| {
-                usize::from(l.transcript.len).saturating_sub(2).max(1)
-            });
+            let rows = self
+                .frame
+                .layout()
+                .map_or(16, |l| usize::from(l.workspace.h).saturating_sub(2).max(1));
             (detail.len(), rows)
         };
         let max_scroll = total.saturating_sub(body_rows.max(1));
@@ -208,5 +226,6 @@ impl State {
             }
         };
         self.set_inspector_zoom_scroll(next);
+        self.dirty |= DirtyFlags::WORKSPACE;
     }
 }

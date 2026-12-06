@@ -3,17 +3,30 @@ use super::*;
 #[test]
 fn mouse_selection_uses_painted_scrolled_rows_and_excludes_composer_and_menus() {
     let mut state = State::new(PromptOptions::default());
-    state.frame.transcript = markdown::lines("visible first\nsecond row", 79);
-    state.frame.size = (80, 26);
+    state.log_markdown("visible first\nsecond row");
+    for i in 1..=33 {
+        state.log(&format!("tail-{i:02}"));
+    }
     state.scroll.offset = 12;
-    let top = state.compute_layout(80, 26).unwrap().0.transcript.start;
+    let mut out = Vec::new();
+    state.render_frame(&mut out, 80, 26).unwrap();
+    let layout = state.frame.layout().unwrap().clone();
+    let transcript = layout.pane(crate::tui::layout::PaneId::Transcript).unwrap();
+    let composer = layout.pane(crate::tui::layout::PaneId::Composer).unwrap();
+    let top = transcript.y;
+    assert_eq!(state.frame.transcript_start, 0);
+    assert_eq!(state.scroll.offset, 12);
     let mouse = |kind, column, row| event::MouseEvent {
         kind,
         column,
         row,
         modifiers: KeyModifiers::NONE,
     };
-    state.transcript_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 24));
+    state.transcript_mouse(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        0,
+        composer.y,
+    ));
     assert!(
         state.frame.selection.is_none(),
         "composer does not start a selection"
@@ -39,9 +52,16 @@ fn mouse_selection_uses_painted_scrolled_rows_and_excludes_composer_and_menus() 
 #[test]
 fn double_click_selects_text_block_and_drag_extends_by_blocks() {
     let mut state = State::new(PromptOptions::default());
-    state.frame.transcript = markdown::lines("hello world_one two\nnext row", 79);
-    state.frame.size = (80, 26);
-    let top = state.compute_layout(80, 26).unwrap().0.transcript.start;
+    state.log_markdown("hello world_one two\nnext row");
+    let mut out = Vec::new();
+    state.render_frame(&mut out, 80, 26).unwrap();
+    let top = state
+        .frame
+        .layout()
+        .unwrap()
+        .pane(crate::tui::layout::PaneId::Transcript)
+        .unwrap()
+        .y;
     let mouse = |kind, column, row| event::MouseEvent {
         kind,
         column,
@@ -116,7 +136,15 @@ fn wheel_and_page_scrolling_use_wrapped_stream_rows_and_clamp_after_resize() {
     let mut state = State::new(PromptOptions::default());
     state.log("history");
     state.turn.stream = "abcdefg ".repeat(60);
-    let viewport = usize::from(state.compute_layout(24, 10).unwrap().0.transcript.len);
+    let viewport = usize::from(
+        state
+            .solve_layout_with_editor(24, 10)
+            .unwrap()
+            .0
+            .pane(crate::tui::layout::PaneId::Transcript)
+            .unwrap()
+            .h,
+    );
     let maximum = state.transcript_lines(24).len() - viewport;
     state.scroll_wheel(true, 24, 10);
     assert_eq!(state.scroll.offset, 3);
@@ -305,7 +333,18 @@ fn selection_render_uses_in_place_updates_without_full_screen_clear() {
         !sel_str.contains("\x1b[J") && !sel_str.contains("\x1b[2J"),
         "active selection frame must not wipe entire screen"
     );
-    assert!(sel_str.contains("\x1b[K"));
+    assert!(
+        !sel_str.is_empty(),
+        "active selection must emit minimal in-place diff"
+    );
+    assert_eq!(
+        state.frame.renderer.grid().get(0, 1).unwrap().bg,
+        crate::tui::canvas::PackedColor::from_color(state.theme.selected_background)
+    );
+    assert_eq!(
+        state.frame.renderer.grid().get(10, 1).unwrap().bg,
+        crate::tui::canvas::PackedColor::from_color(state.theme.background)
+    );
 }
 
 #[test]
@@ -330,9 +369,8 @@ fn multiline_prompt_renders_every_line_verbatim_and_survives_subsequent_output()
         "raw-mode frame output must never contain literal LF characters"
     );
 
-    let row_texts: Vec<String> = state
-        .frame
-        .transcript
+    let transcript_lines = state.frame.all_transcript.to_vec();
+    let row_texts: Vec<String> = transcript_lines
         .iter()
         .map(|line| line.iter().map(|s| s.text.as_str()).collect())
         .collect();
@@ -347,17 +385,19 @@ fn multiline_prompt_renders_every_line_verbatim_and_survives_subsequent_output()
     assert_eq!(row_texts[6], "  abcdefghijklmnopqrstuvwxyz123");
     assert_eq!(row_texts[7], "  4567890");
     assert!(
-        state.frame.transcript[5]
+        transcript_lines[5]
             .iter()
             .any(|span| span.text == "@[src/tui.rs]" && span.face.accent),
         "mention on later prompt line must stay accented"
     );
-    assert!(state
-        .frame
-        .transcript
+    assert!(transcript_lines
         .iter()
         .flatten()
         .all(|span| !span.text.contains('\n')));
+    assert_eq!(
+        state.frame.renderer.grid_row_text(2).trim_end(),
+        "> 첫 번째 줄"
+    );
 
     // Subsequent output must append below all prompt lines without overwriting or truncating them.
     state.log_markdown("assistant reply");
@@ -367,7 +407,8 @@ fn multiline_prompt_renders_every_line_verbatim_and_survives_subsequent_output()
         .expect("render_frame after reply");
     let after_rows: Vec<String> = state
         .frame
-        .transcript
+        .all_transcript
+        .to_vec()
         .iter()
         .map(|line| line.iter().map(|s| s.text.as_str()).collect())
         .collect();
@@ -496,13 +537,13 @@ fn theme_menu_renders_split_preview_on_wide_terminals() {
 fn safe_row_width_prevents_terminal_autowrap_scroll() {
     // Bottom row (row + 1 >= height) must reserve the final cell (width - 1)
     // to prevent autowrap scroll-up on Windows Console and others.
-    assert_eq!(State::safe_row_width(25, 80, 26), 79);
-    assert_eq!(State::safe_row_width(5, 100, 6), 99);
+    assert_eq!(crate::tui::render::safe_row_width(25, 80, 26), 79);
+    assert_eq!(crate::tui::render::safe_row_width(5, 100, 6), 99);
 
     // Non-bottom rows can occupy the full width.
-    assert_eq!(State::safe_row_width(0, 80, 26), 80);
-    assert_eq!(State::safe_row_width(24, 80, 26), 80);
-    assert_eq!(State::safe_row_width(4, 100, 6), 100);
+    assert_eq!(crate::tui::render::safe_row_width(0, 80, 26), 80);
+    assert_eq!(crate::tui::render::safe_row_width(24, 80, 26), 80);
+    assert_eq!(crate::tui::render::safe_row_width(4, 100, 6), 100);
 }
 
 #[test]
@@ -520,8 +561,10 @@ fn drag_selection_autoscrolls_transcript_past_edges_and_survives_live_output() {
     state.scroll.offset = 15;
     let mut out = Vec::new();
     state.render_frame(&mut out, 80, 16).expect("render_frame");
-    let layout = state.frame.layout.unwrap();
-    let vp = usize::from(layout.transcript.len);
+    let layout = state.frame.layout().unwrap().clone();
+    let transcript = layout.pane(crate::tui::layout::PaneId::Transcript).unwrap();
+    let footer = layout.pane(crate::tui::layout::PaneId::Footer).unwrap();
+    let vp = usize::from(transcript.h);
     assert!(vp >= 10);
 
     // Anchor on the first visible line and drag below the transcript (into footer row).
@@ -529,17 +572,13 @@ fn drag_selection_autoscrolls_transcript_past_edges_and_survives_live_output() {
     state.transcript_mouse(mouse(
         MouseEventKind::Down(MouseButton::Left),
         0,
-        layout.transcript.start,
+        transcript.y,
     ));
     assert_eq!(state.frame.selection_target, SelectionTarget::Transcript);
 
     // Dragging >= 2 rows past transcript end scrolls down by 2 lines immediately.
     let scroll_before = state.scroll.offset;
-    state.transcript_mouse(mouse(
-        MouseEventKind::Drag(MouseButton::Left),
-        10,
-        layout.footer.start,
-    ));
+    state.transcript_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 10, footer.y));
     assert_eq!(state.scroll.offset, scroll_before - 2);
 
     // Live output/streaming arriving mid-drag does not alter the snapshotted selection.
@@ -548,7 +587,7 @@ fn drag_selection_autoscrolls_transcript_past_edges_and_survives_live_output() {
     state.render_frame(&mut out, 80, 16).expect("render_frame");
 
     // Wheel down while dragging scrolls further and extends selection cleanly.
-    state.scroll_wheel_at(false, 10, layout.footer.start, 80, 16);
+    state.scroll_wheel_at(false, 10, footer.y, 80, 16);
     assert_eq!(state.scroll.offset, scroll_before - 5);
 
     // Timer tick autoscroll after >50ms interval continues scrolling down.
@@ -558,11 +597,7 @@ fn drag_selection_autoscrolls_transcript_past_edges_and_survives_live_output() {
     assert_eq!(state.scroll.offset, scroll_before - 7);
 
     let copied = state
-        .transcript_mouse(mouse(
-            MouseEventKind::Up(MouseButton::Left),
-            10,
-            layout.footer.start,
-        ))
+        .transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 10, footer.y))
         .expect("copied multi-scroll selection");
     let copied_lines: Vec<&str> = copied.lines().collect();
     assert_eq!(
@@ -577,12 +612,17 @@ fn drag_selection_autoscrolls_transcript_past_edges_and_survives_live_output() {
         .render_frame(&mut out, 80, 16)
         .expect("render_frame after drag");
 
-    // Default layout (show_header = false): horizontal drag along row 0 does not scroll;
+    // Default layout (show_top_bar = false): horizontal drag along row 0 does not scroll;
     // dwelling or repeating identical Drag(col, 0) scrolls up across earlier history.
     state.scroll.offset = 4;
     state.render_frame(&mut out, 80, 16).expect("render_frame");
-    let layout = state.frame.layout.unwrap();
-    assert_eq!(layout.transcript.start, 0);
+    let transcript = state
+        .frame
+        .layout()
+        .unwrap()
+        .pane(crate::tui::layout::PaneId::Transcript)
+        .unwrap();
+    assert_eq!(transcript.y, 0);
     state.transcript_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 3));
     state.transcript_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 5, 0));
     assert_eq!(
@@ -609,12 +649,17 @@ fn drag_selection_autoscrolls_transcript_past_edges_and_survives_live_output() {
         .expect("upward scrolled selection");
     assert_eq!(top_copied.lines().count(), 4 + (6 - 4));
 
-    // When show_header = true (transcript.start == 1), dragging onto row 0 scrolls up immediately.
-    state.layout.show_header = true;
+    // When show_top_bar = true (transcript.y == 1), dragging onto row 0 scrolls up immediately.
+    state.layout.show_top_bar = true;
     state.scroll.offset = 4;
     state.render_frame(&mut out, 80, 16).expect("render_frame");
-    let layout = state.frame.layout.unwrap();
-    assert_eq!(layout.transcript.start, 1);
+    let transcript = state
+        .frame
+        .layout()
+        .unwrap()
+        .pane(crate::tui::layout::PaneId::Transcript)
+        .unwrap();
+    assert_eq!(transcript.y, 1);
     state.transcript_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 2, 3));
     state.transcript_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 0, 0));
     assert_eq!(state.scroll.offset, 5);
@@ -648,41 +693,53 @@ fn lower_ui_regions_are_independently_selectable_without_prompt_prefix() {
     });
     let mut out = Vec::new();
     state.render_frame(&mut out, 100, 20).expect("render_frame");
-    let layout = state.frame.layout.unwrap();
-    assert_eq!(layout.composer.len, 2);
-    assert_eq!(layout.subagents.len, 1);
-    assert_eq!(layout.hint.len, 1);
-    assert_eq!(layout.footer.len, 1);
+    let layout = state.frame.layout().unwrap().clone();
+    let composer = layout.pane(crate::tui::layout::PaneId::Composer).unwrap();
+    let subagents = layout.pane(crate::tui::layout::PaneId::Subagents).unwrap();
+    let hint = layout.pane(crate::tui::layout::PaneId::Hint).unwrap();
+    let footer = layout.pane(crate::tui::layout::PaneId::Footer).unwrap();
+    assert_eq!(composer.h, 2);
+    assert_eq!(subagents.h, 1);
+    assert_eq!(hint.h, 1);
+    assert_eq!(footer.h, 1);
 
     // 1. Composer multi-line selection strips "> " / "  " gutter and clamps on vertical drift.
     state.transcript_mouse(mouse(
         MouseEventKind::Down(MouseButton::Left),
         0,
-        layout.composer.start,
+        composer.y,
     ));
     assert_eq!(state.frame.selection_target, SelectionTarget::Composer);
     // Drag down past composer into footer: clamps strictly inside composer band.
-    state.transcript_mouse(mouse(
-        MouseEventKind::Drag(MouseButton::Left),
-        50,
-        layout.footer.start,
-    ));
+    state.transcript_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 50, footer.y));
     let mut sel_frame = Vec::new();
     state
         .render_frame(&mut sel_frame, 100, 20)
         .expect("render_frame during composer selection");
     let sel_rendered = String::from_utf8_lossy(&sel_frame);
-    let expect_col_3 = format!("\x1b[{};3H", layout.composer.start + 1);
+    let expect_col_3 = format!("\x1b[{};3H", composer.y + 1);
     assert!(
         sel_rendered.contains(&expect_col_3),
         "composer highlight must start after the 2-cell gutter"
     );
+    let normal_bg = crate::tui::canvas::PackedColor::from_color(state.theme.background);
+    let sel_bg = crate::tui::canvas::PackedColor::from_color(
+        markdown::span_colors(markdown::Face::TEXT, &state.theme, true).1,
+    );
+    assert_eq!(
+        state.frame.renderer.grid().get(0, composer.y).unwrap().bg,
+        normal_bg
+    );
+    assert_eq!(
+        state.frame.renderer.grid().get(1, composer.y).unwrap().bg,
+        normal_bg
+    );
+    assert_eq!(
+        state.frame.renderer.grid().get(2, composer.y).unwrap().bg,
+        sel_bg
+    );
     let copied_composer = state
-        .transcript_mouse(mouse(
-            MouseEventKind::Up(MouseButton::Left),
-            50,
-            layout.footer.start,
-        ))
+        .transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 50, footer.y))
         .expect("copied composer text");
     assert_eq!(copied_composer, "prompt alpha\nprompt beta");
 
@@ -691,51 +748,28 @@ fn lower_ui_regions_are_independently_selectable_without_prompt_prefix() {
     state.transcript_mouse(mouse(
         MouseEventKind::Down(MouseButton::Left),
         9,
-        layout.composer.start,
+        composer.y,
     ));
-    state.transcript_mouse(mouse(
-        MouseEventKind::Up(MouseButton::Left),
-        9,
-        layout.composer.start,
-    ));
+    state.transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 9, composer.y));
     state.transcript_mouse(mouse(
         MouseEventKind::Down(MouseButton::Left),
         9,
-        layout.composer.start,
+        composer.y,
     ));
     assert_eq!(
         state
-            .transcript_mouse(mouse(
-                MouseEventKind::Up(MouseButton::Left),
-                9,
-                layout.composer.start,
-            ))
+            .transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 9, composer.y))
             .as_deref(),
         Some("alpha")
     );
 
     // 2. Footer (status bar) selection copies status text and clamps if dragged upward.
-    let expected_footer: String = state.frame.footer[0]
-        .iter()
-        .map(|s| s.text.as_str())
-        .collect();
-    state.transcript_mouse(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        0,
-        layout.footer.start,
-    ));
+    let expected_footer = state.frame.renderer.grid_row_text(footer.y);
+    state.transcript_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, footer.y));
     assert_eq!(state.frame.selection_target, SelectionTarget::Footer);
-    state.transcript_mouse(mouse(
-        MouseEventKind::Drag(MouseButton::Left),
-        12,
-        layout.footer.start,
-    ));
+    state.transcript_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 12, footer.y));
     let copied_footer = state
-        .transcript_mouse(mouse(
-            MouseEventKind::Up(MouseButton::Left),
-            12,
-            layout.footer.start,
-        ))
+        .transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 12, footer.y))
         .expect("copied footer slice");
     let expected_slice: String = expected_footer.chars().take(13).collect();
     assert_eq!(copied_footer, expected_slice);
@@ -743,32 +777,22 @@ fn lower_ui_regions_are_independently_selectable_without_prompt_prefix() {
     // 3. Hint selection preserves hint text during drag rather than overwriting with "Drag to select".
     state.frame.clipboard_notice = None;
     state.render_frame(&mut out, 100, 20).expect("render_frame");
-    let expected_hint: String = state.frame.hint[0]
-        .iter()
-        .map(|s| s.text.as_str())
-        .collect();
-    state.transcript_mouse(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        1,
-        layout.hint.start,
-    ));
+    let expected_hint = state.frame.renderer.grid_row_text(hint.y);
+    state.transcript_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 1, hint.y));
     assert_eq!(state.frame.selection_target, SelectionTarget::Hint);
-    state.transcript_mouse(mouse(
-        MouseEventKind::Drag(MouseButton::Left),
-        9,
-        layout.hint.start,
-    ));
+    state.transcript_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 9, hint.y));
     let mut hint_frame = Vec::new();
     state
         .render_frame(&mut hint_frame, 100, 20)
         .expect("render_frame during hint selection");
+    assert!(!state
+        .frame
+        .renderer
+        .grid_row_text(hint.y)
+        .contains("Drag to select"));
     assert!(!String::from_utf8_lossy(&hint_frame).contains("Drag to select"));
     let copied_hint = state
-        .transcript_mouse(mouse(
-            MouseEventKind::Up(MouseButton::Left),
-            9,
-            layout.hint.start,
-        ))
+        .transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 9, hint.y))
         .expect("copied hint text");
     let expected_hint_slice: String = expected_hint.chars().skip(1).take(9).collect();
     assert_eq!(copied_hint, expected_hint_slice);
@@ -777,19 +801,19 @@ fn lower_ui_regions_are_independently_selectable_without_prompt_prefix() {
     state.transcript_mouse(mouse(
         MouseEventKind::Down(MouseButton::Left),
         0,
-        layout.subagents.start,
+        subagents.y,
     ));
     assert_eq!(state.frame.selection_target, SelectionTarget::Subagents);
     state.transcript_mouse(mouse(
         MouseEventKind::Drag(MouseButton::Left),
         40,
-        layout.subagents.start,
+        subagents.y,
     ));
     let copied_subagent = state
         .transcript_mouse(mouse(
             MouseEventKind::Up(MouseButton::Left),
             40,
-            layout.subagents.start,
+            subagents.y,
         ))
         .expect("copied subagent row");
     assert!(copied_subagent.contains("worker"));
@@ -797,22 +821,29 @@ fn lower_ui_regions_are_independently_selectable_without_prompt_prefix() {
     // 5. Empty composer ignores clicks so accidental clicks on empty prompt don't select.
     state.composer.editor.set(String::new());
     state.render_frame(&mut out, 100, 20).expect("render_frame");
-    let layout = state.frame.layout.unwrap();
+    let composer = state
+        .frame
+        .layout()
+        .unwrap()
+        .pane(crate::tui::layout::PaneId::Composer)
+        .unwrap();
     state.transcript_mouse(mouse(
         MouseEventKind::Down(MouseButton::Left),
         0,
-        layout.composer.start,
+        composer.y,
     ));
     assert!(state.frame.selection.is_none());
 
     // 6. Live transcript updates while a non-transcript region is selected still sync painted_all_transcript.
     state.composer.editor.set("keep composer".into());
     state.render_frame(&mut out, 100, 20).expect("render_frame");
-    let layout = state.frame.layout.unwrap();
+    let layout = state.frame.layout().unwrap().clone();
+    let composer = layout.pane(crate::tui::layout::PaneId::Composer).unwrap();
+    let transcript = layout.pane(crate::tui::layout::PaneId::Transcript).unwrap();
     state.transcript_mouse(mouse(
         MouseEventKind::Down(MouseButton::Left),
         2,
-        layout.composer.start,
+        composer.y,
     ));
     assert_eq!(state.frame.selection_target, SelectionTarget::Composer);
     for i in 1..=30 {
@@ -823,15 +854,11 @@ fn lower_ui_regions_are_independently_selectable_without_prompt_prefix() {
         .expect("render_frame with live transcript during composer selection");
     assert_eq!(
         state.frame.all_transcript.len(),
-        state.frame.transcript_start + state.frame.transcript.len()
+        state.frame.transcript_start + usize::from(transcript.h)
     );
     // Release composer selection and immediately click last transcript row without an intervening render.
-    state.transcript_mouse(mouse(
-        MouseEventKind::Up(MouseButton::Left),
-        2,
-        layout.composer.start,
-    ));
-    let last_row = layout.transcript.end() - 1;
+    state.transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 2, composer.y));
+    let last_row = transcript.bottom() - 1;
     state.transcript_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, last_row));
     assert_eq!(state.frame.selection_target, SelectionTarget::Transcript);
     state.transcript_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 30, last_row));
@@ -857,7 +884,11 @@ fn scroll_bottom_button_appears_centered_when_scrolled_and_jumps_to_bottom_on_cl
     state.scroll.offset = 5;
     state.render_frame(&mut out, 100, 20).expect("render_frame");
     assert_eq!(state.frame.effective_scroll, 0);
-    assert!(state.frame.scroll_bottom_button.is_none());
+    assert!(state
+        .frame
+        .hit_map()
+        .rect_for_action(crate::tui::hit_map::HitAction::ScrollToBottom)
+        .is_none());
 
     // Add enough lines to overflow viewport, then scroll up.
     for i in 1..=35 {
@@ -867,22 +898,26 @@ fn scroll_bottom_button_appears_centered_when_scrolled_and_jumps_to_bottom_on_cl
     state.frame.clipboard_notice = Some("Copied 12 characters to clipboard.".into());
     out.clear();
     state.render_frame(&mut out, 100, 20).expect("render_frame");
-    let layout = state.frame.layout.unwrap();
+    let layout = state.frame.layout().unwrap().clone();
+    let hint = layout.pane(crate::tui::layout::PaneId::Hint).unwrap();
+    let composer = layout.pane(crate::tui::layout::PaneId::Composer).unwrap();
     assert_eq!(state.frame.effective_scroll, 8);
-    let (btn_row, btn_start, btn_end) = state
+    let btn = state
         .frame
-        .scroll_bottom_button
+        .hit_map()
+        .rect_for_action(crate::tui::hit_map::HitAction::ScrollToBottom)
         .expect("jump-to-bottom button must appear when scrolled up");
-    assert_eq!(btn_row, layout.hint.start);
-    assert_eq!(layout.hint.start + 1, layout.composer.start);
+    let (btn_row, btn_start, btn_end) = (btn.y, btn.x, btn.right());
+    assert_eq!(btn_row, hint.y);
+    assert_eq!(hint.y + 1, composer.y);
     let mid = (btn_start + btn_end) / 2;
     assert!(
         (45..=55).contains(&mid),
         "button should sit above center of 100-col prompt, got {btn_start}..{btn_end}"
     );
-    let rendered = String::from_utf8_lossy(&out);
-    assert!(rendered.contains("[ ↓ Jump to bottom ]"));
-    assert!(rendered.contains("Copied 12 characters to clipboard."));
+    let hint_text = state.frame.renderer.grid_row_text(hint.y);
+    assert!(hint_text.contains("[ ↓ Jump to bottom ]"));
+    assert!(hint_text.contains("Copied 12 characters to clipboard."));
 
     // Clicking outside the button does not reset scroll.
     state.transcript_mouse(mouse(
@@ -908,8 +943,16 @@ fn scroll_bottom_button_appears_centered_when_scrolled_and_jumps_to_bottom_on_cl
     out.clear();
     state.render_frame(&mut out, 100, 20).expect("render_frame");
     assert_eq!(state.frame.effective_scroll, 0);
-    assert!(state.frame.scroll_bottom_button.is_none());
-    assert!(!String::from_utf8_lossy(&out).contains("[ ↓ Jump to bottom ]"));
+    assert!(state
+        .frame
+        .hit_map()
+        .rect_for_action(crate::tui::hit_map::HitAction::ScrollToBottom)
+        .is_none());
+    assert!(!state
+        .frame
+        .renderer
+        .grid_row_text(hint.y)
+        .contains("[ ↓ Jump to bottom ]"));
 }
 
 #[test]
@@ -939,10 +982,16 @@ fn async_mention_popup_renders_below_composer_and_supports_navigation_selection_
     // with the full fixed 10-row completion height so the prompt row never shifts.
     let mut out = Vec::new();
     state.render_frame(&mut out, 100, 26).unwrap();
-    let loading_layout = state.frame.layout.unwrap();
-    assert_eq!(loading_layout.completion.len, 10);
-    assert!(loading_layout.completion.start >= loading_layout.composer.end());
-    let loading_screen = String::from_utf8_lossy(&out);
+    let loading_layout = state.frame.layout().unwrap().clone();
+    let loading_completion = loading_layout
+        .pane(crate::tui::layout::PaneId::Completion)
+        .unwrap();
+    let loading_composer = loading_layout
+        .pane(crate::tui::layout::PaneId::Composer)
+        .unwrap();
+    assert_eq!(loading_completion.h, 10);
+    assert!(loading_completion.y >= loading_composer.bottom());
+    let loading_screen = state.frame.renderer.grid_text();
     assert!(loading_screen.contains("Fetching matches for \"dd\"..."));
     assert!(loading_screen.contains("esc Cancel"));
 
@@ -993,11 +1042,17 @@ fn async_mention_popup_renders_below_composer_and_supports_navigation_selection_
 
     out.clear();
     state.render_frame(&mut out, 100, 26).unwrap();
-    let results_layout = state.frame.layout.unwrap();
-    assert_eq!(results_layout.completion.len, 10);
-    assert_eq!(results_layout.composer, loading_layout.composer);
-    assert!(results_layout.completion.start >= results_layout.composer.end());
-    let rendered = String::from_utf8_lossy(&out);
+    let results_layout = state.frame.layout().unwrap().clone();
+    let results_completion = results_layout
+        .pane(crate::tui::layout::PaneId::Completion)
+        .unwrap();
+    let results_composer = results_layout
+        .pane(crate::tui::layout::PaneId::Composer)
+        .unwrap();
+    assert_eq!(results_completion.h, 10);
+    assert_eq!(results_composer, loading_composer);
+    assert!(results_completion.y >= results_composer.bottom());
+    let rendered = state.frame.renderer.grid_text();
     assert!(rendered.contains("file_0_dd.rs"));
     assert!(rendered.contains("↓ 2 more"));
     assert!(rendered.contains("↑/↓ Navigate · enter Select · tab Complete · esc Cancel"));
@@ -1063,10 +1118,14 @@ fn async_mention_popup_renders_below_composer_and_supports_navigation_selection_
         },
     );
     state.render_frame(&mut out, 100, 26).unwrap();
-    let layout3 = state.frame.layout.unwrap();
-    assert_eq!(layout3.completion.len, 10);
-    assert_eq!(layout3.composer, results_layout.composer);
-    state.scroll_wheel_at(false, 10, layout3.completion.start + 1, 100, 26);
+    let layout3 = state.frame.layout().unwrap().clone();
+    let comp3 = layout3
+        .pane(crate::tui::layout::PaneId::Completion)
+        .unwrap();
+    let composer3 = layout3.pane(crate::tui::layout::PaneId::Composer).unwrap();
+    assert_eq!(comp3.h, 10);
+    assert_eq!(composer3, results_composer);
+    state.scroll_wheel_at(false, 10, comp3.y + 1, 100, 26);
     assert_eq!(state.composer.mention.as_ref().unwrap().selected, 1);
     assert_eq!(state.scroll.offset, 0);
 
@@ -1074,7 +1133,7 @@ fn async_mention_popup_renders_below_composer_and_supports_navigation_selection_
     let empty_click = event::MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: 5,
-        row: layout3.completion.start + 4,
+        row: comp3.y + 4,
         modifiers: KeyModifiers::NONE,
     };
     assert!(state.completion_mouse(empty_click, &mut tx));
@@ -1084,7 +1143,7 @@ fn async_mention_popup_renders_below_composer_and_supports_navigation_selection_
     let click = event::MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: 5,
-        row: layout3.completion.start + 2,
+        row: comp3.y + 2,
         modifiers: KeyModifiers::NONE,
     };
     assert!(state.completion_mouse(click, &mut tx));
@@ -1114,7 +1173,7 @@ fn async_mention_popup_renders_below_composer_and_supports_navigation_selection_
     );
     out.clear();
     state.render_frame(&mut out, 100, 26).unwrap();
-    let git_rendered = String::from_utf8_lossy(&out);
+    let git_rendered = state.frame.renderer.grid_text();
     assert!(git_rendered.contains("git:abc1234"));
     assert!(git_rendered.contains("Git commit"));
 
@@ -1489,7 +1548,15 @@ fn scrolled_viewport_resizing_width_recalculates_cleanly() {
         .expect("render_frame at width 120");
     assert_eq!(state.frame.size.0, 120);
     // Scroll should remain clamped to valid range at width 120, not distorted by delta = -30.
-    let viewport_120 = usize::from(state.frame.layout.unwrap().transcript.len);
+    let viewport_120 = usize::from(
+        state
+            .frame
+            .layout()
+            .unwrap()
+            .pane(crate::tui::layout::PaneId::Transcript)
+            .unwrap()
+            .h,
+    );
     let max_scroll_120 = 30usize.saturating_sub(viewport_120);
     assert_eq!(state.scroll.offset, 10.min(max_scroll_120));
 
@@ -1572,7 +1639,15 @@ fn scrolled_viewport_resize_then_scroll_and_log_before_render_preserves_anchor()
     // Lines at width 80: 30 * 2 (60) + 5 * 1 (5) = 65 lines.
     assert_eq!(state.scroll.anchor_total_lines, 65);
     // Scroll should only be clamped within valid range at width 80, not distorted by delta = +30.
-    let viewport_80 = usize::from(state.frame.layout.unwrap().transcript.len);
+    let viewport_80 = usize::from(
+        state
+            .frame
+            .layout()
+            .unwrap()
+            .pane(crate::tui::layout::PaneId::Transcript)
+            .unwrap()
+            .h,
+    );
     let max_scroll_80 = 65usize.saturating_sub(viewport_80);
     assert_eq!(state.scroll.offset, scroll_before_revert.min(max_scroll_80));
 }
@@ -1704,12 +1779,12 @@ fn collapsed_height_drops_rc_snapshot_for_in_place_appends() {
     state.render_frame(&mut out, 80, 16).expect("render_frame");
     assert!(!state.frame.all_transcript.is_empty());
 
-    let mut collapsed = state.frame.layout.unwrap();
-    collapsed.transcript.len = 0;
+    // Hiding Transcript via pane zoom collapses Transcript out of the solved layout.
+    state.layout.zoomed_pane = Some(crate::tui::layout::PaneId::Inspector);
     state
-        .render_transcript(&mut out, collapsed, false)
+        .render_frame(&mut out, 80, 16)
         .expect("collapsed render");
-    // painted_all_transcript must be cleared so Rc refcount drops
+    // all_transcript must be cleared so Rc refcount drops for in-place appends.
     assert!(state.frame.all_transcript.is_empty());
 }
 
@@ -1773,27 +1848,27 @@ fn scrolled_viewport_collapsed_height_preserves_scroll_position() {
     assert_eq!(state.scroll.offset, 10);
     let anchored_start = state.frame.transcript_start;
 
-    // Artificially render with layout where transcript.len == 0
-    let mut collapsed_layout = state.frame.layout.unwrap();
-    collapsed_layout.transcript.len = 0;
+    // Collapse Transcript out of the solved layout via pane zoom.
+    state.layout.zoomed_pane = Some(crate::tui::layout::PaneId::Drawer);
     state
-        .render_transcript(&mut out, collapsed_layout, false)
-        .expect("render_transcript collapsed");
+        .render_frame(&mut out, 80, 16)
+        .expect("render collapsed");
 
     // Scroll position must be preserved, not wiped to 0
     assert_eq!(state.scroll.offset, 10);
 
-    // New log entries arrive while transcript height is collapsed to 0
+    // New log entries arrive while transcript is hidden/collapsed
     for i in 41..=45 {
         state.log(&format!("entry-{i:02}-while-collapsed"));
     }
     state
-        .render_transcript(&mut out, collapsed_layout, false)
-        .expect("render_transcript collapsed with new entries");
+        .render_frame(&mut out, 80, 16)
+        .expect("render collapsed with new entries");
     assert_eq!(state.scroll.offset, 10);
 
-    // Restoring normal height preserves scroll anchor:
-    // scroll offset increases by the 5 new lines, and painted_transcript_start remains fixed.
+    // Restoring Transcript preserves scroll anchor:
+    // scroll offset increases by the 5 new lines, and transcript_start remains fixed.
+    state.layout.zoomed_pane = None;
     state
         .render_frame(&mut out, 80, 16)
         .expect("render_frame after height restored");
@@ -1824,11 +1899,16 @@ fn scrolled_viewport_selection_height_increase_syncs_scroll_and_anchor() {
     assert_eq!(state.frame.effective_scroll, 10);
 
     // Start transcript selection
-    let layout16 = state.frame.layout.unwrap();
+    let transcript16 = state
+        .frame
+        .layout()
+        .unwrap()
+        .pane(crate::tui::layout::PaneId::Transcript)
+        .unwrap();
     state.transcript_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
         column: 0,
-        row: layout16.transcript.start,
+        row: transcript16.y,
         modifiers: crossterm::event::KeyModifiers::empty(),
     });
     assert!(state.frame.selection.is_some());
@@ -1838,8 +1918,13 @@ fn scrolled_viewport_selection_height_increase_syncs_scroll_and_anchor() {
     state
         .render_frame(&mut out, 80, 35)
         .expect("render_frame at taller height 35");
-    let layout35 = state.frame.layout.unwrap();
-    let expected_clamped_scroll = 40_usize.saturating_sub(usize::from(layout35.transcript.len));
+    let transcript35 = state
+        .frame
+        .layout()
+        .unwrap()
+        .pane(crate::tui::layout::PaneId::Transcript)
+        .unwrap();
+    let expected_clamped_scroll = 40_usize.saturating_sub(usize::from(transcript35.h));
     assert!(expected_clamped_scroll < 10);
     assert_eq!(state.scroll.offset, expected_clamped_scroll);
     assert_eq!(state.frame.effective_scroll, expected_clamped_scroll);
@@ -1870,7 +1955,7 @@ fn scrolled_viewport_selection_height_increase_syncs_scroll_and_anchor() {
     state.transcript_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
         column: 0,
-        row: layout35.transcript.start,
+        row: transcript35.y,
         modifiers: crossterm::event::KeyModifiers::empty(),
     });
     assert!(state.frame.selection.is_some());
@@ -1905,7 +1990,12 @@ fn submit_clears_active_selection() {
         state.log(&format!("line-{i:02}"));
     }
     state.render_frame(&mut out, 80, 16).expect("render_frame");
-    let layout = state.frame.layout.unwrap();
+    let transcript = state
+        .frame
+        .layout()
+        .unwrap()
+        .pane(crate::tui::layout::PaneId::Transcript)
+        .unwrap();
 
     // 1. Test steer submission (state.turn.active.is_some()) while scrolled up with active selection
     state.scroll_transcript(true, 5, 80, 16);
@@ -1915,7 +2005,7 @@ fn submit_clears_active_selection() {
     state.transcript_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
         column: 0,
-        row: layout.transcript.start,
+        row: transcript.y,
         modifiers: crossterm::event::KeyModifiers::empty(),
     });
     assert!(state.frame.selection.is_some());
@@ -1947,7 +2037,7 @@ fn submit_clears_active_selection() {
     state.transcript_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
         column: 0,
-        row: layout.transcript.start,
+        row: transcript.y,
         modifiers: crossterm::event::KeyModifiers::empty(),
     });
     assert!(state.frame.selection.is_some());
@@ -2093,21 +2183,36 @@ fn collapsed_height_clears_scroll_bottom_button() {
     }
     state.scroll_transcript(true, 10, 80, 16);
     state.render_frame(&mut out, 80, 16).expect("render_frame");
-    assert!(state.frame.scroll_bottom_button.is_some());
-    let (btn_row, btn_start, _) = state.frame.scroll_bottom_button.unwrap();
+    let btn = state
+        .frame
+        .hit_map()
+        .rect_for_action(crate::tui::hit_map::HitAction::ScrollToBottom)
+        .expect("scroll bottom button hitbox");
+    let (btn_row, btn_start) = (btn.y, btn.x);
 
-    let mut collapsed = state.frame.layout.unwrap();
-    collapsed.transcript.len = 0;
-    assert!(collapsed.hint.len > 0);
+    // Collapse Transcript out of the solved layout while keeping Hint visible.
+    state.layout.zoomed_pane = Some(crate::tui::layout::PaneId::Inspector);
     out.clear();
     state
-        .render_transcript(&mut out, collapsed, false)
-        .expect("collapsed render_transcript");
-    state
-        .render_hint(&mut out, collapsed)
-        .expect("collapsed render_hint");
-    assert!(state.frame.scroll_bottom_button.is_none());
-    assert!(!String::from_utf8_lossy(&out).contains("Jump to bottom"));
+        .render_frame(&mut out, 80, 16)
+        .expect("collapsed render_frame");
+    let hint = state
+        .frame
+        .layout()
+        .unwrap()
+        .pane(crate::tui::layout::PaneId::Hint)
+        .unwrap();
+    assert!(hint.h > 0);
+    assert!(state
+        .frame
+        .hit_map()
+        .rect_for_action(crate::tui::hit_map::HitAction::ScrollToBottom)
+        .is_none());
+    assert!(!state
+        .frame
+        .renderer
+        .grid_row_text(hint.y)
+        .contains("Jump to bottom"));
 
     state.transcript_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
@@ -2120,7 +2225,45 @@ fn collapsed_height_clears_scroll_bottom_button() {
 
 #[test]
 fn scroll_bottom_badge_tracks_streaming_new_output_and_resets_at_bottom() {
-    use crossterm::style::{Attribute, SetAttribute, SetBackgroundColor, SetForegroundColor};
+    use crate::tui::canvas::{PackedColor, StyleBits};
+    use unicode_width::UnicodeWidthStr;
+
+    let assert_badge_style = |state: &State, expected_label: &str| {
+        let hint = state
+            .frame
+            .layout()
+            .unwrap()
+            .pane(crate::tui::layout::PaneId::Hint)
+            .unwrap();
+        let row_text = state.frame.renderer.grid_row_text(hint.y);
+        assert_eq!(
+            row_text.matches(expected_label).count(),
+            1,
+            "expected badge {expected_label:?} once on hint row, got: {row_text:?}"
+        );
+        let byte_idx = row_text.find(expected_label).unwrap();
+        let start_col = row_text[..byte_idx].width() as u16;
+        let label_cols = expected_label.width() as u16;
+        let accent_fg = PackedColor::from_color(state.theme.accent);
+        let bg_fill = PackedColor::from_color(state.theme.background);
+        let highlight_bg = PackedColor::from_color(state.theme.highlight);
+        for x in 0..hint.w {
+            let cell = state.frame.renderer.grid().get(x, hint.y).unwrap();
+            assert_ne!(
+                cell.bg, highlight_bg,
+                "badge must not use highlight bg fill"
+            );
+        }
+        for x in start_col..(start_col + label_cols) {
+            let cell = state.frame.renderer.grid().get(x, hint.y).unwrap();
+            assert_eq!(cell.fg, accent_fg, "badge col {x} fg mismatch");
+            assert_eq!(cell.bg, bg_fill, "badge col {x} bg mismatch");
+            assert!(
+                cell.attrs.contains(StyleBits::BOLD),
+                "badge col {x} must be bold"
+            );
+        }
+    };
 
     let mut state = State::new(PromptOptions::default());
     let mut out = Vec::new();
@@ -2137,15 +2280,7 @@ fn scroll_bottom_badge_tracks_streaming_new_output_and_resets_at_bottom() {
         .expect("render_frame idle badge");
     assert!(!state.scroll.has_unread_below);
     assert_eq!(state.scroll_bottom_badge(), ScrollBottomBadge::Idle);
-    let idle_rendered = String::from_utf8(out.clone()).unwrap();
-    assert_eq!(idle_rendered.matches("[ ↓ Jump to bottom ]").count(), 1);
-    let accent_fg = format!("{}", SetForegroundColor(state.theme.accent));
-    let bg_fill = format!("{}", SetBackgroundColor(state.theme.background));
-    let bold_attr = format!("{}", SetAttribute(Attribute::Bold));
-    let badge_style = format!("{bg_fill}{accent_fg}{bold_attr}");
-    assert!(idle_rendered.contains(&format!("{badge_style}[ ↓ Jump to bottom ]")));
-    let highlight_bg = format!("{}", SetBackgroundColor(state.theme.highlight));
-    assert!(!idle_rendered.contains(&highlight_bg));
+    assert_badge_style(&state, "[ ↓ Jump to bottom ]");
 
     // Streaming chunk arrives on new lines while active -> Streaming uses same fg/bg as Jump to bottom + spinner.
     apply(
@@ -2166,21 +2301,22 @@ fn scroll_bottom_badge_tracks_streaming_new_output_and_resets_at_bottom() {
         .expect("render_frame streaming badge");
     assert!(state.scroll.has_unread_below);
     assert_eq!(state.scroll_bottom_badge(), ScrollBottomBadge::Streaming);
-    let streaming_rendered = String::from_utf8(out.clone()).unwrap();
+    let hint_y = state
+        .frame
+        .layout()
+        .unwrap()
+        .pane(crate::tui::layout::PaneId::Hint)
+        .unwrap()
+        .y;
+    let streaming_row = state.frame.renderer.grid_row_text(hint_y);
     let initial_spinner = SPINNER_FRAMES
         .iter()
         .copied()
-        .find(|s| streaming_rendered.contains(&format!("{badge_style}[ {s} ↓ New output ]")))
+        .find(|s| streaming_row.contains(&format!("[ {s} ↓ New output ]")))
         .expect("streaming badge must render with Jump to bottom colors and braille spinner");
-    assert_eq!(
-        streaming_rendered
-            .matches(&format!("[ {initial_spinner} ↓ New output ]"))
-            .count(),
-        1
-    );
-    assert!(!streaming_rendered.contains(&highlight_bg));
+    assert_badge_style(&state, &format!("[ {initial_spinner} ↓ New output ]"));
     assert!(
-        !streaming_rendered.contains("[ ↓ New output ]"),
+        !streaming_row.contains("[ ↓ New output ]"),
         "streaming badge must be visually distinct from finished NewOutput badge"
     );
     // Advancing elapsed time rotates the spinner glyph while keeping layout and colors stable.
@@ -2189,13 +2325,14 @@ fn scroll_bottom_badge_tracks_streaming_new_output_and_resets_at_bottom() {
     state
         .render_frame(&mut out, 80, 16)
         .expect("render_frame streaming badge next spinner frame");
-    let next_streaming_rendered = String::from_utf8(out.clone()).unwrap();
+    let next_streaming_row = state.frame.renderer.grid_row_text(hint_y);
     let next_spinner = SPINNER_FRAMES
         .iter()
         .copied()
-        .find(|s| next_streaming_rendered.contains(&format!("{badge_style}[ {s} ↓ New output ]")))
+        .find(|s| next_streaming_row.contains(&format!("[ {s} ↓ New output ]")))
         .expect("rotated streaming badge must render braille spinner with Jump to bottom colors");
     assert_ne!(next_spinner, initial_spinner);
+    assert_badge_style(&state, &format!("[ {next_spinner} ↓ New output ]"));
 
     // Run finishes while still scrolled up -> transitions to NewOutput without spinner, keeping Jump to bottom colors.
     apply(
@@ -2214,10 +2351,7 @@ fn scroll_bottom_badge_tracks_streaming_new_output_and_resets_at_bottom() {
     assert!(state.turn.active.is_none());
     assert!(state.scroll.has_unread_below);
     assert_eq!(state.scroll_bottom_badge(), ScrollBottomBadge::NewOutput);
-    let new_output_rendered = String::from_utf8(out.clone()).unwrap();
-    assert_eq!(new_output_rendered.matches("[ ↓ New output ]").count(), 1);
-    assert!(new_output_rendered.contains(&format!("{badge_style}[ ↓ New output ]")));
-    assert!(!new_output_rendered.contains(&highlight_bg));
+    assert_badge_style(&state, "[ ↓ New output ]");
 
     // Partial scroll down keeps unread highlight until bottom is reached.
     state.scroll_transcript(false, 2, 80, 16);
@@ -2268,7 +2402,11 @@ fn scroll_bottom_badge_tracks_streaming_new_output_and_resets_at_bottom() {
         .expect("render_frame tall viewport");
     assert_eq!(state.frame.effective_scroll, 0);
     assert!(!state.scroll.has_unread_below);
-    assert!(state.frame.scroll_bottom_button.is_none());
+    assert!(state
+        .frame
+        .hit_map()
+        .rect_for_action(crate::tui::hit_map::HitAction::ScrollToBottom)
+        .is_none());
 }
 
 #[test]
@@ -2377,7 +2515,14 @@ fn scroll_bottom_badge_handles_resize_hidden_tool_calls_and_equal_line_commits()
     state
         .render_frame(&mut out, 20, 16)
         .expect("narrow highlighted streaming");
-    let narrow_streaming = String::from_utf8_lossy(&out);
+    let narrow_hint_y = state
+        .frame
+        .layout()
+        .unwrap()
+        .pane(crate::tui::layout::PaneId::Hint)
+        .unwrap()
+        .y;
+    let narrow_streaming = state.frame.renderer.grid_row_text(narrow_hint_y);
     assert!(
         SPINNER_FRAMES
             .iter()
@@ -2389,7 +2534,11 @@ fn scroll_bottom_badge_handles_resize_hidden_tool_calls_and_equal_line_commits()
     state
         .render_frame(&mut out, 20, 16)
         .expect("narrow highlighted finished");
-    assert!(String::from_utf8_lossy(&out).contains("[ ↓ New ]"));
+    assert!(state
+        .frame
+        .renderer
+        .grid_row_text(narrow_hint_y)
+        .contains("[ ↓ New ]"));
 }
 
 #[test]
@@ -2406,13 +2555,18 @@ fn mouse_drag_autoscroll_from_bottom_preserves_scroll_anchor_and_unread_badge() 
     assert_eq!(state.scroll.anchor_width, 80);
     assert_eq!(state.scroll.anchor_total_lines, 40);
 
-    let layout = state.frame.layout.unwrap();
-    let viewport = usize::from(layout.transcript.len);
+    let transcript = state
+        .frame
+        .layout()
+        .unwrap()
+        .pane(crate::tui::layout::PaneId::Transcript)
+        .unwrap();
+    let viewport = usize::from(transcript.h);
     // Click transcript while at bottom (`scroll == 0`) — anchor baseline must stay intact.
     state.transcript_mouse(event::MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: 2,
-        row: layout.transcript.start,
+        row: transcript.y,
         modifiers: KeyModifiers::NONE,
     });
     assert!(state.frame.selection.is_some());
@@ -2431,7 +2585,7 @@ fn mouse_drag_autoscroll_from_bottom_preserves_scroll_anchor_and_unread_badge() 
     state.transcript_mouse(event::MouseEvent {
         kind: MouseEventKind::Up(MouseButton::Left),
         column: 2,
-        row: layout.transcript.start,
+        row: transcript.y,
         modifiers: KeyModifiers::NONE,
     });
     assert!(state.frame.selection.is_none());
@@ -2448,7 +2602,8 @@ fn mouse_drag_autoscroll_from_bottom_preserves_scroll_anchor_and_unread_badge() 
 
 #[test]
 fn scroll_badge_keeps_jump_to_bottom_colors_across_themes() {
-    use crossterm::style::{Attribute, SetAttribute, SetBackgroundColor, SetForegroundColor};
+    use crate::tui::canvas::{PackedColor, StyleBits};
+    use unicode_width::UnicodeWidthStr;
 
     let mut state = State::new(PromptOptions::default());
     state.theme = theme::find("catppuccin-latte").expect("catppuccin-latte theme");
@@ -2464,22 +2619,43 @@ fn scroll_badge_keeps_jump_to_bottom_colors_across_themes() {
         .render_frame(&mut out, 80, 16)
         .expect("scrolled render");
 
-    let bg_fill = format!("{}", SetBackgroundColor(state.theme.background));
-    let accent_fg = format!("{}", SetForegroundColor(state.theme.accent));
-    let bold_attr = format!("{}", SetAttribute(Attribute::Bold));
-    let highlight_bg = format!("{}", SetBackgroundColor(state.theme.highlight));
+    let bg_fill = PackedColor::from_color(state.theme.background);
+    let accent_fg = PackedColor::from_color(state.theme.accent);
+    let highlight_bg = PackedColor::from_color(state.theme.highlight);
+
+    let assert_latte_badge = |state: &State, expected_label: &str| {
+        let hint = state
+            .frame
+            .layout()
+            .unwrap()
+            .pane(crate::tui::layout::PaneId::Hint)
+            .unwrap();
+        let row_text = state.frame.renderer.grid_row_text(hint.y);
+        let byte_idx = row_text
+            .find(expected_label)
+            .unwrap_or_else(|| panic!("expected {expected_label:?} in {row_text:?}"));
+        let start_col = row_text[..byte_idx].width() as u16;
+        let label_cols = expected_label.width() as u16;
+        for x in 0..hint.w {
+            assert_ne!(
+                state.frame.renderer.grid().get(x, hint.y).unwrap().bg,
+                highlight_bg
+            );
+        }
+        for x in start_col..(start_col + label_cols) {
+            let cell = state.frame.renderer.grid().get(x, hint.y).unwrap();
+            assert_eq!(cell.fg, accent_fg);
+            assert_eq!(cell.bg, bg_fill);
+            assert!(cell.attrs.contains(StyleBits::BOLD));
+        }
+    };
 
     state.log("new-output-below");
     out.clear();
     state
         .render_frame(&mut out, 80, 16)
         .expect("latte new output badge");
-    let rendered = String::from_utf8(out.clone()).unwrap();
-    assert!(
-        rendered.contains(&format!("{bg_fill}{accent_fg}{bold_attr}[ ↓ New output ]")),
-        "NewOutput badge must keep Jump to bottom fg/bg colors on light themes"
-    );
-    assert!(!rendered.contains(&highlight_bg));
+    assert_latte_badge(&state, "[ ↓ New output ]");
 
     apply(
         &mut state,
@@ -2492,16 +2668,20 @@ fn scroll_badge_keeps_jump_to_bottom_colors_across_themes() {
     state
         .render_frame(&mut out, 80, 16)
         .expect("latte streaming badge");
-    let streaming_rendered = String::from_utf8(out).unwrap();
-    assert!(
-        SPINNER_FRAMES.iter().any(|s| {
-            streaming_rendered.contains(&format!(
-                "{bg_fill}{accent_fg}{bold_attr}[ {s} ↓ New output ]"
-            ))
-        }),
-        "Streaming badge must keep Jump to bottom fg/bg colors on light themes"
-    );
-    assert!(!streaming_rendered.contains(&highlight_bg));
+    let hint_y = state
+        .frame
+        .layout()
+        .unwrap()
+        .pane(crate::tui::layout::PaneId::Hint)
+        .unwrap()
+        .y;
+    let streaming_row = state.frame.renderer.grid_row_text(hint_y);
+    let spinner = SPINNER_FRAMES
+        .iter()
+        .copied()
+        .find(|s| streaming_row.contains(&format!("[ {s} ↓ New output ]")))
+        .expect("Streaming badge must render spinner on light themes");
+    assert_latte_badge(&state, &format!("[ {spinner} ↓ New output ]"));
 }
 
 #[test]
@@ -2532,7 +2712,20 @@ fn scroll_anchor_preserves_viewport_across_transcript_front_eviction() {
         .expect("scrolled render");
     let scroll_before = state.scroll.offset;
     assert_eq!(scroll_before, 30);
-    let visible_before = state.frame.transcript.clone();
+    let visible_slice = |s: &State| {
+        let h = usize::from(
+            s.frame
+                .layout()
+                .unwrap()
+                .pane(crate::tui::layout::PaneId::Transcript)
+                .unwrap()
+                .h,
+        );
+        let start = s.frame.transcript_start;
+        let end = (start + h).min(s.frame.all_transcript.len());
+        s.frame.all_transcript.slice(start, end)
+    };
+    let visible_before = visible_slice(&state);
     assert!(!visible_before.is_empty());
 
     // Push a coalesced burst of new entries (without intermediate renders) to exceed 128 KiB
@@ -2552,7 +2745,7 @@ fn scroll_anchor_preserves_viewport_across_transcript_front_eviction() {
         state.scroll.anchor_evicted_lines > 0,
         "test must exercise front eviction past 128 KiB"
     );
-    assert_eq!(state.frame.transcript, visible_before);
+    assert_eq!(visible_slice(&state), visible_before);
     assert_eq!(state.scroll.offset, scroll_before + added_lines);
     assert_eq!(state.scroll.anchor_deficit, None);
     assert!(state.scroll.has_unread_below);
@@ -2565,7 +2758,7 @@ fn scroll_anchor_preserves_viewport_across_transcript_front_eviction() {
     state
         .render_frame(&mut out, 80, 16)
         .expect("second render after eviction");
-    assert_eq!(state.frame.transcript, visible_before);
+    assert_eq!(visible_slice(&state), visible_before);
     assert_eq!(
         state.scroll.offset,
         scroll_before + added_lines + extra_added
@@ -2610,14 +2803,27 @@ fn scroll_anchor_clamps_cleanly_when_anchored_lines_are_evicted() {
     assert!(state.scroll.offset > 0);
     assert_eq!(state.scroll.anchor_deficit, None);
     assert!(state.scroll.has_unread_below);
-    let surviving_top = state.frame.transcript.clone();
+    let visible_slice = |s: &State| {
+        let h = usize::from(
+            s.frame
+                .layout()
+                .unwrap()
+                .pane(crate::tui::layout::PaneId::Transcript)
+                .unwrap()
+                .h,
+        );
+        let start = s.frame.transcript_start;
+        let end = (start + h).min(s.frame.all_transcript.len());
+        s.frame.all_transcript.slice(start, end)
+    };
+    let surviving_top = visible_slice(&state);
 
     // Further bottom appends keep the viewport pinned on the surviving top lines.
     state.log("another-bottom-entry");
     state
         .render_frame(&mut out, 80, 16)
         .expect("render after bottom append");
-    assert_eq!(state.frame.transcript, surviving_top);
+    assert_eq!(visible_slice(&state), surviving_top);
     assert_eq!(state.frame.transcript_start, 0);
 }
 

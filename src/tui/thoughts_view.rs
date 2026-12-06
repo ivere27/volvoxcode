@@ -1,18 +1,14 @@
 //! Interactive `/thoughts` browser and quantitative analytics overlay.
 use super::{
-    layout::FrameLayout,
+    canvas::Canvas,
+    hit_map::HitMap,
+    layout::Rect,
     markdown::{self, Face, Span},
     theme::Theme,
     transcript::clip,
 };
 use crate::domain::*;
-use crossterm::{
-    cursor,
-    event::{self, KeyCode, KeyModifiers},
-    queue,
-    style::{self, Stylize},
-};
-use std::io::Write;
+use crossterm::event::{self, KeyCode, KeyModifiers};
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -674,32 +670,19 @@ pub(super) fn format_stats_lines(
     out
 }
 
-fn write_row(
-    out: &mut impl Write,
-    col: u16,
-    y: u16,
-    line: &[Span],
-    width: usize,
-    theme: &Theme,
-) -> Result<()> {
-    queue!(out, cursor::MoveTo(col, y)).map_err(ServiceError::storage)?;
-    markdown::write_clipped_padded_line(out, line, false, width, width, theme)
-        .map_err(ServiceError::storage)?;
-    Ok(())
-}
-
 pub(super) fn render_thoughts_overlay(
     view: &ThoughtsViewState,
-    out: &mut impl Write,
-    layout: FrameLayout,
+    canvas: &mut Canvas<'_>,
+    rect: Rect,
+    _hit_map: &mut HitMap,
     theme: &Theme,
-) -> Result<()> {
-    let rows = usize::from(layout.transcript.len);
-    let w = usize::from(layout.width);
+) -> Option<(u16, u16)> {
+    let rows = usize::from(rect.h);
+    let w = usize::from(rect.w);
     if rows < 3 || w < 20 {
-        return Ok(());
+        return None;
     }
-    let y0 = layout.transcript.start;
+    canvas.clear(theme.text.into(), theme.background.into());
     let body_rows = rows.saturating_sub(2);
 
     // Header row
@@ -737,7 +720,7 @@ pub(super) fn render_thoughts_overlay(
             face: Face::MUTED,
         },
     ];
-    write_row(out, 0, y0, &header_spans, w, theme)?;
+    canvas.draw_line_padded(0, 0, &header_spans, theme, false, rect.w);
 
     // Body
     match view.mode {
@@ -751,14 +734,14 @@ pub(super) fn render_thoughts_overlay(
             let max_scroll = lines.len().saturating_sub(body_rows);
             let start = view.stats_scroll.min(max_scroll);
             for i in 0..body_rows {
-                let y = y0 + 1 + i as u16;
+                let y = 1 + i as u16;
                 let line = lines.get(start + i).map(Vec::as_slice).unwrap_or(&[]);
                 let mut padded = vec![Span {
                     text: " ".into(),
                     face: Face::TEXT,
                 }];
                 padded.extend_from_slice(line);
-                write_row(out, 0, y, &padded, w, theme)?;
+                canvas.draw_line_padded(0, y, &padded, theme, false, rect.w);
             }
         }
         ThoughtsViewMode::Browser => {
@@ -786,9 +769,17 @@ pub(super) fn render_thoughts_overlay(
                 let max_detail_scroll = detail_lines.len().saturating_sub(body_rows);
                 let d_start = view.detail_scroll.min(max_detail_scroll);
 
+                canvas.draw_vline(
+                    div_x,
+                    1,
+                    body_rows as u16,
+                    '│',
+                    theme.subtle.into(),
+                    theme.background.into(),
+                );
+                let mut left_canvas = canvas.sub(Rect::new(0, 1, left_w as u16, body_rows as u16));
                 for i in 0..body_rows {
-                    let y = y0 + 1 + i as u16;
-                    // Left item list
+                    let y = i as u16;
                     let left_line = if let Some(item) = view.items.get(list_scroll + i) {
                         let is_sel = list_scroll + i == view.selected;
                         let marker = if is_sel { "› " } else { "  " };
@@ -835,13 +826,12 @@ pub(super) fn render_thoughts_overlay(
                     } else {
                         Vec::new()
                     };
-                    write_row(out, 0, y, &left_line, left_w, theme)?;
-                    queue!(
-                        out,
-                        cursor::MoveTo(div_x, y),
-                        style::Print("│".with(theme.subtle).on(theme.background))
-                    )
-                    .map_err(ServiceError::storage)?;
+                    left_canvas.draw_line_padded(0, y, &left_line, theme, false, left_w as u16);
+                }
+                let mut right_canvas =
+                    canvas.sub(Rect::new(right_start, 1, right_w as u16, body_rows as u16));
+                for i in 0..body_rows {
+                    let y = i as u16;
                     let right_line = detail_lines
                         .get(d_start + i)
                         .map(Vec::as_slice)
@@ -851,13 +841,20 @@ pub(super) fn render_thoughts_overlay(
                         face: Face::TEXT,
                     }];
                     padded_right.extend_from_slice(right_line);
-                    write_row(out, right_start, y, &padded_right, right_w, theme)?;
+                    right_canvas.draw_line_padded(
+                        0,
+                        y,
+                        &padded_right,
+                        theme,
+                        false,
+                        right_w as u16,
+                    );
                 }
             } else if view.narrow_show_detail {
                 let max_detail_scroll = detail_lines.len().saturating_sub(body_rows);
                 let d_start = view.detail_scroll.min(max_detail_scroll);
                 for i in 0..body_rows {
-                    let y = y0 + 1 + i as u16;
+                    let y = 1 + i as u16;
                     let line = detail_lines
                         .get(d_start + i)
                         .map(Vec::as_slice)
@@ -867,12 +864,12 @@ pub(super) fn render_thoughts_overlay(
                         face: Face::TEXT,
                     }];
                     padded.extend_from_slice(line);
-                    write_row(out, 0, y, &padded, w, theme)?;
+                    canvas.draw_line_padded(0, y, &padded, theme, false, rect.w);
                 }
             } else {
                 let list_scroll = view.selected.saturating_sub(body_rows.saturating_sub(1));
                 for i in 0..body_rows {
-                    let y = y0 + 1 + i as u16;
+                    let y = 1 + i as u16;
                     let line = if let Some(item) = view.items.get(list_scroll + i) {
                         let is_sel = list_scroll + i == view.selected;
                         let marker = if is_sel { "› " } else { "  " };
@@ -906,14 +903,14 @@ pub(super) fn render_thoughts_overlay(
                     } else {
                         Vec::new()
                     };
-                    write_row(out, 0, y, &line, w, theme)?;
+                    canvas.draw_line_padded(0, y, &line, theme, false, rect.w);
                 }
             }
         }
     }
 
     // Footer row
-    let yf = layout.transcript.end().saturating_sub(1);
+    let yf = rect.h.saturating_sub(1);
     let footer_text = if let Some(ref q) = view.search_input {
         format!(" Search: {q}▏  (Enter apply · Esc cancel)")
     } else if view.mode == ThoughtsViewMode::Stats {
@@ -930,6 +927,6 @@ pub(super) fn render_thoughts_overlay(
             Face::MUTED
         },
     }];
-    write_row(out, 0, yf, &footer_spans, w, theme)?;
-    Ok(())
+    canvas.draw_line_padded(0, yf, &footer_spans, theme, false, rect.w);
+    None
 }

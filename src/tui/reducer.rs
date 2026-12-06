@@ -12,17 +12,18 @@ mod updates;
 #[cfg(test)]
 pub(in crate::tui) use super::state::WorkspaceAlert;
 pub(in crate::tui) use super::state::{
-    Activity, ApprovalButtonsHitbox, ComposerState, DaemonState, LastClick, PaintedFrame,
+    ActiveDividerDrag, Activity, ComposerState, DaemonState, FocusTarget, FrameState, LastClick,
     PendingToolApproval, ScrollBottomBadge, ScrollState, SelectionDrag, SelectionTarget,
     SessionState, SubagentView, TurnState, WorkspaceAlertKind,
 };
 use super::{
     clipboard,
     debug_log::DebugLogger,
+    dirty::DirtyFlags,
     editor::Editor,
     highlight::HighlightCache,
     inspector::ToolBlockStore,
-    layout::{InspectorMode, LayoutConfig},
+    layout::{InspectorMode, LayoutState, PaneId},
     markdown::Face,
     theme,
     transcript::Transcript,
@@ -59,11 +60,14 @@ pub(in crate::tui) struct State {
     pub daemon: DaemonState,
     pub composer: ComposerState,
     pub scroll: ScrollState,
-    pub frame: PaintedFrame,
+    pub frame: FrameState,
     pub activity: Activity,
     pub overlay: Option<Overlay>,
+    pub focus: FocusTarget,
+    pub dirty: DirtyFlags,
     pub theme: theme::Theme,
-    pub layout: LayoutConfig,
+    pub layout: LayoutState,
+    pub inspector_zoom_scroll: usize,
     pub inspector_last_active_mode: InspectorMode,
     pub thoughts_config: ThoughtsConfig,
     pub transcript: Transcript,
@@ -90,11 +94,14 @@ impl State {
             daemon: DaemonState::default(),
             composer: ComposerState::new(editor, files),
             scroll: ScrollState::default(),
-            frame: PaintedFrame::default(),
+            frame: FrameState::default(),
             activity: Activity::Idle,
             overlay: None,
+            focus: FocusTarget::Composer,
+            dirty: DirtyFlags::ALL,
             theme: theme::default_theme(),
-            layout: LayoutConfig::default(),
+            layout: LayoutState::default(),
+            inspector_zoom_scroll: 0,
             inspector_last_active_mode: InspectorMode::Inline,
             thoughts_config: ThoughtsConfig::default(),
             transcript: Transcript::default(),
@@ -151,6 +158,35 @@ impl State {
             || self.overlay.as_ref().is_some_and(Overlay::needs_animation)
     }
 
+    /// Returns the exact set of time-dependent bands needing a 120ms animation tick.
+    /// Empty (`DirtyFlags::NONE`) when completely idle or statically waiting on `Y/N`
+    /// approval with no concurrently running tools, subagents, mention searches, or
+    /// animated overlays.
+    pub(in crate::tui) fn animated_dirty_flags(&self) -> DirtyFlags {
+        let mut flags = DirtyFlags::NONE;
+        if self.needs_animation() {
+            if self.busy() {
+                flags |= DirtyFlags::HINT | DirtyFlags::FOOTER;
+            }
+            if self.scroll.has_unread_below && self.scroll.offset > 0 {
+                flags |= DirtyFlags::HINT;
+            }
+        }
+        if self.tool_blocks.has_running_tools() {
+            flags |= DirtyFlags::WORKSPACE;
+        }
+        if !self.turn.subagents.is_empty() {
+            flags |= DirtyFlags::SUBAGENTS;
+        }
+        if self.mention_loading() {
+            flags |= DirtyFlags::COMPLETION;
+        }
+        if self.overlay.as_ref().is_some_and(Overlay::needs_animation) {
+            flags |= DirtyFlags::OVERLAY;
+        }
+        flags
+    }
+
     #[cfg(test)]
     pub(super) fn logs(&self) -> String {
         self.transcript.plain_text()
@@ -182,6 +218,7 @@ impl State {
                 self.log_error(&message);
             }
             self.frame.clipboard_notice = Some(message);
+            self.dirty |= DirtyFlags::HINT;
         } else if failed {
             self.log_error(&message);
         } else if let Some(rest) = message.strip_prefix("Copied ") {
@@ -292,14 +329,19 @@ impl State {
         self.session.pending_temporary = None;
         self.clear_mention();
         self.turn.reset_for_conversation();
-        if matches!(
-            self.overlay,
-            Some(Overlay::InspectorZoom { .. } | Overlay::Shortcuts { .. })
-        ) {
+        if matches!(self.overlay, Some(Overlay::Shortcuts { .. })) {
             self.overlay = None;
+        }
+        if self.layout.zoomed_pane.take().is_some() {
+            self.layout.bump_rev();
+        }
+        self.inspector_zoom_scroll = 0;
+        if matches!(self.focus, FocusTarget::Pane(PaneId::Inspector)) {
+            self.focus = FocusTarget::Composer;
         }
         self.reset_scroll();
         self.clear_selection();
         self.clear_painted_regions();
+        self.dirty |= DirtyFlags::ALL;
     }
 }
