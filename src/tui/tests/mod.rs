@@ -262,7 +262,6 @@ pub(super) fn ev_tool_finished(
             ok,
             output_preview: output.into(),
             elapsed_ms,
-            ..Default::default()
         }),
     )
 }
@@ -291,7 +290,6 @@ pub(super) fn ev_approval(
                         })
                         .collect(),
                     source_label: source.map(str::to_owned),
-                    ..Default::default()
                 },
             )),
             ..Default::default()

@@ -1,7 +1,7 @@
 //! Tool Inspector domain model, state transitions, lazy detail rendering, and layout helpers.
 use super::{
     highlight::{self, HighlightCache, HighlightLang, HighlightedDoc, Lookup},
-    layout::{AfterTurnPolicy, HorizontalSplit, Rect},
+    layout::{AfterTurnPolicy, Rect},
     markdown::{self, DiffBg, Face, Span},
     reducer::PendingToolApproval,
     transcript::clip,
@@ -750,42 +750,28 @@ pub(super) struct RenderedBlockLeft {
     pub has_bottom_border: bool,
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct PaintedToolBlock {
-    pub block_id: BlockId,
-    /// Screen row span of the block (excluding bottom border).
-    pub vis_row_start: u16,
-    pub vis_row_end: u16,
-    /// Left column span (full width in single-column, left pane in split).
-    pub left_col_start: u16,
-    pub left_col_end: u16,
-    /// Right inspector rect if inline split is active for this block.
-    pub inspector_rect: Option<Rect>,
-    /// Divider column if inline split is active for this block.
-    pub divider_x: Option<u16>,
-    /// Screen row -> BlockRowKind mapping for visible left rows.
-    pub row_map: Vec<(u16, BlockRowKind)>,
-    /// Optional clickable footer badge hit range `(row, col_start, col_end, action)`.
-    pub live_badge: Option<(u16, u16, u16, InspectorBadgeAction)>,
-    /// Number of header rows at the top of `inspector_rect` (1 when split).
-    pub inspector_header_rows: u16,
-    /// Number of visible body rows in `inspector_rect`.
-    pub inspector_body_rows: usize,
-    /// First detail line index currently painted in `inspector_rect`.
-    pub inspector_body_start: usize,
-    /// Cached detail lines snapshot painted in `inspector_rect`.
-    pub inspector_detail_lines: Option<Rc<Vec<markdown::Line>>>,
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct PaintedInspectorPane {
+/// Pure geometry + scroll metadata for a painted Inspector pane (Side, Zoom, or Inline).
+/// Holds zero `Vec<markdown::Line>` snapshots; selection snapshots are generated on demand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) struct InspectorPaneMeta {
     pub block_id: BlockId,
     pub rect: Rect,
     pub header_rows: u16,
     pub body_rows: usize,
     pub body_start: usize,
-    pub detail_lines: Rc<Vec<markdown::Line>>,
-    pub live_badge: Option<(u16, u16, u16, InspectorBadgeAction)>,
+    pub total_lines: usize,
+}
+
+/// Lightweight geometry metadata for a visible `ToolBlock` painted inside `Transcript`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) struct InlineBlockMeta {
+    pub block_id: BlockId,
+    pub vis_row_start: u16,
+    pub vis_row_end: u16,
+    pub left_col_start: u16,
+    pub left_col_end: u16,
+    pub divider_x: Option<u16>,
+    pub inspector: Option<InspectorPaneMeta>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2345,7 +2331,7 @@ pub(super) fn sealed_expanded_block_rows(viewport: usize) -> usize {
 pub(super) fn render_block_left(
     block: &ToolBlock,
     left_width: usize,
-    inline_split: Option<HorizontalSplit>,
+    inline_split: Option<(u16, u16)>,
     split_active: bool,
     pending_approvals: &std::collections::VecDeque<PendingToolApproval>,
     after_turn: AfterTurnPolicy,
@@ -2434,7 +2420,7 @@ pub(super) fn render_block_left(
 
     // Inline split minimum height padding + bottom border
     let mut has_bottom_border = false;
-    if let Some(split) = inline_split {
+    if let Some((split_left_w, split_right_w)) = inline_split {
         let want_min = if block.active {
             active_min_rows.unwrap_or_else(|| active_min_block_rows(viewport, 0, 0))
         } else if after_turn == AfterTurnPolicy::Keep || block.expanded_override == Some(true) {
@@ -2448,8 +2434,8 @@ pub(super) fn render_block_left(
         }
         let border = format!(
             "{}┴{}",
-            "─".repeat(usize::from(split.left.len)),
-            "─".repeat(usize::from(split.right.len))
+            "─".repeat(usize::from(split_left_w)),
+            "─".repeat(usize::from(split_right_w))
         );
         lines.push(vec![Span {
             text: border,

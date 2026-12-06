@@ -78,12 +78,14 @@ fn resume_conversation_delete_uses_deleting_activity_and_hint() {
 
     let mut out = Vec::new();
     state.render_frame(&mut out, 100, 24).unwrap();
-    let hint_text: String = state
+    let hint_y = state
         .frame
-        .hint
-        .iter()
-        .flat_map(|line| line.iter().map(|s| s.text.as_str()))
-        .collect();
+        .layout()
+        .unwrap()
+        .pane(crate::tui::layout::PaneId::Hint)
+        .unwrap()
+        .y;
+    let hint_text = state.frame.renderer.grid_row_text(hint_y);
     assert!(
         hint_text.contains("deleting..."),
         "expected deleting... hint while deleting conversation, got: {hint_text:?}"
@@ -1010,14 +1012,14 @@ fn inspector_live_feed_and_bottom_space_expansion_fill_viewport() {
     // expands to fill the empty bottom space instead of stopping at a cramped 12 rows.
     let mut out = Vec::new();
     state.render_frame(&mut out, 120, 45).unwrap();
-    let painted = state.frame.blocks.last().unwrap().clone();
-    let insp_rect = painted.inspector_rect.expect("inline inspector rect");
+    let painted = *state.frame.blocks.last().unwrap();
+    let insp_rect = painted.inspector.expect("inline inspector meta").rect;
     assert!(
-        insp_rect.row.len >= 35,
+        insp_rect.h >= 35,
         "active inline block should fill empty bottom viewport space, got {} rows",
-        insp_rect.row.len
+        insp_rect.h
     );
-    let rendered = crate::tui::markdown::clean(&String::from_utf8(out).unwrap());
+    let rendered = state.frame.renderer.grid_text();
     assert!(rendered.contains("Live Feed"));
     assert!(rendered.contains("fn alpha() {}"));
     assert!(rendered.contains("- alpha"));
@@ -1025,18 +1027,25 @@ fn inspector_live_feed_and_bottom_space_expansion_fill_viewport() {
     assert!(rendered.contains("[● Follow]"));
 
     // Clicking `[● Follow]` pins current tool (switches to single-tool mode + `[▶ Follow]`).
-    let (br, bc, _, _) = painted.live_badge.expect("clickable Follow toggle");
+    let badge_rect = state
+        .frame
+        .hit_map()
+        .rect_for_action(crate::tui::hit_map::HitAction::InspectorBadge(
+            painted.block_id,
+            crate::tui::inspector::InspectorBadgeAction::ToggleFollow,
+        ))
+        .expect("clickable Follow toggle");
     state.transcript_mouse(event::MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
-        column: bc,
-        row: br,
+        column: badge_rect.x,
+        row: badge_rect.y,
         modifiers: KeyModifiers::NONE,
     });
     let block_id = painted.block_id;
     assert!(!state.tool_blocks.get(block_id).unwrap().follow_tool);
     let mut pinned_out = Vec::new();
     state.render_frame(&mut pinned_out, 120, 45).unwrap();
-    let pinned_str = String::from_utf8(pinned_out).unwrap();
+    let pinned_str = state.frame.renderer.grid_text();
     assert!(pinned_str.contains("[▶ Follow]"));
     assert!(
         !pinned_str.contains("fn alpha() {}"),
@@ -1061,12 +1070,13 @@ fn inspector_live_feed_and_bottom_space_expansion_fill_viewport() {
         .blocks
         .last()
         .unwrap()
-        .inspector_rect
-        .expect("sealed inline rect");
+        .inspector
+        .expect("sealed inline meta")
+        .rect;
     assert!(
-        sealed_rect.row.len <= 5,
+        sealed_rect.h <= 5,
         "sealed block with Fit policy should shrink to natural height, got {} rows",
-        sealed_rect.row.len
+        sealed_rect.h
     );
 }
 
@@ -1343,9 +1353,17 @@ fn side_mode_first_tool_activation_preserves_scroll_anchor_and_unread_badge() {
     // Before any tool block exists, Side mode keeps 100% full transcript width.
     let mut out = Vec::new();
     state.render_frame(&mut out, 120, 24).unwrap();
-    let layout_before = state.frame.layout.unwrap();
-    assert!(layout_before.inspector_rect.is_none());
-    assert_eq!(layout_before.transcript_left.len, 120);
+    let layout_before = state.frame.layout().unwrap().clone();
+    assert!(layout_before
+        .pane(crate::tui::layout::PaneId::Inspector)
+        .is_none());
+    assert_eq!(
+        layout_before
+            .pane(crate::tui::layout::PaneId::Transcript)
+            .unwrap()
+            .w,
+        120
+    );
 
     // User scrolls up in the conversation.
     state.scroll_transcript(true, 10, 120, 24);
@@ -1374,9 +1392,17 @@ fn side_mode_first_tool_activation_preserves_scroll_anchor_and_unread_badge() {
     );
     out.clear();
     state.render_frame(&mut out, 120, 24).unwrap();
-    let layout_after = state.frame.layout.unwrap();
-    assert!(layout_after.inspector_rect.is_some());
-    assert!(layout_after.transcript_left.len < 120);
+    let layout_after = state.frame.layout().unwrap().clone();
+    assert!(layout_after
+        .pane(crate::tui::layout::PaneId::Inspector)
+        .is_some());
+    assert!(
+        layout_after
+            .pane(crate::tui::layout::PaneId::Transcript)
+            .unwrap()
+            .w
+            < 120
+    );
     assert!(
         state.scroll.offset > 0,
         "scroll position must remain scrolled up across Side split activation"
@@ -1503,10 +1529,11 @@ fn shift_tab_toggles_chat_and_agent_only_and_preserves_draft_and_permissions() {
     assert!(state.session.options.agent);
     state.overlay = None;
 
-    state.overlay = Some(crate::tui::ui::overlay::Overlay::InspectorZoom { scroll: 0 });
+    state.layout.zoomed_pane = Some(crate::tui::layout::PaneId::Inspector);
+    state.focus = crate::tui::reducer::FocusTarget::Pane(crate::tui::layout::PaneId::Inspector);
     crate::tui::input_loop::handle_input(&mut state, backtab.clone(), &mut tx).unwrap();
     assert!(state.session.options.agent);
-    state.overlay = None;
+    state.exit_zoom();
 
     // 4. `--agent --no-shell` preserves CLI `--no-shell` across AGENT <-> CHAT toggles.
     let opts = PromptOptions::parse(&[
@@ -1900,7 +1927,11 @@ fn tui_shell_rules_always_key_click_persistence_and_permissions_subcommands() {
     );
     let mut out = Vec::new();
     state.render_frame(&mut out, 100, 24).unwrap();
-    assert!(state.frame.approval_buttons.unwrap().always.is_none());
+    assert!(state
+        .frame
+        .hit_map()
+        .rect_for_action(crate::tui::hit_map::HitAction::ApprovalAlways)
+        .is_none());
     // Pressing 'a' does not approve when no rememberable prefixes exist.
     crate::tui::input_loop::handle_input(
         &mut state,
@@ -1933,14 +1964,17 @@ fn tui_shell_rules_always_key_click_persistence_and_permissions_subcommands() {
     );
     out.clear();
     state.render_frame(&mut out, 100, 24).unwrap();
-    let hb = state.frame.approval_buttons.expect("approval buttons");
-    let (a_start, _) = hb.always.expect("[A] Always hitbox must be present");
+    let always_rect = state
+        .frame
+        .hit_map()
+        .rect_for_action(crate::tui::hit_map::HitAction::ApprovalAlways)
+        .expect("[A] Always hitbox must be present");
     crate::tui::input_loop::handle_input(
         &mut state,
         event::Event::Mouse(event::MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
-            column: a_start + 1,
-            row: hb.row,
+            column: always_rect.x + 1,
+            row: always_rect.y,
             modifiers: KeyModifiers::NONE,
         }),
         &mut tx,

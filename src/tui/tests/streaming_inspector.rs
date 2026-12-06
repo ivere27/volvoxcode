@@ -350,21 +350,22 @@ fn tool_approval_batch_review_hint_input_scroll_and_repeat_guard() {
     state.scroll_transcript(true, 8, 100, 20);
     let mut scrolled_frame = Vec::new();
     state.render_frame(&mut scrolled_frame, 100, 20).unwrap();
-    let scrolled_str = String::from_utf8(scrolled_frame).unwrap();
+    let scrolled_str = state.frame.renderer.grid_text();
     assert!(scrolled_str.contains("[Y] Approve"));
     assert!(scrolled_str.contains("[N] Reject"));
     assert!(
         scrolled_str.contains("[ ↓ "),
         "expected scroll button alongside approval hint while scrolled up"
     );
-    let (btn_row, btn_col, _) = state
+    let btn_rect = state
         .frame
-        .scroll_bottom_button
+        .hit_map()
+        .rect_for_action(crate::tui::hit_map::HitAction::ScrollToBottom)
         .expect("clickable bottom button must remain active while approval pending");
     state.transcript_mouse(event::MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
-        column: btn_col,
-        row: btn_row,
+        column: btn_rect.x,
+        row: btn_rect.y,
         modifiers: KeyModifiers::NONE,
     });
     assert_eq!(state.scroll.offset, 0);
@@ -589,12 +590,12 @@ fn inspector_mouse_wheel_click_follow_separation_and_divider_drag_resize() {
     assert!(state.tool_blocks.get(block_id).unwrap().follow_tool);
 
     // 1. Click tool #0 in left list -> selected=0, follow_tool=false.
-    let painted = state.frame.blocks.last().unwrap().clone();
-    let item0_row = painted
-        .row_map
-        .iter()
-        .find_map(|(r, k)| (*k == crate::tui::inspector::BlockRowKind::ToolItem(0)).then_some(*r))
-        .expect("item 0 row");
+    let item0_row = state
+        .frame
+        .hit_map()
+        .rect_for_action(crate::tui::hit_map::HitAction::SelectToolItem(block_id, 0))
+        .expect("item 0 hitbox")
+        .y;
     state.transcript_mouse(event::MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: 2,
@@ -606,32 +607,20 @@ fn inspector_mouse_wheel_click_follow_separation_and_divider_drag_resize() {
 
     out.clear();
     state.render_frame(&mut out, 120, 24).unwrap();
-    let painted = state.frame.blocks.last().unwrap().clone();
-    let insp_rect = painted.inspector_rect.expect("inline inspector rect");
+    let painted = *state.frame.blocks.last().unwrap();
+    let insp_rect = painted.inspector.expect("inline inspector meta").rect;
     let div_x = painted.divider_x.expect("inline divider x");
 
     // 2. Right Inspector mouse wheel scrolls ONLY Inspector (scroll_from_bottom > 0, transcript scroll stays 0).
-    state.scroll_wheel_at(
-        true,
-        insp_rect.col.start + 2,
-        insp_rect.row.start + 2,
-        120,
-        24,
-    );
+    state.scroll_wheel_at(true, insp_rect.x + 2, insp_rect.y + 2, 120, 24);
     assert!(state.tool_blocks.get(block_id).unwrap().scroll_from_bottom > 0);
     assert_eq!(state.scroll.offset, 0);
     out.clear();
     state.render_frame(&mut out, 120, 24).unwrap();
-    assert!(String::from_utf8_lossy(&out).contains("[▶ Follow "));
+    assert!(state.frame.renderer.grid_text().contains("[▶ Follow "));
 
     // 3. Scroll Inspector back to bottom (scroll_from_bottom == 0): follow_tool MUST STAY false!
-    state.scroll_wheel_at(
-        false,
-        insp_rect.col.start + 2,
-        insp_rect.row.start + 2,
-        120,
-        24,
-    );
+    state.scroll_wheel_at(false, insp_rect.x + 2, insp_rect.y + 2, 120, 24);
     assert_eq!(
         state.tool_blocks.get(block_id).unwrap().scroll_from_bottom,
         0
@@ -655,17 +644,18 @@ fn inspector_mouse_wheel_click_follow_separation_and_divider_drag_resize() {
     // Clicking `[▶ Follow]` badge jumps straight back to latest tool #2 and re-enables live Follow!
     out.clear();
     state.render_frame(&mut out, 120, 24).unwrap();
-    let (badge_row, badge_col, _, _) = state
+    let badge_rect = state
         .frame
-        .blocks
-        .last()
-        .unwrap()
-        .live_badge
+        .hit_map()
+        .rect_for_action(crate::tui::hit_map::HitAction::InspectorBadge(
+            block_id,
+            crate::tui::inspector::InspectorBadgeAction::ToggleFollow,
+        ))
         .expect("clickable Follow badge");
     state.transcript_mouse(event::MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
-        column: badge_col,
-        row: badge_row,
+        column: badge_rect.x,
+        row: badge_rect.y,
         modifiers: KeyModifiers::NONE,
     });
     assert!(state.tool_blocks.get(block_id).unwrap().follow_tool);
@@ -676,7 +666,7 @@ fn inspector_mouse_wheel_click_follow_separation_and_divider_drag_resize() {
     );
 
     // 4. Left pane mouse wheel scrolls Transcript without touching Inspector scroll_from_bottom.
-    state.scroll_wheel_at(true, 2, insp_rect.row.start + 1, 120, 24);
+    state.scroll_wheel_at(true, 2, insp_rect.y + 1, 120, 24);
     assert!(state.scroll.offset > 0);
     assert_eq!(
         state.tool_blocks.get(block_id).unwrap().scroll_from_bottom,
@@ -689,14 +679,14 @@ fn inspector_mouse_wheel_click_follow_separation_and_divider_drag_resize() {
     state.transcript_mouse(event::MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: div_x,
-        row: insp_rect.row.start + 1,
+        row: insp_rect.y + 1,
         modifiers: KeyModifiers::NONE,
     });
-    assert!(state.frame.divider_drag);
+    assert!(state.frame.active_drag.is_some());
     state.transcript_mouse(event::MouseEvent {
         kind: MouseEventKind::Drag(MouseButton::Left),
         column: 40, // right side ~ 80/120 = 66%
-        row: insp_rect.row.start + 1,
+        row: insp_rect.y + 1,
         modifiers: KeyModifiers::NONE,
     });
     assert!(state.layout.inspector.width_pct >= 60 && state.layout.inspector.width_pct <= 70);
@@ -704,10 +694,10 @@ fn inspector_mouse_wheel_click_follow_separation_and_divider_drag_resize() {
     state.transcript_mouse(event::MouseEvent {
         kind: MouseEventKind::Up(MouseButton::Left),
         column: 40,
-        row: insp_rect.row.start + 1,
+        row: insp_rect.y + 1,
         modifiers: KeyModifiers::NONE,
     });
-    assert!(!state.frame.divider_drag);
+    assert!(state.frame.active_drag.is_none());
     assert_eq!(prefs.inspector_config().width_pct, dragged_pct);
 }
 
@@ -1023,19 +1013,20 @@ fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
     assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 0);
     out.clear();
     state.render_frame(&mut out, 120, 24).unwrap();
-    let painted = state.frame.blocks.last().unwrap().clone();
-    let rect = painted.inspector_rect.unwrap();
-    let body_row = rect.row.start + painted.inspector_header_rows;
+    let painted = *state.frame.blocks.last().unwrap();
+    let meta = painted.inspector.unwrap();
+    let rect = meta.rect;
+    let body_row = rect.y + meta.header_rows;
     state.transcript_mouse(event::MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
-        column: rect.col.start + 1,
+        column: rect.x + 1,
         row: body_row,
         modifiers: KeyModifiers::NONE,
     });
     assert_eq!(state.frame.selection_target, SelectionTarget::Inspector);
     state.transcript_mouse(event::MouseEvent {
         kind: MouseEventKind::Drag(MouseButton::Left),
-        column: rect.col.start + 26,
+        column: rect.x + 26,
         row: body_row,
         modifiers: KeyModifiers::NONE,
     });
@@ -1056,17 +1047,21 @@ fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
     state.log("selectable transcript text");
     out.clear();
     state.render_frame(&mut out, 120, 24).unwrap();
-    let layout = state.frame.layout.unwrap();
-    let text_row = state
+    let transcript_rect = state
         .frame
-        .transcript
-        .iter()
-        .position(|l| {
-            l.iter()
-                .any(|s| s.text.contains("selectable transcript text"))
+        .layout()
+        .unwrap()
+        .pane(crate::tui::layout::PaneId::Transcript)
+        .unwrap();
+    let text_row = (transcript_rect.y..transcript_rect.bottom())
+        .find(|&y| {
+            state
+                .frame
+                .renderer
+                .grid_row_text(y)
+                .contains("selectable transcript text")
         })
-        .expect("selectable transcript row") as u16
-        + layout.transcript.start;
+        .expect("selectable transcript row");
     state.transcript_mouse(event::MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: 0,
@@ -1088,7 +1083,7 @@ fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
         .is_some_and(|t| t.contains("selectable")));
     out.clear();
     state.render_frame(&mut out, 120, 24).unwrap();
-    let during_drag = String::from_utf8_lossy(&out);
+    let during_drag = state.frame.renderer.grid_text();
     assert!(
         during_drag.contains("Inspector ·"),
         "left transcript selection drag must preserve right Inspector pane"
@@ -1157,18 +1152,25 @@ fn tool_approval_buttons_are_clickable_and_alt_y_n_work_while_drafting() {
 
     let mut out = Vec::new();
     state.render_frame(&mut out, 100, 24).unwrap();
-    let crate::tui::reducer::ApprovalButtonsHitbox {
-        row,
-        approve,
-        always,
-        reject,
-    } = state
+    let approve_rect = state
         .frame
-        .approval_buttons
-        .expect("approval hitboxes must be populated");
-    let (ay_start, ay_end) = approve.expect("approve hitbox");
-    let _ = always.expect("always hitbox for echo");
-    let (rn_start, rn_end) = reject.expect("reject hitbox");
+        .hit_map()
+        .rect_for_action(crate::tui::hit_map::HitAction::ApprovalApprove)
+        .expect("approve hitbox");
+    let _always_rect = state
+        .frame
+        .hit_map()
+        .rect_for_action(crate::tui::hit_map::HitAction::ApprovalAlways)
+        .expect("always hitbox for echo");
+    let reject_rect = state
+        .frame
+        .hit_map()
+        .rect_for_action(crate::tui::hit_map::HitAction::ApprovalReject)
+        .expect("reject hitbox");
+    let row = approve_rect.y;
+    let (ay_start, ay_end) = (approve_rect.x, approve_rect.right());
+    let (rn_start, rn_end) = (reject_rect.x, reject_rect.right());
+    assert_eq!(reject_rect.y, row);
     assert!(ay_end < rn_start, "gap between Approve and Reject buttons");
 
     // Clicking the gap between [Y] Approve and [N] Reject does not trigger approval.
@@ -1269,12 +1271,13 @@ fn tui_always_approval_shows_full_command_list_without_plus_truncation() {
 
     let mut out = Vec::new();
     state.render_frame(&mut out, 120, 24).unwrap();
-    let hint_text: String = state
+    let hint_rect = state
         .frame
-        .hint
-        .iter()
-        .flat_map(|line| line.iter().map(|s| s.text.as_str()))
-        .collect();
+        .layout()
+        .unwrap()
+        .pane(crate::tui::layout::PaneId::Hint)
+        .unwrap();
+    let hint_text = state.frame.renderer.grid_row_text(hint_rect.y);
     assert!(
         hint_text.contains("[A] Always (cat, grep, git status)"),
         "expected full command list in hint bar, got: {hint_text:?}"

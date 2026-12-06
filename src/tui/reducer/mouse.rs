@@ -1,24 +1,43 @@
-use super::{EffectSink, LastClick, SelectionDrag, SelectionTarget, State};
+//! Unified `HitMap`-driven mouse click, divider drag (`Ratio`/`Fixed`/Inline),
+//! tab switching, wheel routing, and on-demand `Selection` management.
+use super::{
+    ActiveDividerDrag, EffectSink, FocusTarget, LastClick, SelectionDrag, SelectionTarget, State,
+};
 use crate::tui::{
-    inspector::{BlockId, BlockRowKind, InspectorBadgeAction},
-    layout::{INSPECTOR_MAX_WIDTH_PCT, INSPECTOR_MIN_WIDTH_PCT},
+    dirty::DirtyFlags,
+    hit_map::{HitAction, WheelTarget},
+    inspector::{BlockId, InspectorBadgeAction, InspectorPaneMeta},
+    layout::{preset, Axis, DividerHitbox, DividerId, PaneId, Rect, SplitSize},
     markdown, selection,
 };
 use crossterm::event::{self, MouseButton, MouseEventKind};
 use std::time::{Duration, Instant};
 
-struct InspectorSelectionTarget {
-    rect: crate::tui::layout::Rect,
-    header_rows: u16,
-    body_rows: usize,
-    body_start: usize,
-    lines: Vec<markdown::Line>,
-    inline_target: Option<BlockId>,
+fn dirty_flags_for_selection_target(target: SelectionTarget) -> DirtyFlags {
+    match target {
+        SelectionTarget::Transcript | SelectionTarget::Inspector => DirtyFlags::WORKSPACE,
+        SelectionTarget::Hint => DirtyFlags::HINT,
+        SelectionTarget::Composer => DirtyFlags::COMPOSER,
+        SelectionTarget::Subagents => DirtyFlags::SUBAGENTS,
+        SelectionTarget::Footer => DirtyFlags::FOOTER,
+    }
 }
 
 impl State {
     pub(in crate::tui) fn clear_selection(&mut self) {
+        let prev_rev = self.frame.selection_rev;
+        let target = self.frame.selection_target;
         self.frame.clear_selection();
+        if self.frame.selection_rev != prev_rev {
+            self.dirty |= dirty_flags_for_selection_target(target) | DirtyFlags::HINT;
+        }
+    }
+
+    fn focus_composer(&mut self) {
+        if self.focus != FocusTarget::Composer && self.layout.zoomed_pane.is_none() {
+            self.focus = FocusTarget::Composer;
+            self.dirty |= DirtyFlags::WORKSPACE | DirtyFlags::COMPOSER;
+        }
     }
 
     pub(in crate::tui) fn clear_painted_regions(&mut self) {
@@ -28,6 +47,7 @@ impl State {
             self.scroll.relative = true;
         }
         self.frame.clear_regions();
+        self.dirty |= DirtyFlags::ALL;
     }
 
     pub(in crate::tui) fn approval_mouse(
@@ -41,52 +61,30 @@ impl State {
         if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
             return false;
         }
-        let Some(buttons) = self.frame.approval_buttons else {
-            return false;
-        };
-        if mouse.row != buttons.row {
-            return false;
-        }
-        enum ApprovalClick {
-            Approve,
-            Always,
-            Reject,
-        }
-        let click = if buttons
-            .approve
-            .is_some_and(|(s, e)| mouse.column >= s && mouse.column < e)
-        {
-            Some(ApprovalClick::Approve)
-        } else if buttons
-            .always
-            .is_some_and(|(s, e)| mouse.column >= s && mouse.column < e)
-        {
-            Some(ApprovalClick::Always)
-        } else if buttons
-            .reject
-            .is_some_and(|(s, e)| mouse.column >= s && mouse.column < e)
-        {
-            Some(ApprovalClick::Reject)
-        } else {
-            None
-        };
-        let Some(click) = click else {
-            return false;
+        let action = match self.frame.hit_map().hit_click(mouse.column, mouse.row) {
+            Some(
+                act @ (HitAction::ApprovalApprove
+                | HitAction::ApprovalAlways
+                | HitAction::ApprovalReject),
+            ) => act,
+            _ => return false,
         };
         self.clear_selection();
         self.frame.last_click = None;
         self.frame.clipboard_notice = None;
-        match click {
-            ApprovalClick::Approve => {
+        match action {
+            HitAction::ApprovalApprove => {
                 self.respond_tool_approval(true, sink);
             }
-            ApprovalClick::Always => {
+            HitAction::ApprovalAlways => {
                 self.respond_tool_approval_always(sink);
             }
-            ApprovalClick::Reject => {
+            HitAction::ApprovalReject => {
                 self.respond_tool_approval(false, sink);
             }
+            _ => unreachable!(),
         }
+        self.dirty |= DirtyFlags::HINT | DirtyFlags::WORKSPACE | DirtyFlags::FOOTER;
         true
     }
 
@@ -98,6 +96,11 @@ impl State {
             return;
         }
         if self.handle_overlay_wheel(up) {
+            self.dirty |= DirtyFlags::OVERLAY;
+            return;
+        }
+        if self.is_inspector_zoom() {
+            self.scroll_zoom_overlay(up, 3, None);
             return;
         }
         self.scroll_transcript(up, 3, width, height);
@@ -119,6 +122,7 @@ impl State {
             self.frame.last_click = None;
             self.frame.clipboard_notice = None;
             self.handle_overlay_wheel(up);
+            self.dirty |= DirtyFlags::OVERLAY;
             return;
         }
         if self.frame.selection.is_some()
@@ -134,65 +138,53 @@ impl State {
             }
             return;
         }
-        if self.composer.mention.is_some()
-            && self
-                .frame
-                .layout
-                .is_some_and(|layout| layout.completion.contains(row))
-        {
-            self.clear_selection();
-            self.frame.last_click = None;
-            self.frame.clipboard_notice = None;
-            self.move_mention(up);
-            return;
+
+        match self.frame.hit_map().hit_wheel(column, row) {
+            Some(WheelTarget::Overlay) => {
+                self.clear_selection();
+                self.frame.last_click = None;
+                self.frame.clipboard_notice = None;
+                self.handle_overlay_wheel(up);
+                self.dirty |= DirtyFlags::OVERLAY;
+            }
+            Some(WheelTarget::Mention) if self.composer.mention.is_some() => {
+                self.clear_selection();
+                self.frame.last_click = None;
+                self.frame.clipboard_notice = None;
+                self.move_mention(up);
+                self.dirty |= DirtyFlags::COMPLETION;
+            }
+            Some(WheelTarget::InlineInspector(block_id)) => {
+                self.clear_selection();
+                self.frame.last_click = None;
+                self.frame.clipboard_notice = None;
+                if let Some(meta) = self
+                    .frame
+                    .blocks
+                    .iter()
+                    .find_map(|pb| (pb.block_id == block_id).then_some(pb.inspector).flatten())
+                {
+                    let max_scroll = meta.total_lines.saturating_sub(meta.body_rows.max(1));
+                    self.tool_blocks.scroll_block(block_id, up, 3, max_scroll);
+                    self.dirty |= DirtyFlags::WORKSPACE;
+                }
+            }
+            Some(WheelTarget::Pane(pane)) => {
+                self.clear_selection();
+                self.frame.last_click = None;
+                self.frame.clipboard_notice = None;
+                self.handle_workspace_pane_wheel(pane, up, width, height);
+            }
+            _ => self.scroll_wheel(up, width, height),
         }
-        // Right Inspector wheel (Side mode pane)
-        if let Some(pane) = self
-            .frame
-            .inspector
-            .as_ref()
-            .filter(|pane| pane.rect.contains(column, row))
-            .map(|pane| (pane.block_id, pane.detail_lines.len(), pane.body_rows))
-        {
-            self.clear_selection();
-            self.frame.last_click = None;
-            self.frame.clipboard_notice = None;
-            let max_scroll = pane.1.saturating_sub(pane.2.max(1));
-            self.tool_blocks.scroll_block(pane.0, up, 3, max_scroll);
-            return;
-        }
-        // Right Inspector wheel (Inline sticky block pane)
-        if let Some((block_id, total, body_rows)) = self.frame.blocks.iter().find_map(|pb| {
-            pb.inspector_rect
-                .filter(|rect| rect.contains(column, row))
-                .map(|_| {
-                    (
-                        pb.block_id,
-                        pb.inspector_detail_lines.as_ref().map_or(0, |d| d.len()),
-                        pb.inspector_body_rows,
-                    )
-                })
-        }) {
-            self.clear_selection();
-            self.frame.last_click = None;
-            self.frame.clipboard_notice = None;
-            let max_scroll = total.saturating_sub(body_rows.max(1));
-            self.tool_blocks.scroll_block(block_id, up, 3, max_scroll);
-            return;
-        }
-        self.scroll_wheel(up, width, height);
     }
 
     fn transcript_bounds(&self) -> (u16, u16, usize) {
-        let fallback_start = u16::from(self.layout.show_header);
-        if let Some(layout) = self.frame.layout {
-            (
-                layout.transcript.start,
-                layout.transcript.end(),
-                usize::from(layout.transcript.len).max(1),
-            )
+        if let Some(rect) = self.frame.layout().and_then(|l| l.pane(PaneId::Transcript)) {
+            (rect.y, rect.bottom(), usize::from(rect.h).max(1))
         } else {
-            let len = self.frame.transcript.len().max(1);
+            let fallback_start = u16::from(self.layout.show_top_bar);
+            let len = self.frame.all_transcript.len().max(1);
             let end = fallback_start.saturating_add(len.min(usize::from(u16::MAX)) as u16);
             (fallback_start, end, len)
         }
@@ -241,15 +233,17 @@ impl State {
 
     fn extend_transcript_selection(&mut self, column: u16, row: u16) {
         let (transcript_start, transcript_end, viewport) = self.transcript_bounds();
-        let max_col = self
+        let (origin_x, max_w) = self
             .frame
-            .layout
-            .map_or(self.frame.size.0, |l| l.transcript_left.end())
-            .max(1);
+            .layout()
+            .and_then(|l| l.pane(PaneId::Transcript))
+            .map_or((0, self.frame.size.0), |r| (r.x, r.w));
+        let max_col = max_w.max(1);
         let Some(selection_len) = self.frame.selection.as_ref().map(|s| s.lines.len()) else {
             return;
         };
         let (view_start, view_end) = self.selection_view_range(selection_len, viewport);
+        let rel_col = column.saturating_sub(origin_x);
         let (sel_col, sel_row) = if row < transcript_start {
             (0, view_start)
         } else if row >= transcript_end {
@@ -259,123 +253,104 @@ impl State {
             if abs_row >= selection_len {
                 (usize::from(max_col), selection_len.saturating_sub(1))
             } else {
-                (usize::from(column.min(max_col.saturating_sub(1))), abs_row)
+                (usize::from(rel_col.min(max_col.saturating_sub(1))), abs_row)
             }
         };
         if let Some(selection) = self.frame.selection.as_mut() {
             selection.extend(sel_col, sel_row);
+            self.frame.bump_selection_rev();
+            self.dirty |= DirtyFlags::WORKSPACE | DirtyFlags::HINT;
         }
     }
 
-    fn active_inspector_selection_metrics(
-        &self,
-    ) -> Option<(crate::tui::layout::Rect, u16, usize, usize)> {
+    fn active_inspector_meta(&self) -> Option<InspectorPaneMeta> {
         if let Some(target_id) = self.frame.inline_inspector_target {
-            if let Some(pb) = self.frame.blocks.iter().find(|p| p.block_id == target_id) {
-                if let Some(rect) = pb.inspector_rect {
-                    return Some((
-                        rect,
-                        pb.inspector_header_rows,
-                        pb.inspector_body_rows,
-                        pb.inspector_body_start,
-                    ));
-                }
+            if let Some(meta) = self
+                .frame
+                .blocks
+                .iter()
+                .find_map(|p| (p.block_id == target_id).then_some(p.inspector).flatten())
+            {
+                return Some(meta);
             }
         }
-        self.frame
-            .inspector
-            .as_ref()
-            .map(|pane| (pane.rect, pane.header_rows, pane.body_rows, pane.body_start))
+        self.frame.inspector
     }
 
     fn extend_inspector_selection(&mut self, column: u16, row: u16) {
-        let Some((rect, header_rows, body_rows, body_start)) =
-            self.active_inspector_selection_metrics()
-        else {
+        let Some(meta) = self.active_inspector_meta() else {
             return;
         };
         let Some(selection) = self.frame.selection.as_mut() else {
             return;
         };
-        if selection.lines.is_empty() || body_rows == 0 {
+        if selection.lines.is_empty() || meta.body_rows == 0 {
             return;
         }
-        let body_top = rect.row.start.saturating_add(header_rows);
-        let body_bottom = body_top.saturating_add(body_rows as u16);
-        let text_col_start = rect.col.start.saturating_add(1);
-        let max_rel_col = usize::from(rect.col.len.saturating_sub(2));
+        let body_top = meta.rect.y.saturating_add(meta.header_rows);
+        let body_bottom = body_top.saturating_add(meta.body_rows as u16);
+        let text_col_start = meta.rect.x.saturating_add(1);
+        let max_rel_col = usize::from(meta.rect.w.saturating_sub(2));
         let (sel_col, sel_row) = if row < body_top {
-            (0, body_start.min(selection.lines.len() - 1))
+            (0, meta.body_start.min(selection.lines.len() - 1))
         } else if row >= body_bottom {
-            let last_vis = (body_start + body_rows.saturating_sub(1))
+            let last_vis = (meta.body_start + meta.body_rows.saturating_sub(1))
                 .min(selection.lines.len().saturating_sub(1));
             (max_rel_col, last_vis)
         } else {
             let rel_row = usize::from(row - body_top);
-            let abs_row = (body_start + rel_row).min(selection.lines.len().saturating_sub(1));
+            let abs_row = (meta.body_start + rel_row).min(selection.lines.len().saturating_sub(1));
             let rel_col = usize::from(column.saturating_sub(text_col_start)).min(max_rel_col);
             (rel_col, abs_row)
         };
         selection.extend(sel_col, sel_row);
+        self.frame.bump_selection_rev();
+        self.dirty |= DirtyFlags::WORKSPACE | DirtyFlags::HINT;
     }
 
-    fn target_band(&self, target: SelectionTarget) -> Option<(u16, u16, usize)> {
-        let layout = self.frame.layout?;
-        let (span, col_offset) = match target {
+    fn target_band(&self, target: SelectionTarget) -> Option<(Rect, usize)> {
+        let layout = self.frame.layout()?;
+        let (pane, col_offset) = match target {
             SelectionTarget::Transcript | SelectionTarget::Inspector => return None,
-            SelectionTarget::Hint => (layout.hint, 0),
-            SelectionTarget::Composer => (layout.composer, 2),
-            SelectionTarget::Subagents => (layout.subagents, 0),
-            SelectionTarget::Footer => (layout.footer, 0),
+            SelectionTarget::Hint => (PaneId::Hint, 0),
+            SelectionTarget::Composer => (PaneId::Composer, 2),
+            SelectionTarget::Subagents => (PaneId::Subagents, 0),
+            SelectionTarget::Footer => (PaneId::Footer, 0),
         };
-        (span.len > 0).then_some((span.start, span.end(), col_offset))
+        let rect = layout.pane(pane)?;
+        (!rect.is_empty()).then_some((rect, col_offset))
     }
 
     fn extend_band_selection(&mut self, column: u16, row: u16) {
-        let Some((band_start, band_end, col_offset)) =
-            self.target_band(self.frame.selection_target)
-        else {
+        let Some((rect, col_offset)) = self.target_band(self.frame.selection_target) else {
             return;
         };
         let Some(selection) = self.frame.selection.as_mut() else {
             return;
         };
+        let band_start = rect.y;
+        let band_end = rect.bottom();
         let (sel_col, sel_row) = if row < band_start {
             (0, 0)
         } else if row >= band_end || usize::from(row - band_start) >= selection.lines.len() {
-            (
-                usize::from(self.frame.size.0),
-                selection.lines.len().saturating_sub(1),
-            )
+            (usize::from(rect.w), selection.lines.len().saturating_sub(1))
         } else {
             (
-                usize::from(column.min(self.frame.size.0.saturating_sub(1)))
+                usize::from(column.saturating_sub(rect.x).min(rect.w.saturating_sub(1)))
                     .saturating_sub(col_offset),
                 usize::from(row - band_start),
             )
         };
         selection.extend(sel_col, sel_row);
-    }
-
-    fn hit_test_selection_target(&self, row: u16) -> Option<(SelectionTarget, u16, usize)> {
-        if let Some(layout) = self.frame.layout {
-            if layout.transcript.contains(row) {
-                Some((SelectionTarget::Transcript, layout.transcript.start, 0))
-            } else if layout.hint.contains(row) {
-                Some((SelectionTarget::Hint, layout.hint.start, 0))
-            } else if layout.composer.contains(row) {
-                Some((SelectionTarget::Composer, layout.composer.start, 2))
-            } else if layout.subagents.contains(row) {
-                Some((SelectionTarget::Subagents, layout.subagents.start, 0))
-            } else if layout.footer.contains(row) {
-                Some((SelectionTarget::Footer, layout.footer.start, 0))
-            } else {
-                None
-            }
-        } else {
-            let fallback_start = u16::from(self.layout.show_header);
-            (row >= fallback_start).then_some((SelectionTarget::Transcript, fallback_start, 0))
-        }
+        self.frame.bump_selection_rev();
+        let dirty_pane = match self.frame.selection_target {
+            SelectionTarget::Hint => DirtyFlags::HINT,
+            SelectionTarget::Composer => DirtyFlags::COMPOSER,
+            SelectionTarget::Subagents => DirtyFlags::SUBAGENTS,
+            SelectionTarget::Footer => DirtyFlags::FOOTER,
+            _ => DirtyFlags::NONE,
+        };
+        self.dirty |= dirty_pane | DirtyFlags::HINT;
     }
 
     pub(in crate::tui) fn tick_selection_autoscroll(&mut self) -> bool {
@@ -432,27 +407,22 @@ impl State {
     fn start_inspector_selection(
         &mut self,
         mouse: event::MouseEvent,
-        target: InspectorSelectionTarget,
+        meta: InspectorPaneMeta,
+        inline_target: Option<BlockId>,
     ) {
-        let InspectorSelectionTarget {
-            rect,
-            header_rows,
-            body_rows,
-            body_start,
-            lines,
-            inline_target,
-        } = target;
-        let body_top = rect.row.start.saturating_add(header_rows);
-        let body_bottom = body_top.saturating_add(body_rows as u16);
-        if body_rows == 0 || mouse.row < body_top || mouse.row >= body_bottom {
+        let body_top = meta.rect.y.saturating_add(meta.header_rows);
+        let body_bottom = body_top.saturating_add(meta.body_rows as u16);
+        if meta.body_rows == 0 || mouse.row < body_top || mouse.row >= body_bottom {
             self.clear_selection();
             self.frame.last_click = None;
             return;
         }
+        // On-demand selection snapshot (generated once on mouse-down, zero per-frame cloning).
+        let lines = self.inspector_selection_snapshot(meta);
         let is_double = self.is_double_click(mouse);
         let rel_row = usize::from(mouse.row - body_top);
-        let abs_row = body_start + rel_row;
-        let text_col_start = rect.col.start.saturating_add(1);
+        let abs_row = meta.body_start + rel_row;
+        let text_col_start = meta.rect.x.saturating_add(1);
         let rel_col = usize::from(mouse.column.saturating_sub(text_col_start));
         if is_double {
             self.frame.last_click = None;
@@ -469,9 +439,66 @@ impl State {
             self.frame.selection_target = SelectionTarget::Inspector;
             self.frame.selection_drag = None;
             self.frame.inline_inspector_target = inline_target;
+            self.frame.bump_selection_rev();
+            self.dirty |= DirtyFlags::WORKSPACE | DirtyFlags::HINT;
         } else {
             self.frame.last_click = None;
             self.frame.inline_inspector_target = None;
+        }
+    }
+
+    fn start_band_selection(
+        &mut self,
+        mouse: event::MouseEvent,
+        target: SelectionTarget,
+        pane_rect: Rect,
+        col_offset: usize,
+        lines: Vec<markdown::Line>,
+        abs_row: usize,
+    ) {
+        if mouse.column < pane_rect.x || mouse.column >= pane_rect.right() {
+            self.frame.last_click = None;
+            self.clear_selection();
+            return;
+        }
+        let is_double = self.is_double_click(mouse);
+        let viewport_row = usize::from(mouse.row.saturating_sub(pane_rect.y));
+        let column = usize::from(mouse.column - pane_rect.x).saturating_sub(col_offset);
+        if is_double {
+            self.frame.last_click = None;
+            self.frame.selection = selection::Selection::new_block(lines, column, abs_row);
+        } else {
+            self.frame.last_click = Some(LastClick {
+                at: Instant::now(),
+                column: mouse.column,
+                row: mouse.row,
+            });
+            self.frame.selection = selection::Selection::new(lines, column, abs_row);
+        }
+        if self.frame.selection.is_some() {
+            self.frame.selection_target = target;
+            self.frame.selection_drag =
+                (target == SelectionTarget::Transcript).then(|| SelectionDrag {
+                    anchor_viewport_row: viewport_row,
+                    column: mouse.column,
+                    row: mouse.row,
+                    moved: false,
+                    entered_top_at: None,
+                    last_autoscroll: Instant::now(),
+                });
+            self.frame.bump_selection_rev();
+            let dirty_band = match target {
+                SelectionTarget::Transcript => DirtyFlags::WORKSPACE,
+                SelectionTarget::Hint => DirtyFlags::HINT,
+                SelectionTarget::Composer => DirtyFlags::COMPOSER,
+                SelectionTarget::Subagents => DirtyFlags::SUBAGENTS,
+                SelectionTarget::Footer => DirtyFlags::FOOTER,
+                SelectionTarget::Inspector => DirtyFlags::WORKSPACE,
+            };
+            self.dirty |= dirty_band | DirtyFlags::HINT;
+        } else {
+            self.frame.last_click = None;
+            self.frame.selection_drag = None;
         }
     }
 
@@ -491,7 +518,7 @@ impl State {
             .is_some_and(crate::tui::ui::overlay::Overlay::blocks_background_mouse)
         {
             self.clear_selection();
-            self.frame.divider_drag = false;
+            self.frame.active_drag = None;
             self.frame.last_click = None;
             return None;
         }
@@ -509,277 +536,232 @@ impl State {
         }
     }
 
-    fn try_click_inspector_badge(&mut self, mouse: event::MouseEvent) -> bool {
-        if let Some((block_id, action)) = self.frame.inspector.as_ref().and_then(|pane| {
-            pane.live_badge.and_then(|(r, s, e, act)| {
-                (mouse.row == r && mouse.column >= s && mouse.column < e)
-                    .then_some((pane.block_id, act))
-            })
-        }) {
-            match action {
-                InspectorBadgeAction::ToggleFollow => {
-                    self.toggle_inspector_follow();
-                }
-                InspectorBadgeAction::JumpToBottom => {
-                    if self.is_inspector_zoom() {
-                        self.set_inspector_zoom_scroll(0);
-                    } else {
-                        self.tool_blocks.jump_to_live(block_id);
-                    }
-                }
-            }
-            self.clear_selection();
-            self.frame.last_click = None;
-            return true;
-        }
-        if let Some((block_id, action)) = self.frame.blocks.iter().find_map(|pb| {
-            pb.live_badge.and_then(|(r, s, e, act)| {
-                (mouse.row == r && mouse.column >= s && mouse.column < e)
-                    .then_some((pb.block_id, act))
-            })
-        }) {
-            match action {
-                InspectorBadgeAction::ToggleFollow => {
-                    self.toggle_inspector_follow();
-                }
-                InspectorBadgeAction::JumpToBottom => {
-                    self.tool_blocks.jump_to_live(block_id);
-                }
-            }
-            self.clear_selection();
-            self.frame.last_click = None;
-            return true;
-        }
-        false
-    }
-
     fn on_mouse_down(&mut self, mouse: event::MouseEvent) {
-        if self
-            .frame
-            .scroll_bottom_button
-            .is_some_and(|(row, start, end)| {
-                mouse.row == row && mouse.column >= start && mouse.column < end
-            })
-        {
-            self.reset_scroll();
-            self.clear_selection();
-            self.frame.last_click = None;
-            self.frame.clipboard_notice = None;
-            return;
-        }
         self.frame.clipboard_notice = None;
-
-        // 1. Divider drag hit (±1 col), disabled during Alt+Z zoom overlay.
-        if !self.is_inspector_zoom() {
-            let hit_side_divider = self.frame.layout.is_some_and(|layout| {
-                layout.transcript.contains(mouse.row)
-                    && layout
-                        .divider_x
-                        .is_some_and(|dx| mouse.column.abs_diff(dx) <= 1)
-            });
-            let hit_inline_divider = self.frame.blocks.iter().any(|pb| {
-                mouse.row >= pb.vis_row_start
-                    && mouse.row < pb.vis_row_end
-                    && pb
-                        .divider_x
-                        .is_some_and(|dx| mouse.column.abs_diff(dx) <= 1)
-            });
-            if hit_side_divider || hit_inline_divider {
-                self.frame.divider_drag = true;
+        let hit = self.frame.hit_map().hit_click(mouse.column, mouse.row);
+        match hit {
+            Some(HitAction::ScrollToBottom) => {
+                self.focus_composer();
+                self.reset_scroll();
                 self.clear_selection();
                 self.frame.last_click = None;
                 return;
             }
-        }
-
-        // 2. Inspector footer badge click (`[● Follow]` / `[▶ Follow]` / `[↓ Live]`).
-        if self.try_click_inspector_badge(mouse) {
-            return;
-        }
-
-        // 3. Alt+Z fullscreen zoom overlay body selection.
-        if self.is_inspector_zoom() {
-            if let Some(target) = self.frame.inspector.as_ref().and_then(|pane| {
-                pane.rect
-                    .contains(mouse.column, mouse.row)
-                    .then(|| InspectorSelectionTarget {
-                        rect: pane.rect,
-                        header_rows: pane.header_rows,
-                        body_rows: pane.body_rows,
-                        body_start: pane.body_start,
-                        lines: (*pane.detail_lines).clone(),
-                        inline_target: None,
-                    })
-            }) {
-                self.start_inspector_selection(mouse, target);
-            } else {
-                self.clear_selection();
-                self.frame.last_click = None;
-            }
-            return;
-        }
-
-        // 4. Side mode right Inspector selection.
-        if let Some((block_id, target)) = self.frame.inspector.as_ref().and_then(|pane| {
-            pane.rect.contains(mouse.column, mouse.row).then(|| {
-                (
-                    pane.block_id,
-                    InspectorSelectionTarget {
-                        rect: pane.rect,
-                        header_rows: pane.header_rows,
-                        body_rows: pane.body_rows,
-                        body_start: pane.body_start,
-                        lines: (*pane.detail_lines).clone(),
-                        inline_target: None,
-                    },
-                )
-            })
-        }) {
-            self.tool_blocks.set_focused(block_id);
-            self.start_inspector_selection(mouse, target);
-            return;
-        }
-
-        // 5. Inline ToolBlock right Inspector selection or left list item / collapse click.
-        if let Some((block_id, target)) = self.frame.blocks.iter().find_map(|pb| {
-            let rect = pb.inspector_rect?;
-            rect.contains(mouse.column, mouse.row).then(|| {
-                (
-                    pb.block_id,
-                    InspectorSelectionTarget {
-                        rect,
-                        header_rows: pb.inspector_header_rows,
-                        body_rows: pb.inspector_body_rows,
-                        body_start: pb.inspector_body_start,
-                        lines: pb
-                            .inspector_detail_lines
-                            .as_ref()
-                            .map(|d| (**d).clone())
-                            .unwrap_or_default(),
-                        inline_target: Some(pb.block_id),
-                    },
-                )
-            })
-        }) {
-            self.tool_blocks.set_focused(block_id);
-            self.start_inspector_selection(mouse, target);
-            return;
-        }
-
-        if let Some((block_id, kind)) = self.frame.blocks.iter().find_map(|pb| {
-            (mouse.row >= pb.vis_row_start
-                && mouse.row < pb.vis_row_end
-                && mouse.column >= pb.left_col_start
-                && mouse.column < pb.left_col_end)
-                .then(|| {
-                    pb.row_map
-                        .iter()
-                        .find(|(r, _)| *r == mouse.row)
-                        .map(|(_, k)| (pb.block_id, *k))
-                })
-                .flatten()
-        }) {
-            match kind {
-                BlockRowKind::CollapsedHeader | BlockRowKind::Header => {
-                    self.tool_blocks.toggle_collapse(block_id);
-                    self.clear_selection();
-                    self.frame.last_click = None;
-                    return;
-                }
-                BlockRowKind::ToolItem(idx) => {
-                    self.tool_blocks.select_item(block_id, idx);
-                    self.clear_selection();
-                    self.frame.last_click = None;
-                    return;
-                }
-                _ => {}
-            }
-        }
-
-        // 6. Standard Transcript / band selection.
-        let hit = self
-            .hit_test_selection_target(mouse.row)
-            .filter(|(target, _, _)| {
-                *target != SelectionTarget::Composer || !self.composer.editor.text.is_empty()
-            });
-        if let Some((target, band_start, col_offset)) = hit {
-            if mouse.column >= self.frame.size.0 {
-                self.frame.last_click = None;
-                self.clear_selection();
-                return;
-            }
-            let is_double = self.is_double_click(mouse);
-            let viewport_row = usize::from(mouse.row - band_start);
-            let column = usize::from(mouse.column).saturating_sub(col_offset);
-            let (lines, abs_row) = match target {
-                SelectionTarget::Transcript => {
-                    if !self.frame.all_transcript.is_empty() {
-                        let (_, _, viewport) = self.transcript_bounds();
-                        let max_scroll = self.frame.all_transcript.len().saturating_sub(viewport);
-                        let next = self.scroll.offset.min(max_scroll);
-                        if next == 0 {
-                            self.set_scroll_relative(0);
-                        } else {
-                            self.scroll.offset = next;
+            Some(HitAction::SelectTab(tab_group_id, idx)) => {
+                let tab_group_panes = self
+                    .frame
+                    .layout()
+                    .and_then(|l| l.tab_bar(tab_group_id))
+                    .map(|tb| tb.tabs.clone());
+                if self.layout.select_tab(tab_group_id, idx) {
+                    if let (FocusTarget::Pane(focused), Some(tabs)) = (self.focus, tab_group_panes)
+                    {
+                        if tabs.contains(&focused) && !tabs.is_empty() {
+                            let next_pane = tabs[idx.min(tabs.len() - 1)];
+                            if matches!(next_pane, PaneId::Drawer | PaneId::SideTab(_)) {
+                                self.focus = FocusTarget::Pane(next_pane);
+                            } else {
+                                self.focus_composer();
+                            }
                         }
-                        (
-                            self.frame.all_transcript.to_vec(),
-                            self.frame.transcript_start + viewport_row,
-                        )
-                    } else {
-                        (self.frame.transcript.clone(), viewport_row)
+                    }
+                    self.clear_selection();
+                    self.frame.last_click = None;
+                    self.dirty |= DirtyFlags::LAYOUT | DirtyFlags::WORKSPACE;
+                }
+                return;
+            }
+            Some(HitAction::ResizeSplitDivider(div_id)) => {
+                if let Some(hitbox) = self.frame.layout().and_then(|l| l.divider(div_id)) {
+                    self.frame.active_drag = Some(ActiveDividerDrag::Split(hitbox));
+                    self.clear_selection();
+                    self.frame.last_click = None;
+                }
+                return;
+            }
+            Some(HitAction::ResizeInlineInspector) => {
+                let parent_rect = self
+                    .frame
+                    .layout()
+                    .and_then(|l| l.pane(PaneId::Transcript))
+                    .unwrap_or_else(|| Rect::new(0, 0, self.frame.size.0, self.frame.size.1));
+                self.frame.active_drag = Some(ActiveDividerDrag::InlineInspector { parent_rect });
+                self.clear_selection();
+                self.frame.last_click = None;
+                return;
+            }
+            Some(HitAction::InspectorBadge(block_id, action)) => {
+                self.focus_composer();
+                match action {
+                    InspectorBadgeAction::ToggleFollow => {
+                        self.toggle_inspector_follow();
+                    }
+                    InspectorBadgeAction::JumpToBottom => {
+                        if self.is_inspector_zoom() {
+                            self.set_inspector_zoom_scroll(0);
+                        } else {
+                            self.tool_blocks.jump_to_live(block_id);
+                        }
+                        self.dirty |= DirtyFlags::WORKSPACE;
                     }
                 }
-                SelectionTarget::Inspector => return,
-                SelectionTarget::Hint => (self.frame.hint.clone(), viewport_row),
-                SelectionTarget::Composer => (self.frame.composer.clone(), viewport_row),
-                SelectionTarget::Subagents => (self.frame.subagents.clone(), viewport_row),
-                SelectionTarget::Footer => (self.frame.footer.clone(), viewport_row),
-            };
-            if is_double {
+                self.clear_selection();
                 self.frame.last_click = None;
-                self.frame.selection = selection::Selection::new_block(lines, column, abs_row);
-            } else {
-                self.frame.last_click = Some(LastClick {
-                    at: Instant::now(),
-                    column: mouse.column,
-                    row: mouse.row,
-                });
-                self.frame.selection = selection::Selection::new(lines, column, abs_row);
+                return;
             }
-            if self.frame.selection.is_some() {
-                self.frame.selection_target = target;
-                self.frame.selection_drag =
-                    (target == SelectionTarget::Transcript).then(|| SelectionDrag {
-                        anchor_viewport_row: viewport_row,
-                        column: mouse.column,
-                        row: mouse.row,
-                        moved: false,
-                        entered_top_at: None,
-                        last_autoscroll: Instant::now(),
-                    });
-            } else {
+            Some(HitAction::ToggleBlockCollapse(block_id)) => {
+                self.focus_composer();
+                self.tool_blocks.toggle_collapse(block_id);
+                self.clear_selection();
                 self.frame.last_click = None;
-                self.frame.selection_drag = None;
+                self.dirty |= DirtyFlags::WORKSPACE;
+                return;
             }
-        } else {
-            self.frame.last_click = None;
-            self.clear_selection();
+            Some(HitAction::SelectToolItem(block_id, idx)) => {
+                self.focus_composer();
+                self.tool_blocks.select_item(block_id, idx);
+                self.clear_selection();
+                self.frame.last_click = None;
+                self.dirty |= DirtyFlags::WORKSPACE;
+                return;
+            }
+            Some(HitAction::FocusPane(PaneId::Inspector)) => {
+                self.focus_composer();
+                if let Some(meta) = self.frame.inspector {
+                    if !self.is_inspector_zoom() {
+                        self.tool_blocks.set_focused(meta.block_id);
+                    }
+                    self.start_inspector_selection(mouse, meta, None);
+                } else {
+                    self.clear_selection();
+                    self.frame.last_click = None;
+                }
+                return;
+            }
+            Some(HitAction::FocusPane(PaneId::Transcript)) => {
+                self.focus_composer();
+                // Inline ToolBlock right Inspector region lives inside `PaneId::Transcript`.
+                if let Some((block_id, meta)) = self.frame.blocks.iter().find_map(|pb| {
+                    pb.inspector
+                        .filter(|m| m.rect.contains(mouse.column, mouse.row))
+                        .map(|m| (pb.block_id, m))
+                }) {
+                    self.tool_blocks.set_focused(block_id);
+                    self.start_inspector_selection(mouse, meta, Some(block_id));
+                    return;
+                }
+                let Some(rect) = self.frame.layout().and_then(|l| l.pane(PaneId::Transcript))
+                else {
+                    self.clear_selection();
+                    self.frame.last_click = None;
+                    return;
+                };
+                if !self.frame.all_transcript.is_empty() {
+                    let viewport = usize::from(rect.h).max(1);
+                    let max_scroll = self.frame.all_transcript.len().saturating_sub(viewport);
+                    let next = self.scroll.offset.min(max_scroll);
+                    if next == 0 {
+                        self.set_scroll_relative(0);
+                    } else {
+                        self.scroll.offset = next;
+                    }
+                    let lines = self.transcript_selection_snapshot();
+                    let viewport_row = usize::from(mouse.row.saturating_sub(rect.y));
+                    let abs_row = self.frame.transcript_start + viewport_row;
+                    self.start_band_selection(
+                        mouse,
+                        SelectionTarget::Transcript,
+                        rect,
+                        0,
+                        lines,
+                        abs_row,
+                    );
+                } else {
+                    self.clear_selection();
+                    self.frame.last_click = None;
+                }
+                return;
+            }
+            Some(HitAction::FocusPane(
+                pane @ (PaneId::Hint | PaneId::Composer | PaneId::Subagents | PaneId::Footer),
+            )) => {
+                self.focus_composer();
+                if pane == PaneId::Composer && self.composer.editor.text.is_empty() {
+                    self.frame.last_click = None;
+                    self.clear_selection();
+                    return;
+                }
+                let Some(rect) = self.frame.layout().and_then(|l| l.pane(pane)) else {
+                    self.frame.last_click = None;
+                    self.clear_selection();
+                    return;
+                };
+                let Some(lines) = self.chrome_selection_snapshot(pane) else {
+                    self.frame.last_click = None;
+                    self.clear_selection();
+                    return;
+                };
+                let (target, col_offset) = match pane {
+                    PaneId::Hint => (SelectionTarget::Hint, 0),
+                    PaneId::Composer => (SelectionTarget::Composer, 2),
+                    PaneId::Subagents => (SelectionTarget::Subagents, 0),
+                    PaneId::Footer => (SelectionTarget::Footer, 0),
+                    _ => unreachable!(),
+                };
+                let viewport_row = usize::from(mouse.row.saturating_sub(rect.y));
+                self.start_band_selection(mouse, target, rect, col_offset, lines, viewport_row);
+                return;
+            }
+            Some(HitAction::FocusPane(pane @ (PaneId::Drawer | PaneId::SideTab(_)))) => {
+                self.focus = FocusTarget::Pane(pane);
+                self.clear_selection();
+                self.frame.last_click = None;
+                self.dirty |= DirtyFlags::WORKSPACE;
+                return;
+            }
+            _ => {}
         }
+
+        self.frame.last_click = None;
+        self.clear_selection();
     }
 
     fn on_mouse_drag(&mut self, mouse: event::MouseEvent) {
-        if self.frame.divider_drag {
-            let total = self.frame.size.0.max(1);
-            let right_cols = total.saturating_sub(mouse.column.saturating_add(1));
-            let pct = ((u32::from(right_cols) * 100 + u32::from(total) / 2) / u32::from(total))
-                .clamp(
-                    u32::from(INSPECTOR_MIN_WIDTH_PCT),
-                    u32::from(INSPECTOR_MAX_WIDTH_PCT),
-                ) as u8;
-            if self.layout.inspector.width_pct != pct {
-                self.layout.inspector.width_pct = pct;
-                self.tool_blocks.bump_layout_rev();
+        if let Some(drag) = self.frame.active_drag {
+            match drag {
+                ActiveDividerDrag::Split(hitbox) => {
+                    let new_size = preset::compute_drag_split_size(hitbox, mouse.column, mouse.row);
+                    if self.layout.update_divider(hitbox.id, new_size) {
+                        self.tool_blocks.bump_layout_rev();
+                        self.dirty |= DirtyFlags::LAYOUT | DirtyFlags::WORKSPACE;
+                    }
+                }
+                ActiveDividerDrag::InlineInspector { parent_rect } => {
+                    let hb = DividerHitbox {
+                        id: DividerId(0),
+                        axis: Axis::Horizontal,
+                        rect: Rect::new(mouse.column, parent_rect.y, 1, parent_rect.h),
+                        parent_rect,
+                        size: SplitSize::Ratio {
+                            permille: preset::inspector_width_pct_to_permille(
+                                self.layout.inspector.width_pct,
+                            ),
+                            min: preset::INSPECTOR_MIN_LEFT_PERMILLE,
+                            max: preset::INSPECTOR_MAX_LEFT_PERMILLE,
+                        },
+                    };
+                    if let SplitSize::Ratio { permille, .. } =
+                        preset::compute_drag_split_size(hb, mouse.column, mouse.row)
+                    {
+                        let pct = preset::permille_to_inspector_width_pct(permille);
+                        if self.layout.inspector.width_pct != pct {
+                            self.layout.inspector.width_pct = pct;
+                            self.layout.bump_rev();
+                            self.tool_blocks.bump_layout_rev();
+                            self.dirty |= DirtyFlags::WORKSPACE;
+                        }
+                    }
+                }
             }
             return;
         }
@@ -838,12 +820,17 @@ impl State {
     }
 
     fn on_mouse_up(&mut self, mouse: event::MouseEvent) -> Option<String> {
-        if self.frame.divider_drag {
-            self.frame.divider_drag = false;
-            let cfg = self.layout.inspector.normalized();
-            self.layout.inspector = cfg;
-            if let Some(prefs) = &self.session.preferences {
-                let _ = prefs.set_inspector_config(&cfg);
+        if let Some(drag) = self.frame.active_drag.take() {
+            let persist_inspector = match drag {
+                ActiveDividerDrag::InlineInspector { .. } => true,
+                ActiveDividerDrag::Split(hb) => hb.id == preset::DIVIDER_SIDE_INSPECTOR,
+            };
+            if persist_inspector {
+                let cfg = self.layout.inspector.normalized();
+                self.layout.inspector = cfg;
+                if let Some(prefs) = &self.session.preferences {
+                    let _ = prefs.set_inspector_config(&cfg);
+                }
             }
             return None;
         }
@@ -863,6 +850,9 @@ impl State {
             .and_then(|selection| selection.text());
         self.frame.selection_drag = None;
         self.frame.inline_inspector_target = None;
+        self.frame.bump_selection_rev();
+        self.dirty |=
+            dirty_flags_for_selection_target(self.frame.selection_target) | DirtyFlags::HINT;
         let keep_arm_on_tap_jitter = self.frame.last_click.is_some_and(|prev| {
             prev.at.elapsed() <= Duration::from_millis(250)
                 && prev.row == mouse.row

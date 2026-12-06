@@ -1,10 +1,13 @@
 //! Keyboard-first terminal client with an application-owned service runtime.
 mod cache;
+mod canvas;
 mod clipboard;
 mod debug_log;
+mod dirty;
 mod editor;
 mod features;
 mod highlight;
+mod hit_map;
 mod input_loop;
 mod inspector;
 mod layout;

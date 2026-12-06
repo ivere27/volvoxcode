@@ -2,7 +2,7 @@
 use super::{
     highlight::HighlightCache,
     inspector::{self, BlockId, BlockRowKind, ToolBlockStore},
-    layout::{AfterTurnPolicy, HorizontalSplit},
+    layout::AfterTurnPolicy,
     markdown::{self, Face},
     reducer::PendingToolApproval,
 };
@@ -610,7 +610,7 @@ impl Transcript {
         tool_blocks: &ToolBlockStore,
         pending_approvals: &VecDeque<PendingToolApproval>,
         split_key: SplitCacheKey,
-        inline_split: Option<HorizontalSplit>,
+        inline_split: Option<(u16, u16)>,
         viewport: usize,
         spinner: &str,
         highlights: &HighlightCache,
@@ -1068,14 +1068,17 @@ mod tests {
         blocks.on_tool_finished(1, 0, "run_shell", true, "ok".into(), 5);
         let empty_approvals = VecDeque::new();
         let hl = HighlightCache::default();
-        let split =
-            HorizontalSplit::compute(120, &super::super::layout::InspectorConfig::default())
-                .expect("inline split at 120 cols");
+        let (left_r, _, right_r) = super::super::layout::preset::inline_split_rects(
+            super::super::layout::Rect::new(0, 0, 120, 24),
+            &super::super::layout::InspectorConfig::default(),
+        )
+        .expect("inline split at 120 cols");
+        let split = (left_r.w, right_r.w);
         let split_key = SplitCacheKey {
-            block_left_width: usize::from(split.left.len),
+            block_left_width: usize::from(split.0),
             split_active: true,
-            inline_split_left: split.left.len,
-            inline_split_right: split.right.len,
+            inline_split_left: split.0,
+            inline_split_right: split.1,
             after_turn: AfterTurnPolicy::Fit,
             thoughts_cfg: crate::domain::ThoughtsConfig::default(),
             min_block_rows: inspector::sealed_expanded_block_rows(24),

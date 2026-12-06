@@ -2,10 +2,11 @@
 //! and bulk web chat history clear confirmation modal.
 use super::{resume::ResumeOverlay, CommandSpec};
 use crate::{
-    domain::{Result, ServiceError},
     rpc::{client::RpcRequest, pb},
     tui::{
-        layout::FrameLayout,
+        canvas::{Canvas, StyleBits},
+        hit_map::HitMap,
+        layout::{Placement, Rect},
         reducer::{Activity, EffectSink, State},
         theme::Theme,
         transcript::clip,
@@ -13,21 +14,14 @@ use crate::{
             line_input::LineInput,
             overlay::Overlay,
             simple_menu::{
-                list_nav_key, move_index, render_simple_list, PickerAction, SimpleMenu,
-                SimpleMenuItem,
+                list_nav_key, move_index, render_simple_list, simple_list_placement, PickerAction,
+                SimpleMenu, SimpleMenuItem,
             },
         },
         worker::{Command, RefreshKind, RpcTag, Update},
     },
 };
-use crossterm::{
-    cursor,
-    event::{self, KeyCode, KeyModifiers},
-    queue,
-    style::{self, Stylize},
-    terminal::{self, ClearType},
-};
-use std::io::Write;
+use crossterm::event::{self, KeyCode, KeyModifiers};
 use unicode_width::UnicodeWidthStr;
 
 pub(super) const SPEC: CommandSpec = CommandSpec {
@@ -87,12 +81,21 @@ impl AccountMenuOverlay {
         move_index(&mut self.selected, self.entries.len(), up);
     }
 
+    pub(in crate::tui) fn placement(&self) -> Placement {
+        if self.confirm_delete.is_some() {
+            simple_list_placement(2)
+        } else {
+            simple_list_placement(self.entries.len())
+        }
+    }
+
     pub(in crate::tui) fn render(
         &self,
-        out: &mut impl Write,
-        layout: FrameLayout,
+        canvas: &mut Canvas<'_>,
+        rect: Rect,
+        hit_map: &mut HitMap,
         theme: &Theme,
-    ) -> Result<()> {
+    ) -> Option<(u16, u16)> {
         if let Some((id, idx)) = &self.confirm_delete {
             let delete_label = format!("Delete account {id} (removes managed Chrome profile)");
             let labels = ["Cancel", delete_label.as_str()];
@@ -101,8 +104,9 @@ impl AccountMenuOverlay {
                 false,
                 &labels,
                 *idx,
-                out,
-                layout,
+                canvas,
+                rect,
+                hit_map,
                 theme,
             );
         }
@@ -112,8 +116,9 @@ impl AccountMenuOverlay {
             true,
             &labels,
             self.selected,
-            out,
-            layout,
+            canvas,
+            rect,
+            hit_map,
             theme,
         )
     }
@@ -131,14 +136,22 @@ pub(in crate::tui) struct HistoryClearOverlay {
 }
 
 impl HistoryClearOverlay {
+    pub(in crate::tui) fn placement(&self) -> Placement {
+        Placement::BottomAnchored { max_h: 4 }
+    }
+
     pub(in crate::tui) fn render(
         &self,
-        out: &mut impl Write,
-        layout: FrameLayout,
+        canvas: &mut Canvas<'_>,
+        rect: Rect,
+        _hit_map: &mut HitMap,
         theme: &Theme,
-    ) -> Result<(u16, u16)> {
-        let w = usize::from(layout.width);
-        let top = layout.transcript.end().saturating_sub(4);
+    ) -> Option<(u16, u16)> {
+        if rect.is_empty() {
+            return None;
+        }
+        let w = usize::from(rect.w);
+        canvas.clear(theme.text.into(), theme.background.into());
         let prefix = " Type DELETE, then Enter: ";
         let lines = [
             format!(" Delete ALL {} chats?", self.confirmation.provider),
@@ -147,23 +160,23 @@ impl HistoryClearOverlay {
             format!("{prefix}{}", self.confirmation.typed),
         ];
         for (index, line) in lines.iter().enumerate() {
-            queue!(
-                out,
-                cursor::MoveTo(0, top + index as u16),
-                style::SetBackgroundColor(theme.background),
-                terminal::Clear(ClearType::CurrentLine),
-                style::Print(clip(line, w).with(if index == 0 {
-                    theme.accent
-                } else {
-                    theme.text
-                }))
-            )
-            .map_err(ServiceError::storage)?;
+            if index >= usize::from(rect.h) {
+                break;
+            }
+            let fg = if index == 0 { theme.accent } else { theme.text };
+            canvas.draw_str(
+                0,
+                index as u16,
+                &clip(line, w),
+                fg.into(),
+                theme.background.into(),
+                StyleBits::NONE,
+            );
         }
-        Ok((
-            (prefix.width() + self.confirmation.typed.width()).min(w - 1) as u16,
-            top + 3,
-        ))
+        let col =
+            (prefix.width() + self.confirmation.typed.width()).min(w.saturating_sub(1)) as u16;
+        let row = 3u16.min(rect.h.saturating_sub(1));
+        Some((rect.x + col, rect.y + row))
     }
 }
 
@@ -178,14 +191,22 @@ impl AccountRenamePrompt {
         self.label.insert_char(ch, 64);
     }
 
+    pub(in crate::tui) fn placement(&self) -> Placement {
+        Placement::BottomAnchored { max_h: 3 }
+    }
+
     pub(in crate::tui) fn render(
         &self,
-        out: &mut impl Write,
-        layout: FrameLayout,
+        canvas: &mut Canvas<'_>,
+        rect: Rect,
+        _hit_map: &mut HitMap,
         theme: &Theme,
-    ) -> Result<(u16, u16)> {
-        let w = usize::from(layout.width);
-        let top = layout.transcript.end().saturating_sub(3);
+    ) -> Option<(u16, u16)> {
+        if rect.is_empty() {
+            return None;
+        }
+        let w = usize::from(rect.w);
+        canvas.clear(theme.text.into(), theme.background.into());
         let label_prefix = " › Label (blank clears): ";
         let lines = [
             format!(
@@ -196,21 +217,23 @@ impl AccountRenamePrompt {
             " Enter saves label · ←→ move · Ctrl+U clears · Esc cancels".to_owned(),
         ];
         for (index, line) in lines.iter().enumerate() {
-            queue!(
-                out,
-                cursor::MoveTo(0, top + index as u16),
-                style::SetBackgroundColor(theme.background),
-                terminal::Clear(ClearType::CurrentLine),
-                style::Print(clip(line, w).with(if index == 1 {
-                    theme.accent
-                } else {
-                    theme.text
-                }))
-            )
-            .map_err(ServiceError::storage)?;
+            if index >= usize::from(rect.h) {
+                break;
+            }
+            let fg = if index == 1 { theme.accent } else { theme.text };
+            canvas.draw_str(
+                0,
+                index as u16,
+                &clip(line, w),
+                fg.into(),
+                theme.background.into(),
+                StyleBits::NONE,
+            );
         }
-        let col = (label_prefix.width() + self.label.cursor_width()).min(w - 1) as u16;
-        Ok((col, top + 1))
+        let col =
+            (label_prefix.width() + self.label.cursor_width()).min(w.saturating_sub(1)) as u16;
+        let row = 1u16.min(rect.h.saturating_sub(1));
+        Some((rect.x + col, rect.y + row))
     }
 }
 
@@ -252,14 +275,22 @@ impl AccountAddPrompt {
         self.active_input().insert_char(ch, 64);
     }
 
+    pub(in crate::tui) fn placement(&self) -> Placement {
+        Placement::BottomAnchored { max_h: 4 }
+    }
+
     pub(in crate::tui) fn render(
         &self,
-        out: &mut impl Write,
-        layout: FrameLayout,
+        canvas: &mut Canvas<'_>,
+        rect: Rect,
+        _hit_map: &mut HitMap,
         theme: &Theme,
-    ) -> Result<(u16, u16)> {
-        let w = usize::from(layout.width);
-        let top = layout.transcript.end().saturating_sub(4);
+    ) -> Option<(u16, u16)> {
+        if rect.is_empty() {
+            return None;
+        }
+        let w = usize::from(rect.w);
+        canvas.clear(theme.text.into(), theme.background.into());
         let mark = |f: usize| if self.field == f { "›" } else { " " };
         let provider = format!("   Provider: {}", self.provider_label());
         let id_prefix = format!(" {} Account ID (blank = auto): ", mark(0));
@@ -271,24 +302,30 @@ impl AccountAddPrompt {
             " Enter creates the account (Web providers open Chrome sign-in)".to_owned(),
         ];
         for (index, line) in lines.iter().enumerate() {
-            queue!(
-                out,
-                cursor::MoveTo(0, top + index as u16),
-                style::SetBackgroundColor(theme.background),
-                terminal::Clear(ClearType::CurrentLine),
-                style::Print(clip(line, w).with(if index == self.field + 1 {
-                    theme.accent
-                } else {
-                    theme.text
-                }))
-            )
-            .map_err(ServiceError::storage)?;
+            if index >= usize::from(rect.h) {
+                break;
+            }
+            let fg = if index == self.field + 1 {
+                theme.accent
+            } else {
+                theme.text
+            };
+            canvas.draw_str(
+                0,
+                index as u16,
+                &clip(line, w),
+                fg.into(),
+                theme.background.into(),
+                StyleBits::NONE,
+            );
         }
         let (row, col) = match self.field {
-            0 => (1, id_prefix.width() + self.id.cursor_width()),
-            _ => (2, label_prefix.width() + self.label.cursor_width()),
+            0 => (1u16, id_prefix.width() + self.id.cursor_width()),
+            _ => (2u16, label_prefix.width() + self.label.cursor_width()),
         };
-        Ok((col.min(w - 1) as u16, top + row))
+        let clamped_col = col.min(w.saturating_sub(1)) as u16;
+        let clamped_row = row.min(rect.h.saturating_sub(1));
+        Some((rect.x + clamped_col, rect.y + clamped_row))
     }
 }
 

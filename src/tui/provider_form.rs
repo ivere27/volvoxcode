@@ -11,19 +11,16 @@
 //!   and compact single-column (`< 96` cols) layouts.
 
 use super::{
-    layout::FrameLayout,
-    markdown::{self, Face, Span},
+    canvas::Canvas,
+    hit_map::HitMap,
+    layout::{Placement, Rect},
+    markdown::{Face, Span},
     theme::Theme,
     transcript::clip,
 };
-use crate::{domain::*, rpc::pb};
-use crossterm::{
-    cursor, queue,
-    style::{self, Stylize},
-};
+use crate::rpc::pb;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::io::Write;
 use unicode_width::UnicodeWidthStr;
 
 /// Width threshold for side-by-side Form + Live Preview split layout.
@@ -1323,21 +1320,48 @@ pub(super) fn mask_secret(raw: &str) -> String {
     format!("{prefix}{dots}{suffix}")
 }
 
+/// Declarative placement for the bottom-anchored API Provider form.
+pub(super) fn provider_form_placement(form: &ProviderFormState, workspace: Rect) -> Placement {
+    let w = usize::from(workspace.w);
+    let avail = usize::from(workspace.h);
+    if w < 24 || avail < 4 {
+        return Placement::BottomAnchored { max_h: 0 };
+    }
+    let wide = w >= WIDE_SPLIT_MIN_WIDTH;
+    let left_w = if wide { (w * 60 / 100).max(52) } else { w };
+    let right_w = if wide {
+        w.saturating_sub(left_w + 1)
+    } else {
+        0
+    };
+    let fields = form.visible_fields();
+    let preview_lines = if wide {
+        build_preview_lines(form, right_w)
+    } else {
+        Vec::new()
+    };
+    let max_body = avail.saturating_sub(2).max(1);
+    let desired_body = fields.len().max(preview_lines.len()).min(max_body);
+    Placement::BottomAnchored {
+        max_h: (2 + desired_body) as u16,
+    }
+}
+
 /// Renders the API Provider form as a bottom-anchored overlay (wide 2-col or compact 1-col).
-/// Returns the terminal cursor position `(col, row)` when a text field is focused.
+/// Returns the absolute terminal cursor position `(col, row)` when a text field is focused.
 pub(super) fn render_provider_form(
     form: &ProviderFormState,
+    canvas: &mut Canvas<'_>,
+    rect: Rect,
+    _hit_map: &mut HitMap,
     theme: &Theme,
-    out: &mut impl Write,
-    layout: FrameLayout,
-) -> Result<Option<(u16, u16)>> {
-    let w = usize::from(layout.width);
-    let anchor = layout.transcript.end();
-    let top_bound = layout.transcript.start + u16::from(layout.header.len > 0);
-    let avail = usize::from(anchor.saturating_sub(top_bound));
-    if w < 24 || avail < 4 {
-        return Ok(None);
+) -> Option<(u16, u16)> {
+    let w = usize::from(rect.w);
+    let h = usize::from(rect.h);
+    if w < 24 || h < 3 {
+        return None;
     }
+    canvas.clear(theme.text.into(), theme.background.into());
 
     let wide = w >= WIDE_SPLIT_MIN_WIDTH;
     let left_w = if wide { (w * 60 / 100).max(52) } else { w };
@@ -1355,8 +1379,7 @@ pub(super) fn render_provider_form(
     };
 
     // Reserve 1 header row + 1 footer status/action row.
-    let max_body = avail.saturating_sub(2).max(1);
-    let desired_body = fields.len().max(preview_lines.len()).min(max_body);
+    let desired_body = h.saturating_sub(2).max(1);
 
     // Scroll field list if terminal height is very small.
     let focused_idx = fields.iter().position(|f| *f == form.focused).unwrap_or(0);
@@ -1365,9 +1388,6 @@ pub(super) fn render_provider_form(
     } else {
         0
     };
-
-    let total_height = 1 + desired_body + 1;
-    let top = anchor.saturating_sub(total_height as u16);
 
     // Header row
     let title = if form.editing {
@@ -1378,51 +1398,61 @@ pub(super) fn render_provider_form(
     } else {
         " Add API Provider · ↑↓ field · ←→ select · Ctrl+T test · Ctrl+S save · Esc cancel".into()
     };
-    write_overlay_row(
-        out,
+    canvas.draw_line_padded(
         0,
-        top,
+        0,
         &[Span {
             text: clip(&title, w),
             face: Face::ACCENT_BOLD,
         }],
-        w,
         theme,
-    )?;
+        false,
+        rect.w,
+    );
 
     let mut cursor_pos = None;
+    if wide {
+        canvas.draw_vline(
+            left_w as u16,
+            1,
+            desired_body as u16,
+            '│',
+            theme.subtle.into(),
+            theme.background.into(),
+        );
+    }
 
     for row_i in 0..desired_body {
-        let y = top + 1 + row_i as u16;
+        let local_y = 1 + row_i as u16;
         let (left_spans, row_cursor_col) = match fields.get(field_start + row_i) {
             Some(&field) => build_field_row(form, field, left_w),
             None => (Vec::new(), None),
         };
         if let Some(col) = row_cursor_col {
-            cursor_pos = Some((col.min(left_w.saturating_sub(1)) as u16, y));
+            cursor_pos = Some((
+                rect.x + col.min(left_w.saturating_sub(1)) as u16,
+                rect.y + local_y,
+            ));
         }
 
         if wide {
-            write_overlay_row(out, 0, y, &left_spans, left_w, theme)?;
-            queue!(
-                out,
-                cursor::MoveTo(left_w as u16, y),
-                style::Print("│".with(theme.subtle).on(theme.background))
-            )
-            .map_err(ServiceError::storage)?;
+            let mut left_c = canvas.sub(Rect::new(0, local_y, left_w as u16, 1));
+            left_c.draw_line_padded(0, 0, &left_spans, theme, false, left_w as u16);
             let right_spans = preview_lines.get(row_i).map(Vec::as_slice).unwrap_or(&[]);
-            write_overlay_row(out, (left_w + 1) as u16, y, right_spans, right_w, theme)?;
+            let mut right_c =
+                canvas.sub(Rect::new((left_w + 1) as u16, local_y, right_w as u16, 1));
+            right_c.draw_line_padded(0, 0, right_spans, theme, false, right_w as u16);
         } else {
-            write_overlay_row(out, 0, y, &left_spans, w, theme)?;
+            canvas.draw_line_padded(0, local_y, &left_spans, theme, false, rect.w);
         }
     }
 
     // Bottom status / validation / action bar
-    let footer_y = top + 1 + desired_body as u16;
+    let footer_y = 1 + desired_body as u16;
     let footer_spans = build_footer_row(form, w);
-    write_overlay_row(out, 0, footer_y, &footer_spans, w, theme)?;
+    canvas.draw_line_padded(0, footer_y, &footer_spans, theme, false, rect.w);
 
-    Ok(cursor_pos)
+    cursor_pos
 }
 
 fn build_field_row(
@@ -1817,23 +1847,6 @@ fn build_footer_row(form: &ProviderFormState, width: usize) -> Vec<Span> {
         }
     }
     spans
-}
-
-fn write_overlay_row(
-    out: &mut impl Write,
-    col: u16,
-    y: u16,
-    spans: &[Span],
-    width: usize,
-    theme: &Theme,
-) -> Result<()> {
-    if width == 0 {
-        return Ok(());
-    }
-    queue!(out, cursor::MoveTo(col, y)).map_err(ServiceError::storage)?;
-    markdown::write_clipped_padded_line(out, spans, false, width, width, theme)
-        .map_err(ServiceError::storage)?;
-    Ok(())
 }
 
 #[cfg(test)]

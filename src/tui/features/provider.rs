@@ -1,22 +1,22 @@
 //! Provider configuration (`/provider`), provider switcher menu, and API provider form dispatch.
 use super::CommandSpec;
 use crate::{
-    domain::Result,
     rpc::{client::RpcRequest, pb},
     tui::{
-        layout::FrameLayout,
+        canvas::Canvas,
+        hit_map::HitMap,
+        layout::{Placement, Rect},
         provider_form::{FormAction, ProviderFormState},
         reducer::{Activity, EffectSink, State},
         theme::Theme,
         ui::{
             overlay::Overlay,
-            simple_menu::{list_nav_key, move_index, render_simple_list},
+            simple_menu::{list_nav_key, move_index, render_simple_list, simple_list_placement},
         },
         worker::{Command, RpcTag},
     },
 };
 use crossterm::event::{self, KeyCode};
-use std::io::Write;
 
 pub(super) const SPEC: CommandSpec = CommandSpec {
     name: "/provider",
@@ -73,20 +73,26 @@ impl ProviderMenuOverlay {
         move_index(&mut self.selected, self.entries.len(), up);
     }
 
+    pub(in crate::tui) fn placement(&self) -> Placement {
+        simple_list_placement(self.entries.len())
+    }
+
     pub(in crate::tui) fn render(
         &self,
-        out: &mut impl Write,
-        layout: FrameLayout,
+        canvas: &mut Canvas<'_>,
+        rect: Rect,
+        hit_map: &mut HitMap,
         theme: &Theme,
-    ) -> Result<()> {
+    ) -> Option<(u16, u16)> {
         let labels: Vec<&str> = self.entries.iter().map(ProviderMenuEntry::label).collect();
         render_simple_list(
             &self.title,
             true,
             &labels,
             self.selected,
-            out,
-            layout,
+            canvas,
+            rect,
+            hit_map,
             theme,
         )
     }

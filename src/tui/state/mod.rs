@@ -13,7 +13,7 @@ pub(in crate::tui) use composer::ComposerState;
 pub(in crate::tui) use daemon::WorkspaceAlert;
 pub(in crate::tui) use daemon::{DaemonState, WorkspaceAlertKind};
 pub(in crate::tui) use frame::{
-    ApprovalButtonsHitbox, LastClick, PaintedFrame, SelectionDrag, SelectionTarget,
+    ActiveDividerDrag, FocusTarget, FrameState, LastClick, SelectionDrag, SelectionTarget,
 };
 pub(in crate::tui) use scroll::{ScrollBottomBadge, ScrollState};
 pub(in crate::tui) use session::SessionState;

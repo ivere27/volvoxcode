@@ -6,8 +6,11 @@ use super::{
     highlight::{self, HighlightCache, HighlightLang, Lookup},
     theme::Theme,
 };
-use crossterm::{queue, style};
+#[cfg(test)]
+use crossterm::queue;
+use crossterm::style;
 use std::borrow::Cow;
+#[cfg(test)]
 use std::io::{self, Write};
 use unicode_width::UnicodeWidthChar;
 
@@ -620,7 +623,7 @@ fn syntax_color(role: SyntaxRole, theme: &Theme) -> style::Color {
     }
 }
 
-fn diff_bg_color(diff_bg: DiffBg, theme: &Theme) -> style::Color {
+pub(super) fn diff_bg_color(diff_bg: DiffBg, theme: &Theme) -> style::Color {
     match diff_bg {
         DiffBg::Added => theme.syntax.diff_added_bg,
         DiffBg::Removed => theme.syntax.diff_removed_bg,
@@ -628,7 +631,11 @@ fn diff_bg_color(diff_bg: DiffBg, theme: &Theme) -> style::Color {
     }
 }
 
-fn span_colors(face: Face, theme: &Theme, selected: bool) -> (style::Color, style::Color) {
+pub(super) fn span_colors(
+    face: Face,
+    theme: &Theme,
+    selected: bool,
+) -> (style::Color, style::Color) {
     let custom_fg = face.fg.map(|(r, g, b)| style::Color::Rgb { r, g, b });
     if !selected {
         if face.search_match {
@@ -696,6 +703,7 @@ fn span_colors(face: Face, theme: &Theme, selected: bool) -> (style::Color, styl
     }
 }
 
+#[cfg(test)]
 fn write_styled_line(
     out: &mut impl Write,
     line: &Line,
@@ -731,6 +739,7 @@ fn write_styled_line(
     )
 }
 
+#[cfg(test)]
 pub(super) fn write_spaces(out: &mut impl Write, mut count: usize) -> io::Result<()> {
     const SPACES: &str = "                                                                ";
     while count > 0 {
@@ -741,6 +750,7 @@ pub(super) fn write_spaces(out: &mut impl Write, mut count: usize) -> io::Result
     Ok(())
 }
 
+#[cfg(test)]
 fn write_face_style(
     out: &mut impl Write,
     face: Face,
@@ -770,6 +780,7 @@ fn write_face_style(
 /// with zero intermediate `Vec`/`String` allocations, optionally preceded by a single
 /// indent space and right-padded with spaces up to `pad_to.min(max_width)`.
 /// Returns the number of display columns written (excluding right padding).
+#[cfg(test)]
 pub(super) fn write_clipped_padded_line(
     out: &mut impl Write,
     line: &[Span],
@@ -878,10 +889,12 @@ pub(super) fn write_clipped_padded_line(
     Ok(used)
 }
 
+#[cfg(test)]
 pub(super) fn write_line(out: &mut impl Write, line: &Line, theme: &Theme) -> io::Result<()> {
     write_styled_line(out, line, theme, false)
 }
 
+#[cfg(test)]
 pub(super) fn write_selection(out: &mut impl Write, line: &Line, theme: &Theme) -> io::Result<()> {
     write_styled_line(out, line, theme, true)
 }

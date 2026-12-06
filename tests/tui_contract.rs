@@ -71,11 +71,389 @@ mod unix_pty {
         let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
     }
 
+    #[derive(Clone, Debug)]
+    struct VCell {
+        text: String,
+        /// 0 = wide continuation, 1 = narrow, 2 = wide lead.
+        width: u8,
+    }
+
+    impl VCell {
+        fn blank() -> Self {
+            Self {
+                text: " ".to_owned(),
+                width: 1,
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum AnsiParserState {
+        Ground,
+        Escape,
+        Csi(String),
+        Osc { esc_pending: bool },
+        Dcs { esc_pending: bool },
+        Charset,
+    }
+
+    /// Lightweight virtual terminal screen buffer that accumulates incremental
+    /// ANSI frames (both full-frame redraws and cell-level diff updates).
+    struct VirtualScreen {
+        width: usize,
+        height: usize,
+        cells: Vec<VCell>,
+        cursor_x: usize,
+        cursor_y: usize,
+        in_sync_update: bool,
+        completed_frames: u64,
+        parser: AnsiParserState,
+        last_written_x: Option<usize>,
+        prev_was_zwj: bool,
+    }
+
+    impl VirtualScreen {
+        fn new(width: usize, height: usize) -> Self {
+            Self {
+                width,
+                height,
+                cells: vec![VCell::blank(); width * height],
+                cursor_x: 0,
+                cursor_y: 0,
+                in_sync_update: false,
+                completed_frames: 0,
+                parser: AnsiParserState::Ground,
+                last_written_x: None,
+                prev_was_zwj: false,
+            }
+        }
+
+        fn resize(&mut self, width: usize, height: usize) {
+            self.width = width;
+            self.height = height;
+            self.cells = vec![VCell::blank(); width * height];
+            self.cursor_x = 0;
+            self.cursor_y = 0;
+            self.last_written_x = None;
+            self.prev_was_zwj = false;
+        }
+
+        fn clear_all(&mut self) {
+            for c in &mut self.cells {
+                *c = VCell::blank();
+            }
+        }
+
+        fn repair_overlap(&mut self, x: usize, y: usize) {
+            if x >= self.width || y >= self.height {
+                return;
+            }
+            let idx = y * self.width + x;
+            if self.cells[idx].width == 0 && x > 0 {
+                self.cells[idx - 1] = VCell::blank();
+            } else if self.cells[idx].width == 2 && x + 1 < self.width {
+                self.cells[idx + 1] = VCell::blank();
+            }
+        }
+
+        fn clear_range(&mut self, y: usize, x_start: usize, x_end: usize) {
+            if y >= self.height {
+                return;
+            }
+            let x0 = x_start.min(self.width);
+            let x1 = x_end.min(self.width);
+            if x0 >= x1 {
+                return;
+            }
+            self.repair_overlap(x0, y);
+            self.repair_overlap(x1 - 1, y);
+            let base = y * self.width;
+            for x in x0..x1 {
+                self.cells[base + x] = VCell::blank();
+            }
+        }
+
+        fn feed(&mut self, text: &str) {
+            for ch in text.chars() {
+                let state = std::mem::replace(&mut self.parser, AnsiParserState::Ground);
+                match state {
+                    AnsiParserState::Ground => match ch {
+                        '\x1b' => {
+                            self.parser = AnsiParserState::Escape;
+                            self.last_written_x = None;
+                            self.prev_was_zwj = false;
+                        }
+                        '\r' => {
+                            self.cursor_x = 0;
+                            self.last_written_x = None;
+                            self.prev_was_zwj = false;
+                        }
+                        '\n' => {
+                            if self.cursor_y + 1 < self.height {
+                                self.cursor_y += 1;
+                            }
+                            self.last_written_x = None;
+                            self.prev_was_zwj = false;
+                        }
+                        '\x08' => {
+                            self.cursor_x = self.cursor_x.saturating_sub(1);
+                            self.last_written_x = None;
+                            self.prev_was_zwj = false;
+                        }
+                        c if c.is_control() => {}
+                        c => self.put_char(c),
+                    },
+                    AnsiParserState::Escape => match ch {
+                        '[' => self.parser = AnsiParserState::Csi(String::new()),
+                        ']' => self.parser = AnsiParserState::Osc { esc_pending: false },
+                        'P' | '^' | '_' => {
+                            self.parser = AnsiParserState::Dcs { esc_pending: false }
+                        }
+                        '(' | ')' | '*' | '+' => self.parser = AnsiParserState::Charset,
+                        _ => {}
+                    },
+                    AnsiParserState::Charset => {}
+                    AnsiParserState::Osc { esc_pending } => {
+                        if ch == '\x07' || (esc_pending && ch == '\\') {
+                            // End of OSC.
+                        } else {
+                            self.parser = AnsiParserState::Osc {
+                                esc_pending: ch == '\x1b',
+                            };
+                        }
+                    }
+                    AnsiParserState::Dcs { esc_pending } => {
+                        if ch == '\x07' || (esc_pending && ch == '\\') {
+                            // End of DCS/PM/APC.
+                        } else {
+                            self.parser = AnsiParserState::Dcs {
+                                esc_pending: ch == '\x1b',
+                            };
+                        }
+                    }
+                    AnsiParserState::Csi(mut buf) => {
+                        if ('@'..='~').contains(&ch) {
+                            self.handle_csi(&buf, ch);
+                        } else {
+                            buf.push(ch);
+                            self.parser = AnsiParserState::Csi(buf);
+                        }
+                    }
+                }
+            }
+        }
+
+        fn put_char(&mut self, ch: char) {
+            if self.cursor_y >= self.height {
+                return;
+            }
+            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if cw == 0 || self.prev_was_zwj {
+                if let Some(x) = self.last_written_x {
+                    let idx = self.cursor_y * self.width + x;
+                    self.cells[idx].text.push(ch);
+                    self.prev_was_zwj = ch == '\u{200D}';
+                    return;
+                }
+            }
+            if cw == 0 || self.cursor_x >= self.width {
+                return;
+            }
+            let x = self.cursor_x;
+            let y = self.cursor_y;
+            if cw == 2 {
+                if x + 1 >= self.width {
+                    return;
+                }
+                self.repair_overlap(x, y);
+                self.repair_overlap(x + 1, y);
+                let idx = y * self.width + x;
+                self.cells[idx] = VCell {
+                    text: ch.to_string(),
+                    width: 2,
+                };
+                self.cells[idx + 1] = VCell {
+                    text: String::new(),
+                    width: 0,
+                };
+                self.last_written_x = Some(x);
+                self.prev_was_zwj = false;
+                self.cursor_x = x + 2;
+            } else {
+                self.repair_overlap(x, y);
+                let idx = y * self.width + x;
+                self.cells[idx] = VCell {
+                    text: ch.to_string(),
+                    width: 1,
+                };
+                self.last_written_x = Some(x);
+                self.prev_was_zwj = false;
+                self.cursor_x = x + 1;
+            }
+        }
+
+        fn handle_csi(&mut self, params: &str, final_ch: char) {
+            if let Some(priv_params) = params.strip_prefix('?') {
+                match (priv_params, final_ch) {
+                    ("2026", 'h') => self.in_sync_update = true,
+                    ("2026", 'l') => {
+                        self.in_sync_update = false;
+                        self.completed_frames = self.completed_frames.saturating_add(1);
+                    }
+                    ("1049", 'h') | ("1049", 'l') => {
+                        self.clear_all();
+                        self.cursor_x = 0;
+                        self.cursor_y = 0;
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            let nums: Vec<usize> = if params.is_empty() {
+                Vec::new()
+            } else {
+                params
+                    .split(';')
+                    .map(|p| p.parse::<usize>().unwrap_or(0))
+                    .collect()
+            };
+            let p0 = nums.first().copied().unwrap_or(0);
+            let p1 = nums.get(1).copied().unwrap_or(0);
+            match final_ch {
+                'H' | 'f' => {
+                    let row = p0.max(1).saturating_sub(1);
+                    let col = p1.max(1).saturating_sub(1);
+                    self.cursor_y = row.min(self.height.saturating_sub(1));
+                    self.cursor_x = col.min(self.width.saturating_sub(1));
+                }
+                'A' => self.cursor_y = self.cursor_y.saturating_sub(p0.max(1)),
+                'B' => {
+                    self.cursor_y = (self.cursor_y + p0.max(1)).min(self.height.saturating_sub(1))
+                }
+                'C' => {
+                    self.cursor_x = (self.cursor_x + p0.max(1)).min(self.width.saturating_sub(1))
+                }
+                'D' => self.cursor_x = self.cursor_x.saturating_sub(p0.max(1)),
+                'G' => {
+                    self.cursor_x = p0
+                        .max(1)
+                        .saturating_sub(1)
+                        .min(self.width.saturating_sub(1))
+                }
+                'd' => {
+                    self.cursor_y = p0
+                        .max(1)
+                        .saturating_sub(1)
+                        .min(self.height.saturating_sub(1))
+                }
+                'J' => match p0 {
+                    0 => {
+                        self.clear_range(self.cursor_y, self.cursor_x, self.width);
+                        for y in (self.cursor_y + 1)..self.height {
+                            self.clear_range(y, 0, self.width);
+                        }
+                    }
+                    1 => {
+                        for y in 0..self.cursor_y {
+                            self.clear_range(y, 0, self.width);
+                        }
+                        self.clear_range(self.cursor_y, 0, self.cursor_x + 1);
+                    }
+                    2 | 3 => self.clear_all(),
+                    _ => {}
+                },
+                'K' => match p0 {
+                    0 => self.clear_range(self.cursor_y, self.cursor_x, self.width),
+                    1 => self.clear_range(self.cursor_y, 0, self.cursor_x + 1),
+                    2 => self.clear_range(self.cursor_y, 0, self.width),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        fn raw_row_text(&self, row_0based: usize) -> String {
+            if row_0based >= self.height {
+                return String::new();
+            }
+            let base = row_0based * self.width;
+            let mut out = String::with_capacity(self.width);
+            for c in &self.cells[base..base + self.width] {
+                if c.width == 0 {
+                    continue;
+                }
+                out.push_str(&c.text);
+            }
+            out
+        }
+
+        fn row_text(&self, row_0based: usize) -> String {
+            self.raw_row_text(row_0based)
+                .trim_end_matches(' ')
+                .to_owned()
+        }
+
+        fn snapshot(&self, raw: String) -> FrameSnapshot {
+            let rows: Vec<String> = (0..self.height).map(|r| self.row_text(r)).collect();
+            let screen_text = (0..self.height)
+                .map(|r| self.raw_row_text(r))
+                .collect::<Vec<_>>()
+                .join("\n");
+            FrameSnapshot {
+                raw,
+                rows,
+                screen_text,
+            }
+        }
+
+        fn contains_text(&self, needle: &str) -> bool {
+            let joined: String = (0..self.height)
+                .map(|r| self.raw_row_text(r))
+                .collect::<Vec<_>>()
+                .join("\n");
+            joined.contains(needle)
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct FrameSnapshot {
+        raw: String,
+        rows: Vec<String>,
+        screen_text: String,
+    }
+
+    impl FrameSnapshot {
+        fn contains(&self, needle: &str) -> bool {
+            if is_raw_ansi_needle(needle) {
+                self.raw.contains(needle)
+            } else {
+                self.screen_text.contains(needle) || self.raw.contains(needle)
+            }
+        }
+
+        fn raw(&self) -> &str {
+            &self.raw
+        }
+    }
+
+    impl std::fmt::Display for FrameSnapshot {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}", self.screen_text)
+        }
+    }
+
+    fn is_raw_ansi_needle(needle: &str) -> bool {
+        needle.contains('\x1b') || needle.contains("48;2;") || needle.contains("38;2;")
+    }
+
     struct PtyHarness {
         master: libc::c_int,
         child: Child,
         output: String,
         pending_utf8: Vec<u8>,
+        screen: VirtualScreen,
+        pending_frame_after_input: bool,
+        input_frame_watermark: u64,
     }
 
     impl PtyHarness {
@@ -176,6 +554,9 @@ mod unix_pty {
                 child,
                 output: String::new(),
                 pending_utf8: Vec::new(),
+                screen: VirtualScreen::new(110, 26),
+                pending_frame_after_input: false,
+                input_frame_watermark: 0,
             }
         }
 
@@ -185,6 +566,7 @@ mod unix_pty {
                 match std::str::from_utf8(&self.pending_utf8) {
                     Ok(valid) => {
                         self.output.push_str(valid);
+                        self.screen.feed(valid);
                         self.pending_utf8.clear();
                         break;
                     }
@@ -194,11 +576,13 @@ mod unix_pty {
                             let valid =
                                 std::str::from_utf8(&self.pending_utf8[..valid_len]).unwrap();
                             self.output.push_str(valid);
+                            self.screen.feed(valid);
                             self.pending_utf8.drain(..valid_len);
                             continue;
                         }
                         if let Some(err_len) = e.error_len() {
                             self.output.push('\u{FFFD}');
+                            self.screen.feed("\u{FFFD}");
                             self.pending_utf8.drain(..err_len);
                         } else {
                             break;
@@ -247,15 +631,27 @@ mod unix_pty {
             }
         }
 
-        fn wait_for(&mut self, text: &str) -> String {
+        fn wait_for(&mut self, text: &str) -> FrameSnapshot {
             let start = self.output.len();
             let until = Instant::now() + Duration::from_secs(5);
+            let raw_needle = is_raw_ansi_needle(text);
             loop {
                 let eof = self.drain_output();
-                let complete_frame =
-                    self.output.rfind("\x1b[?2026h") <= self.output.rfind("\x1b[?2026l");
-                if self.output[start..].contains(text) && complete_frame {
-                    return self.output[start..].to_string();
+                let complete_frame = !self.screen.in_sync_update;
+                let frame_ready = !self.pending_frame_after_input
+                    || self.screen.completed_frames > self.input_frame_watermark;
+                let matched = if raw_needle {
+                    self.output[start..].contains(text) && (complete_frame || eof)
+                } else {
+                    complete_frame
+                        && frame_ready
+                        && (self.screen.contains_text(text) || self.output[start..].contains(text))
+                };
+                if matched {
+                    if !raw_needle {
+                        self.pending_frame_after_input = false;
+                    }
+                    return self.screen.snapshot(self.output[start..].to_string());
                 }
                 if eof {
                     break;
@@ -275,17 +671,22 @@ mod unix_pty {
                 Ok(None) => String::new(),
                 Err(err) => format!(" (try_wait failed: {err})"),
             };
+            let snap = self.screen.snapshot(String::new());
             let tail_start = self.output.len().saturating_sub(1800);
             let tail_start = (tail_start..=self.output.len())
                 .find(|&i| self.output.is_char_boundary(i))
                 .unwrap_or(self.output.len());
             panic!(
-                "Missing {text:?}{exit_note}: {}",
+                "Missing {text:?}{exit_note}\n--- VirtualScreen ---\n{}\n--- Raw tail ---\n{}",
+                snap.screen_text,
                 &self.output[tail_start..]
             );
         }
 
-        fn send(&self, text: &str) {
+        fn send(&mut self, text: &str) {
+            let _ = self.drain_output();
+            self.input_frame_watermark = self.screen.completed_frames;
+            self.pending_frame_after_input = true;
             let until = Instant::now() + Duration::from_secs(5);
             let mut data = text.as_bytes();
             while !data.is_empty() {
@@ -331,7 +732,11 @@ mod unix_pty {
             }
         }
 
-        fn resize(&self, columns: u16) {
+        fn resize(&mut self, columns: u16) {
+            let _ = self.drain_output();
+            self.screen.resize(usize::from(columns), 26);
+            self.input_frame_watermark = self.screen.completed_frames;
+            self.pending_frame_after_input = true;
             let ws = libc::winsize {
                 ws_row: 26,
                 ws_col: columns,
@@ -397,79 +802,15 @@ mod unix_pty {
         }
     }
 
-    fn strip_csi(input: &str) -> String {
-        let mut out = String::with_capacity(input.len());
-        let bytes = input.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-                i += 2;
-                while i < bytes.len() && matches!(bytes[i], b'0'..=b'9' | b';' | b'?') {
-                    i += 1;
-                }
-                while i < bytes.len() && matches!(bytes[i], 0x20..=0x2f) {
-                    i += 1;
-                }
-                if i < bytes.len() && matches!(bytes[i], 0x40..=0x7e) {
-                    i += 1;
-                }
-                continue;
-            }
-            let ch = input[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-        out
+    fn frame(snap: &FrameSnapshot) -> String {
+        snap.screen_text.clone()
     }
 
-    fn latest_frame(text: &str) -> &str {
-        text.rsplit_once("\x1b[?2026h")
-            .or_else(|| text.rsplit_once("\x1b[1;1H\x1b[J"))
-            .map_or(text, |(_, rest)| rest)
-    }
-
-    fn frame(text: &str) -> String {
-        strip_csi(latest_frame(text))
-    }
-
-    fn screen_row(text: &str, row: usize) -> String {
-        let latest = latest_frame(text);
-        let bytes = latest.as_bytes();
-        let mut moves: Vec<(usize, usize, usize, usize)> = Vec::new();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-                let start = i;
-                let mut j = i + 2;
-                while j < bytes.len() && bytes[j].is_ascii_digit() {
-                    j += 1;
-                }
-                if j > i + 2 && j < bytes.len() && bytes[j] == b';' {
-                    let r_end = j;
-                    j += 1;
-                    let c_start = j;
-                    while j < bytes.len() && bytes[j].is_ascii_digit() {
-                        j += 1;
-                    }
-                    if j > c_start && j < bytes.len() && bytes[j] == b'H' {
-                        let r: usize = latest[i + 2..r_end].parse().unwrap();
-                        let c: usize = latest[c_start..j].parse().unwrap();
-                        moves.push((start, j + 1, r, c));
-                        i = j + 1;
-                        continue;
-                    }
-                }
-            }
-            i += 1;
-        }
-        for idx in (0..moves.len()).rev() {
-            let (_, body_start, r, c) = moves[idx];
-            if (r, c) == (row, 1) {
-                let end = moves.get(idx + 1).map_or(latest.len(), |m| m.0);
-                return frame(&latest[body_start..end]);
-            }
-        }
-        String::new()
+    fn screen_row(snap: &FrameSnapshot, row: usize) -> String {
+        row.checked_sub(1)
+            .and_then(|idx| snap.rows.get(idx))
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn cells(text: &str) -> usize {
@@ -597,23 +938,61 @@ mod unix_pty {
             assert!(frame(&rendered).contains(expected), "{keys:?}: {rendered}");
         }
 
+        // Large bracketed paste burst (12 KB across PTY chunks) must drain completely
+        // without requiring an additional keypress (#1142).
+        let large_paste = format!("\x1b[200~{}\x1b[201~", "p".repeat(12_000));
+        pty.send("\x05\x15");
+        pty.send(&large_paste);
+        let pasted_rendered = pty.wait_for("[Pasted Content 12000 chars]");
+        assert!(frame(&pasted_rendered).contains("[Pasted Content 12000 chars]"));
+
         pty.send("\x05\x15Keep this draft");
         pty.wait_for("Keep this draft");
-        for _ in 0..3 {
-            // Recover from terminal resets even when no key reaches the app.
-            let refresh = pty.wait_for("\x1b[?1006h");
-            assert!(refresh.contains("\x1b[?2004h"));
-            assert!(
-                !refresh.contains("\x1b[2J"),
-                "mode refresh must not accumulate terminal rows"
-            );
-            assert!(
-                !refresh.contains("\x1b[3J"),
-                "mode refresh must not purge shell scrollback"
-            );
-        }
+
+        // Zero-idle-CPU: idle periods must NOT emit periodic 500ms mode-refresh spam.
+        let _ = pty.drain_output();
+        let idle_start = pty.output.len();
+        std::thread::sleep(Duration::from_millis(700));
+        let _ = pty.drain_output();
+        let idle_delta = &pty.output[idle_start..];
+        assert!(
+            !idle_delta.contains("\x1b[?1006h") && !idle_delta.contains("\x1b[?2004h"),
+            "idle TUI must not emit periodic input mode refreshes, got: {idle_delta:?}"
+        );
+
+        // Event-driven recovery #1: FocusGained (`\x1b[I`) restores mouse & paste modes
+        // without clearing the screen or losing the draft.
+        pty.send("\x1b[I");
+        let focus_refresh = pty.wait_for("\x1b[?1006h");
+        assert!(focus_refresh.contains("\x1b[?2004h"));
+        assert!(
+            !focus_refresh.contains("\x1b[2J"),
+            "mode refresh must not accumulate terminal rows"
+        );
+        assert!(
+            !focus_refresh.contains("\x1b[3J"),
+            "mode refresh must not purge shell scrollback"
+        );
+        assert!(frame(&focus_refresh).contains("Keep this draft"));
+
+        // Event-driven recovery #2: SIGWINCH Resize restores modes and reflows cleanly.
+        pty.resize(90);
+        let resize_refresh = pty.wait_for("\x1b[?1006h");
+        assert!(resize_refresh.contains("\x1b[?2004h"));
+        assert!(!resize_refresh.contains("\x1b[2J"));
+        assert!(!resize_refresh.contains("\x1b[3J"));
+        let resized_frame = pty.wait_for("Keep this draft");
+        assert!(frame(&resized_frame).contains("Keep this draft"));
+
+        // Instant clean shutdown via Ctrl+D must join the blocking reader promptly.
+        let exit_started = Instant::now();
         pty.send("\x05\x15\x04");
         assert_eq!(pty.wait_exit(), 0);
+        assert!(
+            exit_started.elapsed() < Duration::from_secs(3),
+            "Ctrl+D exit should be prompt, took {:?}",
+            exit_started.elapsed()
+        );
         let observations: Value =
             serde_json::from_str(&fs::read_to_string(state.join("observations.json")).unwrap())
                 .unwrap();
@@ -1205,10 +1584,11 @@ mod unix_pty {
         pty.send("/copy\r");
         let requested = pty.wait_for("Copy request sent to terminal");
         let marker = "\x1b]52;c;";
-        let start = requested.find(marker).expect("OSC52 prefix") + marker.len();
-        let end = requested[start..].find('\x07').expect("OSC52 BEL") + start;
+        let raw = requested.raw();
+        let start = raw.find(marker).expect("OSC52 prefix") + marker.len();
+        let end = raw[start..].find('\x07').expect("OSC52 BEL") + start;
         let decoded = base64::engine::general_purpose::STANDARD
-            .decode(&requested[start..end])
+            .decode(&raw[start..end])
             .unwrap();
         let expected_resp = observations()["saved_agents"][0]["result"]["final_response"]
             .as_str()

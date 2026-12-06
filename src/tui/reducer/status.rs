@@ -1,6 +1,6 @@
 use super::State;
 use crate::{rpc::pb, tui::transcript::clip};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 fn status_visible_changed(prev: Option<&pb::HostStatus>, next: &pb::HostStatus) -> bool {
     let Some(p) = prev else {
@@ -156,7 +156,7 @@ impl State {
     pub(in crate::tui) fn runtime_details(&self) -> String {
         let age = self.daemon.last_status_at.map(|at| at.elapsed());
         let stale = self.daemon.status_disconnected
-            || age.is_some_and(|elapsed| elapsed > Duration::from_secs(5));
+            || age.is_some_and(|elapsed| elapsed > self.daemon.status_stale_after());
         let runtime = self.daemon.status.as_ref().and_then(|s| s.runtime.as_ref());
         let health = if self.daemon.status_disconnected {
             "disconnected"
