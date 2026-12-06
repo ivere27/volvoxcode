@@ -1,0 +1,1352 @@
+use super::*;
+
+#[test]
+fn subagent_dynamic_status_lines_appear_update_and_disappear_on_completion() {
+    let mut state = State::new(PromptOptions::default());
+    apply(
+        &mut state,
+        Update::Started {
+            id: "master-run".into(),
+            conversation_id: "master-run".into(),
+        },
+    );
+    assert_eq!(state.subagent_rows(26), 0);
+    assert!(state.subagent_status_lines(100).is_empty());
+
+    // Spawn two concurrent worker sub-agents.
+    apply(
+        &mut state,
+        ev_subagent(
+            1,
+            "sub-1",
+            "Trace auth flow",
+            "started",
+            "Inspect src/auth.rs",
+        ),
+    );
+    apply(
+        &mut state,
+        ev_subagent(
+            2,
+            "sub-2",
+            "Run RPC contract",
+            "started",
+            "Inspect tests/rpc_contract.rs",
+        ),
+    );
+    assert_eq!(state.subagent_rows(26), 2);
+    let lines = state.subagent_status_lines(100);
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains("worker #1 [Trace auth flow] · starting"));
+    assert!(lines[1].contains("worker #2 [Run RPC contract] · starting"));
+
+    // Progress updates individual worker line in place.
+    apply(
+        &mut state,
+        ev_subagent(
+            3,
+            "sub-1",
+            "Trace auth flow",
+            "step 2",
+            "read_file src/auth.rs",
+        ),
+    );
+    let lines = state.subagent_status_lines(100);
+    assert!(lines[0].contains("worker #1 [Trace auth flow] · step 2 · read_file src/auth.rs"));
+
+    // When worker #1 finishes, its line is removed immediately and only 1 line remains.
+    apply(
+        &mut state,
+        ev_subagent(4, "sub-1", "Trace auth flow", "completed", ""),
+    );
+    assert_eq!(state.subagent_rows(26), 1);
+    let lines = state.subagent_status_lines(100);
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains("[Run RPC contract]"));
+
+    // When worker #2 finishes, all dynamic sub-agent lines disappear.
+    apply(
+        &mut state,
+        ev_subagent(5, "sub-2", "Run RPC contract", "completed", ""),
+    );
+    assert_eq!(state.subagent_rows(26), 0);
+    assert!(state.subagent_status_lines(100).is_empty());
+}
+
+#[test]
+fn thinking_stage_updates_phase_and_transient_preview_without_debug_mode() {
+    let mut state = State::new(PromptOptions::default());
+    assert_eq!(state.debug.level, 0);
+
+    apply(
+        &mut state,
+        Update::Started {
+            id: "job-think".into(),
+            conversation_id: "job-think".into(),
+        },
+    );
+    let mut initial_frame = Vec::new();
+    state.render_frame(&mut initial_frame, 100, 24).unwrap();
+    let initial_rendered = String::from_utf8(initial_frame).unwrap();
+    assert!(initial_rendered.contains("working... · Esc: interrupt"));
+    assert!(!state.status_text(120).contains("running"));
+
+    apply(
+        &mut state,
+        ev_stage(
+            1,
+            "job-think",
+            "thinking",
+            "Gemini Web thinking (42s): Analyzing build.rs",
+        ),
+    );
+    assert_eq!(state.activity.label(), "thinking (42s): Analyzing build.rs");
+    assert_eq!(
+        state.turn.thinking_preview,
+        "Gemini Web thinking (42s): Analyzing build.rs"
+    );
+    // Bottom status bar does not duplicate live thinking text.
+    assert!(!state.status_text(120).contains("thinking"));
+    // Transcript itself stays clean (no duplicate "○ Gemini Web thinking" row).
+    let preview_lines: String = state
+        .transcript_lines(100)
+        .into_iter()
+        .flat_map(|line| line.into_iter().map(|s| s.text))
+        .collect();
+    assert!(!preview_lines.contains("Gemini Web thinking"));
+
+    apply(&mut state, ev_text_delta(2, "job-think", "Answer starts"));
+    assert!(state.turn.thinking_preview.is_empty());
+    let stream_lines: String = state
+        .transcript_lines(100)
+        .into_iter()
+        .flat_map(|line| line.into_iter().map(|s| s.text))
+        .collect();
+    assert!(!stream_lines.contains("Gemini Web thinking (42s)"));
+    assert!(stream_lines.contains("Answer starts"));
+}
+
+#[test]
+fn live_thinking_line_appears_above_prompt_in_rendered_frame() {
+    let mut state = State::new(PromptOptions::default());
+    apply(
+        &mut state,
+        Update::Started {
+            id: "job-live-think".into(),
+            conversation_id: "job-live-think".into(),
+        },
+    );
+    apply(
+        &mut state,
+        ev_stage(
+            1,
+            "job-live-think",
+            "thinking",
+            "Gemini Web thinking (7s): Inspecting Cargo dependencies",
+        ),
+    );
+    let mut frame = Vec::new();
+    state.render_frame(&mut frame, 100, 24).unwrap();
+    let rendered = String::from_utf8(frame).unwrap();
+    let matches = rendered
+        .matches("thinking (7s): Inspecting Cargo dependencies")
+        .count();
+    assert_eq!(
+        matches, 1,
+        "expected thinking text exactly once (above prompt), count={matches}"
+    );
+    assert!(rendered.contains("thinking (7s): Inspecting Cargo dependencies · Esc: interrupt"));
+}
+
+#[test]
+fn tool_approval_batch_review_hint_input_scroll_and_repeat_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = PromptOptions {
+        workspace: dir.path().into(),
+        account: "default".into(),
+        agent: true,
+        yolo: false,
+        ..Default::default()
+    };
+    opts.policy.set_pack(crate::core::model::PACK_FS_EDIT, true);
+    opts.policy.set_pack(crate::core::model::PACK_SHELL, true);
+    assert!(opts
+        .agent_request("task".into(), None)
+        .policy_override
+        .as_ref()
+        .is_some_and(|p| !p.is_yolo()));
+    opts.yolo = true;
+    assert!(opts
+        .agent_request("task".into(), None)
+        .policy_override
+        .as_ref()
+        .is_some_and(|p| p.is_yolo()));
+
+    let mut state = State::new(PromptOptions {
+        workspace: dir.path().into(),
+        account: "default".into(),
+        agent: true,
+        yolo: false,
+        ..Default::default()
+    });
+    let (mut tx, rx) = mpsc::sync_channel(16);
+    apply(
+        &mut state,
+        Update::Started {
+            id: "agent-ap".into(),
+            conversation_id: "conv-ap".into(),
+        },
+    );
+
+    // 1. Batch tool_approval_requested populates ToolBlock without duplicate transcript dump.
+    apply(
+        &mut state,
+        ev_approval(
+            1,
+            "ap-1",
+            1,
+            None,
+            &[
+                (
+                    "edit_file",
+                    json!({"path": "src/main.rs", "old_text": "old_line()", "new_text": "new_line()"}),
+                ),
+                ("run_shell", json!({"command": "cargo check"})),
+            ],
+        ),
+    );
+    assert_eq!(state.turn.tool_approvals.len(), 1);
+    assert_eq!(
+        state.activity,
+        Activity::AwaitingApproval { has_always: true }
+    );
+    assert!(!state.needs_animation());
+    assert!(
+        !state.logs().contains("Review 2 tool(s)"),
+        "legacy duplicate approval dump must not appear in transcript logs"
+    );
+    let active_block = state.tool_blocks.active_block().expect("active tool block");
+    assert_eq!(active_block.items.len(), 2);
+    assert_eq!(active_block.items[0].as_tool().unwrap().tool, "edit_file");
+    assert_eq!(active_block.items[1].as_tool().unwrap().tool, "run_shell");
+
+    // Wide split (100 cols) renders tool list + continuous right Inspector Live Feed with BOTH pending tools!
+    let mut wide_ap = Vec::new();
+    state.render_frame(&mut wide_ap, 100, 24).unwrap();
+    let wide_str = String::from_utf8(wide_ap).unwrap();
+    assert!(wide_str.contains("edit_file"));
+    assert!(wide_str.contains("run_shell"));
+    assert!(wide_str.contains("approve 2 tools"));
+    assert!(wide_str.contains("old_line()") && wide_str.contains("cargo check"));
+
+    // Narrow single-column (< min_split_width) renders safe inline approval preview + Ctrl+O hint.
+    let mut narrow_ap = Vec::new();
+    state.render_frame(&mut narrow_ap, 80, 24).unwrap();
+    let narrow_ap_str = String::from_utf8(narrow_ap).unwrap();
+    assert!(narrow_ap_str.contains("- old_line()"));
+    assert!(narrow_ap_str.contains("+ new_line()"));
+    assert!(narrow_ap_str.contains("$ cargo check"));
+    assert!(narrow_ap_str.contains("Ctrl+O: full view"));
+
+    // 2. Queued subagent approval shows queued count in hint bar; rendered frame displays [Y]/[N].
+    apply(
+        &mut state,
+        ev_approval(
+            2,
+            "ap-2",
+            2,
+            Some("worker: scan"),
+            &[("read_file", json!({"path": "Cargo.toml"}))],
+        ),
+    );
+    assert_eq!(state.turn.tool_approvals.len(), 2);
+
+    let mut frame = Vec::new();
+    state.render_frame(&mut frame, 100, 24).unwrap();
+    let frame_str = String::from_utf8(frame).unwrap();
+    assert!(frame_str.contains("[Y] Approve"));
+    assert!(frame_str.contains("[N] Reject"));
+    assert!(frame_str.contains("2 tools"));
+    assert!(frame_str.contains("(+1 queued)"));
+
+    // 3. KeyEventKind::Repeat on 'y' must neither respond nor insert into editor.
+    let repeat_y = event::KeyEvent {
+        code: KeyCode::Char('y'),
+        modifiers: KeyModifiers::NONE,
+        kind: event::KeyEventKind::Repeat,
+        state: event::KeyEventState::NONE,
+    };
+    assert!(!crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(repeat_y),
+        &mut tx
+    )
+    .unwrap());
+    assert!(rx.try_recv().is_err());
+    assert!(state.composer.editor.text.is_empty());
+    assert_eq!(state.turn.tool_approvals.len(), 2);
+
+    // 4. Press 'Y' approves only the front batch ("ap-1"), leaving "ap-2" queued; Press 'n' rejects "ap-2".
+    let press_upper_y = event::KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::NONE);
+    crate::tui::input_loop::handle_input(&mut state, event::Event::Key(press_upper_y), &mut tx)
+        .unwrap();
+    match unwrap_rpc(rx.try_recv().unwrap()).1 {
+        RpcRequest::Respond(pb::RespondInteractionRequest {
+            interaction_id,
+            decision: Some(pb::respond_interaction_request::Decision::ToolApproval(d)),
+            ..
+        }) => {
+            assert_eq!(interaction_id, "ap-1");
+            assert_eq!(d.action, pb::ApprovalAction::AllowOnce as i32);
+        }
+        _ => panic!("expected Respond AllowOnce for ap-1"),
+    }
+    assert!(state.composer.editor.text.is_empty());
+    assert_eq!(state.turn.tool_approvals.len(), 1);
+    assert_eq!(
+        state.activity,
+        Activity::AwaitingApproval { has_always: false }
+    );
+
+    // Replay of resolved event for ap-1 is suppressed via answered_approvals.
+    let logs_before_replay = state.logs();
+    apply(&mut state, ev_approval_resolved(3, "ap-1", true));
+    assert_eq!(state.logs(), logs_before_replay);
+
+    let press_n = event::KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE);
+    crate::tui::input_loop::handle_input(&mut state, event::Event::Key(press_n), &mut tx).unwrap();
+    match unwrap_rpc(rx.try_recv().unwrap()).1 {
+        RpcRequest::Respond(pb::RespondInteractionRequest {
+            interaction_id,
+            decision: Some(pb::respond_interaction_request::Decision::ToolApproval(d)),
+            ..
+        }) => {
+            assert_eq!(interaction_id, "ap-2");
+            assert_eq!(d.action, pb::ApprovalAction::Deny as i32);
+        }
+        _ => panic!("expected Respond Deny for ap-2"),
+    }
+    assert!(state.turn.tool_approvals.is_empty());
+    assert_eq!(state.activity, Activity::Thinking(None));
+    assert_eq!(
+        state.tool_blocks.active_block().unwrap().items[2].status(),
+        crate::tui::inspector::ToolStatus::Rejected
+    );
+
+    // 5. While pending, scrolling up keeps BOTH [Y]/[N] and clickable scroll-bottom button, and Esc cancels.
+    for i in 1..=30 {
+        state.log(&format!("context line {i}"));
+    }
+    apply(
+        &mut state,
+        ev_approval(
+            4,
+            "ap-3",
+            3,
+            None,
+            &[("write_file", json!({"path": "x.txt", "content": "hi"}))],
+        ),
+    );
+    state.scroll_transcript(true, 8, 100, 20);
+    let mut scrolled_frame = Vec::new();
+    state.render_frame(&mut scrolled_frame, 100, 20).unwrap();
+    let scrolled_str = String::from_utf8(scrolled_frame).unwrap();
+    assert!(scrolled_str.contains("[Y] Approve"));
+    assert!(scrolled_str.contains("[N] Reject"));
+    assert!(
+        scrolled_str.contains("[ ↓ "),
+        "expected scroll button alongside approval hint while scrolled up"
+    );
+    let (btn_row, btn_col, _) = state
+        .frame
+        .scroll_bottom_button
+        .expect("clickable bottom button must remain active while approval pending");
+    state.transcript_mouse(event::MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: btn_col,
+        row: btn_row,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(state.scroll.offset, 0);
+
+    let esc = event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    crate::tui::input_loop::handle_input(&mut state, event::Event::Key(esc), &mut tx).unwrap();
+    assert!(matches!(
+        unwrap_rpc(rx.try_recv().unwrap()).1,
+        RpcRequest::CancelRun(pb::CancelRunRequest { session_id, .. }) if session_id == "agent-ap"
+    ));
+}
+
+#[test]
+fn tool_approval_shortcut_ignored_while_typing_and_duplicate_or_narrow_handled() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = State::new(PromptOptions {
+        workspace: dir.path().into(),
+        account: "default".into(),
+        agent: true,
+        yolo: false,
+        ..Default::default()
+    });
+    let (mut tx, rx) = mpsc::sync_channel(16);
+    apply(
+        &mut state,
+        Update::Started {
+            id: "agent-guard".into(),
+            conversation_id: "conv-guard".into(),
+        },
+    );
+
+    let make_req = || {
+        ev_approval(
+            1,
+            "ap-dup",
+            1,
+            None,
+            &[("run_shell", json!({"command": "cargo test"}))],
+        )
+    };
+    apply(&mut state, make_req());
+    let logs_once = state.logs();
+    let item_count_once = state.tool_blocks.active_block().unwrap().items.len();
+    // Duplicate approval_id must not re-log, enqueue, or duplicate ToolBlock items.
+    apply(&mut state, make_req());
+    assert_eq!(state.turn.tool_approvals.len(), 1);
+    assert_eq!(state.logs(), logs_once);
+    assert_eq!(
+        state.tool_blocks.active_block().unwrap().items.len(),
+        item_count_once
+    );
+
+    // Typing 'y' while composer already has draft text must not approve the tool batch.
+    state.composer.editor.set("please check ".into());
+    let press_y = event::KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+    crate::tui::input_loop::handle_input(&mut state, event::Event::Key(press_y), &mut tx).unwrap();
+    assert!(rx.try_recv().is_err());
+    assert_eq!(state.turn.tool_approvals.len(), 1);
+    assert!(state.composer.editor.text.ends_with('y'));
+
+    // Narrow scrolled frame must still show [Y] Approve / [N] Reject instead of hiding behind scroll badge.
+    for i in 1..=25 {
+        state.log(&format!("line {i}"));
+    }
+    state.scroll_transcript(true, 6, 36, 16);
+    let mut narrow_frame = Vec::new();
+    state.render_frame(&mut narrow_frame, 36, 16).unwrap();
+    let narrow_str = String::from_utf8(narrow_frame).unwrap();
+    assert!(narrow_str.contains("[Y] Approve"));
+    assert!(narrow_str.contains("[N] Reject"));
+}
+
+#[test]
+fn inspector_block_sealing_preserves_multistep_prose_and_merges_consecutive_tools() {
+    let mut state = State::new(PromptOptions::default());
+    apply(
+        &mut state,
+        Update::Started {
+            id: "run-order".into(),
+            conversation_id: "conv-order".into(),
+        },
+    );
+    state.push_entry("› Inspect files", Entry::Prompt("Inspect files".into()));
+
+    // Consecutive tool steps without prose stay merged into ONE ToolBlock.
+    apply(
+        &mut state,
+        ev_tool_started(1, "run-order", 1, 0, "read_file", json!({"path": "a.rs"})),
+    );
+    apply(
+        &mut state,
+        ev_tool_finished(2, "run-order", 1, 0, true, "fn a() {}", 5),
+    );
+    apply(
+        &mut state,
+        ev_tool_started(
+            3,
+            "run-order",
+            2,
+            0,
+            "grep_search",
+            json!({"pattern": "foo"}),
+        ),
+    );
+    apply(
+        &mut state,
+        ev_tool_finished(4, "run-order", 2, 0, true, "a.rs:1:foo", 7),
+    );
+    assert_eq!(state.tool_blocks.active_block().unwrap().items.len(), 2);
+
+    // Mid-turn prose seals block 1 BEFORE pushing prose.
+    apply(
+        &mut state,
+        ev_assistant_msg(5, "run-order", "MID_TURN_PROSE_MARKER"),
+    );
+    assert!(state.tool_blocks.active_block().is_none());
+
+    // Step 3 starts a fresh block 2 after mid-turn prose.
+    apply(
+        &mut state,
+        ev_tool_started(
+            6,
+            "run-order",
+            3,
+            0,
+            "edit_file",
+            json!({"path": "a.rs", "old_text": "a", "new_text": "b"}),
+        ),
+    );
+    apply(
+        &mut state,
+        ev_tool_finished(7, "run-order", 3, 0, true, "ok", 9),
+    );
+
+    // Final response seals block 2 BEFORE pushing final response.
+    apply(
+        &mut state,
+        Update::Finished(TurnFinished {
+            id: "run-order".into(),
+            state: "completed".into(),
+            final_response: "FINAL_RESPONSE_MARKER".into(),
+            files_changed: vec!["a.rs".into()],
+            ..Default::default()
+        }),
+    );
+    assert!(state.tool_blocks.active_block().is_none());
+
+    let lines: Vec<String> = state
+        .transcript_lines(120)
+        .into_iter()
+        .map(|l| l.into_iter().map(|s| s.text).collect::<String>())
+        .collect();
+    let pos = |needle: &str| {
+        lines
+            .iter()
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle} in:\n{}", lines.join("\n")))
+    };
+    let p_read = pos("read_file");
+    let p_grep = pos("grep_search");
+    let p_mid = pos("MID_TURN_PROSE_MARKER");
+    let p_edit = pos("edit_file");
+    let p_final = pos("FINAL_RESPONSE_MARKER");
+    assert!(
+        p_read < p_grep && p_grep < p_mid && p_mid < p_edit && p_edit < p_final,
+        "chronological order violated: read={p_read}, grep={p_grep}, mid={p_mid}, edit={p_edit}, final={p_final}"
+    );
+}
+
+#[test]
+fn inspector_mouse_wheel_click_follow_separation_and_divider_drag_resize() {
+    let dir = tempfile::tempdir().unwrap();
+    let prefs = crate::tui::preferences::Preferences::open(dir.path()).unwrap();
+    let mut state = State::new(PromptOptions::default());
+    state.session.preferences =
+        Some(crate::tui::preferences::Preferences::open(dir.path()).unwrap());
+    for i in 1..=30 {
+        state.log(&format!("prior line {i}"));
+    }
+    apply(
+        &mut state,
+        Update::Started {
+            id: "run-mouse".into(),
+            conversation_id: "conv-mouse".into(),
+        },
+    );
+    apply(
+        &mut state,
+        ev_tool_started(
+            1,
+            "run-mouse",
+            1,
+            0,
+            "run_shell",
+            json!({"command": "seq 1 40"}),
+        ),
+    );
+    let long_out = (1..=40)
+        .map(|i| format!("output-row-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    apply(
+        &mut state,
+        ev_tool_finished(2, "run-mouse", 1, 0, true, &long_out, 15),
+    );
+    apply(
+        &mut state,
+        ev_tool_started(
+            3,
+            "run-mouse",
+            2,
+            0,
+            "read_file",
+            json!({"path": "Cargo.toml"}),
+        ),
+    );
+
+    let mut out = Vec::new();
+    state.render_frame(&mut out, 120, 24).unwrap();
+    let block_id = state.tool_blocks.focused_id().unwrap();
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+    assert!(state.tool_blocks.get(block_id).unwrap().follow_tool);
+
+    // 1. Click tool #0 in left list -> selected=0, follow_tool=false.
+    let painted = state.frame.blocks.last().unwrap().clone();
+    let item0_row = painted
+        .row_map
+        .iter()
+        .find_map(|(r, k)| (*k == crate::tui::inspector::BlockRowKind::ToolItem(0)).then_some(*r))
+        .expect("item 0 row");
+    state.transcript_mouse(event::MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 2,
+        row: item0_row,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 0);
+    assert!(!state.tool_blocks.get(block_id).unwrap().follow_tool);
+
+    out.clear();
+    state.render_frame(&mut out, 120, 24).unwrap();
+    let painted = state.frame.blocks.last().unwrap().clone();
+    let insp_rect = painted.inspector_rect.expect("inline inspector rect");
+    let div_x = painted.divider_x.expect("inline divider x");
+
+    // 2. Right Inspector mouse wheel scrolls ONLY Inspector (scroll_from_bottom > 0, transcript scroll stays 0).
+    state.scroll_wheel_at(
+        true,
+        insp_rect.col.start + 2,
+        insp_rect.row.start + 2,
+        120,
+        24,
+    );
+    assert!(state.tool_blocks.get(block_id).unwrap().scroll_from_bottom > 0);
+    assert_eq!(state.scroll.offset, 0);
+    out.clear();
+    state.render_frame(&mut out, 120, 24).unwrap();
+    assert!(String::from_utf8_lossy(&out).contains("[▶ Follow "));
+
+    // 3. Scroll Inspector back to bottom (scroll_from_bottom == 0): follow_tool MUST STAY false!
+    state.scroll_wheel_at(
+        false,
+        insp_rect.col.start + 2,
+        insp_rect.row.start + 2,
+        120,
+        24,
+    );
+    assert_eq!(
+        state.tool_blocks.get(block_id).unwrap().scroll_from_bottom,
+        0
+    );
+    assert!(!state.tool_blocks.get(block_id).unwrap().follow_tool);
+
+    // New tool starts -> selection must NOT jump away from tool #0!
+    apply(
+        &mut state,
+        ev_tool_started(
+            4,
+            "run-mouse",
+            3,
+            0,
+            "find_files",
+            json!({"pattern": "*.rs"}),
+        ),
+    );
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 0);
+
+    // Clicking `[▶ Follow]` badge jumps straight back to latest tool #2 and re-enables live Follow!
+    out.clear();
+    state.render_frame(&mut out, 120, 24).unwrap();
+    let (badge_row, badge_col, _, _) = state
+        .frame
+        .blocks
+        .last()
+        .unwrap()
+        .live_badge
+        .expect("clickable Follow badge");
+    state.transcript_mouse(event::MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: badge_col,
+        row: badge_row,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(state.tool_blocks.get(block_id).unwrap().follow_tool);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 2);
+    assert_eq!(
+        state.tool_blocks.get(block_id).unwrap().scroll_from_bottom,
+        0
+    );
+
+    // 4. Left pane mouse wheel scrolls Transcript without touching Inspector scroll_from_bottom.
+    state.scroll_wheel_at(true, 2, insp_rect.row.start + 1, 120, 24);
+    assert!(state.scroll.offset > 0);
+    assert_eq!(
+        state.tool_blocks.get(block_id).unwrap().scroll_from_bottom,
+        0
+    );
+    state.reset_scroll();
+    state.render_frame(&mut out, 120, 24).unwrap();
+
+    // 5. Divider drag resizes width_pct clamped 35..=70 and persists to Preferences on Up.
+    state.transcript_mouse(event::MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: div_x,
+        row: insp_rect.row.start + 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(state.frame.divider_drag);
+    state.transcript_mouse(event::MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: 40, // right side ~ 80/120 = 66%
+        row: insp_rect.row.start + 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(state.layout.inspector.width_pct >= 60 && state.layout.inspector.width_pct <= 70);
+    let dragged_pct = state.layout.inspector.width_pct;
+    state.transcript_mouse(event::MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: 40,
+        row: insp_rect.row.start + 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(!state.frame.divider_drag);
+    assert_eq!(prefs.inspector_config().width_pct, dragged_pct);
+}
+
+#[test]
+fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
+    let mut state = State::new(PromptOptions::default());
+    let (mut tx, rx) = mpsc::sync_channel(16);
+    apply(
+        &mut state,
+        Update::Started {
+            id: "run-keys".into(),
+            conversation_id: "conv-keys".into(),
+        },
+    );
+    let big_body = (1..=50)
+        .map(|i| format!("zoom-body-line-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    apply(
+        &mut state,
+        ev_tool_started(
+            1,
+            "run-keys",
+            1,
+            0,
+            "read_file",
+            json!({"path": "src/lib.rs"}),
+        ),
+    );
+    apply(
+        &mut state,
+        ev_tool_finished(2, "run-keys", 1, 0, true, &big_body, 10),
+    );
+    apply(
+        &mut state,
+        ev_approval(
+            3,
+            "ap-zoom",
+            2,
+            None,
+            &[("run_shell", json!({"command": "echo hi"}))],
+        ),
+    );
+
+    let mut out = Vec::new();
+    state.render_frame(&mut out, 120, 24).unwrap();
+    let block_id = state.tool_blocks.focused_id().unwrap();
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+    assert!(state.tool_blocks.get(block_id).unwrap().follow_tool);
+
+    // Pressing `→` while already in Live Feed stays pinned in Live Feed.
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert!(state.tool_blocks.get(block_id).unwrap().follow_tool);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+
+    // Empty composer `←` from Live Feed steps to the latest (max) tool #1 (follow_tool = false),
+    // then another `←` moves to tool #0, and further `←` stays clamped at #0.
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+    assert!(!state.tool_blocks.get(block_id).unwrap().follow_tool);
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 0);
+    assert!(!state.tool_blocks.get(block_id).unwrap().follow_tool);
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 0);
+    assert!(!state.tool_blocks.get(block_id).unwrap().follow_tool);
+    assert!(state.composer.editor.text.is_empty());
+
+    // Pressing `→` steps to last tool #1 (manual), then `→` enters Live Feed, and repeated `→` stays pinned!
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+    assert!(!state.tool_blocks.get(block_id).unwrap().follow_tool);
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert!(state.tool_blocks.get(block_id).unwrap().follow_tool);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert!(state.tool_blocks.get(block_id).unwrap().follow_tool);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+
+    // Non-empty composer keeps `←`/`→` purely for cursor movement without altering Inspector.
+    state.composer.editor.set("draft".into());
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert!(state.tool_blocks.get(block_id).unwrap().follow_tool);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+
+    // Alt+Z is removed (does not open zoom); Ctrl+O opens zoom even while composer has draft text!
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Char('z'), KeyModifiers::ALT)),
+        &mut tx,
+    )
+    .unwrap();
+    assert!(!state.is_inspector_zoom());
+    state.composer.editor.set(String::new());
+
+    // Move back to tool #0 (50 lines): Live Feed -> Left (#1) -> Left (#0),
+    // then verify Alt+Up / Alt+PgDn scroll + Alt+L Follow toggle.
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+    assert!(!state.tool_blocks.get(block_id).unwrap().follow_tool);
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 0);
+
+    state.render_frame(&mut out, 120, 24).unwrap();
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)),
+        &mut tx,
+    )
+    .unwrap();
+    assert!(state.tool_blocks.get(block_id).unwrap().scroll_from_bottom > 0);
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::PageDown, KeyModifiers::ALT)),
+        &mut tx,
+    )
+    .unwrap();
+    assert_eq!(
+        state.tool_blocks.get(block_id).unwrap().scroll_from_bottom,
+        0
+    );
+
+    // Alt+L resumes Follow -> jumps to latest tool #1; Alt+L again pins manual mode.
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Char('l'), KeyModifiers::ALT)),
+        &mut tx,
+    )
+    .unwrap();
+    assert!(state.tool_blocks.get(block_id).unwrap().follow_tool);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+
+    // Select tool #0 again (Live Feed -> Left (#1) -> Left (#0)) and verify Alt+I toggles Off <-> Inline without losing manual selection.
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 0);
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT)),
+        &mut tx,
+    )
+    .unwrap();
+    assert_eq!(
+        state.layout.inspector.mode,
+        crate::tui::layout::InspectorMode::Off
+    );
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT)),
+        &mut tx,
+    )
+    .unwrap();
+    assert_eq!(
+        state.layout.inspector.mode,
+        crate::tui::layout::InspectorMode::Inline
+    );
+
+    // Ctrl+O opens fullscreen Inspector overlay (preserving any draft text in composer).
+    state.composer.editor.set("keep draft".into());
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL,
+        )),
+        &mut tx,
+    )
+    .unwrap();
+    assert!(state.is_inspector_zoom());
+    out.clear();
+    state.render_frame(&mut out, 120, 24).unwrap();
+    assert!(String::from_utf8_lossy(&out).contains("Ctrl+O/Esc close"));
+
+    // Inside Ctrl+O overlay: plain char does NOT leak to hidden composer; Up scrolls zoom;
+    // `→` switches tool; `f` toggles Follow; `Y` approves pending batch; `Esc` closes WITHOUT cancelling run!
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert_eq!(state.composer.editor.text, "keep draft");
+
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert!(state.inspector_zoom_scroll() > 0);
+
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert!(state.tool_blocks.get(block_id).unwrap().follow_tool);
+
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert!(matches!(
+        unwrap_rpc(rx.try_recv().unwrap()).1,
+        RpcRequest::Respond(pb::RespondInteractionRequest {
+            interaction_id,
+            decision: Some(pb::respond_interaction_request::Decision::ToolApproval(d)),
+            ..
+        }) if interaction_id == "ap-zoom" && d.action == pb::ApprovalAction::AllowOnce as i32
+    ));
+
+    // Esc closes overlay WITHOUT cancelling active run and keeps composer draft intact.
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert!(!state.is_inspector_zoom());
+    assert_eq!(state.composer.editor.text, "keep draft");
+    assert!(
+        rx.try_recv().is_err(),
+        "Esc must close overlay before cancelling run"
+    );
+    state.composer.editor.set(String::new());
+
+    // SelectionTarget::Inspector drag selects Inspector body text (single-tool view on tool #0: Live Feed -> #1 -> #0).
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 0);
+    out.clear();
+    state.render_frame(&mut out, 120, 24).unwrap();
+    let painted = state.frame.blocks.last().unwrap().clone();
+    let rect = painted.inspector_rect.unwrap();
+    let body_row = rect.row.start + painted.inspector_header_rows;
+    state.transcript_mouse(event::MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: rect.col.start + 1,
+        row: body_row,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(state.frame.selection_target, SelectionTarget::Inspector);
+    state.transcript_mouse(event::MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: rect.col.start + 26,
+        row: body_row,
+        modifiers: KeyModifiers::NONE,
+    });
+    let selected_text = state
+        .frame
+        .selection
+        .as_ref()
+        .unwrap()
+        .text()
+        .unwrap_or_default();
+    assert!(
+        selected_text.contains("zoom-body-line"),
+        "expected Inspector body text, got: {selected_text:?}"
+    );
+    state.clear_selection();
+
+    // SelectionTarget::Transcript drag preserves right Inspector rendering!
+    state.log("selectable transcript text");
+    out.clear();
+    state.render_frame(&mut out, 120, 24).unwrap();
+    let layout = state.frame.layout.unwrap();
+    let text_row = state
+        .frame
+        .transcript
+        .iter()
+        .position(|l| {
+            l.iter()
+                .any(|s| s.text.contains("selectable transcript text"))
+        })
+        .expect("selectable transcript row") as u16
+        + layout.transcript.start;
+    state.transcript_mouse(event::MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 0,
+        row: text_row,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(state.frame.selection_target, SelectionTarget::Transcript);
+    state.transcript_mouse(event::MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: 22,
+        row: text_row,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(state
+        .frame
+        .selection
+        .as_ref()
+        .and_then(|s| s.text())
+        .is_some_and(|t| t.contains("selectable")));
+    out.clear();
+    state.render_frame(&mut out, 120, 24).unwrap();
+    let during_drag = String::from_utf8_lossy(&out);
+    assert!(
+        during_drag.contains("Inspector ·"),
+        "left transcript selection drag must preserve right Inspector pane"
+    );
+}
+
+#[test]
+fn needs_animation_stops_when_idle_awaiting_approval_and_resumes_when_running() {
+    let mut state = State::new(PromptOptions::default());
+    assert!(!state.busy());
+    assert!(!state.needs_animation());
+
+    apply(
+        &mut state,
+        Update::Started {
+            id: "run-anim".into(),
+            conversation_id: "conv-anim".into(),
+        },
+    );
+    assert!(state.busy());
+    assert!(state.needs_animation());
+
+    // Pending approval with no running tools or active stream -> busy() true, needs_animation() false!
+    apply(
+        &mut state,
+        ev_approval(
+            1,
+            "ap-idle",
+            1,
+            None,
+            &[("run_shell", json!({"command": "ls"}))],
+        ),
+    );
+    assert!(state.busy());
+    assert!(!state.needs_animation());
+    state.scroll.has_unread_below = true;
+    assert_eq!(state.scroll_bottom_badge(), ScrollBottomBadge::NewOutput);
+
+    // Once a tool starts running -> needs_animation() resumes!
+    apply(
+        &mut state,
+        ev_tool_started(2, "run-anim", 1, 0, "run_shell", json!({"command": "ls"})),
+    );
+    assert!(state.needs_animation());
+    assert_eq!(state.scroll_bottom_badge(), ScrollBottomBadge::Streaming);
+}
+
+#[test]
+fn tool_approval_buttons_are_clickable_and_alt_y_n_work_while_drafting() {
+    let mut state = State::new(PromptOptions::default());
+    let (mut tx, rx) = mpsc::sync_channel(8);
+    state.turn.active = Some("run-click".into());
+    state.composer.editor.set("typing follow-up prompt".into());
+    for (idx, id) in ["ap-1", "ap-2", "ap-3"].into_iter().enumerate() {
+        apply(
+            &mut state,
+            ev_approval(
+                idx as u64 + 1,
+                id,
+                idx + 1,
+                None,
+                &[("run_shell", json!({"command": "echo hi"}))],
+            ),
+        );
+    }
+
+    let mut out = Vec::new();
+    state.render_frame(&mut out, 100, 24).unwrap();
+    let crate::tui::reducer::ApprovalButtonsHitbox {
+        row,
+        approve,
+        always,
+        reject,
+    } = state
+        .frame
+        .approval_buttons
+        .expect("approval hitboxes must be populated");
+    let (ay_start, ay_end) = approve.expect("approve hitbox");
+    let _ = always.expect("always hitbox for echo");
+    let (rn_start, rn_end) = reject.expect("reject hitbox");
+    assert!(ay_end < rn_start, "gap between Approve and Reject buttons");
+
+    // Clicking the gap between [Y] Approve and [N] Reject does not trigger approval.
+    let gap_mouse = event::MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: ay_end,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(!state.approval_mouse(gap_mouse, &mut tx));
+    assert!(rx.try_recv().is_err());
+
+    // Clicking green [Y] Approve approves ap-1 while keeping composer draft intact.
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Mouse(event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: ay_start + 1,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }),
+        &mut tx,
+    )
+    .unwrap();
+    assert!(matches!(
+        unwrap_rpc(rx.try_recv().unwrap()).1,
+        RpcRequest::Respond(pb::RespondInteractionRequest {
+            interaction_id,
+            decision: Some(pb::respond_interaction_request::Decision::ToolApproval(d)),
+            ..
+        }) if interaction_id == "ap-1" && d.action == pb::ApprovalAction::AllowOnce as i32
+    ));
+    assert_eq!(state.composer.editor.text, "typing follow-up prompt");
+
+    // Re-render and click red [N] Reject -> rejects ap-2 while keeping draft intact.
+    out.clear();
+    state.render_frame(&mut out, 100, 24).unwrap();
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Mouse(event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rn_start + 1,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }),
+        &mut tx,
+    )
+    .unwrap();
+    assert!(matches!(
+        unwrap_rpc(rx.try_recv().unwrap()).1,
+        RpcRequest::Respond(pb::RespondInteractionRequest {
+            interaction_id,
+            decision: Some(pb::respond_interaction_request::Decision::ToolApproval(d)),
+            ..
+        }) if interaction_id == "ap-2" && d.action == pb::ApprovalAction::Deny as i32
+    ));
+    assert_eq!(state.composer.editor.text, "typing follow-up prompt");
+
+    // Alt+Y approves ap-3 even while draft text is in the composer.
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT)),
+        &mut tx,
+    )
+    .unwrap();
+    assert!(matches!(
+        unwrap_rpc(rx.try_recv().unwrap()).1,
+        RpcRequest::Respond(pb::RespondInteractionRequest {
+            interaction_id,
+            decision: Some(pb::respond_interaction_request::Decision::ToolApproval(d)),
+            ..
+        }) if interaction_id == "ap-3" && d.action == pb::ApprovalAction::AllowOnce as i32
+    ));
+    assert_eq!(state.composer.editor.text, "typing follow-up prompt");
+    assert!(rn_end > rn_start);
+}
+
+#[test]
+fn tui_always_approval_shows_full_command_list_without_plus_truncation() {
+    let mut state = State::new(PromptOptions {
+        agent: true,
+        ..Default::default()
+    });
+    state.turn.active = Some("agent-a".into());
+    apply(
+        &mut state,
+        ev_approval(
+            1,
+            "ap-multi-cmd",
+            1,
+            None,
+            &[(
+                "run_shell",
+                json!({"command": "cat Cargo.toml && grep name Cargo.toml || git status"}),
+            )],
+        ),
+    );
+
+    let mut out = Vec::new();
+    state.render_frame(&mut out, 120, 24).unwrap();
+    let hint_text: String = state
+        .frame
+        .hint
+        .iter()
+        .flat_map(|line| line.iter().map(|s| s.text.as_str()))
+        .collect();
+    assert!(
+        hint_text.contains("[A] Always (cat, grep, git status)"),
+        "expected full command list in hint bar, got: {hint_text:?}"
+    );
+    assert!(
+        !hint_text.contains("+2") && !hint_text.contains("+1"),
+        "must not hide commands behind +N truncation, got: {hint_text:?}"
+    );
+
+    // Even at a narrow width where the single-line hint clips, the inline approval footer
+    // wraps and exposes every command prefix without dropping any.
+    let transcript_text: String = state
+        .transcript_lines(36)
+        .iter()
+        .flat_map(|line| line.iter().map(|s| s.text.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for prefix in ["cat", "grep", "git status"] {
+        assert!(
+            transcript_text.contains(prefix),
+            "expected {prefix:?} in wrapped approval footer, got:\n{transcript_text}"
+        );
+    }
+}
+
+#[test]
+fn alt_shift_t_toggles_global_thoughts_display_and_persists() {
+    use crate::domain::ThoughtsDisplayMode;
+    let dir = tempfile::tempdir().unwrap();
+    let prefs = Preferences::open(dir.path()).unwrap();
+    let mut state = State::new(PromptOptions::default());
+    state.session.preferences = Some(prefs);
+    let (mut tx, _rx) = mpsc::sync_channel(8);
+
+    let b = state
+        .tool_blocks
+        .on_thought_delta(1, 0, "Reasoning line 1", true);
+    state.tool_blocks.finish_active_thought(Some(50));
+
+    // Alt+t toggles only the latest thought without changing global display mode
+    let alt_t = event::KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT);
+    crate::tui::input_loop::handle_input(&mut state, event::Event::Key(alt_t), &mut tx).unwrap();
+    assert_eq!(state.thoughts_config.display, ThoughtsDisplayMode::Minimal);
+    assert_eq!(
+        state.tool_blocks.get(b).unwrap().expanded_override,
+        Some(true)
+    );
+
+    // Alt+Shift+T switches global display mode to Expanded, persists it, and clears per-block override
+    let alt_shift_t =
+        event::KeyEvent::new(KeyCode::Char('T'), KeyModifiers::ALT | KeyModifiers::SHIFT);
+    crate::tui::input_loop::handle_input(&mut state, event::Event::Key(alt_shift_t), &mut tx)
+        .unwrap();
+    assert_eq!(state.thoughts_config.display, ThoughtsDisplayMode::Expanded);
+    assert_eq!(state.tool_blocks.get(b).unwrap().expanded_override, None);
+    assert_eq!(
+        Preferences::open(dir.path())
+            .unwrap()
+            .thoughts_config()
+            .display,
+        ThoughtsDisplayMode::Expanded
+    );
+
+    // Second Alt+Shift+T toggles back to Minimal and persists
+    crate::tui::input_loop::handle_input(&mut state, event::Event::Key(alt_shift_t), &mut tx)
+        .unwrap();
+    assert_eq!(state.thoughts_config.display, ThoughtsDisplayMode::Minimal);
+    assert_eq!(
+        Preferences::open(dir.path())
+            .unwrap()
+            .thoughts_config()
+            .display,
+        ThoughtsDisplayMode::Minimal
+    );
+}

@@ -1,10 +1,12 @@
 use super::State;
-use crate::tui::{
-    debug_log::DebugLogger,
-    markdown::Face,
-    transcript::{inline_notice_parts, Entry},
+use crate::{
+    rpc::pb,
+    tui::{
+        debug_log::DebugLogger,
+        markdown::Face,
+        transcript::{inline_notice_parts, Entry},
+    },
 };
-use serde_json::Value;
 use std::path::PathBuf;
 
 impl State {
@@ -138,7 +140,7 @@ impl State {
         } else {
             Face::MUTED
         };
-        let workspace_label = Self::format_workspace_home(&self.options.workspace);
+        let workspace_label = Self::format_workspace_home(&self.session.options.workspace);
 
         let mut info0 = vec![(format!("volvoxcode {version}"), Face::BOLD)];
         if let Some(head) = commit {
@@ -244,9 +246,9 @@ impl State {
 
     pub(in crate::tui) fn write_debug_log(&mut self, tag: &str, body: &str) {
         if let Some(err) = self.debug.write(
-            self.started,
-            &self.options.workspace,
-            &self.options.account,
+            self.turn.started,
+            &self.session.options.workspace,
+            &self.session.options.account,
             tag,
             body,
         ) {
@@ -297,18 +299,18 @@ impl State {
     pub(in crate::tui) fn set_debug_level(&mut self, level: u8) {
         let level = level.min(2);
         self.debug.level = level;
-        if let Some(data) = &self.preferences {
+        if let Some(data) = &self.session.preferences {
             if let Err(e) = data.set_debug_level(level) {
                 self.log_error(&format!("Debug setting could not be saved: {e}"));
             }
         }
         let closed_path = if level == 0 {
-            self.debug.close(self.started)
+            self.debug.close(self.turn.started)
         } else {
-            if let Some(err) = self
-                .debug
-                .ensure_file(&self.options.workspace, &self.options.account)
-            {
+            if let Some(err) = self.debug.ensure_file(
+                &self.session.options.workspace,
+                &self.session.options.account,
+            ) {
                 self.push_entry(&err, Entry::Error(err.clone()));
             }
             self.write_debug_log(
@@ -342,10 +344,10 @@ impl State {
         if self.debug.level == 0 {
             return;
         }
-        if let Some(err) = self
-            .debug
-            .ensure_file(&self.options.workspace, &self.options.account)
-        {
+        if let Some(err) = self.debug.ensure_file(
+            &self.session.options.workspace,
+            &self.session.options.account,
+        ) {
             self.push_entry(&err, Entry::Error(err.clone()));
         }
         let label = DebugLogger::label(self.debug.level);
@@ -613,9 +615,9 @@ impl State {
         }
     }
 
-    pub(super) fn log_account_session(&mut self, browser: &Value) {
-        let account_id = browser["account_id"].as_str().filter(|s| !s.is_empty());
-        let provider_id = browser["provider_id"].as_str().filter(|s| !s.is_empty());
+    pub(in crate::tui) fn log_account_session(&mut self, session: &pb::AccountSessionStatus) {
+        let account_id = (!session.account_id.is_empty()).then_some(session.account_id.as_str());
+        let provider_id = (!session.provider_id.is_empty()).then_some(session.provider_id.as_str());
         let heading_target = match (account_id, provider_id) {
             (Some(a), Some(p)) if a != p => format!("{a} ({p})"),
             (Some(a), _) => a.to_owned(),
@@ -623,13 +625,16 @@ impl State {
             (None, None) => String::new(),
         };
         self.log_heading(&format!("Account session · {heading_target}"));
-        let connected = browser["connected"] == true;
-        let conn_state = if connected {
+        let conn_state = if session.connected {
             "connected"
         } else {
             "disconnected"
         };
-        let browser_label = browser["browser"].as_str().unwrap_or("unavailable");
+        let browser_label = session
+            .browser
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unavailable");
         self.log_spans(
             &format!("Connection: {conn_state} · {browser_label}"),
             vec![
@@ -637,7 +642,7 @@ impl State {
                 ("Connection: ".into(), Face::MUTED),
                 (
                     conn_state.into(),
-                    if connected {
+                    if session.connected {
                         Face::HIGHLIGHT_BOLD
                     } else {
                         Face::DANGER_BOLD
@@ -647,13 +652,16 @@ impl State {
                 (browser_label.into(), Face::ACCENT),
             ],
         );
-        let active_in_browser = browser["active_in_browser"] == true;
         self.log_kv(
             "· ",
             Face::ACCENT,
             "Active in Chrome",
-            if active_in_browser { "yes" } else { "no" },
-            if active_in_browser {
+            if session.active_in_browser {
+                "yes"
+            } else {
+                "no"
+            },
+            if session.active_in_browser {
                 Face::HIGHLIGHT_BOLD
             } else {
                 Face::MUTED
@@ -661,10 +669,9 @@ impl State {
         );
         let acct_state = self
             .account()
-            .and_then(|a| a["state"].as_str())
-            .or_else(|| browser["account_state"].as_str())
-            .unwrap_or("unknown")
-            .to_owned();
+            .map(|a| a.state.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".into());
         self.log_kv(
             "· ",
             Face::ACCENT,
@@ -676,10 +683,10 @@ impl State {
                 _ => Face::ACCENT,
             },
         );
-        let view_mode = browser["view_mode"].as_str();
+        let view_mode = pb::AccountViewMode::try_from(session.view_mode).ok();
         let mode_label = match view_mode {
-            Some("hidden") => "hidden (background)",
-            Some("visible") => "visible (window open)",
+            Some(pb::AccountViewMode::Hidden) => "hidden (background)",
+            Some(pb::AccountViewMode::Visible) => "visible (window open)",
             _ => "not running (starts hidden)",
         };
         self.log_kv(
@@ -688,52 +695,53 @@ impl State {
             "View",
             mode_label,
             match view_mode {
-                Some("visible") => Face::ACCENT_BOLD,
-                Some("hidden") => Face::HIGHLIGHT_BOLD,
+                Some(pb::AccountViewMode::Visible) => Face::ACCENT_BOLD,
+                Some(pb::AccountViewMode::Hidden) => Face::HIGHLIGHT_BOLD,
                 _ => Face::MUTED,
             },
         );
-        self.log_kv(
-            "  ",
-            Face::MUTED,
-            "Endpoint",
-            browser["endpoint"].as_str().unwrap_or(""),
-            Face::TEXT,
-        );
-        let profile_dir = browser["user_data_dir"]
-            .as_str()
-            .or_else(|| browser["profile"].as_str())
-            .unwrap_or("");
+        self.log_kv("  ", Face::MUTED, "Endpoint", &session.endpoint, Face::TEXT);
+        let profile_dir = if !session.user_data_dir.is_empty() {
+            session.user_data_dir.as_str()
+        } else {
+            session.profile_directory.as_deref().unwrap_or("")
+        };
         self.log_kv("  ", Face::MUTED, "Profile", profile_dir, Face::TEXT);
-        let profile_matches = browser["profile_matches"].to_string();
+        let profile_matches = session
+            .profile_matches
+            .map(|b| b.to_string())
+            .unwrap_or_else(|| "null".into());
         self.log_kv(
             "  ",
             Face::MUTED,
             "Profile match",
             &profile_matches,
-            if browser["profile_matches"] == true {
-                Face::HIGHLIGHT_BOLD
-            } else if browser["profile_matches"] == false {
-                Face::DANGER_BOLD
-            } else {
-                Face::MUTED
+            match session.profile_matches {
+                Some(true) => Face::HIGHLIGHT_BOLD,
+                Some(false) => Face::DANGER_BOLD,
+                None => Face::MUTED,
             },
         );
+        let last_verified = session
+            .last_verified_sign_in
+            .map(|b| b.to_string())
+            .unwrap_or_else(|| "null".into());
+        let checked_at = session
+            .checked_at
+            .map(|ts| ts.to_string())
+            .unwrap_or_else(|| "null".into());
         self.log_kv(
             "  ",
             Face::MUTED,
             "Last verified sign-in",
-            &format!(
-                "{} (checked at {} ms UTC)",
-                browser["last_verified_sign_in"], browser["checked_at"]
-            ),
+            &format!("{last_verified} (checked at {checked_at} ms UTC)"),
             Face::MUTED,
         );
         self.log_kv(
             "  ",
             Face::MUTED,
             "Owned sessions",
-            &browser["owned_sessions"].to_string(),
+            &session.owned_sessions.to_string(),
             Face::ACCENT,
         );
         self.log(
@@ -753,16 +761,17 @@ impl State {
                 (": sign in".into(), Face::MUTED),
             ],
         );
-        if matches!(
-            browser["login"]["state"].as_str(),
-            Some("waiting" | "refreshing")
-        ) {
+        if session
+            .login
+            .as_ref()
+            .is_some_and(|l| matches!(l.state.as_str(), "waiting" | "refreshing"))
+        {
             self.log("Complete sign-in on the Chrome host. Model choices will load automatically.");
         } else if matches!(acct_state.as_str(), "awaiting_human" | "auth_required") {
             let auth_required = acct_state == "auth_required";
             let headless = match view_mode {
-                Some("hidden") => Some(true),
-                Some("visible") => Some(false),
+                Some(pb::AccountViewMode::Hidden) => Some(true),
+                Some(pb::AccountViewMode::Visible) => Some(false),
                 _ => None,
             };
             self.log_human_action_guide(auth_required, headless, false);

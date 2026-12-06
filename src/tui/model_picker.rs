@@ -1,63 +1,73 @@
-use serde_json::Value;
+use crate::rpc::pb;
 
-pub fn name(model: &Value) -> &str {
-    model["label"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .or_else(|| model["sublabel"].as_str().filter(|s| !s.is_empty()))
-        .unwrap_or("Unknown model")
+pub fn name(model: &pb::ModelOption) -> &str {
+    if !model.label.is_empty() {
+        &model.label
+    } else if !model.sublabel.is_empty() {
+        &model.sublabel
+    } else {
+        "Unknown model"
+    }
 }
-pub fn title(model: &Value) -> String {
+
+pub fn title(model: &pb::ModelOption) -> String {
     let name = name(model);
-    let detail = model["sublabel"]
-        .as_str()
-        .filter(|s| !s.is_empty() && *s != name)
-        .or_else(|| {
-            model["label"]
-                .as_str()
-                .filter(|s| !s.is_empty() && *s != name)
-        })
-        .unwrap_or("");
+    let detail = if !model.sublabel.is_empty() && model.sublabel != name {
+        model.sublabel.as_str()
+    } else if !model.label.is_empty() && model.label != name {
+        model.label.as_str()
+    } else {
+        ""
+    };
     if detail.is_empty() {
         name.into()
     } else {
         format!("{name} · {detail}")
     }
 }
+
 pub struct Level {
     pub id: Option<String>,
     pub label: String,
 }
+
 pub struct ModelChoice {
     pub id: Option<String>,
     pub levels: Vec<Level>,
     pub selected: usize,
     pub is_current: bool,
 }
+
 impl ModelChoice {
-    pub fn new(id: Option<String>, values: &Value, current: Option<&str>) -> Self {
+    pub fn new(id: Option<String>, values: &[pb::ThinkingOption], current: Option<&str>) -> Self {
         let mut levels = Vec::new();
         let mut matched_current = None;
         let mut matched_web_selected = None;
-        if let Some(values) = values.as_array() {
-            for value in values.iter().filter(|v| v["locked"] != true) {
-                let Some(id) = value["level"].as_str() else {
-                    continue;
-                };
-                let label = value["label"].as_str().unwrap_or(id);
-                // Positional IDs can shift when Google inserts a level. Match its observed label instead.
-                let selection_id = if id.starts_with("option:") { label } else { id };
-                if current == Some(selection_id) && matched_current.is_none() {
-                    matched_current = Some(levels.len());
-                }
-                if value["selected"] == true && matched_web_selected.is_none() {
-                    matched_web_selected = Some(levels.len());
-                }
-                levels.push(Level {
-                    id: Some(selection_id.into()),
-                    label: label.into(),
-                });
+        for value in values.iter().filter(|v| !v.locked) {
+            if value.level.is_empty() {
+                continue;
             }
+            let label = if value.label.is_empty() {
+                value.level.as_str()
+            } else {
+                value.label.as_str()
+            };
+            // Positional IDs can shift when Google inserts a level. Match its observed label instead.
+            let selection_id = if value.level.starts_with("option:") {
+                label
+            } else {
+                value.level.as_str()
+            };
+            if current == Some(selection_id) && matched_current.is_none() {
+                matched_current = Some(levels.len());
+            }
+            if value.selected && matched_web_selected.is_none() {
+                matched_web_selected = Some(levels.len());
+            }
+            levels.push(Level {
+                id: Some(selection_id.into()),
+                label: label.into(),
+            });
         }
         if levels.is_empty() {
             levels.push(Level {
@@ -73,10 +83,12 @@ impl ModelChoice {
             is_current: false,
         }
     }
+
     pub fn with_current(mut self, is_current: bool) -> Self {
         self.is_current = is_current;
         self
     }
+
     pub fn shift(&mut self, right: bool) {
         if self.levels.len() <= 1 {
             return;
@@ -87,30 +99,51 @@ impl ModelChoice {
             self.selected.saturating_sub(1)
         };
     }
+
     pub fn level(&self) -> &Level {
         &self.levels[self.selected]
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+
+    fn opt(level: &str, label: &str, selected: bool, locked: bool) -> pb::ThinkingOption {
+        pb::ThinkingOption {
+            level: level.into(),
+            label: label.into(),
+            selected,
+            locked,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn model_names_and_thinking_are_data_driven() {
-        let m = json!({"mode_id":"argon","label":"4 Argon","sublabel":"Code & analysis"});
+        let m = pb::ModelOption {
+            mode_id: "argon".into(),
+            label: "4 Argon".into(),
+            sublabel: "Code & analysis".into(),
+            ..Default::default()
+        };
         assert_eq!(name(&m), "4 Argon");
         assert_eq!(title(&m), "4 Argon · Code & analysis");
-        let desc_only = json!({"mode_id":"fallback","label":"","sublabel":"Fallback model"});
+        let desc_only = pb::ModelOption {
+            mode_id: "fallback".into(),
+            sublabel: "Fallback model".into(),
+            ..Default::default()
+        };
         assert_eq!(name(&desc_only), "Fallback model");
         assert_eq!(title(&desc_only), "Fallback model");
         let mut choice = ModelChoice::new(
             Some("argon".into()),
-            &json!([
-                {"level":"low","label":"Low","selected":true},
-                {"level":"medium","label":"Medium"},
-                {"level":"high","label":"High"},
-                {"level":"locked","label":"Locked","locked":true}
-            ]),
+            &[
+                opt("low", "Low", true, false),
+                opt("medium", "Medium", false, false),
+                opt("high", "High", false, false),
+                opt("locked", "Locked", false, true),
+            ],
             None,
         );
         assert_eq!(choice.level().id.as_deref(), Some("low"));
@@ -132,46 +165,47 @@ mod tests {
         assert_eq!(choice.level().id.as_deref(), Some("low"));
         let fallback_to_web_selected = ModelChoice::new(
             Some("argon".into()),
-            &json!([
-                {"level":"low","label":"Low"},
-                {"level":"medium","label":"Medium","selected":true},
-                {"level":"high","label":"High"}
-            ]),
+            &[
+                opt("low", "Low", false, false),
+                opt("medium", "Medium", true, false),
+                opt("high", "High", false, false),
+            ],
             Some("extra"),
         );
         assert_eq!(
             fallback_to_web_selected.level().id.as_deref(),
             Some("medium")
         );
-        let mut unavailable = ModelChoice::new(Some("fast".into()), &json!([]), Some("high"));
+        let mut unavailable = ModelChoice::new(Some("fast".into()), &[], Some("high"));
         unavailable.shift(true);
         assert!(unavailable.level().id.is_none());
         assert_eq!(unavailable.level().label, "Unavailable");
     }
-}
 
-#[cfg(test)]
-mod extensibility {
-    use super::*;
-    use serde_json::json;
     #[test]
     fn fourth_level_and_new_model_require_no_code_change() {
-        let model =
-            json!({"mode_id":"future-hydrogen","label":"4.0 Hydrogen","sublabel":"Everyday help"});
+        let model = pb::ModelOption {
+            mode_id: "future-hydrogen".into(),
+            label: "4.0 Hydrogen".into(),
+            sublabel: "Everyday help".into(),
+            ..Default::default()
+        };
         assert_eq!(name(&model), "4.0 Hydrogen");
-        let levels = json!([
-            {"level":"option:0","label":"Low","selected":true},
-            {"level":"option:1","label":"Medium"},
-            {"level":"option:2","label":"High"},
-            {"level":"option:3","label":"Ultra"}
-        ]);
+        let levels = vec![
+            opt("option:0", "Low", true, false),
+            opt("option:1", "Medium", false, false),
+            opt("option:2", "High", false, false),
+            opt("option:3", "Ultra", false, false),
+        ];
         let mut choice = ModelChoice::new(Some("future-hydrogen".into()), &levels, None);
         for _ in 0..3 {
             choice.shift(true);
         }
         assert_eq!(choice.level().id.as_deref(), Some("Ultra"));
-        let reordered =
-            json!([{"level":"option:0","label":"Ultra"},{"level":"option:1","label":"Low"}]);
+        let reordered = vec![
+            opt("option:0", "Ultra", false, false),
+            opt("option:1", "Low", false, false),
+        ];
         let after = ModelChoice::new(Some("future-hydrogen".into()), &reordered, Some("Ultra"));
         assert_eq!(after.level().label, "Ultra");
     }

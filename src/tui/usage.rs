@@ -1,17 +1,6 @@
-use crate::domain::{QuotaLine, ScopedUsageSummary, UsageSummary};
-use serde_json::Value;
+use crate::rpc::pb;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ApiUsageReport {
-    pub provider_id: String,
-    pub account_id: String,
-    pub by_provider: Vec<ScopedUsageSummary>,
-    pub total: UsageSummary,
-    pub quota_lines: Vec<QuotaLine>,
-    pub quota_note: Option<String>,
-}
-
-fn format_usage_metrics(u: &UsageSummary) -> String {
+fn format_usage_metrics(u: &pb::Usage) -> String {
     let mut parts = vec![format!("{} turn(s)", u.completed)];
     match (u.input_tokens, u.output_tokens) {
         (Some(in_t), Some(out_t)) if in_t > 0 || out_t > 0 => {
@@ -36,7 +25,7 @@ fn format_usage_metrics(u: &UsageSummary) -> String {
 }
 
 pub(super) fn api_report(
-    report: &ApiUsageReport,
+    usage: &pb::AccountUsage,
     provider_name: &str,
     account_label: &str,
     turn_in_tokens: u64,
@@ -44,15 +33,26 @@ pub(super) fn api_report(
     turn_in_chars: usize,
     turn_out_chars: usize,
 ) -> String {
+    let (provider_id, quota_lines, quota_note) = match usage.quota.as_ref() {
+        Some(pb::account_usage::Quota::Api(api)) => (
+            if api.provider_id.is_empty() {
+                usage.provider_id.as_str()
+            } else {
+                api.provider_id.as_str()
+            },
+            api.lines.as_slice(),
+            api.note.as_deref(),
+        ),
+        _ => (usage.provider_id.as_str(), &[][..], None),
+    };
     let mut lines = vec![format!(
-        "**Provider usage** · {provider_name} (`{}`) · account {account_label}",
-        report.provider_id
+        "**Provider usage** · {provider_name} (`{provider_id}`) · account {account_label}",
     )];
-    for line in &report.quota_lines {
+    for line in quota_lines {
         lines.push(format!("**{}**: {}", line.label, line.value));
     }
-    if let Some(note) = &report.quota_note {
-        lines.push(note.clone());
+    if let Some(note) = quota_note {
+        lines.push(note.to_owned());
     }
     if turn_in_tokens > 0 || turn_out_tokens > 0 || turn_in_chars > 0 || turn_out_chars > 0 {
         if turn_in_tokens > 0 || turn_out_tokens > 0 {
@@ -65,57 +65,57 @@ pub(super) fn api_report(
             ));
         }
     }
-    if let Some(cur) = report
-        .by_provider
-        .iter()
-        .find(|s| s.provider == report.provider_id)
-    {
-        lines.push(format!(
-            "**{}**: {}",
-            report.provider_id,
-            format_usage_metrics(&cur.usage)
-        ));
+    if let Some(cur) = usage.by_provider.iter().find(|s| s.provider == provider_id) {
+        let metrics = cur
+            .usage
+            .as_ref()
+            .map(format_usage_metrics)
+            .unwrap_or_else(|| "0 turn(s) · 0 / 0 chars".into());
+        lines.push(format!("**{provider_id}**: {metrics}"));
     } else {
-        lines.push(format!("**{}**: 0 turns recorded yet.", report.provider_id));
+        lines.push(format!("**{provider_id}**: 0 turns recorded yet."));
     }
-    let others: Vec<&ScopedUsageSummary> = report
+    let others: Vec<&pb::ScopedUsage> = usage
         .by_provider
         .iter()
-        .filter(|s| s.provider != report.provider_id)
+        .filter(|s| s.provider != provider_id)
         .collect();
     if !others.is_empty() {
         lines.push("**All providers**:".into());
         for entry in others {
-            lines.push(format!(
-                "- `{}`: {}",
-                entry.provider,
-                format_usage_metrics(&entry.usage)
-            ));
+            let metrics = entry
+                .usage
+                .as_ref()
+                .map(format_usage_metrics)
+                .unwrap_or_else(|| "0 turn(s) · 0 / 0 chars".into());
+            lines.push(format!("- `{}`: {metrics}", entry.provider));
         }
     }
-    if report.total.completed > 0 || report.total.input_tokens.is_some() {
-        lines.push(format!(
-            "**Total (runtime)**: {}",
-            format_usage_metrics(&report.total)
-        ));
+    if let Some(total) = usage.total.as_ref() {
+        if total.completed > 0 || total.input_tokens.is_some() {
+            lines.push(format!(
+                "**Total (runtime)**: {}",
+                format_usage_metrics(total)
+            ));
+        }
     }
     lines.join("\n")
 }
 
-fn field(value: &Value, name: &str) -> Option<String> {
-    value[name]
-        .as_str()
-        .map(|s| {
-            super::markdown::strip_controls(s, false)
-                .take(512)
-                .collect::<String>()
-        })
-        .filter(|s| !s.trim().is_empty())
+fn clean_str(raw: &str) -> Option<String> {
+    let cleaned: String = super::markdown::strip_controls(raw, false)
+        .take(512)
+        .collect();
+    (!cleaned.trim().is_empty()).then_some(cleaned)
 }
 
-fn used_percent(limit: &Value) -> Option<f64> {
-    limit["used_percent"]
-        .as_f64()
+fn clean_opt(raw: Option<&str>) -> Option<String> {
+    raw.and_then(clean_str)
+}
+
+fn used_percent(limit: &pb::WebUsageLimit) -> Option<f64> {
+    limit
+        .used_percent
         .filter(|used| used.is_finite() && (0.0..=100.0).contains(used))
 }
 
@@ -124,12 +124,12 @@ fn percent(value: f64) -> String {
     format!("{}%", number.trim_end_matches('0').trim_end_matches('.'))
 }
 
-fn remaining_percent(limit: &Value) -> Option<String> {
+fn remaining_percent(limit: &pb::WebUsageLimit) -> Option<String> {
     used_percent(limit).map(|used| format!("≈{}", percent(100.0 - used)))
 }
 
-fn remaining(limit: &Value) -> Option<String> {
-    field(limit, "remaining").or_else(|| remaining_percent(limit))
+fn remaining(limit: &pb::WebUsageLimit) -> Option<String> {
+    clean_opt(limit.remaining.as_deref()).or_else(|| remaining_percent(limit))
 }
 
 fn compact_reset(reset: &str) -> String {
@@ -146,16 +146,16 @@ fn compact_reset(reset: &str) -> String {
 
 /// A compact view of the same observation printed by /usage. Keep unfamiliar
 /// labels instead of guessing their quota windows from their position.
-pub(super) fn footer(value: &Value) -> String {
-    let limits = value["limits"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    if limits.is_empty() {
+pub(super) fn footer(usage: &pb::WebUsage) -> String {
+    if usage.limits.is_empty() {
         return "Left:unavailable".into();
     }
-    limits
+    usage
+        .limits
         .iter()
         .take(2)
         .map(|limit| {
-            let label = field(limit, "label").unwrap_or_else(|| "Left".into());
+            let label = clean_str(&limit.label).unwrap_or_else(|| "Left".into());
             let short = match label.as_str() {
                 "Current usage" => "Left".into(),
                 "Weekly limit" => "Wk".into(),
@@ -164,7 +164,7 @@ pub(super) fn footer(value: &Value) -> String {
             let balance = remaining_percent(limit)
                 .or_else(|| remaining(limit))
                 .unwrap_or_else(|| "?".into());
-            let reset = field(limit, "reset")
+            let reset = clean_opt(limit.reset.as_deref())
                 .map(|reset| format!(" @{}", super::clip(&compact_reset(&reset), 24).trim_end()))
                 .unwrap_or_default();
             format!("{short}:{}{reset}", super::clip(&balance, 12))
@@ -173,68 +173,66 @@ pub(super) fn footer(value: &Value) -> String {
         .join(" ")
 }
 
-#[allow(dead_code)]
-pub(super) fn report(value: &Value) -> String {
-    report_with_label(value, None)
+#[cfg(test)]
+pub(super) fn report(usage: &pb::WebUsage) -> String {
+    report_with_label(usage, None)
 }
 
-pub(super) fn report_with_label(value: &Value, account_label: Option<&str>) -> String {
+pub(super) fn report_with_label(usage: &pb::WebUsage, account_label: Option<&str>) -> String {
     let acct = account_label
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .or_else(|| field(value, "account_id"))
+        .or_else(|| clean_str(&usage.account_id))
         .unwrap_or_default();
     let mut lines = vec![format!(
         "**Web account usage** · {acct}{}",
-        field(value, "plan")
+        clean_opt(usage.plan.as_deref())
             .map(|plan| format!(" · **{plan}**"))
             .unwrap_or_default()
     )];
-    if let Some(limits) = value["limits"].as_array() {
-        for limit in limits {
-            let balance = remaining(limit)
-                .map(|r| format!("**{r} remaining**"))
-                .unwrap_or_else(|| "Remaining: not reported".into());
-            let reported = field(limit, "used");
-            let used = match (used_percent(limit), reported) {
-                (Some(used), Some(text)) if !text.contains(['%', '٪']) => {
-                    Some(format!("{} used ({text})", percent(used)))
-                }
-                (Some(used), None) => Some(format!("{} used", percent(used))),
-                (_, text) => text,
+    for limit in &usage.limits {
+        let balance = remaining(limit)
+            .map(|r| format!("**{r} remaining**"))
+            .unwrap_or_else(|| "Remaining: not reported".into());
+        let reported = clean_opt(limit.used.as_deref());
+        let used = match (used_percent(limit), reported) {
+            (Some(used), Some(text)) if !text.contains(['%', '٪']) => {
+                Some(format!("{} used ({text})", percent(used)))
             }
-            .map(|u| format!(" · {u}"))
-            .unwrap_or_default();
-            let reset = field(limit, "reset")
-                .map(|reset| format!(" · **{reset}**"))
-                .unwrap_or_default();
-            lines.push(format!(
-                "**{}**: {balance}{used}{reset}",
-                field(limit, "label").unwrap_or_else(|| "Usage limit".into())
-            ));
-            if let Some(total) = field(limit, "limit") {
-                lines.push(format!("  Limit: {total}"));
-            }
-            if limit["status"] == "exhausted" {
-                lines.push("  **Limit reached**".into());
-            }
-            if let Some(detail) = field(limit, "detail") {
-                lines.push(format!("  {detail}"));
-            }
+            (Some(used), None) => Some(format!("{} used", percent(used))),
+            (_, text) => text,
         }
-        if limits.is_empty() {
-            lines.push("Usage limits are not reported by this account's web page.".into());
+        .map(|u| format!(" · {u}"))
+        .unwrap_or_default();
+        let reset = clean_opt(limit.reset.as_deref())
+            .map(|reset| format!(" · **{reset}**"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "**{}**: {balance}{used}{reset}",
+            clean_str(&limit.label).unwrap_or_else(|| "Usage limit".into())
+        ));
+        if let Some(total) = clean_opt(limit.limit.as_deref()) {
+            lines.push(format!("  Limit: {total}"));
+        }
+        if limit.status == "exhausted" {
+            lines.push("  **Limit reached**".into());
+        }
+        if let Some(detail) = clean_str(&limit.detail) {
+            lines.push(format!("  {detail}"));
         }
     }
-    if let Some(updated) = field(value, "updated_label") {
+    if usage.limits.is_empty() {
+        lines.push("Usage limits are not reported by this account's web page.".into());
+    }
+    if let Some(updated) = clean_str(&usage.updated_label) {
         lines.push(updated);
     }
-    if let Some(timezone) = field(value, "timezone") {
+    if let Some(timezone) = clean_str(&usage.timezone) {
         lines.push(format!("Reset times: {timezone} (Chrome host)"));
     }
     lines.push("≈ remaining is calculated from the website's displayed percentage.".into());
-    if let Some(notice) = field(value, "notice") {
+    if let Some(notice) = clean_str(&usage.notice) {
         lines.push(notice);
     }
     lines.join("\n")
@@ -247,14 +245,39 @@ mod tests {
 
     #[test]
     fn percentages_keep_zero_and_distinguish_unknown_counts_and_reset_timezone() {
-        let result = report(
-            &json!({"account_id":"default","plan":"PRO","timezone":"Asia/Seoul","limits":[
-                {"label":"Current usage","used":"1% used","used_percent":1.0,"reset":"Resets at 5:41 AM"},
-                {"label":"Weekly limit","used":"0% used","used_percent":0.0},
-                {"label":"Other","used":"<1% used"},
-                {"label":"Full","used":"100% used","used_percent":100.0,"status":"exhausted"}
-            ]}),
-        );
+        let result = report(&pb::WebUsage {
+            account_id: "default".into(),
+            plan: Some("PRO".into()),
+            timezone: "Asia/Seoul".into(),
+            limits: vec![
+                pb::WebUsageLimit {
+                    label: "Current usage".into(),
+                    used: Some("1% used".into()),
+                    used_percent: Some(1.0),
+                    reset: Some("Resets at 5:41 AM".into()),
+                    ..Default::default()
+                },
+                pb::WebUsageLimit {
+                    label: "Weekly limit".into(),
+                    used: Some("0% used".into()),
+                    used_percent: Some(0.0),
+                    ..Default::default()
+                },
+                pb::WebUsageLimit {
+                    label: "Other".into(),
+                    used: Some("<1% used".into()),
+                    ..Default::default()
+                },
+                pb::WebUsageLimit {
+                    label: "Full".into(),
+                    used: Some("100% used".into()),
+                    used_percent: Some(100.0),
+                    status: "exhausted".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
         assert!(result.contains("**≈99% remaining** · 1% used"));
         assert!(result.contains("**≈100% remaining** · 0% used"));
         assert!(result.contains("Remaining: not reported · <1% used"));
@@ -266,17 +289,42 @@ mod tests {
 
     #[test]
     fn footer_uses_reported_remaining_and_does_not_invent_unknown_quota_windows() {
-        let value = json!({"limits":[
-            {"label":"Current usage","used_percent":25.0},
-            {"label":"Weekly limit","used_percent":0.0}
-        ]});
+        let value = pb::WebUsage {
+            limits: vec![
+                pb::WebUsageLimit {
+                    label: "Current usage".into(),
+                    used_percent: Some(25.0),
+                    ..Default::default()
+                },
+                pb::WebUsageLimit {
+                    label: "Weekly limit".into(),
+                    used_percent: Some(0.0),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
         assert_eq!(footer(&value), "Left:≈75% Wk:≈100%");
         assert_eq!(
-            footer(&json!({"limits":[{"label":"Images","remaining":"12 images"}]})),
+            footer(&pb::WebUsage {
+                limits: vec![pb::WebUsageLimit {
+                    label: "Images".into(),
+                    remaining: Some("12 images".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
             "Images:12 images"
         );
         assert_eq!(
-            footer(&json!({"limits":[{"label":"Current usage","used":"<1% used"}]})),
+            footer(&pb::WebUsage {
+                limits: vec![pb::WebUsageLimit {
+                    label: "Current usage".into(),
+                    used: Some("<1% used".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
             "Left:?"
         );
     }
@@ -295,43 +343,54 @@ mod tests {
         assert_eq!(ds_lines.len(), 1);
         assert!(ds_lines[0].value.contains("4.82 USD"));
 
-        let report = ApiUsageReport {
+        let usage = pb::AccountUsage {
             provider_id: "deepseek".into(),
             account_id: "deepseek".into(),
+            quota: Some(pb::account_usage::Quota::Api(pb::ApiQuota {
+                provider_id: "deepseek".into(),
+                account_id: "deepseek".into(),
+                lines: ds_lines
+                    .into_iter()
+                    .map(|l| pb::QuotaLine {
+                        label: l.label,
+                        value: l.value,
+                    })
+                    .collect(),
+                ..Default::default()
+            })),
             by_provider: vec![
-                ScopedUsageSummary {
+                pb::ScopedUsage {
                     provider: "deepseek".into(),
                     account_id: None,
-                    usage: UsageSummary {
+                    usage: Some(pb::Usage {
                         completed: 3,
                         input_tokens: Some(1200),
                         output_tokens: Some(450),
                         cached_tokens: Some(600),
                         reasoning_tokens: Some(100),
                         ..Default::default()
-                    },
+                    }),
                 },
-                ScopedUsageSummary {
+                pb::ScopedUsage {
                     provider: "strata".into(),
                     account_id: None,
-                    usage: UsageSummary {
+                    usage: Some(pb::Usage {
                         completed: 2,
                         input_tokens: Some(800),
                         output_tokens: Some(200),
                         ..Default::default()
-                    },
+                    }),
                 },
             ],
-            total: UsageSummary {
+            total: Some(pb::Usage {
                 completed: 5,
                 input_tokens: Some(2000),
                 output_tokens: Some(650),
                 ..Default::default()
-            },
-            quota_lines: ds_lines,
-            quota_note: None,
+            }),
+            ..Default::default()
         };
-        let rendered = api_report(&report, "DeepSeek", "deepseek", 100, 50, 400, 200);
+        let rendered = api_report(&usage, "DeepSeek", "deepseek", 100, 50, 400, 200);
         assert!(rendered.contains("4.82 USD"));
         assert!(rendered.contains("1200 in / 450 out tokens (600 cached, 100 reasoning)"));
         assert!(rendered.contains("`strata`"));
@@ -340,43 +399,86 @@ mod tests {
 
     #[test]
     fn reset_dates_stay_next_to_percentages_in_report_and_footer() {
-        let value = json!({"limits":[
-            {"label":"Current usage","used_percent":25.0,"reset":"Resets at 5:41 AM"},
-            {"label":"Weekly limit","used_percent":0.0,"reset":"Resets Nov 20 at 3:41 PM"}
-        ]});
+        let value = pb::WebUsage {
+            limits: vec![
+                pb::WebUsageLimit {
+                    label: "Current usage".into(),
+                    used_percent: Some(25.0),
+                    reset: Some("Resets at 5:41 AM".into()),
+                    ..Default::default()
+                },
+                pb::WebUsageLimit {
+                    label: "Weekly limit".into(),
+                    used_percent: Some(0.0),
+                    reset: Some("Resets Nov 20 at 3:41 PM".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
         assert_eq!(footer(&value), "Left:≈75% @5:41am Wk:≈100% @Nov 20 3:41pm");
-        let report = report(&value);
-        assert!(report
+        let rep = report(&value);
+        assert!(rep
             .lines()
             .any(|line| line.contains("25% used") && line.contains("Resets at 5:41 AM")));
-        assert!(report
+        assert!(rep
             .lines()
             .any(|line| line.contains("0% used") && line.contains("Resets Nov 20 at 3:41 PM")));
         assert_eq!(
-            footer(
-                &json!({"limits":[{"label":"Weekly limit","used":"<1% used","reset":"2026-11-20 15:41"}]})
-            ),
+            footer(&pb::WebUsage {
+                limits: vec![pb::WebUsageLimit {
+                    label: "Weekly limit".into(),
+                    used: Some("<1% used".into()),
+                    reset: Some("2026-11-20 15:41".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
             "Wk:? @2026-11-20 15:41"
         );
         assert_eq!(
             compact_reset("Réinitialisation le 20 novembre"),
             "Réinitialisation le 20 novembre"
         );
-        let counted = json!({"limits":[{"label":"Images","used":"3 images","remaining":"9 images","used_percent":25.0,"reset":"2026-11-20"}]});
+        let counted = pb::WebUsage {
+            limits: vec![pb::WebUsageLimit {
+                label: "Images".into(),
+                used: Some("3 images".into()),
+                remaining: Some("9 images".into()),
+                used_percent: Some(25.0),
+                reset: Some("2026-11-20".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
         assert_eq!(footer(&counted), "Images:≈75% @2026-11-20");
-        assert!(super::report(&counted)
+        assert!(report(&counted)
             .contains("9 images remaining** · 25% used (3 images) · **2026-11-20**"));
 
-        // Normalized English labels from data-testid paired with raw localized reset strings.
-        let korean_resets = json!({"limits":[
-            {"label":"Current usage","used":"0% 사용됨","used_percent":0.0,"reset":"오후 1:39에 초기화"},
-            {"label":"Weekly limit","used":"35% 사용됨","used_percent":35.0,"reset":"11월 28일 오후 10:39에 초기화"}
-        ]});
+        let korean_resets = pb::WebUsage {
+            limits: vec![
+                pb::WebUsageLimit {
+                    label: "Current usage".into(),
+                    used: Some("0% 사용됨".into()),
+                    used_percent: Some(0.0),
+                    reset: Some("오후 1:39에 초기화".into()),
+                    ..Default::default()
+                },
+                pb::WebUsageLimit {
+                    label: "Weekly limit".into(),
+                    used: Some("35% 사용됨".into()),
+                    used_percent: Some(35.0),
+                    reset: Some("11월 28일 오후 10:39에 초기화".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
         assert_eq!(
             footer(&korean_resets),
             "Left:≈100% @오후 1:39에 초기화 Wk:≈65% @11월 28일 오후 10:39에"
         );
-        let korean_report = super::report(&korean_resets);
+        let korean_report = report(&korean_resets);
         assert!(korean_report.contains("**Current usage**: **≈100% remaining**"));
         assert!(korean_report.contains("**오후 1:39에 초기화**"));
         assert!(korean_report.contains("**Weekly limit**: **≈65% remaining**"));

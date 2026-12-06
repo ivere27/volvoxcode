@@ -338,32 +338,30 @@ impl ProviderFormState {
         form
     }
 
-    /// Creates an "Edit API Provider" form pre-filled from `status["providers"]` / `status["accounts"]`.
-    pub(super) fn from_existing(provider: &Value, account: Option<&Value>) -> Self {
-        let id = provider["id"].as_str().unwrap_or_default().to_owned();
-        let endpoint = provider["endpoint"].as_str().unwrap_or_default().to_owned();
-        let preset_str = provider["preset"].as_str().unwrap_or_default();
-        let name = provider["name"].as_str().unwrap_or_default().to_owned();
-        let default_model = provider["default_model"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        let context_window = provider["context_window"]
-            .as_u64()
+    /// Creates an "Edit API Provider" form pre-filled from proto `ProviderInfo` / `AccountStatus`.
+    pub(super) fn from_existing(
+        provider: &pb::ProviderInfo,
+        account: Option<&pb::AccountStatus>,
+    ) -> Self {
+        let id = provider.id.clone();
+        let endpoint = provider.endpoint.clone().unwrap_or_default();
+        let preset_str = provider.preset.as_deref().unwrap_or_default();
+        let name = provider.name.clone();
+        let default_model = provider.default_model.clone();
+        let context_window = provider
+            .context_window
             .map(|n| n.to_string())
             .unwrap_or_default();
         let api_key_env = account
-            .and_then(|a| a["api_key_env"].as_str())
-            .unwrap_or_default()
-            .to_owned();
+            .and_then(|a| a.api_key_env.clone())
+            .unwrap_or_default();
         let account_identity = account
-            .and_then(|a| a["identity"].as_str().or_else(|| a["label"].as_str()))
+            .and_then(|a| a.identity.as_deref().or(a.label.as_deref()))
             .filter(|s| !s.is_empty() && *s != id)
             .unwrap_or_default()
             .to_owned();
 
-        let kind_str = provider["kind"].as_str().unwrap_or_default();
-        let profile_idx = match kind_str {
+        let profile_idx = match provider.kind.as_str() {
             "anthropic_api" => PROFILES
                 .iter()
                 .position(|p| p.protocol == ApiProtocol::AnthropicApi),
@@ -386,11 +384,10 @@ impl ProviderFormState {
 
         let auth_mode = if !api_key_env.is_empty() {
             FormAuthMode::EnvVar
+        } else if provider.auth_mode == pb::AuthMode::Optional as i32 {
+            FormAuthMode::Optional
         } else {
-            match provider["auth_mode"].as_str() {
-                Some("optional") => FormAuthMode::Optional,
-                _ => FormAuthMode::ApiKey,
-            }
+            FormAuthMode::ApiKey
         };
 
         let mut form = Self {

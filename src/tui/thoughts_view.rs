@@ -7,11 +7,27 @@ use super::{
 };
 use crate::domain::*;
 use crossterm::{
-    cursor, queue,
+    cursor,
+    event::{self, KeyCode, KeyModifiers},
+    queue,
     style::{self, Stylize},
 };
 use std::io::Write;
 use unicode_width::UnicodeWidthStr;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum ThoughtsAction {
+    None,
+    Close,
+    List(ListThoughtsFilter),
+    Get(String),
+    Stats {
+        workspace: Option<String>,
+        days: Option<u32>,
+    },
+    ResumeConversation(String),
+    Copy(String),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ThoughtsViewMode {
@@ -91,6 +107,181 @@ impl ThoughtsViewState {
             }
         }
         (!out.is_empty()).then_some(out)
+    }
+
+    pub(in crate::tui) fn handle_key(&mut self, key: event::KeyEvent) -> ThoughtsAction {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if let Some(buf) = self.search_input.as_mut() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.search_input = None;
+                }
+                KeyCode::Enter => {
+                    let q = buf.trim().to_owned();
+                    self.search_input = None;
+                    self.filter.query = (!q.is_empty()).then_some(q);
+                    self.filter.offset = 0;
+                    self.mode = ThoughtsViewMode::Browser;
+                    return ThoughtsAction::List(self.filter.clone());
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Char(c) if !ctrl && !alt => {
+                    buf.push(c);
+                }
+                _ => {}
+            }
+            return ThoughtsAction::None;
+        }
+        match self.mode {
+            ThoughtsViewMode::Browser => match key.code {
+                KeyCode::Esc => {
+                    if self.narrow_show_detail {
+                        self.narrow_show_detail = false;
+                    } else {
+                        return ThoughtsAction::Close;
+                    }
+                }
+                KeyCode::Char('q' | 'Q') if !ctrl && !alt => return ThoughtsAction::Close,
+                KeyCode::Char('c' | 'C') if ctrl => return ThoughtsAction::Close,
+                KeyCode::Up if !alt => {
+                    if self.selected > 0 {
+                        self.selected -= 1;
+                        self.detail_scroll = 0;
+                        if let Some(item) = self.selected_summary() {
+                            return ThoughtsAction::Get(item.id.clone());
+                        }
+                    }
+                }
+                KeyCode::Down if !alt => {
+                    if self.selected + 1 < self.items.len() {
+                        self.selected += 1;
+                        self.detail_scroll = 0;
+                        if let Some(item) = self.selected_summary() {
+                            return ThoughtsAction::Get(item.id.clone());
+                        }
+                    }
+                }
+                KeyCode::Up if alt => {
+                    self.detail_scroll = self.detail_scroll.saturating_sub(3);
+                }
+                KeyCode::Down if alt => {
+                    self.detail_scroll = self.detail_scroll.saturating_add(3);
+                }
+                KeyCode::PageUp => {
+                    self.detail_scroll = self.detail_scroll.saturating_sub(10);
+                }
+                KeyCode::PageDown => {
+                    self.detail_scroll = self.detail_scroll.saturating_add(10);
+                }
+                KeyCode::Enter => {
+                    self.narrow_show_detail = !self.narrow_show_detail;
+                }
+                KeyCode::Char('/') if !ctrl && !alt => {
+                    self.search_input = Some(self.filter.query.clone().unwrap_or_default());
+                }
+                KeyCode::Char('r' | 'R') if !ctrl && !alt => {
+                    self.show_raw_redacted = !self.show_raw_redacted;
+                }
+                KeyCode::Char('y' | 'Y') if !ctrl && !alt => {
+                    if let Some(text) = self.selected_plain_text() {
+                        return ThoughtsAction::Copy(text);
+                    }
+                }
+                KeyCode::Char('g' | 'G') if !ctrl && !alt => {
+                    if let Some(item) = self.selected_summary() {
+                        let conv_id = item.conversation_id.clone();
+                        if !conv_id.is_empty() {
+                            return ThoughtsAction::ResumeConversation(conv_id);
+                        }
+                    }
+                }
+                KeyCode::Char('s' | 'S') if !ctrl && !alt => {
+                    self.mode = ThoughtsViewMode::Stats;
+                    return ThoughtsAction::Stats {
+                        workspace: self.filter.workspace.clone(),
+                        days: self.filter.days,
+                    };
+                }
+                _ => {}
+            },
+            ThoughtsViewMode::Stats => match key.code {
+                KeyCode::Esc | KeyCode::Char('q' | 'Q') if !ctrl && !alt => {
+                    return ThoughtsAction::Close;
+                }
+                KeyCode::Char('c' | 'C') if ctrl => return ThoughtsAction::Close,
+                KeyCode::Char('b' | 'B') if !ctrl && !alt => {
+                    self.mode = ThoughtsViewMode::Browser;
+                    if self.items.is_empty() {
+                        return ThoughtsAction::List(self.filter.clone());
+                    }
+                }
+                KeyCode::Up => {
+                    self.stats_selected_outlier = self.stats_selected_outlier.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    let max_idx = self
+                        .stats
+                        .as_ref()
+                        .map(|s| s.top_outliers.len().saturating_sub(1))
+                        .unwrap_or(0);
+                    self.stats_selected_outlier = (self.stats_selected_outlier + 1).min(max_idx);
+                }
+                KeyCode::PageUp => {
+                    self.stats_scroll = self.stats_scroll.saturating_sub(8);
+                }
+                KeyCode::PageDown => {
+                    self.stats_scroll = self.stats_scroll.saturating_add(8);
+                }
+                KeyCode::Enter => {
+                    if let Some(outlier) = self
+                        .stats
+                        .as_ref()
+                        .and_then(|s| s.top_outliers.get(self.stats_selected_outlier))
+                        .cloned()
+                    {
+                        let id = outlier.id.clone();
+                        self.items = vec![outlier];
+                        self.total = 1;
+                        self.selected = 0;
+                        self.detail = None;
+                        self.detail_scroll = 0;
+                        self.narrow_show_detail = true;
+                        self.mode = ThoughtsViewMode::Browser;
+                        return ThoughtsAction::Get(id);
+                    }
+                }
+                _ => {}
+            },
+        }
+        ThoughtsAction::None
+    }
+
+    pub(in crate::tui) fn handle_paste(&mut self, text: &str) {
+        if let Some(buf) = self.search_input.as_mut() {
+            buf.extend(text.chars().filter(|ch| !ch.is_control()));
+        }
+    }
+
+    pub(in crate::tui) fn handle_wheel(&mut self, up: bool) {
+        match self.mode {
+            ThoughtsViewMode::Browser => {
+                self.detail_scroll = if up {
+                    self.detail_scroll.saturating_sub(3)
+                } else {
+                    self.detail_scroll.saturating_add(3)
+                };
+            }
+            ThoughtsViewMode::Stats => {
+                self.stats_scroll = if up {
+                    self.stats_scroll.saturating_sub(3)
+                } else {
+                    self.stats_scroll.saturating_add(3)
+                };
+            }
+        }
     }
 }
 
