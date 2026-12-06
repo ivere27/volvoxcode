@@ -259,12 +259,33 @@ fn main() {
     let mut ns_structs = String::new();
     let mut ns_accessors = String::new();
     let mut seen_flat: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut unary_method_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for file in &descriptors.file {
+        for service in &file.service {
+            for method in &service.method {
+                if !method.client_streaming.unwrap_or(false)
+                    && !method.server_streaming.unwrap_or(false)
+                {
+                    if let Some(name) = method.name.as_ref() {
+                        *unary_method_counts.entry(name.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+    let mut seen_dispatch: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut rpc_req_variants = String::new();
+    let mut rpc_resp_variants = String::new();
+    let mut rpc_method_paths = String::new();
+    let mut rpc_dispatch_arms = String::new();
     for file in descriptors.file {
         let package = file.package.unwrap();
         for service in file.service {
             let name = service.name.unwrap();
+            let svc_stem = name.strip_suffix("Service").unwrap_or(&name);
             let ns_name = format!("{name}Client");
-            let accessor = snake(name.strip_suffix("Service").unwrap_or(&name));
+            let accessor = snake(svc_stem);
             let mut ns_methods = String::new();
             grpc.push_str(&format!(
                 "#[tonic::async_trait]\nimpl pb::{}_server::{} for GrpcApi {{\n",
@@ -301,6 +322,28 @@ fn main() {
                             "pub async fn {rust_name}(&self, request: pb::{request}) -> crate::domain::Result<pb::{response}> {{ self.unary(\"{path}\", request).await }}\n"
                         ));
                     }
+                    let variant =
+                        if unary_method_counts.get(&method_name).copied().unwrap_or(0) == 1 {
+                            assert!(
+                                seen_dispatch.insert(method_name.clone()),
+                                "duplicate unary RPC variant {method_name}"
+                            );
+                            method_name.clone()
+                        } else {
+                            let qualified = format!("{svc_stem}{method_name}");
+                            assert!(
+                                seen_dispatch.insert(qualified.clone()),
+                                "duplicate qualified unary RPC variant {qualified}"
+                            );
+                            qualified
+                        };
+                    rpc_req_variants.push_str(&format!("    {variant}(pb::{request}),\n"));
+                    rpc_resp_variants.push_str(&format!("    {variant}(pb::{response}),\n"));
+                    rpc_method_paths
+                        .push_str(&format!("            Self::{variant}(_) => \"{path}\",\n"));
+                    rpc_dispatch_arms.push_str(&format!(
+                        "            RpcRequest::{variant}(req) => Ok(RpcResponse::{variant}(self.unary(\"{path}\", req).await?)),\n"
+                    ));
                 }
             }
             grpc.push_str("}\n");
@@ -320,6 +363,33 @@ fn main() {
     fs::write(
         output.join("client_bindings.rs"),
         format!("{ns_structs}\nimpl RpcClient {{\n{ns_accessors}{flat_clients}}}\n"),
+    )
+    .unwrap();
+    fs::write(
+        output.join("rpc_dispatch.rs"),
+        format!(
+            "#[allow(clippy::large_enum_variant, dead_code)]\n\
+             #[derive(Clone, Debug, PartialEq)]\n\
+             pub enum RpcRequest {{\n\
+             {rpc_req_variants}}}\n\n\
+             #[allow(clippy::large_enum_variant, dead_code)]\n\
+             #[derive(Clone, Debug, PartialEq)]\n\
+             pub enum RpcResponse {{\n\
+             {rpc_resp_variants}}}\n\n\
+             impl RpcRequest {{\n\
+                 #[allow(dead_code)]\n\
+                 pub fn method_path(&self) -> &'static str {{\n\
+                     match self {{\n\
+             {rpc_method_paths}        }}\n\
+                 }}\n\
+             }}\n\n\
+             impl RpcClient {{\n\
+                 pub async fn dispatch(&self, request: RpcRequest) -> crate::domain::Result<RpcResponse> {{\n\
+                     match request {{\n\
+             {rpc_dispatch_arms}        }}\n\
+                 }}\n\
+             }}\n"
+        ),
     )
     .unwrap();
 }

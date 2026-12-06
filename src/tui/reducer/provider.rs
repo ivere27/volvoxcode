@@ -1,46 +1,144 @@
-use super::{EffectSink, State};
-use crate::tui::{markdown::Face, worker::Command};
-use serde_json::Value;
+use super::{Activity, EffectSink, State};
+use crate::{
+    rpc::{client::RpcRequest, pb},
+    tui::{
+        markdown::Face,
+        worker::{Command, RpcTag},
+    },
+};
 
 impl State {
     pub(in crate::tui) fn has_provider(&self) -> bool {
-        !self.options.account.is_empty()
+        !self.session.options.account.is_empty()
             || self
+                .session
                 .options
                 .provider
                 .as_deref()
                 .is_some_and(|s| !s.is_empty())
     }
 
-    pub(in crate::tui) fn account(&self) -> Option<&Value> {
-        if self.options.account.is_empty() {
+    pub(in crate::tui) fn accounts(&self) -> &[pb::AccountStatus] {
+        self.daemon
+            .status
+            .as_ref()
+            .map(|s| s.accounts.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub(in crate::tui) fn providers(&self) -> &[pb::ProviderInfo] {
+        self.daemon
+            .status
+            .as_ref()
+            .map(|s| s.providers.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub(in crate::tui) fn account(&self) -> Option<&pb::AccountStatus> {
+        if self.session.options.account.is_empty() {
             return None;
         }
-        self.status["accounts"]
-            .as_array()?
+        self.accounts()
             .iter()
-            .find(|a| a["id"] == self.options.account)
+            .find(|a| a.id == self.session.options.account)
+    }
+
+    pub(in crate::tui) fn provider_info(&self, pid: &str) -> Option<&pb::ProviderInfo> {
+        self.providers().iter().find(|p| p.id == pid)
+    }
+
+    /// Unified account lookup across id, identity, label, and unique email local-part,
+    /// preferring accounts on the current provider and optionally falling back across providers.
+    pub(in crate::tui) fn find_account_by_query(
+        &self,
+        query: &str,
+        fallback_other_providers: bool,
+    ) -> Option<&pb::AccountStatus> {
+        let q = query.trim();
+        if q.is_empty() {
+            return None;
+        }
+        let current_provider = self.provider_id();
+        let accounts = self.accounts();
+        let provider_accts: Vec<&pb::AccountStatus> = accounts
+            .iter()
+            .filter(|a| a.provider == current_provider)
+            .collect();
+
+        provider_accts
+            .iter()
+            .copied()
+            .find(|a| a.id == q)
+            .or_else(|| {
+                provider_accts.iter().copied().find(|a| {
+                    a.identity
+                        .as_deref()
+                        .is_some_and(|v| v.eq_ignore_ascii_case(q))
+                })
+            })
+            .or_else(|| {
+                provider_accts.iter().copied().find(|a| {
+                    a.label
+                        .as_deref()
+                        .is_some_and(|v| v.eq_ignore_ascii_case(q))
+                })
+            })
+            .or_else(|| {
+                let prefix_matches: Vec<&pb::AccountStatus> = provider_accts
+                    .iter()
+                    .copied()
+                    .filter(|a| {
+                        a.identity
+                            .as_deref()
+                            .and_then(|e| e.split('@').next())
+                            .is_some_and(|local| local.eq_ignore_ascii_case(q))
+                    })
+                    .collect();
+                (prefix_matches.len() == 1).then(|| prefix_matches[0])
+            })
+            .or_else(|| {
+                if !fallback_other_providers {
+                    return None;
+                }
+                accounts
+                    .iter()
+                    .find(|a| a.id == q)
+                    .or_else(|| {
+                        accounts.iter().find(|a| {
+                            a.identity
+                                .as_deref()
+                                .is_some_and(|v| v.eq_ignore_ascii_case(q))
+                        })
+                    })
+                    .or_else(|| {
+                        accounts.iter().find(|a| {
+                            a.label
+                                .as_deref()
+                                .is_some_and(|v| v.eq_ignore_ascii_case(q))
+                        })
+                    })
+            })
     }
 
     pub(in crate::tui) fn provider_id(&self) -> &str {
         self.account()
-            .and_then(|a| a["provider"].as_str())
+            .map(|a| a.provider.as_str())
             .filter(|s| !s.is_empty())
-            .or(self.options.provider.as_deref())
+            .or(self.session.options.provider.as_deref())
             .unwrap_or(crate::provider::DEFAULT_PROVIDER_ID)
     }
 
     pub(in crate::tui) fn provider_display_name<'a>(&'a self, pid: &'a str) -> &'a str {
-        if let Some(name) = self.status["providers"]
-            .as_array()
-            .and_then(|ps| ps.iter().find(|p| p["id"].as_str() == Some(pid)))
-            .and_then(|p| p["name"].as_str())
+        if let Some(name) = self
+            .provider_info(pid)
+            .map(|p| p.name.as_str())
             .filter(|s| !s.is_empty())
         {
             return name;
         }
-        if self.options.provider.as_deref() == Some(pid) {
+        if self.session.options.provider.as_deref() == Some(pid) {
             if let Some(name) = self
+                .session
                 .options
                 .provider_name
                 .as_deref()
@@ -62,32 +160,33 @@ impl State {
     }
 
     pub(in crate::tui) fn is_provider_registered(&self, provider_id: &str) -> bool {
-        let Some(providers) = self.status["providers"].as_array() else {
+        let Some(status) = self.daemon.status.as_ref() else {
             return true;
         };
-        if providers.is_empty() {
+        if status.providers.is_empty() {
             return provider_id == crate::provider::DEFAULT_PROVIDER_ID;
         }
-        providers
-            .iter()
-            .any(|p| p["id"].as_str() == Some(provider_id))
+        status.providers.iter().any(|p| p.id == provider_id)
     }
 
     pub(in crate::tui) fn provider_temporary_support(&self) -> Option<bool> {
         let pid = self.provider_id();
-        let providers = self.status["providers"].as_array()?;
-        let provider = providers.iter().find(|p| p["id"].as_str() == Some(pid))?;
-        provider["capabilities"]["temporary_sessions"].as_bool()
+        self.provider_info(pid)?
+            .capabilities
+            .as_ref()
+            .map(|c| c.temporary_sessions)
     }
 
-    pub(in crate::tui) fn format_account_entry(acct: &Value) -> String {
-        let id = acct["id"].as_str().unwrap_or("");
-        let identity = acct["identity"]
-            .as_str()
+    pub(in crate::tui) fn format_account_entry(acct: &pb::AccountStatus) -> String {
+        let id = acct.id.as_str();
+        let identity = acct
+            .identity
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let label = acct["label"]
-            .as_str()
+        let label = acct
+            .label
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let distinct_label = label.filter(|l| {
@@ -113,12 +212,12 @@ impl State {
         if let Some(acct) = self.account() {
             Self::format_account_entry(acct)
         } else {
-            self.options.account.clone()
+            self.session.options.account.clone()
         }
     }
 
     pub(in crate::tui) fn warn_if_temporary_unsupported(&mut self) {
-        if self.options.temporary && self.provider_temporary_support() == Some(false) {
+        if self.session.options.temporary && self.provider_temporary_support() == Some(false) {
             let name = self.provider_name().to_owned();
             let pid = self.provider_id().to_owned();
             self.log_warning(&format!(
@@ -136,82 +235,111 @@ impl State {
         self.switch_provider_with_sink(account_id, provider_id, provider_name, None);
     }
 
+    /// Switches the active account/provider. Returns `true` only when the switch
+    /// actually took effect and emitted `SetActiveAccount` to `sink`.
     pub(in crate::tui) fn switch_provider_with_sink(
         &mut self,
         account_id: &str,
         provider_id: &str,
         provider_name: &str,
         sink: Option<&mut dyn EffectSink>,
-    ) {
+    ) -> bool {
         if self.busy() {
             self.log("Interrupt the current task before switching provider or account.");
-            return;
+            return false;
         }
         if !self.is_provider_registered(provider_id) {
             self.log_error(&format!(
                 "Cannot switch to account '{account_id}': provider '{provider_id}' is not registered in this runtime. Register it with `vxc provider add <DIR_OR_FILE>`."
             ));
-            return;
+            return false;
         }
-        if account_id == self.options.account {
-            self.options.provider = Some(provider_id.to_owned());
-            self.options.provider_name = Some(provider_name.to_owned());
+        if account_id == self.session.options.account {
+            self.session.options.provider = Some(provider_id.to_owned());
+            self.session.options.provider_name = Some(provider_name.to_owned());
             let display = self.account_display_label();
             self.log(&format!(
                 "Already using {provider_name} ({provider_id}) · account {display}."
             ));
-            return;
+            return false;
         }
-        self.options.account = account_id.to_owned();
-        self.options.provider = Some(provider_id.to_owned());
-        self.options.provider_name = Some(provider_name.to_owned());
+        self.session.options.account = account_id.to_owned();
+        self.session.options.provider = Some(provider_id.to_owned());
+        self.session.options.provider_name = Some(provider_name.to_owned());
         let had_refresh = self.active_refresh.take().is_some();
         let had_usage = self.active_usage_seq.take().is_some();
-        self.options.overrides.insert("account".into());
-        self.options.overrides.insert("provider".into());
-        self.options.overrides.remove("model");
-        self.options.overrides.remove("thinking");
-        self.options.model = None;
-        self.options.thinking = None;
+        self.session.options.overrides.insert("account".into());
+        self.session.options.overrides.insert("provider".into());
+        self.session.options.overrides.remove("model");
+        self.session.options.overrides.remove("thinking");
+        self.session.options.model = None;
+        self.session.options.thinking = None;
         self.load_model_preference();
 
-        self.conversation_id = None;
-        self.conversation_temporary = None;
-        self.files.clear();
+        self.session.conversation_id = None;
+        self.session.conversation_temporary = None;
+        self.composer.files.clear();
         self.reset_conversation_state();
         self.seal_active_tool_block(true);
-        self.web_usage = None;
-        self.web_usage_stale = false;
-        self.web_history_status = Value::Null;
-        self.last_login_status = Value::Null;
-        self.phase = "ready".into();
-        self.catalog = self
+        self.daemon.web_usage = None;
+        self.daemon.web_usage_stale = false;
+        self.daemon.web_history_status = None;
+        self.daemon.last_login_status = None;
+        self.activity = Activity::Idle;
+        self.daemon.catalog = self
             .account()
-            .filter(|a| a["models"].as_array().is_some_and(|m| !m.is_empty()))
+            .and_then(|a| a.catalog.as_ref())
+            .filter(|c| !c.models.is_empty())
             .cloned()
-            .unwrap_or(Value::Null);
+            .unwrap_or_default();
         self.load_history();
 
+        let emitted_active_account = sink.is_some();
         if let Some(sink) = sink {
             if had_refresh {
-                self.send(sink, Command::CancelModels);
+                self.send(sink, Command::CancelRefresh);
             }
             if had_usage {
                 self.send(sink, Command::CancelUsage);
             }
-            self.send(sink, Command::SetActiveAccount(account_id.to_owned()));
+            self.send(
+                sink,
+                Command::rpc(
+                    RpcTag::SetActiveAccount(account_id.to_owned()),
+                    RpcRequest::SetActiveAccount(pb::AccountRef {
+                        account_id: account_id.to_owned(),
+                    }),
+                ),
+            );
             if !self.is_api_provider(provider_id) {
                 self.send(
                     sink,
-                    Command::WebHistoryStatus(account_id.to_owned(), false),
+                    Command::rpc(
+                        RpcTag::WebHistoryStatus {
+                            account_id: account_id.to_owned(),
+                            announce: false,
+                            report_error: false,
+                        },
+                        RpcRequest::GetWebHistoryCleanup(pb::AccountRef {
+                            account_id: account_id.to_owned(),
+                        }),
+                    ),
                 );
             } else {
-                let catalog_empty = self.catalog["models"].as_array().is_none_or(Vec::is_empty);
-                let is_ready = self
-                    .account()
-                    .is_some_and(|a| a["state"].as_str() == Some("ready"));
+                let catalog_empty = self.daemon.catalog.models.is_empty();
+                let is_ready = self.account().is_some_and(|a| a.state == "ready");
                 if catalog_empty && is_ready {
-                    self.send(sink, Command::PrefetchModels(account_id.to_owned()));
+                    self.send(
+                        sink,
+                        Command::rpc_concurrent(
+                            RpcTag::PrefetchModels {
+                                account_id: account_id.to_owned(),
+                            },
+                            RpcRequest::RefreshCatalog(pb::AccountRef {
+                                account_id: account_id.to_owned(),
+                            }),
+                        ),
+                    );
                 }
             }
         }
@@ -240,50 +368,39 @@ impl State {
             ],
         );
         if self.human_required() {
-            let auth_required = self
-                .account()
-                .is_some_and(|account| account["state"] == "auth_required");
+            let auth_required = self.account().is_some_and(|a| a.state == "auth_required");
             self.log_human_action_guide(auth_required, None, false);
         }
         self.warn_if_temporary_unsupported();
+        emitted_active_account
     }
 
     pub(in crate::tui) fn is_api_provider(&self, provider_id: &str) -> bool {
-        self.status["providers"]
-            .as_array()
-            .and_then(|ps| ps.iter().find(|p| p["id"].as_str() == Some(provider_id)))
-            .is_some_and(|p| p["transport"].as_str() == Some("api"))
+        self.provider_info(provider_id)
+            .is_some_and(|p| p.transport == pb::ProviderTransport::Api as i32)
     }
 
     pub(in crate::tui) fn provider_default_model(&self, provider_id: &str) -> Option<&str> {
-        self.status["providers"]
-            .as_array()
-            .and_then(|ps| ps.iter().find(|p| p["id"].as_str() == Some(provider_id)))
-            .and_then(|p| p["default_model"].as_str())
+        self.provider_info(provider_id)
+            .map(|p| p.default_model.as_str())
             .filter(|s| !s.is_empty())
     }
 
-    pub(super) fn cache_account_catalog(&mut self, account_id: &str, catalog: &Value) {
-        if let Some(accounts) = self.status["accounts"].as_array_mut() {
-            if let Some(acct) = accounts
-                .iter_mut()
-                .find(|a| a["id"].as_str() == Some(account_id))
-            {
-                if let Some(models) = catalog.get("models") {
-                    acct["models"] = models.clone();
-                }
-                if let Some(thinking) = catalog.get("thinking") {
-                    acct["thinking"] = thinking.clone();
-                }
-                if let Some(mt) = catalog.get("model_thinking") {
-                    acct["model_thinking"] = mt.clone();
-                }
-            }
-        }
+    pub(in crate::tui) fn provider_allows_anonymous(&self, provider_id: &str) -> bool {
+        self.provider_info(provider_id)
+            .is_some_and(|p| p.allow_anonymous)
+    }
+
+    pub(in crate::tui) fn cache_account_catalog(
+        &mut self,
+        account_id: &str,
+        catalog: &pb::ModelCatalog,
+    ) {
+        self.daemon.cache_account_catalog(account_id, catalog);
     }
 
     pub(in crate::tui) fn human_required(&self) -> bool {
-        match self.account().and_then(|a| a["state"].as_str()) {
+        match self.account().map(|a| a.state.as_str()) {
             Some("awaiting_human") => true,
             Some("auth_required") => !self.provider_allows_anonymous(self.provider_id()),
             _ => false,
@@ -292,25 +409,27 @@ impl State {
 
     pub(in crate::tui) fn login_in_progress(&self) -> bool {
         matches!(
-            self.account().and_then(|a| a["login"]["state"].as_str()),
+            self.account()
+                .and_then(|a| a.login.as_ref())
+                .map(|l| l.state.as_str()),
             Some("waiting" | "refreshing")
         )
     }
 
-    pub(in crate::tui) fn notice_login(&mut self, login: Value) {
-        if login == self.last_login_status {
+    pub(in crate::tui) fn notice_login(&mut self, login: Option<pb::LoginStatus>) {
+        if login == self.daemon.last_login_status {
             return;
         }
-        match login["state"].as_str() {
+        match login.as_ref().map(|l| l.state.as_str()) {
             Some("waiting") => {
                 self.log("Complete sign-in in the browser. Model choices will load automatically.")
             }
             Some("refreshing") => self.log("Signed in. Loading model choices…"),
             Some("ready") => self.log("Model choices are ready. Use /model to choose one."),
             Some("failed") => {
-                let error = login["error"]
-                    .as_str()
-                    .map(str::trim)
+                let error = login
+                    .as_ref()
+                    .map(|l| l.error.trim())
                     .filter(|error| !error.is_empty())
                     .unwrap_or("model discovery did not complete")
                     .trim_end_matches('.');
@@ -327,21 +446,28 @@ impl State {
             }
             _ => (),
         }
-        self.last_login_status = login;
+        self.daemon.last_login_status = login;
     }
 
     pub(in crate::tui) fn model_label(&self) -> &str {
-        if let Some(active) = &self.active_model {
+        if let Some(active) = &self.turn.active_model {
             return active;
         }
-        if let Some(selected) = &self.options.model {
-            return self.catalog["models"]
-                .as_array()
-                .and_then(|ms| ms.iter().find(|m| m["mode_id"] == *selected))
+        if let Some(selected) = &self.session.options.model {
+            return self
+                .daemon
+                .catalog
+                .models
+                .iter()
+                .find(|m| m.mode_id == *selected)
                 .map(crate::tui::model_picker::name)
                 .unwrap_or(selected);
         }
-        if let Some(m) = self.account().and_then(|a| a["selected_model"].as_str()) {
+        if let Some(m) = self
+            .account()
+            .and_then(|a| a.selected_model.as_deref())
+            .filter(|s| !s.is_empty())
+        {
             return m;
         }
         if self.is_api_provider(self.provider_id()) {
@@ -353,18 +479,18 @@ impl State {
     }
 
     pub(in crate::tui) fn thinking_label(&self) -> &str {
-        let Some(id) = self.options.thinking.as_deref() else {
+        let Some(id) = self.session.options.thinking.as_deref() else {
             return "default";
         };
-        self.catalog["model_thinking"]
-            .as_object()
-            .into_iter()
-            .flat_map(|m| m.values())
-            .chain(std::iter::once(&self.catalog["thinking"]))
-            .filter_map(Value::as_array)
-            .flatten()
-            .find(|v| v["level"] == id || v["label"] == id)
-            .and_then(|v| v["label"].as_str())
+        self.daemon
+            .catalog
+            .model_thinking
+            .values()
+            .flat_map(|t| t.options.iter())
+            .chain(self.daemon.catalog.thinking.iter())
+            .find(|v| v.level == id || v.label == id)
+            .map(|v| v.label.as_str())
+            .filter(|s| !s.is_empty())
             .unwrap_or(id)
     }
 }

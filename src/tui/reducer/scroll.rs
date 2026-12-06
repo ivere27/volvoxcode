@@ -50,10 +50,10 @@ impl State {
             }
         };
         let lines = self.transcript.lines_with_blocks(
-            &self.stream,
+            &self.turn.stream,
             wrap_width,
             &self.tool_blocks,
-            &self.tool_approvals,
+            &self.turn.tool_approvals,
             split_key,
             inline_split,
             viewport,
@@ -85,29 +85,15 @@ impl State {
     }
 
     pub(in crate::tui) fn reset_scroll(&mut self) {
-        self.scroll = 0;
-        self.scroll_relative = false;
-        self.scroll_anchor_width = 0;
-        self.scroll_anchor_total_lines = 0;
-        self.scroll_anchor_evicted_lines = 0;
-        self.scroll_anchor_deficit = None;
-        self.scroll_anchor_stream_len = 0;
-        self.scroll_anchor_revision = 0;
-        self.scroll_anchor_tool_rev = 0;
-        self.has_unread_below = false;
+        self.scroll.reset();
     }
 
     pub(in crate::tui) fn set_scroll_relative(&mut self, next: usize) {
-        self.scroll = next;
-        self.scroll_relative = next > 0;
-        self.scroll_anchor_deficit = None;
-        if next == 0 {
-            self.has_unread_below = false;
-        }
+        self.scroll.set_relative(next);
     }
 
     pub(in crate::tui) fn scroll_bottom_badge(&self) -> ScrollBottomBadge {
-        if !self.has_unread_below {
+        if !self.scroll.has_unread_below {
             ScrollBottomBadge::Idle
         } else if self.needs_animation() {
             ScrollBottomBadge::Streaming
@@ -123,74 +109,16 @@ impl State {
         wrap_width: usize,
         visible_stream_len: usize,
     ) {
-        let current_revision = self.transcript.revision();
-        let current_tool_rev = self.tool_blocks.content_rev();
-        let content_changed = current_revision != self.scroll_anchor_revision
-            || current_tool_rev != self.scroll_anchor_tool_rev;
-        let anchored = self.scroll > 0 || self.scroll_anchor_deficit.is_some();
-        let has_valid_anchor = anchored
-            && self.scroll_anchor_width > 0
-            && self.scroll_anchor_total_lines > 0
-            && (self.scroll == self.painted_effective_scroll || self.scroll_relative);
-        if has_valid_anchor {
-            if self.scroll_anchor_width == wrap_width {
-                let evicted_delta = evicted_lines.saturating_sub(self.scroll_anchor_evicted_lines);
-                let adjusted_lines = (current_lines as u64).saturating_add(evicted_delta);
-                let anchor_lines = self.scroll_anchor_total_lines as u64;
-                if adjusted_lines > anchor_lines {
-                    let delta =
-                        usize::try_from(adjusted_lines - anchor_lines).unwrap_or(usize::MAX);
-                    if let Some(deficit) = self.scroll_anchor_deficit {
-                        if delta > deficit {
-                            self.scroll = self.scroll.saturating_add(delta - deficit);
-                            self.scroll_anchor_deficit = None;
-                        } else {
-                            self.scroll_anchor_deficit = Some(deficit - delta);
-                        }
-                    } else {
-                        self.scroll = self.scroll.saturating_add(delta);
-                    }
-                    if visible_stream_len > 0 || content_changed {
-                        self.has_unread_below = true;
-                    }
-                } else if adjusted_lines < anchor_lines {
-                    let delta =
-                        usize::try_from(anchor_lines - adjusted_lines).unwrap_or(usize::MAX);
-                    if let Some(deficit) = self.scroll_anchor_deficit {
-                        self.scroll_anchor_deficit = Some(deficit.saturating_add(delta));
-                    } else if delta >= self.scroll {
-                        self.scroll_anchor_deficit = Some(delta - self.scroll);
-                        self.scroll = 0;
-                    } else {
-                        self.scroll -= delta;
-                    }
-                    if content_changed || visible_stream_len > self.scroll_anchor_stream_len {
-                        self.has_unread_below = true;
-                    }
-                } else if visible_stream_len > self.scroll_anchor_stream_len || content_changed {
-                    self.has_unread_below = true;
-                }
-            } else {
-                self.scroll_anchor_deficit = None;
-                if content_changed || visible_stream_len > self.scroll_anchor_stream_len {
-                    self.has_unread_below = true;
-                }
-            }
-        } else {
-            self.scroll_anchor_deficit = None;
-        }
-        if self.active.is_none() {
-            self.scroll_anchor_deficit = None;
-        }
-        if self.scroll == 0 && self.scroll_anchor_deficit.is_none() {
-            self.has_unread_below = false;
-        }
-        self.scroll_anchor_total_lines = current_lines;
-        self.scroll_anchor_evicted_lines = evicted_lines;
-        self.scroll_anchor_width = wrap_width;
-        self.scroll_anchor_stream_len = visible_stream_len;
-        self.scroll_anchor_revision = current_revision;
-        self.scroll_anchor_tool_rev = current_tool_rev;
+        self.scroll.sync_anchor(
+            current_lines,
+            evicted_lines,
+            wrap_width,
+            visible_stream_len,
+            self.transcript.revision(),
+            self.tool_blocks.content_rev(),
+            self.frame.effective_scroll,
+            self.turn.active.is_some(),
+        );
     }
 
     pub(in crate::tui) fn scroll_transcript(
@@ -204,13 +132,15 @@ impl State {
         let viewport = computed
             .as_ref()
             .map_or(1, |(layout, _)| usize::from(layout.transcript.len).max(1));
-        if self.selection.is_some() && self.selection_target == SelectionTarget::Transcript {
+        if self.frame.selection.is_some()
+            && self.frame.selection_target == SelectionTarget::Transcript
+        {
             self.scroll_selection(up, lines, viewport);
             return;
         }
         // Release the previous frame's Rc snapshot so the cache can append new
         // items in-place (Rc refcount → 1) instead of deep-copying everything.
-        self.painted_all_transcript.clear();
+        self.frame.all_transcript.clear();
         let (total_lines, evicted_lines, visible_stream_len, anchor_w) =
             if let Some((layout, _)) = computed {
                 let (all, _, _) = self.transcript_lines_for(layout, "⠋");
@@ -227,7 +157,7 @@ impl State {
                     ..SplitCacheKey::default()
                 };
                 let all = self.transcript.lines_with_blocks(
-                    &self.stream,
+                    &self.turn.stream,
                     width,
                     &self.tool_blocks,
                     &empty_approvals,
@@ -246,7 +176,7 @@ impl State {
             };
         self.sync_scroll_anchor(total_lines, evicted_lines, anchor_w, visible_stream_len);
         let maximum = total_lines.saturating_sub(viewport);
-        let current = self.scroll.min(maximum);
+        let current = self.scroll.offset.min(maximum);
         let next = if up {
             current.saturating_add(lines)
         } else {

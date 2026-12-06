@@ -1135,6 +1135,7 @@ async fn next_artifact_meta(
 }
 
 include!(concat!(env!("OUT_DIR"), "/client_bindings.rs"));
+include!(concat!(env!("OUT_DIR"), "/rpc_dispatch.rs"));
 
 async fn prepare_local(
     channel: &Channel,

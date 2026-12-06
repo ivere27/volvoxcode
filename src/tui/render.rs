@@ -1,11 +1,14 @@
 //! Terminal frame, status bar, and subagent banner rendering.
 use super::{
-    commands::{Selection, ShortcutSection, SHORTCUT_QUICK_COMMANDS, SHORTCUT_SECTIONS},
     debug_log::DebugLogger,
+    features::session::{ShortcutSection, SHORTCUT_QUICK_COMMANDS, SHORTCUT_SECTIONS},
     inspector::{self, BlockId, BlockRowKind, PaintedInspectorPane, PaintedToolBlock},
     layout::{ColSpan, FrameLayout, Rect, RowSpan},
     markdown::{self, Face, Span},
-    reducer::{ApprovalButtonsHitbox, PendingToolApproval, SelectionTarget, State, SubagentView},
+    reducer::{
+        ApprovalButtonsHitbox, PendingToolApproval, SelectionTarget, State, SubagentView,
+        WorkspaceAlertKind,
+    },
     transcript::{clip, BlockSpan},
     usage,
 };
@@ -173,97 +176,102 @@ fn clip_line_to_width(line: markdown::Line, max_w: usize) -> markdown::Line {
 
 impl State {
     fn shortcuts_banner_rows(&self, max_w: usize) -> Vec<markdown::Line> {
-        let logo_rows = super::logo::render_animated_logo(self.started.elapsed().as_millis());
+        let logo_rows = super::logo::render_animated_logo(self.turn.started.elapsed().as_millis());
         let version = crate::build_info::display_version();
         let commit = crate::build_info::commit_head();
 
         // Uptime from local daemon runtime status, if reported.
-        let runtime = &self.status["runtime"];
-        let uptime_text = runtime["uptime_ms"]
-            .as_u64()
-            .map(|ms| {
-                let s = ms / 1000;
+        let runtime = self.daemon.status.as_ref().and_then(|s| s.runtime.as_ref());
+        let uptime_text = runtime
+            .map(|rt| {
+                let s = rt.uptime_ms / 1000;
                 format!("{}h {:02}m {:02}s", s / 3600, (s / 60) % 60, s % 60)
             })
             .unwrap_or_else(|| "--".into());
 
         // Local daemon health (mirrors `State::runtime_details`).
-        let age = self.last_status_at.map(|at| at.elapsed());
-        let stale =
-            self.status_disconnected || age.is_some_and(|e| e > std::time::Duration::from_secs(5));
-        let (local_text, local_face) = if self.status_disconnected {
+        let age = self.daemon.last_status_at.map(|at| at.elapsed());
+        let stale = self.daemon.status_disconnected
+            || age.is_some_and(|e| e > std::time::Duration::from_secs(5));
+        let (local_text, local_face) = if self.daemon.status_disconnected {
             ("disconnected", Face::DANGER_BOLD)
-        } else if self.last_status_at.is_none() {
+        } else if self.daemon.last_status_at.is_none() {
             ("waiting", Face::MUTED)
         } else if stale {
             ("stale", Face::DANGER_BOLD)
-        } else if !runtime.is_object() {
+        } else if runtime.is_none() {
             ("not reported", Face::MUTED)
-        } else if runtime["stopping"] == true {
+        } else if runtime.is_some_and(|r| r.stopping) {
             ("stopping", Face::DANGER_BOLD)
         } else {
             ("responding", Face::HIGHLIGHT_BOLD)
         };
 
         // Remote / server status (mirrors `State::daemon_summary`).
-        let connection = &self.status["provider_connection"];
-        let (server_text, server_face, server_subrow) = match connection["transport"].as_str() {
-            Some("grpc") => {
-                let connected = connection["connected"] == true;
-                let addr = self.daemon_remote_addr().unwrap_or_else(|| "remote".into());
-                let state_str = if connected { "connected" } else { "offline" };
-                let face = if connected {
-                    Face::HIGHLIGHT_BOLD
-                } else {
-                    Face::DANGER_BOLD
-                };
-                let mut sub = vec![Span {
-                    text: "        ".into(),
-                    face: Face::MUTED,
-                }];
-                if let Some(emoji) = self.daemon_tls_emoji() {
-                    sub.push(Span {
-                        text: format!("{emoji} · "),
-                        face: Face::TEXT,
-                    });
-                }
-                sub.push(Span {
-                    text: state_str.into(),
-                    face,
-                });
-                if connected {
-                    if let Some(n) = connection["connected_clients"].as_u64() {
-                        let noun = if n == 1 { "host" } else { "hosts" };
-                        sub.push(Span {
-                            text: format!(" · {n} {noun}"),
-                            face: Face::MUTED,
-                        });
-                    }
-                }
-                (format!("remote {addr}"), Face::TEXT, Some(sub))
-            }
-            Some("local") => {
-                let lbl = self.daemon_label();
-                (
-                    lbl.to_owned(),
-                    if lbl == "local" {
+        let connection = self
+            .daemon
+            .status
+            .as_ref()
+            .and_then(|s| s.provider_connection.as_ref());
+        let (server_text, server_face, server_subrow) =
+            match connection.map(|c| c.transport.as_str()) {
+                Some("grpc") => {
+                    let conn = connection.unwrap();
+                    let connected = conn.connected;
+                    let addr = self.daemon_remote_addr().unwrap_or_else(|| "remote".into());
+                    let state_str = if connected { "connected" } else { "offline" };
+                    let face = if connected {
                         Face::HIGHLIGHT_BOLD
                     } else {
                         Face::DANGER_BOLD
-                    },
-                    None,
-                )
-            }
-            _ => {
-                let lbl = self.daemon_label();
-                let face = match lbl {
-                    "local" | "remote" => Face::HIGHLIGHT_BOLD,
-                    "checking" | "unknown" => Face::MUTED,
-                    _ => Face::DANGER_BOLD,
-                };
-                (lbl.to_owned(), face, None)
-            }
-        };
+                    };
+                    let mut sub = vec![Span {
+                        text: "        ".into(),
+                        face: Face::MUTED,
+                    }];
+                    if let Some(emoji) = self.daemon_tls_emoji() {
+                        sub.push(Span {
+                            text: format!("{emoji} · "),
+                            face: Face::TEXT,
+                        });
+                    }
+                    sub.push(Span {
+                        text: state_str.into(),
+                        face,
+                    });
+                    if connected {
+                        if let Some(n) = conn.connected_clients {
+                            let noun = if n == 1 { "host" } else { "hosts" };
+                            sub.push(Span {
+                                text: format!(" · {n} {noun}"),
+                                face: Face::MUTED,
+                            });
+                        }
+                    }
+                    (format!("remote {addr}"), Face::TEXT, Some(sub))
+                }
+                Some("local") => {
+                    let lbl = self.daemon_label();
+                    (
+                        lbl.to_owned(),
+                        if lbl == "local" {
+                            Face::HIGHLIGHT_BOLD
+                        } else {
+                            Face::DANGER_BOLD
+                        },
+                        None,
+                    )
+                }
+                _ => {
+                    let lbl = self.daemon_label();
+                    let face = match lbl {
+                        "local" | "remote" => Face::HIGHLIGHT_BOLD,
+                        "checking" | "unknown" => Face::MUTED,
+                        _ => Face::DANGER_BOLD,
+                    };
+                    (lbl.to_owned(), face, None)
+                }
+            };
 
         let mut info0 = vec![Span {
             text: format!("volvoxcode {version}"),
@@ -286,7 +294,7 @@ impl State {
             },
         ];
         if !stale {
-            if let Some(clients) = runtime["connected_clients"].as_u64() {
+            if let Some(clients) = runtime.map(|r| r.connected_clients) {
                 let noun = if clients == 1 { "TUI" } else { "TUIs" };
                 local_row.push(Span {
                     text: format!(" · {clients} {noun}"),
@@ -434,7 +442,7 @@ impl State {
     }
 
     fn spinner(&self) -> &'static str {
-        SPINNER_FRAMES[(self.started.elapsed().as_millis() / 120 % 10) as usize]
+        SPINNER_FRAMES[(self.turn.started.elapsed().as_millis() / 120 % 10) as usize]
     }
 
     #[cfg(test)]
@@ -446,32 +454,26 @@ impl State {
     }
 
     fn peer_workspace_alert_spans(&self) -> Vec<(String, Face)> {
-        let Some(alerts) = self.status["workspace_alerts"].as_array() else {
-            return Vec::new();
-        };
-        if alerts.is_empty() {
+        if self.daemon.peer_alerts.is_empty() {
             return Vec::new();
         }
-        let own_raw = self.options.workspace.to_string_lossy().into_owned();
-        let own_canon = std::fs::canonicalize(&self.options.workspace)
+        let own_raw = self
+            .session
+            .options
+            .workspace
+            .to_string_lossy()
+            .into_owned();
+        let own_canon = std::fs::canonicalize(&self.session.options.workspace)
             .ok()
             .map(|p| p.to_string_lossy().into_owned());
 
-        let mut peers: Vec<(&str, &str)> = Vec::new();
-        for alert in alerts {
-            let Some(ws) = alert["workspace"].as_str().filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            if ws == own_raw || own_canon.as_deref() == Some(ws) {
+        let mut peers: Vec<(&str, WorkspaceAlertKind)> = Vec::new();
+        for alert in &self.daemon.peer_alerts {
+            let ws = alert.workspace.as_str();
+            if ws.is_empty() || ws == own_raw || own_canon.as_deref() == Some(ws) {
                 continue;
             }
-            let Some(kind) = alert["kind"].as_str() else {
-                continue;
-            };
-            if !matches!(kind, "approval" | "attention" | "failed" | "completed") {
-                continue;
-            }
-            peers.push((ws, kind));
+            peers.push((ws, alert.kind));
         }
         if peers.is_empty() {
             return Vec::new();
@@ -511,10 +513,11 @@ impl State {
                 out.push((" ".into(), Face::MUTED));
             }
             let (icon, face) = match kind {
-                "approval" => ("?", Face::ACCENT_BOLD),
-                "attention" | "failed" => ("!", Face::DANGER_BOLD),
-                "completed" => ("*", Face::HIGHLIGHT_BOLD),
-                _ => continue,
+                WorkspaceAlertKind::Approval => ("?", Face::ACCENT_BOLD),
+                WorkspaceAlertKind::Attention | WorkspaceAlertKind::Failed => {
+                    ("!", Face::DANGER_BOLD)
+                }
+                WorkspaceAlertKind::Completed => ("*", Face::HIGHLIGHT_BOLD),
             };
             out.push((format!("{icon}{}", nickname(ws)), face));
         }
@@ -526,9 +529,10 @@ impl State {
 
     pub(super) fn status_spans(&self, width: usize) -> Vec<(String, Face)> {
         let path = if width >= 130 {
-            self.options.workspace.display().to_string()
+            self.session.options.workspace.display().to_string()
         } else {
-            self.options
+            self.session
+                .options
                 .workspace
                 .file_name()
                 .unwrap_or_default()
@@ -536,27 +540,33 @@ impl State {
                 .into_owned()
         };
         let quota = self
+            .daemon
             .web_usage
             .as_ref()
             .filter(|usage| {
-                let account_matches = usage["account_id"] == self.options.account;
-                let provider = self.status["provider_connection"]["server_id"]
-                    .as_str()
+                let account_matches = usage.account_id == self.session.options.account;
+                let provider = self
+                    .daemon
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.provider_connection.as_ref())
+                    .map(|c| c.server_id.as_str())
                     .filter(|id| !id.is_empty());
-                let same_server = provider.is_none_or(|id| usage["server_id"] == id);
+                let same_server = provider.is_none_or(|id| usage.server_id == id);
                 account_matches && same_server
             })
             .map(|value| {
                 let mut text = usage::footer(value);
-                if self.web_usage_stale {
+                if self.daemon.web_usage_stale {
                     text.push_str(" (stale)");
                 }
-                let qface = if self.web_usage_stale || text.contains("≈0%") || text.contains(":0%")
-                {
-                    Face::DANGER_BOLD
-                } else {
-                    Face::HIGHLIGHT
-                };
+                let qface =
+                    if self.daemon.web_usage_stale || text.contains("≈0%") || text.contains(":0%")
+                    {
+                        Face::DANGER_BOLD
+                    } else {
+                        Face::HIGHLIGHT
+                    };
                 (text, qface)
             });
 
@@ -570,38 +580,42 @@ impl State {
             parts.push((q, qface));
         }
 
-        let cleanup = &self.status["chat_cleanup"];
-        let active =
-            cleanup["pending"].as_u64().unwrap_or(0) + cleanup["running"].as_u64().unwrap_or(0);
-        let failed = cleanup["failed"].as_u64().unwrap_or(0);
-        if active > 0 {
-            push_sep(&mut parts);
-            parts.push((format!("Cleanup:{active}"), Face::ACCENT_BOLD));
-        }
-        if failed > 0 {
-            push_sep(&mut parts);
-            parts.push((format!("Cleanup:!{failed}"), Face::DANGER_BOLD));
-        }
-        match self.web_history_status["state"].as_str() {
-            Some("pending" | "running") => {
+        if let Some(cleanup) = self
+            .daemon
+            .status
+            .as_ref()
+            .and_then(|s| s.chat_cleanup.as_ref())
+        {
+            let active = cleanup.pending + cleanup.running;
+            let failed = cleanup.failed;
+            if active > 0 {
                 push_sep(&mut parts);
-                parts.push((
-                    format!(
-                        "History:{} deleted",
-                        self.web_history_status["deleted"].as_u64().unwrap_or(0)
-                    ),
-                    Face::ACCENT_BOLD,
-                ));
+                parts.push((format!("Cleanup:{active}"), Face::ACCENT_BOLD));
             }
-            Some("failed" | "interrupted") => {
+            if failed > 0 {
                 push_sep(&mut parts);
-                parts.push(("History:!".into(), Face::DANGER_BOLD));
+                parts.push((format!("Cleanup:!{failed}"), Face::DANGER_BOLD));
             }
-            _ => {}
+        }
+        if let Some(history) = self.daemon.web_history_status.as_ref() {
+            match history.state.as_str() {
+                "pending" | "running" => {
+                    push_sep(&mut parts);
+                    parts.push((
+                        format!("History:{} deleted", history.deleted),
+                        Face::ACCENT_BOLD,
+                    ));
+                }
+                "failed" | "interrupted" => {
+                    push_sep(&mut parts);
+                    parts.push(("History:!".into(), Face::DANGER_BOLD));
+                }
+                _ => {}
+            }
         }
 
         let daemon = self.daemon_label();
-        let daemon_face = if self.status_disconnected {
+        let daemon_face = if self.daemon.status_disconnected {
             Face::DANGER_BOLD
         } else {
             match daemon {
@@ -624,13 +638,13 @@ impl State {
         parts.push((" · ".into(), Face::MUTED));
         parts.push((clip(self.thinking_label(), 8), Face::MUTED));
         parts.push((" · ".into(), Face::MUTED));
-        if !self.options.agent {
+        if !self.session.options.agent {
             parts.push(("CHAT".into(), Face::ACCENT));
-        } else if self.options.yolo {
+        } else if self.session.options.yolo {
             parts.push(("YOLO".into(), Face::HIGHLIGHT_BOLD));
         } else {
             use crate::agent::sandbox::{ApprovalMode, ReadBoundary, SandboxMode};
-            let policy = self.options.effective_policy();
+            let policy = self.session.options.effective_policy();
             let (badge, face) = if policy.is_yolo() {
                 ("YOLO", Face::HIGHLIGHT_BOLD)
             } else if policy.sandbox.mode == SandboxMode::Unrestricted {
@@ -650,7 +664,7 @@ impl State {
             };
             parts.push((badge.into(), face));
         }
-        if self.options.temporary {
+        if self.session.options.temporary {
             parts.push((" · ".into(), Face::MUTED));
             parts.push(("TEMP".into(), Face::CODE_BOLD));
         }
@@ -668,21 +682,25 @@ impl State {
         parts.push((" · ".into(), Face::MUTED));
         parts.push((clip(&path, if width < 100 { 10 } else { 32 }), Face::TEXT));
         parts.push((" · ".into(), Face::MUTED));
-        let token_str = if self.in_tokens > 0 || self.out_tokens > 0 {
-            format!("T:{}/{}t", self.in_tokens, self.out_tokens)
+        let status_usage = self.daemon.status.as_ref().and_then(|s| s.usage.as_ref());
+        let token_str = if self.turn.in_tokens > 0 || self.turn.out_tokens > 0 {
+            format!("T:{}/{}t", self.turn.in_tokens, self.turn.out_tokens)
         } else if let (Some(in_t), Some(out_t)) = (
-            self.status["usage"]["input_tokens"].as_u64(),
-            self.status["usage"]["output_tokens"].as_u64(),
+            status_usage.and_then(|u| u.input_tokens),
+            status_usage.and_then(|u| u.output_tokens),
         ) {
             format!("T:{in_t}/{out_t}t")
         } else {
             "T:?".to_owned()
         };
         parts.push((
-            format!("U:{}/{}c {token_str}", self.in_chars, self.out_chars),
+            format!(
+                "U:{}/{}c {token_str}",
+                self.turn.in_chars, self.turn.out_chars
+            ),
             Face::MUTED,
         ));
-        let queued = self.status["queued"].as_u64().unwrap_or(0);
+        let queued = status_usage.map(|u| u.queued).unwrap_or(0);
         parts.push((" · ".into(), Face::MUTED));
         parts.push((
             format!("Q:{queued}"),
@@ -693,7 +711,7 @@ impl State {
             },
         ));
         let secs = if self.busy() {
-            self.started.elapsed().as_secs()
+            self.turn.started.elapsed().as_secs()
         } else {
             0
         };
@@ -711,7 +729,8 @@ impl State {
         } else {
             let acct_state = self
                 .account()
-                .and_then(|a| a["state"].as_str())
+                .map(|a| a.state.as_str())
+                .filter(|s| !s.is_empty())
                 .unwrap_or("connecting");
             let acct_face = match acct_state {
                 "ready" => Face::HIGHLIGHT,
@@ -719,18 +738,10 @@ impl State {
                 _ => Face::MUTED,
             };
             let pid = self.provider_id();
-            let same_provider_count = self.status["accounts"]
-                .as_array()
-                .map(|accts| {
-                    accts
-                        .iter()
-                        .filter(|a| a["provider"].as_str() == Some(pid))
-                        .count()
-                })
-                .unwrap_or(0);
+            let same_provider_count = self.accounts().iter().filter(|a| a.provider == pid).count();
             let custom_alias = self
                 .account()
-                .and_then(|a| a["label"].as_str())
+                .and_then(|a| a.label.as_deref())
                 .map(str::trim)
                 .filter(|l| !l.is_empty() && !l.contains('@'));
             let acct_tag = if let Some(alias) = custom_alias {
@@ -738,9 +749,9 @@ impl State {
             } else if same_provider_count > 1 {
                 let id = self
                     .account()
-                    .and_then(|a| a["id"].as_str())
+                    .map(|a| a.id.as_str())
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(self.options.account.as_str());
+                    .unwrap_or(self.session.options.account.as_str());
                 Some(clip(id, 16))
             } else {
                 None
@@ -833,7 +844,7 @@ impl State {
 
     #[cfg(test)]
     pub(super) fn subagent_rows(&self, height: usize) -> usize {
-        usize::from(self.layout.subagent_rows(height, self.subagents.len()))
+        usize::from(self.layout.subagent_rows(height, self.turn.subagents.len()))
     }
 
     pub(super) fn compute_layout(
@@ -842,6 +853,7 @@ impl State {
         height: u16,
     ) -> Option<(FrameLayout, Vec<markdown::Line>)> {
         let (rows, cursor) = self
+            .composer
             .editor
             .styled_layout(FrameLayout::editor_width(usize::from(width)));
         let layout = FrameLayout::compute_with_inspector(
@@ -851,7 +863,7 @@ impl State {
             rows.len(),
             cursor,
             self.mention_panel_rows(),
-            self.subagents.len(),
+            self.turn.subagents.len(),
             self.tool_blocks.has_any_tools(),
         )?;
         Some((layout, rows))
@@ -891,7 +903,8 @@ impl State {
 
     #[cfg(test)]
     pub(super) fn subagent_status_lines(&self, width: usize) -> Vec<String> {
-        self.subagents
+        self.turn
+            .subagents
             .iter()
             .enumerate()
             .map(|(i, sub)| {
@@ -909,13 +922,14 @@ impl State {
         }
         let w = usize::from(layout.width);
         let ws_name = self
+            .session
             .options
             .workspace
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let tools_label = if self.options.no_shell {
+        let tools_label = if self.session.options.no_shell {
             "file tools"
         } else {
             "file + shell tools"
@@ -927,7 +941,7 @@ impl State {
             (" · ", Face::MUTED),
             (
                 tools_label,
-                if self.options.no_shell {
+                if self.session.options.no_shell {
                     Face::MUTED
                 } else {
                     Face::TEXT
@@ -1062,9 +1076,10 @@ impl State {
             )?;
             if selection_matches {
                 if let Some((col_off, selected)) = self
+                    .frame
                     .selection
                     .as_ref()
-                    .filter(|_| self.selection_target == SelectionTarget::Inspector)
+                    .filter(|_| self.frame.selection_target == SelectionTarget::Inspector)
                     .and_then(|sel| sel.fragment_spans(abs_idx))
                 {
                     let draw_col = col_off.saturating_add(1);
@@ -1212,14 +1227,14 @@ impl State {
         layout: FrameLayout,
         full_clear: bool,
     ) -> Result<()> {
-        self.painted_blocks.clear();
-        self.painted_inspector = None;
+        self.frame.blocks.clear();
+        self.frame.inspector = None;
         if layout.transcript.len == 0 {
-            self.painted_transcript.clear();
-            self.painted_all_transcript.clear();
-            self.scroll_bottom_button = None;
-            self.painted_size = (layout.width, layout.height);
-            self.painted_layout = Some(layout);
+            self.frame.transcript.clear();
+            self.frame.all_transcript.clear();
+            self.frame.scroll_bottom_button = None;
+            self.frame.size = (layout.width, layout.height);
+            self.frame.layout = Some(layout);
             return Ok(());
         }
         let w = usize::from(layout.width);
@@ -1229,9 +1244,10 @@ impl State {
         let viewport = usize::from(layout.transcript.len);
         let spinner = self.spinner();
         let transcript_selection = self
+            .frame
             .selection
             .as_ref()
-            .filter(|_| self.selection_target == SelectionTarget::Transcript);
+            .filter(|_| self.frame.selection_target == SelectionTarget::Transcript);
         let (start, effective_scroll, painted, all_snapshot, inline_split, block_spans) =
             if let Some(selection) = transcript_selection {
                 let (start, end) = self.selection_view_range(selection.lines.len(), viewport);
@@ -1244,7 +1260,7 @@ impl State {
                     None
                 };
                 let spans: Vec<BlockSpan> =
-                    self.painted_all_transcript.block_spans().cloned().collect();
+                    self.frame.all_transcript.block_spans().cloned().collect();
                 (
                     start,
                     eff,
@@ -1255,7 +1271,7 @@ impl State {
                 )
             } else {
                 // Release the previous snapshot first so the cache appends in place.
-                self.painted_all_transcript.clear();
+                self.frame.all_transcript.clear();
                 let (all, inline_split, _) = self.transcript_lines_for(layout, spinner);
                 let anchor_w = if side_rect.is_some() { left_w } else { w };
                 self.sync_scroll_anchor(
@@ -1328,7 +1344,7 @@ impl State {
                 } else {
                     (layout.transcript_left.end(), None, side_divider)
                 };
-            self.painted_blocks.push(PaintedToolBlock {
+            self.frame.blocks.push(PaintedToolBlock {
                 block_id: span.block_id,
                 vis_row_start,
                 vis_row_end,
@@ -1365,34 +1381,35 @@ impl State {
 
             // For visible ToolItem rows, paint the live selection marker `›` directly
             // during viewport compositing so moving selection incurs 0 LineCache invalidations.
-            let live_item_line: Option<markdown::Line> =
-                if self.selection_target != SelectionTarget::Transcript || self.selection.is_none()
-                {
-                    let owner = inline_owner.or_else(|| {
-                        self.painted_blocks.iter().find_map(|pb| {
-                            (y >= pb.vis_row_start && y < pb.vis_row_end).then(|| {
-                                pb.row_map
-                                    .iter()
-                                    .find(|(r, _)| *r == y)
-                                    .map(|(_, k)| (pb.block_id, *k))
-                            })?
-                        })
-                    });
-                    if let Some((bid, BlockRowKind::ToolItem(idx))) = owner {
-                        self.tool_blocks.get(bid).and_then(|block| {
-                            let item = block.items.get(idx)?;
-                            let selected =
-                                idx == block.selected.min(block.items.len().saturating_sub(1));
-                            Some(inspector::render_tool_item_row(
-                                item, selected, col_limit, spinner,
-                            ))
-                        })
-                    } else {
-                        None
-                    }
+            let live_item_line: Option<markdown::Line> = if self.frame.selection_target
+                != SelectionTarget::Transcript
+                || self.frame.selection.is_none()
+            {
+                let owner = inline_owner.or_else(|| {
+                    self.frame.blocks.iter().find_map(|pb| {
+                        (y >= pb.vis_row_start && y < pb.vis_row_end).then(|| {
+                            pb.row_map
+                                .iter()
+                                .find(|(r, _)| *r == y)
+                                .map(|(_, k)| (pb.block_id, *k))
+                        })?
+                    })
+                });
+                if let Some((bid, BlockRowKind::ToolItem(idx))) = owner {
+                    self.tool_blocks.get(bid).and_then(|block| {
+                        let item = block.items.get(idx)?;
+                        let selected =
+                            idx == block.selected.min(block.items.len().saturating_sub(1));
+                        Some(inspector::render_tool_item_row(
+                            item, selected, col_limit, spinner,
+                        ))
+                    })
                 } else {
                     None
-                };
+                }
+            } else {
+                None
+            };
             let line = live_item_line.as_ref().unwrap_or(cached_line);
 
             if preserve_right {
@@ -1428,9 +1445,10 @@ impl State {
             }
 
             if let Some((column, selected)) = self
+                .frame
                 .selection
                 .as_ref()
-                .filter(|_| self.selection_target == SelectionTarget::Transcript)
+                .filter(|_| self.frame.selection_target == SelectionTarget::Transcript)
                 .and_then(|selection| selection.fragment_spans(start + row))
             {
                 if !selected.is_empty() && column < col_limit {
@@ -1476,11 +1494,11 @@ impl State {
 
         // Paint inline sticky split dividers & right Inspectors.
         if let Some(split) = inline_split {
-            let active_inline_sel = self.painted_inline_inspector_target;
-            let block_count = self.painted_blocks.len();
+            let active_inline_sel = self.frame.inline_inspector_target;
+            let block_count = self.frame.blocks.len();
             for idx in 0..block_count {
                 let (block_id, rect_opt) = {
-                    let pb = &self.painted_blocks[idx];
+                    let pb = &self.frame.blocks[idx];
                     (pb.block_id, pb.inspector_rect)
                 };
                 let Some(rect) = rect_opt else {
@@ -1505,7 +1523,7 @@ impl State {
                     spinner,
                     sel_matches,
                 )? {
-                    let pb = &mut self.painted_blocks[idx];
+                    let pb = &mut self.frame.blocks[idx];
                     pb.live_badge = pane.live_badge;
                     pb.inspector_header_rows = pane.header_rows;
                     pb.inspector_body_rows = pane.body_rows;
@@ -1526,8 +1544,8 @@ impl State {
                 .map_err(ServiceError::storage)?;
             }
             if let Some(focused_id) = self.tool_blocks.focused_id() {
-                let sel_matches = self.painted_inline_inspector_target.is_none();
-                self.painted_inspector = self.render_inspector_pane_rect(
+                let sel_matches = self.frame.inline_inspector_target.is_none();
+                self.frame.inspector = self.render_inspector_pane_rect(
                     out,
                     layout,
                     rect,
@@ -1541,18 +1559,18 @@ impl State {
         }
 
         if let Some(all) = all_snapshot {
-            self.painted_all_transcript = all;
+            self.frame.all_transcript = all;
         }
-        self.scroll = effective_scroll;
-        self.painted_effective_scroll = effective_scroll;
-        if effective_scroll == 0 && self.scroll_anchor_deficit.is_none() {
-            self.has_unread_below = false;
+        self.scroll.offset = effective_scroll;
+        self.frame.effective_scroll = effective_scroll;
+        if effective_scroll == 0 && self.scroll.anchor_deficit.is_none() {
+            self.scroll.has_unread_below = false;
         }
-        self.scroll_relative = false;
-        self.painted_transcript_start = start;
-        self.painted_transcript = painted;
-        self.painted_size = (layout.width, layout.height);
-        self.painted_layout = Some(layout);
+        self.scroll.relative = false;
+        self.frame.transcript_start = start;
+        self.frame.transcript = painted;
+        self.frame.size = (layout.width, layout.height);
+        self.frame.layout = Some(layout);
         Ok(())
     }
 
@@ -1561,11 +1579,11 @@ impl State {
         out: &mut impl Write,
         layout: FrameLayout,
     ) -> Result<()> {
-        if !self.inspector_zoom || layout.transcript.len == 0 {
+        if !self.is_inspector_zoom() || layout.transcript.len == 0 {
             return Ok(());
         }
         let Some(focused_id) = self.tool_blocks.focused_id() else {
-            self.inspector_zoom = false;
+            self.overlay = None;
             return Ok(());
         };
         let rect = Rect {
@@ -1576,12 +1594,12 @@ impl State {
             row: layout.transcript,
         };
         let spinner = self.spinner();
-        self.painted_inspector = self.render_inspector_pane_rect(
+        self.frame.inspector = self.render_inspector_pane_rect(
             out,
             layout,
             rect,
             focused_id,
-            Some(self.inspector_zoom_scroll),
+            Some(self.inspector_zoom_scroll()),
             true,
             spinner,
             true,
@@ -1617,8 +1635,8 @@ impl State {
             .filter(|s| !s.is_empty())
             .map(|s| format!(" ({s})"))
             .unwrap_or_default();
-        let queued = if self.tool_approvals.len() > 1 {
-            format!(" (+{} queued)", self.tool_approvals.len() - 1)
+        let queued = if self.turn.tool_approvals.len() > 1 {
+            format!(" (+{} queued)", self.turn.tool_approvals.len() - 1)
         } else {
             String::new()
         };
@@ -1634,36 +1652,34 @@ impl State {
 
     fn hint_line(&self, layout: FrameLayout) -> (markdown::Line, Option<(u16, u16)>) {
         let w = usize::from(layout.width);
-        let resume_notice = self.resume_notice.as_ref().filter(|_| {
-            self.menu.as_ref().is_some_and(|menu| {
-                matches!(
-                    menu.choices.first().map(|choice| &choice.value),
-                    Some(Selection::Resume(_))
-                )
-            })
+        let resume_notice = self.turn.resume_notice.as_ref().filter(|_| {
+            matches!(
+                self.overlay.as_ref(),
+                Some(super::ui::overlay::Overlay::Resume(r)) if r.confirm_delete.is_none()
+            )
         });
-        let right_badge = if let Some(selected) = self.selection.as_ref().and_then(|s| s.text()) {
-            Some((
-                format!("{} chars selected ", selected.chars().count()),
-                Face::ACCENT,
-            ))
-        } else {
-            self.clipboard_notice.as_ref().map(|notice| {
-                let face = if notice.starts_with("Could not") {
-                    Face::DANGER
-                } else {
-                    Face::HIGHLIGHT
-                };
-                (format!("✓ {notice} "), face)
-            })
-        };
+        let right_badge =
+            if let Some(selected) = self.frame.selection.as_ref().and_then(|s| s.text()) {
+                Some((
+                    format!("{} chars selected ", selected.chars().count()),
+                    Face::ACCENT,
+                ))
+            } else {
+                self.frame.clipboard_notice.as_ref().map(|notice| {
+                    let face = if notice.starts_with("Could not") {
+                        Face::DANGER
+                    } else {
+                        Face::HIGHLIGHT
+                    };
+                    (format!("✓ {notice} "), face)
+                })
+            };
         let safe_w = Self::safe_row_width(layout.hint.start, layout.width, layout.height);
 
         if layout.transcript.len > 0
-            && self.painted_effective_scroll > 0
-            && !self.blocking_prompt()
-            && self.provider_form.is_none()
-            && self.selection.is_none()
+            && self.frame.effective_scroll > 0
+            && !self.blocking_overlay()
+            && self.frame.selection.is_none()
             && resume_notice.is_none()
             && safe_w > 0
         {
@@ -1671,43 +1687,45 @@ impl State {
             let spinner = self.spinner();
             let full_btn = badge.label(spinner);
             let compact_btn = badge.compact_label(spinner);
-            if let Some(approval) = self.tool_approvals.front() {
-                let raw_btn = if safe_w >= full_btn.width() + 26 {
-                    full_btn.as_str()
-                } else {
-                    compact_btn.as_str()
-                };
-                let btn_text = clip(raw_btn, safe_w);
-                let btn_w = btn_text.width();
-                let left_budget = safe_w.saturating_sub(btn_w + 2);
-                if !btn_text.is_empty() && left_budget >= 23 {
-                    let left_parts =
-                        clip_spans(self.approval_hint_parts(approval, false), left_budget);
-                    let left_w = spans_width(&left_parts);
-                    let gap = safe_w.saturating_sub(left_w + btn_w);
-                    let mut line: markdown::Line = left_parts
-                        .into_iter()
-                        .map(|(text, face)| Span { text, face })
-                        .collect();
-                    if gap > 0 {
+            if self.allows_tool_approval() {
+                if let Some(approval) = self.turn.tool_approvals.front() {
+                    let raw_btn = if safe_w >= full_btn.width() + 26 {
+                        full_btn.as_str()
+                    } else {
+                        compact_btn.as_str()
+                    };
+                    let btn_text = clip(raw_btn, safe_w);
+                    let btn_w = btn_text.width();
+                    let left_budget = safe_w.saturating_sub(btn_w + 2);
+                    if !btn_text.is_empty() && left_budget >= 23 {
+                        let left_parts =
+                            clip_spans(self.approval_hint_parts(approval, false), left_budget);
+                        let left_w = spans_width(&left_parts);
+                        let gap = safe_w.saturating_sub(left_w + btn_w);
+                        let mut line: markdown::Line = left_parts
+                            .into_iter()
+                            .map(|(text, face)| Span { text, face })
+                            .collect();
+                        if gap > 0 {
+                            line.push(Span {
+                                text: " ".repeat(gap),
+                                face: Face::MUTED,
+                            });
+                        }
+                        let btn_start = left_w + gap;
                         line.push(Span {
-                            text: " ".repeat(gap),
-                            face: Face::MUTED,
+                            text: btn_text,
+                            face: Face::ACCENT_BOLD,
                         });
+                        return (line, Some((btn_start as u16, (btn_start + btn_w) as u16)));
                     }
-                    let btn_start = left_w + gap;
-                    line.push(Span {
-                        text: btn_text,
-                        face: Face::ACCENT_BOLD,
-                    });
-                    return (line, Some((btn_start as u16, (btn_start + btn_w) as u16)));
+                    let line: markdown::Line =
+                        clip_spans(self.approval_hint_parts(approval, false), safe_w)
+                            .into_iter()
+                            .map(|(text, face)| Span { text, face })
+                            .collect();
+                    return (line, None);
                 }
-                let line: markdown::Line =
-                    clip_spans(self.approval_hint_parts(approval, false), safe_w)
-                        .into_iter()
-                        .map(|(text, face)| Span { text, face })
-                        .collect();
-                return (line, None);
             }
             let raw_btn = if safe_w >= 22 {
                 full_btn.as_str()
@@ -1771,12 +1789,9 @@ impl State {
             }
         }
 
-        if !self.blocking_prompt()
-            && self.provider_form.is_none()
-            && self.selection.is_none()
-            && resume_notice.is_none()
+        if self.allows_tool_approval() && self.frame.selection.is_none() && resume_notice.is_none()
         {
-            if let Some(approval) = self.tool_approvals.front() {
+            if let Some(approval) = self.turn.tool_approvals.front() {
                 let parts = self.approval_hint_parts(approval, true);
                 let mut line = Vec::new();
                 if let Some((badge, badge_face)) = right_badge {
@@ -1815,40 +1830,36 @@ impl State {
         }
 
         let mut hint_is_live = false;
-        let hint: Option<String> = if self.account_add_prompt.is_some() {
-            Some(" Add account · ↑↓/Tab field · ←→ cursor · Enter add · Esc cancel".into())
-        } else if self.account_rename_prompt.is_some() {
-            Some(" Rename account · ←→ cursor · Ctrl+U clear · Enter save (blank clears) · Esc cancel".into())
-        } else if self.history_clear_confirmation.is_some() {
-            Some(" Type DELETE + Enter to confirm · Esc cancels".into())
-        } else if self.provider_form.is_some() {
-            Some(
-                " API Provider · ↑↓ field · ←→ select · Ctrl+T test · Ctrl+S save · Esc cancel"
-                    .into(),
-            )
-        } else if self.selection.is_some() {
+        let hint: Option<String> = if let Some(overlay_hint) = self
+            .overlay
+            .as_ref()
+            .and_then(super::ui::overlay::Overlay::hint_line)
+        {
+            Some(overlay_hint.into())
+        } else if self.frame.selection.is_some() {
             Some(" Drag to select · Release to copy · Esc cancels".into())
         } else if let Some(notice) = resume_notice {
             Some(format!(" {notice}"))
-        } else if self.history_index < self.history.len() {
+        } else if self.composer.history_index < self.composer.history.len() {
             Some(format!(
                 " History {}/{} · ↑↓ edit/history · Enter send",
-                self.history_index + 1,
-                self.history.len()
+                self.composer.history_index + 1,
+                self.composer.history.len()
             ))
-        } else if !self.files.is_empty() {
+        } else if !self.composer.files.is_empty() {
             Some(format!(
                 " {} file(s): {} · Enter to send",
-                self.files.len(),
-                self.files
+                self.composer.files.len(),
+                self.composer
+                    .files
                     .iter()
                     .map(|f| f.file_name().unwrap_or_default().to_string_lossy())
                     .collect::<Vec<_>>()
                     .join(", ")
             ))
-        } else if let Some(cycle) = self.completion_cycle.as_ref().filter(|c| {
-            self.editor.text == c.expected_text
-                && self.editor.cursor == c.expected_cursor
+        } else if let Some(cycle) = self.composer.completion_cycle.as_ref().filter(|c| {
+            self.composer.editor.text == c.expected_text
+                && self.composer.editor.cursor == c.expected_cursor
                 && c.values.len() > 1
         }) {
             let total = cycle.values.len();
@@ -1860,7 +1871,7 @@ impl State {
                 cycle.index + 1,
                 preview.join("  ")
             ))
-        } else if let Some(c) = &self.completion {
+        } else if let Some(c) = &self.composer.completion {
             Some(format!(
                 " Tab → {}",
                 c.values
@@ -1873,7 +1884,7 @@ impl State {
         } else if self.busy() {
             hint_is_live = true;
             let spinner = self.spinner();
-            let active_thought_hint = if self.active.is_some() && self.stream.is_empty() {
+            let active_thought_hint = if self.turn.active.is_some() && self.turn.stream.is_empty() {
                 self.tool_blocks.latest_active_thought_hint()
             } else {
                 None
@@ -1882,30 +1893,26 @@ impl State {
             let live_text = if let Some(hint) = active_thought_hint {
                 live_text_owned = hint;
                 live_text_owned.as_str()
-            } else if self.active.is_some()
-                && self.stream.is_empty()
-                && !self.thinking_preview.is_empty()
+            } else if self.turn.active.is_some()
+                && self.turn.stream.is_empty()
+                && !self.turn.thinking_preview.is_empty()
             {
-                self.thinking_preview
+                self.turn
+                    .thinking_preview
                     .split_once(" thinking ")
-                    .map_or(self.thinking_preview.as_str(), |(_, rest)| {
-                        &self.thinking_preview
-                            [self.thinking_preview.len() - rest.len() - "thinking ".len()..]
+                    .map_or(self.turn.thinking_preview.as_str(), |(_, rest)| {
+                        &self.turn.thinking_preview
+                            [self.turn.thinking_preview.len() - rest.len() - "thinking ".len()..]
                     })
                     .trim()
             } else {
-                match self.phase.as_str() {
-                    "running" | "working" => "working...",
-                    "answering" => "generating...",
-                    "loading" => "loading...",
-                    "deleting" => "deleting...",
-                    other => other,
-                }
+                live_text_owned = self.activity.hint_label().into_owned();
+                live_text_owned.as_str()
             };
-            let suffix = if self.active.is_some() {
+            let suffix = if self.turn.active.is_some() {
                 " · Esc: interrupt"
-            } else if self.pending.is_none()
-                && self.phase == "loading"
+            } else if self.turn.pending.is_none()
+                && self.activity.is_loading()
                 && (self.active_refresh.is_some() || self.active_usage_seq.is_some())
             {
                 " · Esc: cancel"
@@ -2002,19 +2009,20 @@ impl State {
 
     pub(super) fn render_hint(&mut self, out: &mut impl Write, layout: FrameLayout) -> Result<()> {
         if layout.hint.len == 0 {
-            self.scroll_bottom_button = None;
-            self.approval_buttons = None;
-            if self.selection.is_none() {
-                self.painted_hint.clear();
+            self.frame.scroll_bottom_button = None;
+            self.frame.approval_buttons = None;
+            if self.frame.selection.is_none() {
+                self.frame.hint.clear();
             }
             return Ok(());
         }
         let safe_w = Self::safe_row_width(layout.hint.start, layout.width, layout.height);
         let hint_selected =
-            self.selection.is_some() && self.selection_target == SelectionTarget::Hint;
+            self.frame.selection.is_some() && self.frame.selection_target == SelectionTarget::Hint;
         let (line, button) = if hint_selected {
             (
-                self.selection
+                self.frame
+                    .selection
                     .as_ref()
                     .and_then(|s| s.lines.first())
                     .cloned()
@@ -2023,16 +2031,16 @@ impl State {
             )
         } else {
             let (line, button) = self.hint_line(layout);
-            if self.selection.is_none() {
-                self.painted_hint = vec![line.clone()];
+            if self.frame.selection.is_none() {
+                self.frame.hint = vec![line.clone()];
             }
             (line, button)
         };
-        self.scroll_bottom_button = button.map(|(start, end)| (layout.hint.start, start, end));
-        self.approval_buttons = if !hint_selected
-            && !self.tool_approvals.is_empty()
-            && !self.blocking_prompt()
-            && self.provider_form.is_none()
+        self.frame.scroll_bottom_button =
+            button.map(|(start, end)| (layout.hint.start, start, end));
+        self.frame.approval_buttons = if !hint_selected
+            && !self.turn.tool_approvals.is_empty()
+            && self.allows_tool_approval()
         {
             let mut col = 0u16;
             let mut approve = None;
@@ -2066,6 +2074,7 @@ impl State {
         Self::pad_and_clear_row(out, layout.hint.start, rendered_width, layout, &self.theme)?;
         if hint_selected {
             if let Some((column, selected)) = self
+                .frame
                 .selection
                 .as_ref()
                 .and_then(|selection| selection.fragment_spans(0))
@@ -2089,10 +2098,11 @@ impl State {
     ) -> Result<()> {
         let w = usize::from(layout.width);
         let visible = usize::from(layout.composer.len);
-        let composer_selected =
-            self.selection.is_some() && self.selection_target == SelectionTarget::Composer;
+        let composer_selected = self.frame.selection.is_some()
+            && self.frame.selection_target == SelectionTarget::Composer;
         let lines: Vec<markdown::Line> = if composer_selected {
-            self.selection
+            self.frame
+                .selection
                 .as_ref()
                 .map(|s| s.lines.iter().take(visible).cloned().collect())
                 .unwrap_or_default()
@@ -2100,8 +2110,8 @@ impl State {
             let end = (layout.editor_from + visible).min(styled_rows.len());
             let start = layout.editor_from.min(end);
             let lines: Vec<markdown::Line> = styled_rows[start..end].to_vec();
-            if self.selection.is_none() {
-                self.painted_composer = lines.clone();
+            if self.frame.selection.is_none() {
+                self.frame.composer = lines.clone();
             }
             lines
         };
@@ -2125,6 +2135,7 @@ impl State {
             }
             if composer_selected {
                 if let Some((column, selected)) = self
+                    .frame
                     .selection
                     .as_ref()
                     .and_then(|selection| selection.fragment_spans(i))
@@ -2142,7 +2153,7 @@ impl State {
     }
 
     fn render_completion(&self, out: &mut impl Write, layout: FrameLayout) -> Result<()> {
-        let Some(mention) = &self.mention else {
+        let Some(mention) = &self.composer.mention else {
             return Ok(());
         };
         if layout.completion.len == 0 {
@@ -2387,639 +2398,13 @@ impl State {
         Ok(())
     }
 
-    fn render_theme_preview_row(
+    fn render_shortcuts_overlay(
         &self,
+        scroll: usize,
         out: &mut impl Write,
-        row: usize,
-        width: usize,
-        is_header: bool,
+        layout: FrameLayout,
     ) -> Result<()> {
-        if width == 0 {
-            return Ok(());
-        }
-        let id_suffix = format!(" ({})", self.theme.id);
-        let parts: Vec<(&str, Face)> = if is_header {
-            vec![
-                (" Preview · ", Face::MUTED),
-                (self.theme.name.as_str(), Face::HEADING),
-                (&id_suffix, Face::MUTED),
-            ]
-        } else {
-            match row {
-                0 => vec![
-                    (" 31   ", Face::MUTED),
-                    ("fn", Face::syntax(markdown::SyntaxRole::Keyword)),
-                    (" ", Face::TEXT),
-                    ("summarize", Face::syntax(markdown::SyntaxRole::Function)),
-                    ("(users: &[", Face::TEXT),
-                    ("User", Face::syntax(markdown::SyntaxRole::Type)),
-                    ("]) -> ", Face::TEXT),
-                    ("String", Face::syntax(markdown::SyntaxRole::Type)),
-                    (" {", Face::TEXT),
-                ],
-                1 => {
-                    let bg = markdown::DiffBg::Removed;
-                    vec![
-                        (" 32 ", Face::MUTED),
-                        ("- ", Face::DANGER_BOLD.with_diff_bg(bg)),
-                        (
-                            "  ",
-                            Face::syntax(markdown::SyntaxRole::Plain).with_diff_bg(bg),
-                        ),
-                        (
-                            "let",
-                            Face::syntax(markdown::SyntaxRole::Keyword).with_diff_bg(bg),
-                        ),
-                        (
-                            " active = users.",
-                            Face::syntax(markdown::SyntaxRole::Plain).with_diff_bg(bg),
-                        ),
-                        (
-                            "iter",
-                            Face::syntax(markdown::SyntaxRole::Function).with_diff_bg(bg),
-                        ),
-                        (
-                            "().",
-                            Face::syntax(markdown::SyntaxRole::Plain).with_diff_bg(bg),
-                        ),
-                        (
-                            "filter",
-                            Face::syntax(markdown::SyntaxRole::Function).with_diff_bg(bg),
-                        ),
-                        (
-                            "(|u| u.",
-                            Face::syntax(markdown::SyntaxRole::Plain).with_diff_bg(bg),
-                        ),
-                        (
-                            "ok",
-                            Face::syntax(markdown::SyntaxRole::Property).with_diff_bg(bg),
-                        ),
-                        (
-                            ").",
-                            Face::syntax(markdown::SyntaxRole::Plain).with_diff_bg(bg),
-                        ),
-                        (
-                            "count",
-                            Face::syntax(markdown::SyntaxRole::Function).with_diff_bg(bg),
-                        ),
-                        (
-                            "();",
-                            Face::syntax(markdown::SyntaxRole::Plain).with_diff_bg(bg),
-                        ),
-                    ]
-                }
-                2 => {
-                    let bg = markdown::DiffBg::Added;
-                    vec![
-                        (" 32 ", Face::MUTED),
-                        ("+ ", Face::HIGHLIGHT_BOLD.with_diff_bg(bg)),
-                        (
-                            "  ",
-                            Face::syntax(markdown::SyntaxRole::Plain).with_diff_bg(bg),
-                        ),
-                        (
-                            "let",
-                            Face::syntax(markdown::SyntaxRole::Keyword).with_diff_bg(bg),
-                        ),
-                        (
-                            " n = users.",
-                            Face::syntax(markdown::SyntaxRole::Plain).with_diff_bg(bg),
-                        ),
-                        (
-                            "iter",
-                            Face::syntax(markdown::SyntaxRole::Function).with_diff_bg(bg),
-                        ),
-                        (
-                            "().",
-                            Face::syntax(markdown::SyntaxRole::Plain).with_diff_bg(bg),
-                        ),
-                        (
-                            "filter",
-                            Face::syntax(markdown::SyntaxRole::Function).with_diff_bg(bg),
-                        ),
-                        (
-                            "(|u| u.",
-                            Face::syntax(markdown::SyntaxRole::Plain).with_diff_bg(bg),
-                        ),
-                        (
-                            "is_active()",
-                            Face::syntax(markdown::SyntaxRole::Function).with_diff_bg(bg),
-                        ),
-                        (
-                            ").",
-                            Face::syntax(markdown::SyntaxRole::Plain).with_diff_bg(bg),
-                        ),
-                        (
-                            "count",
-                            Face::syntax(markdown::SyntaxRole::Function).with_diff_bg(bg),
-                        ),
-                        (
-                            "();",
-                            Face::syntax(markdown::SyntaxRole::Plain).with_diff_bg(bg),
-                        ),
-                    ]
-                }
-                3 => vec![
-                    (" 33     ", Face::MUTED),
-                    ("let", Face::syntax(markdown::SyntaxRole::Keyword)),
-                    (" label = ", Face::TEXT),
-                    ("\"active\"", Face::syntax(markdown::SyntaxRole::String)),
-                    ("; ", Face::TEXT),
-                    ("// badge", Face::syntax(markdown::SyntaxRole::Comment)),
-                ],
-                4 => {
-                    let bg = markdown::DiffBg::Added;
-                    vec![
-                        (" 34 ", Face::MUTED),
-                        ("+ ", Face::HIGHLIGHT_BOLD.with_diff_bg(bg)),
-                        (
-                            "  ",
-                            Face::syntax(markdown::SyntaxRole::Plain).with_diff_bg(bg),
-                        ),
-                        (
-                            "format!",
-                            Face::syntax(markdown::SyntaxRole::Macro).with_diff_bg(bg),
-                        ),
-                        (
-                            "(",
-                            Face::syntax(markdown::SyntaxRole::Plain).with_diff_bg(bg),
-                        ),
-                        (
-                            "\"{n} {label}: {}\"",
-                            Face::syntax(markdown::SyntaxRole::String).with_diff_bg(bg),
-                        ),
-                        (
-                            ", names.",
-                            Face::syntax(markdown::SyntaxRole::Plain).with_diff_bg(bg),
-                        ),
-                        (
-                            "join",
-                            Face::syntax(markdown::SyntaxRole::Function).with_diff_bg(bg),
-                        ),
-                        (
-                            "(",
-                            Face::syntax(markdown::SyntaxRole::Plain).with_diff_bg(bg),
-                        ),
-                        (
-                            "\", \"",
-                            Face::syntax(markdown::SyntaxRole::String).with_diff_bg(bg),
-                        ),
-                        (
-                            "))",
-                            Face::syntax(markdown::SyntaxRole::Plain).with_diff_bg(bg),
-                        ),
-                    ]
-                }
-                5 => vec![(" 35   }", Face::MUTED)],
-                _ => Vec::new(),
-            }
-        };
-        let line = markdown::spans(&parts, width)
-            .into_iter()
-            .next()
-            .unwrap_or_default();
-        markdown::write_clipped_padded_line(out, &line, false, width, width, &self.theme)
-            .map_err(ServiceError::storage)?;
-        Ok(())
-    }
-
-    fn model_thinking_rows(
-        model: &super::model_picker::ModelChoice,
-        width: usize,
-        allow_two_rows: bool,
-    ) -> Vec<markdown::Line> {
-        let n = model.levels.len();
-        if n == 0 || width == 0 {
-            return Vec::new();
-        }
-        let selected = model.selected.min(n - 1);
-        if n == 1 {
-            let level = &model.levels[0];
-            let mut parts: Vec<(String, Face)> = vec![("  Thinking  ".into(), Face::MUTED)];
-            if level.id.is_none() {
-                parts.push((level.label.clone(), Face::MUTED));
-            } else {
-                parts.push(("◉ ".into(), Face::HIGHLIGHT_BOLD));
-                parts.push((level.label.clone(), Face::HIGHLIGHT_BOLD));
-                parts.push(("  (only option)".into(), Face::MUTED));
-            }
-            let clipped = clip_spans(parts, width);
-            return vec![clipped
-                .into_iter()
-                .map(|(text, face)| Span { text, face })
-                .collect()];
-        }
-
-        let left_arrow_face = if selected > 0 {
-            Face::ACCENT
-        } else {
-            Face::SUBTLE
-        };
-        let right_arrow_face = if selected + 1 < n {
-            Face::ACCENT
-        } else {
-            Face::SUBTLE
-        };
-
-        // 2-row visual slider:
-        //   Thinking  ◂      ●━━━━━━━━━━●━━━━━━━━━━◉──────────○      ▸
-        //                   Low       Medium      High       XHigh
-        if allow_two_rows {
-            let prefix_w = 12usize; // "  Thinking  "
-            let left_pad = 3usize; // gap between `◂` and first label left edge
-            let right_pad = 3usize; // gap between last label right edge and `▸`
-            let max_label_w = model
-                .levels
-                .iter()
-                .map(|l| l.label.width())
-                .max()
-                .unwrap_or(1)
-                .max(1);
-            let min_step = max_label_w + 2;
-            let overhead = prefix_w + 1 + left_pad + right_pad + 1;
-            let avail_for_track = width.saturating_sub(overhead).min(56);
-            let min_needed = (n - 1) * min_step + max_label_w;
-            if avail_for_track >= min_needed {
-                let step =
-                    (avail_for_track.saturating_sub(max_label_w) / (n - 1)).clamp(min_step, 14);
-                let first_center = prefix_w + 1 + left_pad + max_label_w / 2;
-                let centers: Vec<usize> = (0..n).map(|i| first_center + i * step).collect();
-                let last_center = *centers.last().unwrap();
-                let right_chevron_col = last_center + (max_label_w - max_label_w / 2) + right_pad;
-
-                let mut track = Vec::new();
-                track.push(Span {
-                    text: "  Thinking  ".into(),
-                    face: Face::MUTED,
-                });
-                track.push(Span {
-                    text: "◂".into(),
-                    face: left_arrow_face,
-                });
-                let pre_nodes = first_center.saturating_sub(prefix_w + 1);
-                if pre_nodes > 0 {
-                    track.push(Span {
-                        text: " ".repeat(pre_nodes),
-                        face: Face::MUTED,
-                    });
-                }
-                for i in 0..n {
-                    let (node, node_face) = if i == selected {
-                        ("◉", Face::HIGHLIGHT_BOLD)
-                    } else if i < selected {
-                        ("●", Face::ACCENT)
-                    } else {
-                        ("○", Face::MUTED)
-                    };
-                    track.push(Span {
-                        text: node.into(),
-                        face: node_face,
-                    });
-                    if i + 1 < n {
-                        let seg_len = step.saturating_sub(1);
-                        let (seg_ch, seg_face) = if i < selected {
-                            ("━", Face::ACCENT)
-                        } else {
-                            ("─", Face::SUBTLE)
-                        };
-                        track.push(Span {
-                            text: seg_ch.repeat(seg_len),
-                            face: seg_face,
-                        });
-                    }
-                }
-                let post_nodes = right_chevron_col.saturating_sub(last_center + 1);
-                if post_nodes > 0 {
-                    track.push(Span {
-                        text: " ".repeat(post_nodes),
-                        face: Face::MUTED,
-                    });
-                }
-                if right_chevron_col < width {
-                    track.push(Span {
-                        text: "▸".into(),
-                        face: right_arrow_face,
-                    });
-                }
-
-                let mut labels = Vec::new();
-                let mut cursor_col = 0usize;
-                for (i, level) in model.levels.iter().enumerate() {
-                    let lw = level.label.width();
-                    let ideal_start = centers[i].saturating_sub(lw / 2);
-                    let start = if i == 0 {
-                        ideal_start
-                    } else {
-                        ideal_start.max(cursor_col + 1)
-                    };
-                    if start >= width {
-                        break;
-                    }
-                    if start > cursor_col {
-                        labels.push(Span {
-                            text: " ".repeat(start - cursor_col),
-                            face: Face::MUTED,
-                        });
-                    }
-                    let clipped_label = clip(&level.label, width - start);
-                    let cw = clipped_label.width();
-                    labels.push(Span {
-                        text: clipped_label,
-                        face: if i == selected {
-                            Face::HIGHLIGHT_BOLD
-                        } else {
-                            Face::MUTED
-                        },
-                    });
-                    cursor_col = start + cw;
-                }
-                return vec![track, labels];
-            }
-        }
-
-        // Compact 1-row fallback for narrow terminals or tight vertical space.
-        let mut parts: Vec<(String, Face)> = vec![
-            ("  Thinking  ".into(), Face::MUTED),
-            ("◂ ".into(), left_arrow_face),
-        ];
-        for (i, level) in model.levels.iter().enumerate() {
-            if i > 0 {
-                parts.push((" · ".into(), Face::SUBTLE));
-            }
-            if i == selected {
-                parts.push((format!("[{}]", level.label), Face::HIGHLIGHT_BOLD));
-            } else {
-                parts.push((level.label.clone(), Face::MUTED));
-            }
-        }
-        parts.push((" ▸".into(), right_arrow_face));
-        let clipped = clip_spans(parts, width);
-        vec![clipped
-            .into_iter()
-            .map(|(text, face)| Span { text, face })
-            .collect()]
-    }
-
-    fn render_menu_overlay(&self, out: &mut impl Write, layout: FrameLayout) -> Result<()> {
-        let Some(menu) = &self.menu else {
-            return Ok(());
-        };
-        let w = usize::from(layout.width);
-        let anchor = layout.transcript.end();
-        let top_bound = layout.transcript.start + u16::from(layout.header.len > 0);
-        let avail_total = usize::from(anchor.saturating_sub(top_bound));
-        let max = avail_total.min(8);
-        if max == 0 {
-            return Ok(());
-        }
-        let is_model_menu = matches!(
-            menu.choices.first().map(|c| &c.value),
-            Some(Selection::Model(_))
-        );
-        if is_model_menu {
-            let selected_model = match menu.choices.get(menu.selected).map(|c| &c.value) {
-                Some(Selection::Model(m)) => Some(m),
-                _ => None,
-            };
-            let allow_two_rows = avail_total >= 5;
-            let thinking_rows = selected_model
-                .map(|m| Self::model_thinking_rows(m, w, allow_two_rows))
-                .unwrap_or_default();
-            let has_divider = !thinking_rows.is_empty() && avail_total >= thinking_rows.len() + 3;
-            let footer_rows = usize::from(has_divider) + thinking_rows.len();
-            let list_cap = avail_total.saturating_sub(1 + footer_rows).clamp(1, 8);
-            let visible_count = menu.choices.len().min(list_cap);
-            let start = menu
-                .selected
-                .saturating_sub(visible_count.saturating_sub(1));
-            let total_height = 1 + visible_count + footer_rows;
-            let top = anchor.saturating_sub(total_height as u16);
-
-            queue!(
-                out,
-                cursor::MoveTo(0, top),
-                style::SetBackgroundColor(self.theme.background),
-                terminal::Clear(ClearType::CurrentLine),
-                style::Print(clip(&format!(" {}", menu.title), w).with(self.theme.accent))
-            )
-            .map_err(ServiceError::storage)?;
-
-            for (i, choice) in menu
-                .choices
-                .iter()
-                .skip(start)
-                .take(visible_count)
-                .enumerate()
-            {
-                let y = top + 1 + i as u16;
-                let selected = start + i == menu.selected;
-                let is_current = matches!(
-                    &choice.value,
-                    Selection::Model(model) if model.is_current
-                );
-                let marker = if selected { "›" } else { " " };
-                let label_text = if is_current {
-                    format!(" {marker} {}  (current)", choice.label)
-                } else {
-                    format!(" {marker} {}", choice.label)
-                };
-                let text = clip(&label_text, w);
-                queue!(
-                    out,
-                    cursor::MoveTo(0, y),
-                    style::SetBackgroundColor(self.theme.background),
-                    terminal::Clear(ClearType::CurrentLine),
-                    style::Print(if selected {
-                        text.with(self.theme.selected_text)
-                            .on(self.theme.selected_background)
-                    } else if is_current {
-                        text.with(self.theme.accent).on(self.theme.background)
-                    } else {
-                        text.with(self.theme.text).on(self.theme.background)
-                    })
-                )
-                .map_err(ServiceError::storage)?;
-            }
-
-            let mut footer_y = top + 1 + visible_count as u16;
-            if has_divider {
-                queue!(
-                    out,
-                    cursor::MoveTo(0, footer_y),
-                    style::SetBackgroundColor(self.theme.background),
-                    terminal::Clear(ClearType::CurrentLine)
-                )
-                .map_err(ServiceError::storage)?;
-                footer_y += 1;
-            }
-            for row_line in &thinking_rows {
-                let rendered_w: usize = row_line.iter().map(|s| s.text.width()).sum();
-                queue!(out, cursor::MoveTo(0, footer_y)).map_err(ServiceError::storage)?;
-                markdown::write_line(out, row_line, &self.theme).map_err(ServiceError::storage)?;
-                Self::pad_and_clear_row(out, footer_y, rendered_w, layout, &self.theme)?;
-                footer_y += 1;
-            }
-            return Ok(());
-        }
-        let is_theme_menu = matches!(
-            menu.choices.first().map(|c| &c.value),
-            Some(Selection::Theme(_))
-        );
-        let split_preview = is_theme_menu && w >= 68;
-        if split_preview {
-            const PREVIEW_ROWS: usize = 6;
-            let content_rows = menu.choices.len().max(PREVIEW_ROWS).min(max);
-            let start = menu.selected.saturating_sub(content_rows.saturating_sub(1));
-            let visible: Vec<_> = menu.choices.iter().skip(start).take(content_rows).collect();
-            let has_footer_hint = visible.len() < content_rows;
-            let top = anchor.saturating_sub((content_rows + 1) as u16);
-            let left_w = (w * 36 / 100).clamp(24, 34);
-            let preview_w = w.saturating_sub(left_w + 1);
-
-            let header_text = clip(
-                if has_footer_hint {
-                    " Theme"
-                } else {
-                    " Theme · ↑↓ · Enter · Esc"
-                },
-                left_w,
-            );
-            let header_pad = " ".repeat(left_w.saturating_sub(header_text.width()));
-            queue!(
-                out,
-                cursor::MoveTo(0, top),
-                style::Print(
-                    format!("{header_text}{header_pad}")
-                        .with(self.theme.accent)
-                        .on(self.theme.background)
-                ),
-                style::Print("│".with(self.theme.subtle).on(self.theme.background))
-            )
-            .map_err(ServiceError::storage)?;
-            self.render_theme_preview_row(out, 0, preview_w, true)?;
-
-            for row_idx in 0..content_rows {
-                queue!(out, cursor::MoveTo(0, top + 1 + row_idx as u16))
-                    .map_err(ServiceError::storage)?;
-                if let Some(choice) = visible.get(row_idx) {
-                    let selected = start + row_idx == menu.selected;
-                    let text = clip(
-                        &format!(" {} {}", if selected { "›" } else { " " }, choice.label),
-                        left_w,
-                    );
-                    let pad = " ".repeat(left_w.saturating_sub(text.width()));
-                    let cell = format!("{text}{pad}");
-                    queue!(
-                        out,
-                        style::Print(if selected {
-                            cell.with(self.theme.selected_text)
-                                .on(self.theme.selected_background)
-                        } else {
-                            cell.with(self.theme.text).on(self.theme.background)
-                        })
-                    )
-                    .map_err(ServiceError::storage)?;
-                } else {
-                    let hint = if row_idx + 1 == content_rows {
-                        clip(" Enter select · Esc cancel", left_w)
-                    } else {
-                        String::new()
-                    };
-                    let pad = " ".repeat(left_w.saturating_sub(hint.width()));
-                    queue!(
-                        out,
-                        style::Print(
-                            format!("{hint}{pad}")
-                                .with(self.theme.muted)
-                                .on(self.theme.background)
-                        )
-                    )
-                    .map_err(ServiceError::storage)?;
-                }
-                queue!(
-                    out,
-                    style::Print("│".with(self.theme.subtle).on(self.theme.background))
-                )
-                .map_err(ServiceError::storage)?;
-                self.render_theme_preview_row(out, row_idx, preview_w, false)?;
-            }
-            return Ok(());
-        }
-
-        let start = menu.selected.saturating_sub(max.saturating_sub(1));
-        let top = anchor.saturating_sub((menu.choices.len().min(max) + 1) as u16);
-        queue!(
-            out,
-            cursor::MoveTo(0, top),
-            terminal::Clear(ClearType::CurrentLine),
-            style::Print(
-                clip(
-                    &format!(
-                        " {}{}",
-                        menu.title,
-                        if self.resume_menu.is_some()
-                            || matches!(
-                                menu.choices.first().map(|c| &c.value),
-                                Some(
-                                    Selection::Model(_)
-                                        | Selection::Inspector { .. }
-                                        | Selection::Permission { .. }
-                                )
-                            )
-                        {
-                            ""
-                        } else {
-                            " · ↑↓ select · Enter · Esc"
-                        }
-                    ),
-                    w
-                )
-                .with(self.theme.accent)
-            )
-        )
-        .map_err(ServiceError::storage)?;
-        for (i, choice) in menu.choices.iter().skip(start).take(max).enumerate() {
-            let text = clip(
-                &format!(
-                    " {} {}",
-                    if start + i == menu.selected {
-                        "›"
-                    } else {
-                        " "
-                    },
-                    match &choice.value {
-                        Selection::Model(model) =>
-                            format!("{}   ‹ {} ›", choice.label, model.level().label),
-                        _ => choice.label.clone(),
-                    }
-                ),
-                w,
-            );
-            queue!(
-                out,
-                cursor::MoveTo(0, top + 1 + i as u16),
-                style::SetBackgroundColor(self.theme.background),
-                terminal::Clear(ClearType::CurrentLine),
-                style::Print(if start + i == menu.selected {
-                    text.with(self.theme.selected_text)
-                        .on(self.theme.selected_background)
-                } else {
-                    text.with(self.theme.text).on(self.theme.background)
-                })
-            )
-            .map_err(ServiceError::storage)?;
-        }
-        Ok(())
-    }
-
-    fn render_shortcuts_overlay(&self, out: &mut impl Write, layout: FrameLayout) -> Result<()> {
-        if !self.shortcuts_open
-            || self.menu.is_some()
-            || self.blocking_prompt()
-            || self.provider_form.is_some()
-            || self.inspector_zoom
-            || layout.transcript.len < 2
-        {
+        if layout.transcript.len < 2 {
             return Ok(());
         }
         let anchor = layout.transcript.end();
@@ -3035,7 +2420,7 @@ impl State {
             return Ok(());
         }
         let max_scroll = total_body.saturating_sub(visible_body);
-        let scroll = self.shortcuts_scroll.min(max_scroll);
+        let scroll = scroll.min(max_scroll);
         let panel_height = 1 + visible_body;
         let top = anchor.saturating_sub(panel_height as u16);
 
@@ -3112,130 +2497,77 @@ impl State {
         Ok(())
     }
 
-    fn render_account_add_overlay(
+    fn render_active_overlay(
         &self,
         out: &mut impl Write,
         layout: FrameLayout,
     ) -> Result<Option<(u16, u16)>> {
-        let Some(p) = &self.account_add_prompt else {
-            return Ok(None);
-        };
-        let w = usize::from(layout.width);
-        let top = layout.transcript.end().saturating_sub(4);
-        let mark = |f: usize| if p.field == f { "›" } else { " " };
-        let provider = format!("   Provider: {}", p.provider_label());
-        let id_prefix = format!(" {} Account ID (blank = auto): ", mark(0));
-        let label_prefix = format!(" {} Label (optional): ", mark(1));
-        let lines = [
-            provider,
-            format!("{id_prefix}{}", p.id.as_str()),
-            format!("{label_prefix}{}", p.label.as_str()),
-            " Enter creates the account (Web providers open Chrome sign-in)".to_owned(),
-        ];
-        for (index, line) in lines.iter().enumerate() {
-            queue!(
-                out,
-                cursor::MoveTo(0, top + index as u16),
-                style::SetBackgroundColor(self.theme.background),
-                terminal::Clear(ClearType::CurrentLine),
-                style::Print(clip(line, w).with(if index == p.field + 1 {
-                    self.theme.accent
-                } else {
-                    self.theme.text
-                }))
-            )
-            .map_err(ServiceError::storage)?;
+        use super::ui::overlay::Overlay;
+        match self.overlay.as_ref() {
+            None | Some(Overlay::InspectorZoom { .. }) => Ok(None),
+            Some(Overlay::Picker(menu)) => {
+                menu.render(out, layout, &self.theme)?;
+                Ok(None)
+            }
+            Some(Overlay::Models(models)) => {
+                models.render(out, layout, &self.theme)?;
+                Ok(None)
+            }
+            Some(Overlay::Theme(picker)) => {
+                picker.render(&self.theme, out, layout)?;
+                Ok(None)
+            }
+            Some(Overlay::Inspector(modal)) => {
+                modal.render(out, layout, &self.theme)?;
+                Ok(None)
+            }
+            Some(Overlay::Permissions(modal)) => {
+                modal.render(out, layout, &self.theme)?;
+                Ok(None)
+            }
+            Some(Overlay::Providers(modal)) => {
+                modal.render(out, layout, &self.theme)?;
+                Ok(None)
+            }
+            Some(Overlay::Accounts(modal)) => {
+                modal.render(out, layout, &self.theme)?;
+                Ok(None)
+            }
+            Some(Overlay::Resume(modal)) => {
+                modal.render(out, layout, &self.theme)?;
+                Ok(None)
+            }
+            Some(Overlay::Shortcuts { scroll }) => {
+                self.render_shortcuts_overlay(*scroll, out, layout)?;
+                Ok(None)
+            }
+            Some(Overlay::Thoughts(view)) => {
+                super::thoughts_view::render_thoughts_overlay(view, out, layout, &self.theme)?;
+                Ok(None)
+            }
+            Some(Overlay::ProviderForm(form)) => {
+                super::provider_form::render_provider_form(form, &self.theme, out, layout)
+            }
+            Some(Overlay::AccountAdd(p)) => p.render(out, layout, &self.theme).map(Some),
+            Some(Overlay::AccountRename(p)) => p.render(out, layout, &self.theme).map(Some),
+            Some(Overlay::HistoryClear(hc)) => hc.render(out, layout, &self.theme).map(Some),
         }
-        let (row, col) = match p.field {
-            0 => (1, id_prefix.width() + p.id.cursor_width()),
-            _ => (2, label_prefix.width() + p.label.cursor_width()),
-        };
-        Ok(Some((col.min(w - 1) as u16, top + row)))
-    }
-
-    fn render_account_rename_overlay(
-        &self,
-        out: &mut impl Write,
-        layout: FrameLayout,
-    ) -> Result<Option<(u16, u16)>> {
-        let Some(p) = &self.account_rename_prompt else {
-            return Ok(None);
-        };
-        let w = usize::from(layout.width);
-        let top = layout.transcript.end().saturating_sub(3);
-        let label_prefix = " › Label (blank clears): ";
-        let lines = [
-            format!(" Rename account '{}' ({})", p.account_id, p.provider_id),
-            format!("{label_prefix}{}", p.label.as_str()),
-            " Enter saves label · ←→ move · Ctrl+U clears · Esc cancels".to_owned(),
-        ];
-        for (index, line) in lines.iter().enumerate() {
-            queue!(
-                out,
-                cursor::MoveTo(0, top + index as u16),
-                style::SetBackgroundColor(self.theme.background),
-                terminal::Clear(ClearType::CurrentLine),
-                style::Print(clip(line, w).with(if index == 1 {
-                    self.theme.accent
-                } else {
-                    self.theme.text
-                }))
-            )
-            .map_err(ServiceError::storage)?;
-        }
-        let col = (label_prefix.width() + p.label.cursor_width()).min(w - 1) as u16;
-        Ok(Some((col, top + 1)))
-    }
-
-    fn render_history_clear_overlay(
-        &self,
-        out: &mut impl Write,
-        layout: FrameLayout,
-    ) -> Result<Option<(u16, u16)>> {
-        let Some(confirmation) = &self.history_clear_confirmation else {
-            return Ok(None);
-        };
-        let w = usize::from(layout.width);
-        let top = layout.transcript.end().saturating_sub(4);
-        let prefix = " Type DELETE, then Enter: ";
-        let lines = [
-            format!(" Delete ALL {} chats?", confirmation.provider),
-            format!(" Account: {}", confirmation.account),
-            " Includes chats created outside volvoxcode.".to_owned(),
-            format!("{prefix}{}", confirmation.typed),
-        ];
-        for (index, line) in lines.iter().enumerate() {
-            queue!(
-                out,
-                cursor::MoveTo(0, top + index as u16),
-                style::SetBackgroundColor(self.theme.background),
-                terminal::Clear(ClearType::CurrentLine),
-                style::Print(clip(line, w).with(if index == 0 {
-                    self.theme.accent
-                } else {
-                    self.theme.text
-                }))
-            )
-            .map_err(ServiceError::storage)?;
-        }
-        Ok(Some((
-            (prefix.width() + confirmation.typed.width()).min(w - 1) as u16,
-            top + 3,
-        )))
     }
 
     fn render_subagents(&mut self, out: &mut impl Write, layout: FrameLayout) -> Result<()> {
         let w = usize::from(layout.width);
         let count = usize::from(layout.subagents.len);
-        let subagents_selected =
-            self.selection.is_some() && self.selection_target == SelectionTarget::Subagents;
+        let subagents_selected = self.frame.selection.is_some()
+            && self.frame.selection_target == SelectionTarget::Subagents;
         let lines: Vec<markdown::Line> = if subagents_selected {
-            self.selection
+            self.frame
+                .selection
                 .as_ref()
                 .map(|s| s.lines.iter().take(count).cloned().collect())
                 .unwrap_or_default()
         } else {
             let lines: Vec<markdown::Line> = self
+                .turn
                 .subagents
                 .iter()
                 .take(count)
@@ -3252,8 +2584,8 @@ impl State {
                         .unwrap_or_default()
                 })
                 .collect();
-            if self.selection.is_none() {
-                self.painted_subagents = lines.clone();
+            if self.frame.selection.is_none() {
+                self.frame.subagents = lines.clone();
             }
             lines
         };
@@ -3272,6 +2604,7 @@ impl State {
             }
             if subagents_selected {
                 if let Some((column, selected)) = self
+                    .frame
                     .selection
                     .as_ref()
                     .and_then(|selection| selection.fragment_spans(idx))
@@ -3337,16 +2670,17 @@ impl State {
 
     fn render_footer(&mut self, out: &mut impl Write, layout: FrameLayout) -> Result<()> {
         if layout.footer.len == 0 {
-            if self.selection.is_none() {
-                self.painted_footer.clear();
+            if self.frame.selection.is_none() {
+                self.frame.footer.clear();
             }
             return Ok(());
         }
         let safe_w = Self::safe_row_width(layout.footer.start, layout.width, layout.height);
-        let footer_selected =
-            self.selection.is_some() && self.selection_target == SelectionTarget::Footer;
+        let footer_selected = self.frame.selection.is_some()
+            && self.frame.selection_target == SelectionTarget::Footer;
         let status_line = if footer_selected {
-            self.selection
+            self.frame
+                .selection
                 .as_ref()
                 .and_then(|s| s.lines.first())
                 .cloned()
@@ -3361,8 +2695,8 @@ impl State {
                 .into_iter()
                 .next()
                 .unwrap_or_default();
-            if self.selection.is_none() {
-                self.painted_footer = vec![line.clone()];
+            if self.frame.selection.is_none() {
+                self.frame.footer = vec![line.clone()];
             }
             line
         };
@@ -3378,6 +2712,7 @@ impl State {
         )?;
         if footer_selected {
             if let Some((column, selected)) = self
+                .frame
                 .selection
                 .as_ref()
                 .and_then(|selection| selection.fragment_spans(0))
@@ -3407,7 +2742,7 @@ impl State {
         // Only clear the whole screen on the initial frame or after a terminal resize.
         // Steady-state frames overwrite every row in place with ClearType::UntilNewLine so
         // terminals without DEC Mode 2026 (or large frames split across PTY reads) never flash.
-        let full_clear = self.selection.is_none() && self.painted_size != (width, height);
+        let full_clear = self.frame.selection.is_none() && self.frame.size != (width, height);
         queue!(
             out,
             terminal::BeginSynchronizedUpdate,
@@ -3432,21 +2767,8 @@ impl State {
         self.render_hint(out, layout)?;
         self.render_composer(out, layout, &editor_rows)?;
         self.render_completion(out, layout)?;
-        self.render_menu_overlay(out, layout)?;
-        self.render_shortcuts_overlay(out, layout)?;
-        if let Some(view) = &self.thoughts_view {
-            super::thoughts_view::render_thoughts_overlay(view, out, layout, &self.theme)?;
-        }
-        let provider_form_cursor = if let Some(form) = &self.provider_form {
-            super::provider_form::render_provider_form(form, &self.theme, out, layout)?
-        } else {
-            None
-        };
         let cursor_position = self
-            .render_account_add_overlay(out, layout)?
-            .or(self.render_account_rename_overlay(out, layout)?)
-            .or(self.render_history_clear_overlay(out, layout)?)
-            .or(provider_form_cursor)
+            .render_active_overlay(out, layout)?
             .unwrap_or(layout.cursor);
         self.render_subagents(out, layout)?;
         self.render_footer(out, layout)?;

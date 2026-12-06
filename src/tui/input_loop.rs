@@ -1,19 +1,20 @@
 //! Terminal raw-mode lifecycle, effect sink, and interactive event loop.
 use super::{
     clipboard,
-    commands::{complete, Choice, Selection},
+    features::complete,
     highlight::HighlightWorker,
     layout::FrameLayout,
     mentions::MentionSearchHandle,
     platform,
     preferences::Preferences,
-    reducer::{EffectSink, State},
+    reducer::{Activity, EffectSink, State},
     theme,
-    worker::{worker, Command, Update},
+    worker::{worker, Command, RpcTag, Update},
 };
 use crate::{
     cli::{Client, PromptOptions},
     domain::*,
+    rpc::{client::RpcRequest, pb},
 };
 use crossterm::{
     cursor,
@@ -198,380 +199,18 @@ pub(super) fn handle_input(
 ) -> Result<bool> {
     match input {
         Input::Key(key) if key.kind != event::KeyEventKind::Release => {
-            let had_selection = state.selection.is_some();
+            let had_selection = state.frame.selection.is_some();
             state.clear_selection();
-            state.last_click = None;
-            state.clipboard_notice = None;
+            state.frame.last_click = None;
+            state.frame.clipboard_notice = None;
             if had_selection && key.code == KeyCode::Esc {
                 return Ok(false);
             }
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-            if state.account_add_prompt.is_some() {
-                state.account_add_key(key, sink);
-                return Ok(false);
-            }
-            if state.account_rename_prompt.is_some() {
-                state.account_rename_key(key, sink);
-                return Ok(false);
-            }
-            if state.history_clear_confirmation.is_some() {
-                state.history_clear_key(key, sink);
-                return Ok(false);
-            }
-            if state.provider_form.is_some() {
-                state.provider_form_key(key, sink);
-                return Ok(false);
-            }
-            if state.menu.is_some() {
-                if state.deleting_conversation.is_some() {
-                    return Ok(false);
-                }
-                match key.code {
-                    KeyCode::Esc => state.close_menu(),
-                    KeyCode::Delete => state.confirm_conversation_delete(),
-                    KeyCode::Char('e' | 't')
-                        if key.modifiers.is_empty() && key.kind == event::KeyEventKind::Press =>
-                    {
-                        if let KeyCode::Char(ch) = key.code {
-                            if !state.provider_menu_action(ch, sink) && ch == 'e' {
-                                state.account_menu_action('e', sink);
-                            }
-                        }
-                    }
-                    KeyCode::Char('d')
-                        if key.modifiers.is_empty() && key.kind == event::KeyEventKind::Press =>
-                    {
-                        if !state.provider_menu_action('d', sink)
-                            && !state.account_menu_action('d', sink)
-                        {
-                            state.delete_conversation_key(sink);
-                        }
-                    }
-                    KeyCode::Char('D')
-                        if !key
-                            .modifiers
-                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                            && key.kind == event::KeyEventKind::Press =>
-                    {
-                        state.clear_resume_web_history();
-                    }
-                    KeyCode::Up => state.move_menu(true),
-                    KeyCode::Char('k') if key.modifiers.is_empty() => state.move_menu(true),
-                    _ if is_shift_tab(&key) => state.move_menu(true),
-                    KeyCode::Down | KeyCode::Tab => state.move_menu(false),
-                    KeyCode::Char('j') if key.modifiers.is_empty() => state.move_menu(false),
-                    KeyCode::Char(' ')
-                        if key.modifiers.is_empty() && key.kind == event::KeyEventKind::Press =>
-                    {
-                        if !state.toggle_permission_use() {
-                            state.shift_inspector_menu_item(true);
-                        }
-                    }
-                    KeyCode::Char('a')
-                        if key.modifiers.is_empty() && key.kind == event::KeyEventKind::Press =>
-                    {
-                        state.toggle_permission_auto();
-                    }
-                    KeyCode::Left | KeyCode::Right => {
-                        if !state.toggle_permission_auto()
-                            && !state.shift_inspector_menu_item(key.code == KeyCode::Right)
-                        {
-                            let menu = state.menu.as_mut().unwrap();
-                            if let Some(Choice {
-                                value: Selection::Model(model),
-                                ..
-                            }) = menu.choices.get_mut(menu.selected)
-                            {
-                                model.shift(key.code == KeyCode::Right);
-                            }
-                        }
-                    }
-                    KeyCode::Char('h' | 'l')
-                        if key.modifiers.is_empty() && key.kind == event::KeyEventKind::Press =>
-                    {
-                        let is_right = key.code == KeyCode::Char('l');
-                        if !state.toggle_permission_auto()
-                            && !state.shift_inspector_menu_item(is_right)
-                        {
-                            let menu = state.menu.as_mut().unwrap();
-                            if let Some(Choice {
-                                value: Selection::Model(model),
-                                ..
-                            }) = menu.choices.get_mut(menu.selected)
-                            {
-                                model.shift(is_right);
-                            }
-                        }
-                    }
-                    KeyCode::Enter => state.select(sink),
-                    _ => {}
-                }
+            if state.handle_overlay_key(key, sink) {
                 return Ok(false);
             }
             let alt = key.modifiers.contains(KeyModifiers::ALT);
-            // Priority 1: Ctrl+O fullscreen Inspector overlay modal routing.
-            if state.inspector_zoom {
-                match key.code {
-                    KeyCode::Esc => {
-                        state.inspector_zoom = false;
-                        state.inspector_zoom_scroll = 0;
-                    }
-                    KeyCode::Char('o' | 'O') if ctrl && !alt => {
-                        state.inspector_zoom = false;
-                        state.inspector_zoom_scroll = 0;
-                    }
-                    KeyCode::Left if !ctrl && !alt => {
-                        state.select_prev_next_tool(false);
-                    }
-                    KeyCode::Right if !ctrl && !alt => {
-                        state.select_prev_next_tool(true);
-                    }
-                    KeyCode::Up => state.scroll_zoom_overlay(true, 1, None),
-                    KeyCode::Down => state.scroll_zoom_overlay(false, 1, None),
-                    KeyCode::PageUp => state.scroll_zoom_overlay(true, 10, None),
-                    KeyCode::PageDown => state.scroll_zoom_overlay(false, 10, None),
-                    KeyCode::Home => state.scroll_zoom_overlay(true, 0, Some(true)),
-                    KeyCode::End => state.scroll_zoom_overlay(false, 0, Some(false)),
-                    KeyCode::Char('f' | 'F' | 'l' | 'L') if !ctrl && !alt => {
-                        state.toggle_inspector_follow();
-                    }
-                    KeyCode::Char('l' | 'L') if alt && !ctrl => {
-                        state.toggle_inspector_follow();
-                    }
-                    KeyCode::Char(ch @ ('y' | 'Y' | 'n' | 'N' | 'a' | 'A'))
-                        if !ctrl
-                            && !alt
-                            && !state.tool_approvals.is_empty()
-                            && key.kind == event::KeyEventKind::Press =>
-                    {
-                        if matches!(ch, 'a' | 'A') {
-                            state.respond_tool_approval_always(sink);
-                        } else {
-                            state.respond_tool_approval(matches!(ch, 'y' | 'Y'), sink);
-                        }
-                    }
-                    _ => {}
-                }
-                return Ok(false);
-            }
-            // Priority 1a2: `/thoughts` browser & stats overlay modal routing.
-            if state.thoughts_view.is_some() {
-                use super::thoughts_view::ThoughtsViewMode;
-                let mut cmd_to_send: Option<Command> = None;
-                let mut copy_payload: Option<String> = None;
-                let mut close_view = false;
-                if let Some(view) = state.thoughts_view.as_mut() {
-                    if let Some(buf) = view.search_input.as_mut() {
-                        match key.code {
-                            KeyCode::Esc => {
-                                view.search_input = None;
-                            }
-                            KeyCode::Enter => {
-                                let q = buf.trim().to_owned();
-                                view.search_input = None;
-                                view.filter.query = (!q.is_empty()).then_some(q);
-                                view.filter.offset = 0;
-                                view.mode = ThoughtsViewMode::Browser;
-                                cmd_to_send = Some(Command::ListThoughts(view.filter.clone()));
-                            }
-                            KeyCode::Backspace => {
-                                buf.pop();
-                            }
-                            KeyCode::Char(c) if !ctrl && !alt => {
-                                buf.push(c);
-                            }
-                            _ => {}
-                        }
-                    } else {
-                        match view.mode {
-                            ThoughtsViewMode::Browser => match key.code {
-                                KeyCode::Esc => {
-                                    if view.narrow_show_detail {
-                                        view.narrow_show_detail = false;
-                                    } else {
-                                        close_view = true;
-                                    }
-                                }
-                                KeyCode::Char('q' | 'Q') if !ctrl && !alt => {
-                                    close_view = true;
-                                }
-                                KeyCode::Char('c' | 'C') if ctrl => {
-                                    close_view = true;
-                                }
-                                KeyCode::Up if !alt => {
-                                    if view.selected > 0 {
-                                        view.selected -= 1;
-                                        view.detail_scroll = 0;
-                                        if let Some(item) = view.selected_summary() {
-                                            cmd_to_send =
-                                                Some(Command::GetThought(item.id.clone()));
-                                        }
-                                    }
-                                }
-                                KeyCode::Down if !alt => {
-                                    if view.selected + 1 < view.items.len() {
-                                        view.selected += 1;
-                                        view.detail_scroll = 0;
-                                        if let Some(item) = view.selected_summary() {
-                                            cmd_to_send =
-                                                Some(Command::GetThought(item.id.clone()));
-                                        }
-                                    }
-                                }
-                                KeyCode::Up if alt => {
-                                    view.detail_scroll = view.detail_scroll.saturating_sub(3);
-                                }
-                                KeyCode::Down if alt => {
-                                    view.detail_scroll = view.detail_scroll.saturating_add(3);
-                                }
-                                KeyCode::PageUp => {
-                                    view.detail_scroll = view.detail_scroll.saturating_sub(10);
-                                }
-                                KeyCode::PageDown => {
-                                    view.detail_scroll = view.detail_scroll.saturating_add(10);
-                                }
-                                KeyCode::Enter => {
-                                    view.narrow_show_detail = !view.narrow_show_detail;
-                                }
-                                KeyCode::Char('/') if !ctrl && !alt => {
-                                    view.search_input =
-                                        Some(view.filter.query.clone().unwrap_or_default());
-                                }
-                                KeyCode::Char('r' | 'R') if !ctrl && !alt => {
-                                    view.show_raw_redacted = !view.show_raw_redacted;
-                                }
-                                KeyCode::Char('y' | 'Y') if !ctrl && !alt => {
-                                    copy_payload = view.selected_plain_text();
-                                }
-                                KeyCode::Char('g' | 'G') if !ctrl && !alt => {
-                                    if let Some(item) = view.selected_summary() {
-                                        let conv_id = item.conversation_id.clone();
-                                        if !conv_id.is_empty() {
-                                            close_view = true;
-                                            cmd_to_send =
-                                                Some(Command::Load(conv_id, state.options.clone()));
-                                        }
-                                    }
-                                }
-                                KeyCode::Char('s' | 'S') if !ctrl && !alt => {
-                                    view.mode = ThoughtsViewMode::Stats;
-                                    cmd_to_send = Some(Command::ThoughtStats {
-                                        workspace: view.filter.workspace.clone(),
-                                        days: view.filter.days,
-                                    });
-                                }
-                                _ => {}
-                            },
-                            ThoughtsViewMode::Stats => match key.code {
-                                KeyCode::Esc | KeyCode::Char('q' | 'Q') if !ctrl && !alt => {
-                                    close_view = true;
-                                }
-                                KeyCode::Char('c' | 'C') if ctrl => {
-                                    close_view = true;
-                                }
-                                KeyCode::Char('b' | 'B') if !ctrl && !alt => {
-                                    view.mode = ThoughtsViewMode::Browser;
-                                    if view.items.is_empty() {
-                                        cmd_to_send =
-                                            Some(Command::ListThoughts(view.filter.clone()));
-                                    }
-                                }
-                                KeyCode::Up => {
-                                    view.stats_selected_outlier =
-                                        view.stats_selected_outlier.saturating_sub(1);
-                                }
-                                KeyCode::Down => {
-                                    let max_idx = view
-                                        .stats
-                                        .as_ref()
-                                        .map(|s| s.top_outliers.len().saturating_sub(1))
-                                        .unwrap_or(0);
-                                    view.stats_selected_outlier =
-                                        (view.stats_selected_outlier + 1).min(max_idx);
-                                }
-                                KeyCode::PageUp => {
-                                    view.stats_scroll = view.stats_scroll.saturating_sub(8);
-                                }
-                                KeyCode::PageDown => {
-                                    view.stats_scroll = view.stats_scroll.saturating_add(8);
-                                }
-                                KeyCode::Enter => {
-                                    if let Some(outlier) = view
-                                        .stats
-                                        .as_ref()
-                                        .and_then(|s| {
-                                            s.top_outliers.get(view.stats_selected_outlier)
-                                        })
-                                        .cloned()
-                                    {
-                                        let id = outlier.id.clone();
-                                        view.items = vec![outlier];
-                                        view.total = 1;
-                                        view.selected = 0;
-                                        view.detail = None;
-                                        view.detail_scroll = 0;
-                                        view.narrow_show_detail = true;
-                                        view.mode = ThoughtsViewMode::Browser;
-                                        cmd_to_send = Some(Command::GetThought(id));
-                                    }
-                                }
-                                _ => {}
-                            },
-                        }
-                    }
-                }
-                if close_view {
-                    state.thoughts_view = None;
-                }
-                if let Some(text) = copy_payload {
-                    state.copy_text(&text, false, sink);
-                }
-                if let Some(cmd) = cmd_to_send {
-                    state.send(sink, cmd);
-                }
-                return Ok(false);
-            }
-            // Priority 1b: Shortcuts panel overlay modal routing.
-            if state.shortcuts_open {
-                match key.code {
-                    KeyCode::Esc => state.close_shortcuts(),
-                    KeyCode::Char('?' | 'q' | 'Q')
-                        if !ctrl && !alt && key.kind == event::KeyEventKind::Press =>
-                    {
-                        state.close_shortcuts();
-                    }
-                    KeyCode::Char('c' | 'C') if ctrl => state.close_shortcuts(),
-                    KeyCode::Char('o' | 'O') if ctrl && !alt => {
-                        state.toggle_inspector_zoom();
-                    }
-                    KeyCode::Up => state.scroll_shortcuts(true, 1, None),
-                    KeyCode::Down => state.scroll_shortcuts(false, 1, None),
-                    KeyCode::Char('k' | 'K') if !ctrl && !alt => {
-                        state.scroll_shortcuts(true, 1, None);
-                    }
-                    KeyCode::Char('j' | 'J') if !ctrl && !alt => {
-                        state.scroll_shortcuts(false, 1, None);
-                    }
-                    KeyCode::PageUp => state.scroll_shortcuts(true, 10, None),
-                    KeyCode::PageDown => state.scroll_shortcuts(false, 10, None),
-                    KeyCode::Home => state.scroll_shortcuts(true, 0, Some(true)),
-                    KeyCode::End => state.scroll_shortcuts(false, 0, Some(false)),
-                    KeyCode::Char(ch @ ('y' | 'Y' | 'n' | 'N' | 'a' | 'A'))
-                        if !ctrl
-                            && !alt
-                            && !state.tool_approvals.is_empty()
-                            && key.kind == event::KeyEventKind::Press =>
-                    {
-                        if matches!(ch, 'a' | 'A') {
-                            state.respond_tool_approval_always(sink);
-                        } else {
-                            state.respond_tool_approval(matches!(ch, 'y' | 'Y'), sink);
-                        }
-                    }
-                    _ => {}
-                }
-                return Ok(false);
-            }
             // Ctrl+O opens fullscreen Inspector overlay (works even with draft text in composer).
             if ctrl && !alt && matches!(key.code, KeyCode::Char('o' | 'O')) {
                 state.toggle_inspector_zoom();
@@ -586,11 +225,11 @@ pub(super) fn handle_input(
                 state.open_shortcuts();
                 return Ok(false);
             }
-            if !state.tool_approvals.is_empty()
-                && state.editor.text.is_empty()
-                && !state.blocking_prompt()
-                && state.completion.is_none()
-                && state.mention.is_none()
+            if !state.turn.tool_approvals.is_empty()
+                && state.composer.editor.text.is_empty()
+                && !state.has_overlay()
+                && state.composer.completion.is_none()
+                && state.composer.mention.is_none()
                 && !key
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
@@ -604,6 +243,7 @@ pub(super) fn handle_input(
                     }
                     KeyCode::Char('a' | 'A')
                         if state
+                            .turn
                             .tool_approvals
                             .front()
                             .is_some_and(|a| !a.shell_allow_prefixes.is_empty()) =>
@@ -620,7 +260,7 @@ pub(super) fn handle_input(
             if alt && !ctrl {
                 match key.code {
                     KeyCode::Char(ch @ ('y' | 'Y' | 'n' | 'N'))
-                        if !state.tool_approvals.is_empty()
+                        if !state.turn.tool_approvals.is_empty()
                             && key.kind == event::KeyEventKind::Press =>
                     {
                         state.respond_tool_approval(matches!(ch, 'y' | 'Y'), sink);
@@ -628,6 +268,7 @@ pub(super) fn handle_input(
                     }
                     KeyCode::Char('a' | 'A')
                         if state
+                            .turn
                             .tool_approvals
                             .front()
                             .is_some_and(|a| !a.shell_allow_prefixes.is_empty())
@@ -683,71 +324,92 @@ pub(super) fn handle_input(
             }
             match key.code {
                 KeyCode::Char('c') if ctrl => {
-                    if let Some(id) = &state.active {
-                        state.send(sink, Command::Cancel(id.clone()));
-                        state.phase = "cancelling".into();
-                    } else if state.pending.is_some() {
+                    if let Some(id) = &state.turn.active {
+                        state.send(
+                            sink,
+                            Command::rpc(
+                                RpcTag::FireAndForget,
+                                RpcRequest::CancelRun(pb::CancelRunRequest {
+                                    session_id: id.clone(),
+                                    run_id: None,
+                                }),
+                            ),
+                        );
+                        state.activity = Activity::Cancelling;
+                    } else if state.turn.pending.is_some() {
                         state.log("Submission in progress. Ctrl+D exits once queued.");
                     } else if state.cancel_loading(sink) {
                         return Ok(false);
-                    } else if state.editor.text.is_empty()
+                    } else if state.composer.editor.text.is_empty()
                         && state
+                            .composer
                             .last_ctrl_c
                             .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
                     {
                         return Ok(true);
                     } else {
-                        state.saved_draft = state.editor.draft();
-                        state.editor.set(String::new());
-                        state.files.clear();
+                        state.composer.saved_draft = state.composer.editor.draft();
+                        state.composer.editor.set(String::new());
+                        state.composer.files.clear();
                         state.clear_mention();
-                        state.last_ctrl_c = Some(Instant::now());
+                        state.composer.last_ctrl_c = Some(Instant::now());
                         state.log("Press Ctrl+C again to exit.");
                     }
                 }
                 KeyCode::Char('d') if ctrl => {
-                    if state.editor.text.is_empty() {
-                        if state.pending.is_some() {
-                            state.exit_requested = true;
+                    if state.composer.editor.text.is_empty() {
+                        if state.turn.pending.is_some() {
+                            state.session.exit_requested = true;
                             state.log("Finishing submission before stopping…");
                         } else {
                             return Ok(true);
                         }
                     } else {
-                        state.editor.delete();
+                        state.composer.editor.delete();
                     }
                 }
-                KeyCode::Char('a') if ctrl => state.editor.home(),
-                KeyCode::Char('e') if ctrl => state.editor.end(),
-                KeyCode::Char('u') if ctrl => state.editor.kill_before(),
-                KeyCode::Char('k') if ctrl => state.editor.kill_after(),
-                KeyCode::Char('w') if ctrl => state.editor.delete_word(),
+                KeyCode::Char('a') if ctrl => state.composer.editor.home(),
+                KeyCode::Char('e') if ctrl => state.composer.editor.end(),
+                KeyCode::Char('u') if ctrl => state.composer.editor.kill_before(),
+                KeyCode::Char('k') if ctrl => state.composer.editor.kill_after(),
+                KeyCode::Char('w') if ctrl => state.composer.editor.delete_word(),
                 KeyCode::Char('v') if ctrl => match clipboard::read_text() {
                     Ok(text) => state.paste(&text),
                     Err(error) => state.log(&error),
                 },
                 KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::ALT) => {
-                    state.editor.expand_paste();
+                    state.composer.editor.expand_paste();
                 }
                 KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::ALT) => {
-                    state.editor.word_left();
+                    state.composer.editor.word_left();
                 }
                 KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::ALT) => {
-                    state.editor.word_right();
+                    state.composer.editor.word_right();
                 }
                 KeyCode::Esc => {
-                    if state.mention.is_some() {
+                    if state.composer.mention.is_some() {
                         state.dismiss_mention();
                         return Ok(false);
                     }
-                    if state.completion.is_some() || state.completion_cycle.is_some() {
-                        state.completion = None;
-                        state.completion_cycle = None;
+                    if state.composer.completion.is_some()
+                        || state.composer.completion_cycle.is_some()
+                    {
+                        state.composer.completion = None;
+                        state.composer.completion_cycle = None;
                         return Ok(false);
                     }
-                    if let Some(id) = &state.active {
-                        state.send(sink, Command::Cancel(id.clone()));
-                        state.phase = "cancelling".into();
+                    if let Some(id) = &state.turn.active {
+                        state.send(
+                            sink,
+                            Command::rpc(
+                                RpcTag::FireAndForget,
+                                RpcRequest::CancelRun(pb::CancelRunRequest {
+                                    session_id: id.clone(),
+                                    run_id: None,
+                                }),
+                            ),
+                        );
+                        state.activity = Activity::Cancelling;
                     } else if state.cancel_loading(sink) {
                         return Ok(false);
                     }
@@ -757,14 +419,14 @@ pub(super) fn handle_input(
                         .modifiers
                         .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
                 {
-                    state.editor.insert("\n");
+                    state.composer.editor.insert("\n");
                 }
                 KeyCode::Char('j') if ctrl => {
-                    state.editor.insert("\n");
+                    state.composer.editor.insert("\n");
                 }
                 KeyCode::Enter => {
                     if state.select_mention(sink) {
-                        state.completion = None;
+                        state.composer.completion = None;
                         return Ok(false);
                     }
                     if state.submit(sink) {
@@ -772,70 +434,71 @@ pub(super) fn handle_input(
                     }
                 }
                 KeyCode::Char(c) if !ctrl => {
-                    state.editor.insert(&c.to_string());
+                    state.composer.editor.insert(&c.to_string());
                 }
                 KeyCode::Left
                     if key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                 {
-                    state.editor.word_left();
+                    state.composer.editor.word_left();
                 }
                 KeyCode::Right
                     if key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                 {
-                    state.editor.word_right();
+                    state.composer.editor.word_right();
                 }
                 KeyCode::Left => {
                     if key.modifiers.is_empty()
-                        && state.editor.text.is_empty()
-                        && state.mention.is_none()
-                        && state.completion.is_none()
+                        && state.composer.editor.text.is_empty()
+                        && state.composer.mention.is_none()
+                        && state.composer.completion.is_none()
                         && !state.tool_blocks.is_empty()
                     {
                         state.select_prev_next_tool(false);
                     } else {
-                        state.editor.left();
+                        state.composer.editor.left();
                     }
                 }
                 KeyCode::Right => {
                     if key.modifiers.is_empty()
-                        && state.editor.text.is_empty()
-                        && state.mention.is_none()
-                        && state.completion.is_none()
+                        && state.composer.editor.text.is_empty()
+                        && state.composer.mention.is_none()
+                        && state.composer.completion.is_none()
                         && !state.tool_blocks.is_empty()
                     {
                         state.select_prev_next_tool(true);
                     } else {
-                        state.editor.right();
+                        state.composer.editor.right();
                     }
                 }
-                KeyCode::Home => state.editor.home(),
-                KeyCode::End => state.editor.end(),
+                KeyCode::Home => state.composer.editor.home(),
+                KeyCode::End => state.composer.editor.end(),
                 KeyCode::Backspace
                     if key
                         .modifiers
                         .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
                 {
-                    state.editor.delete_block_backward();
+                    state.composer.editor.delete_block_backward();
                 }
-                KeyCode::Backspace => state.editor.backspace(),
-                KeyCode::Delete => state.editor.delete(),
+                KeyCode::Backspace => state.composer.editor.backspace(),
+                KeyCode::Delete => state.composer.editor.delete(),
                 KeyCode::Tab => {
                     if !state.tab_complete_mention(sink) {
                         state.tab_complete_command();
                     }
                 }
                 KeyCode::Up | KeyCode::Down => {
-                    if state.mention.is_some() && key.modifiers.is_empty() {
+                    if state.composer.mention.is_some() && key.modifiers.is_empty() {
                         state.move_mention(key.code == KeyCode::Up);
                         return Ok(false);
                     }
                     let (width, _) = terminal::size().map_err(ServiceError::storage)?;
                     let down = key.code == KeyCode::Down;
                     if !state
+                        .composer
                         .editor
                         .vertical(down, FrameLayout::editor_width(usize::from(width)))
                     {
@@ -858,36 +521,22 @@ pub(super) fn handle_input(
                 _ => {}
             }
             if key.code != KeyCode::Tab {
-                state.completion_cycle = None;
+                state.composer.completion_cycle = None;
             }
             state.refresh_mention(sink);
-            state.completion = if state.mention.is_some() {
+            state.composer.completion = if state.composer.mention.is_some() {
                 None
             } else {
-                complete(&state.editor, &state.options.workspace).filter(|c| !c.values.is_empty())
+                complete(&state.composer.editor, &state.session.options.workspace)
+                    .filter(|c| !c.values.is_empty())
             };
         }
         Input::Paste(text) => {
             state.clear_selection();
-            state.last_click = None;
-            state.clipboard_notice = None;
-            if let Some(confirmation) = state.history_clear_confirmation.as_mut() {
-                confirmation.typed.extend(
-                    text.chars()
-                        .filter(|ch| !ch.is_control())
-                        .take(32_usize.saturating_sub(confirmation.typed.chars().count())),
-                );
-            } else if state.account_add_prompt.is_some() {
-                state.account_add_paste(&text);
-            } else if state.account_rename_prompt.is_some() {
-                state.account_rename_paste(&text);
-            } else if state.provider_form.is_some() {
-                state.provider_form_paste(&text, sink);
-            } else {
-                if state.shortcuts_open {
-                    state.close_shortcuts();
-                }
-                state.completion_cycle = None;
+            state.frame.last_click = None;
+            state.frame.clipboard_notice = None;
+            if !state.handle_overlay_paste(&text, sink) {
+                state.composer.completion_cycle = None;
                 state.paste(&text);
             }
         }
@@ -912,7 +561,7 @@ pub(super) fn handle_input(
         }
         Input::Resize(_, _) => {
             state.clear_selection();
-            state.last_click = None;
+            state.frame.last_click = None;
             state.clear_painted_regions();
         }
         _ => {}
@@ -984,25 +633,21 @@ pub fn run_with_client(mut options: PromptOptions, client: Client) -> Result<()>
         endpoint, tls_pin, ..
     } = crate::rpc::workspace_client::selected_connection()
     {
-        state.remote_tls_pin = tls_pin;
-        state.remote_tls_endpoint = Some(crate::rpc::client::endpoint_description(&endpoint));
+        state.daemon.remote_tls_pin = tls_pin;
+        state.daemon.remote_tls_endpoint =
+            Some(crate::rpc::client::endpoint_description(&endpoint));
     }
     let root = crate::cli::root();
     let prefs = Preferences::open(&root)?;
     // Resolve saved model IDs to display names before the immutable startup banner.
-    state.catalog = if state.has_provider() {
-        worker_guard
-            .client
-            .request(
-                "GET",
-                &format!("/api/accounts/{}/models", state.options.account),
-                None,
-            )
-            .unwrap_or_else(|_| {
-                serde_json::json!({"models":[],"thinking":[],"model_thinking":{},"checked_at":null})
-            })
+    state.daemon.catalog = if state.has_provider() {
+        runtime
+            .block_on(worker_guard.client.rpc.get_catalog(pb::AccountRef {
+                account_id: state.session.options.account.clone(),
+            }))
+            .unwrap_or_default()
     } else {
-        serde_json::json!({"models":[],"thinking":[],"model_thinking":{},"checked_at":null})
+        pb::ModelCatalog::default()
     };
     let theme_catalog = theme::load_catalog(Some(&root));
     state.theme = theme_catalog
@@ -1014,7 +659,7 @@ pub fn run_with_client(mut options: PromptOptions, client: Client) -> Result<()>
     if state.layout.inspector.mode != super::layout::InspectorMode::Off {
         state.inspector_last_active_mode = state.layout.inspector.mode;
     }
-    state.preferences = Some(prefs);
+    state.session.preferences = Some(prefs);
     state.load_model_preference();
     state.load_history();
     let mut sink = TerminalSink {
@@ -1022,9 +667,17 @@ pub fn run_with_client(mut options: PromptOptions, client: Client) -> Result<()>
         mentions: &mention_search,
     };
     if state.has_provider() {
+        let account_id = state.session.options.account.clone();
         state.send(
             &mut sink,
-            Command::WebHistoryStatus(state.options.account.clone(), false),
+            Command::rpc(
+                RpcTag::WebHistoryStatus {
+                    account_id: account_id.clone(),
+                    announce: false,
+                    report_error: false,
+                },
+                RpcRequest::GetWebHistoryCleanup(pb::AccountRef { account_id }),
+            ),
         );
     }
     state.log_startup_banner();
@@ -1032,27 +685,26 @@ pub fn run_with_client(mut options: PromptOptions, client: Client) -> Result<()>
     if auto_created {
         state.log(&format!(
             "Created account '{}' for {} — opening Chrome sign-in…",
-            state.options.account,
+            state.session.options.account,
             state.provider_name()
         ));
         state.send(
             &mut sink,
-            Command::AccountSession {
-                account_id: state.options.account.clone(),
-                action: "login".into(),
+            Command::OpenAccountLogin {
+                account_id: state.session.options.account.clone(),
             },
         );
     }
-    let mut initial = !state.editor.text.is_empty();
-    if let Some(id) = state.options.resume.clone() {
-        state.phase = "loading".into();
+    let mut initial = !state.composer.editor.text.is_empty();
+    if let Some(id) = state.session.options.resume.clone() {
+        state.activity = Activity::Loading;
         let command = if id.is_empty() {
-            Command::List(
-                state.options.workspace.clone(),
-                state.options.account.clone(),
+            Command::ListConversations(
+                state.session.options.workspace.clone(),
+                state.session.options.account.clone(),
             )
         } else {
-            Command::Load(id, state.options.clone())
+            Command::LoadConversation(id, state.session.options.clone())
         };
         state.send(&mut sink, command);
     } else if initial {
@@ -1111,18 +763,14 @@ pub fn run_with_client(mut options: PromptOptions, client: Client) -> Result<()>
                 if initial && matches!(&update, Update::Error(_)) {
                     initial = false;
                 }
-                if state.update(update) {
+                if state.update(update, &mut sink) {
                     dirty = true;
                 }
             }
-            if state.exit_requested && state.pending.is_none() {
+            if state.session.exit_requested && state.turn.pending.is_none() {
                 break;
             }
-            if initial
-                && state.phase != "loading"
-                && state.menu.is_none()
-                && !state.blocking_prompt()
-            {
+            if initial && !state.activity.is_loading() && !state.has_overlay() {
                 state.submit(&mut sink);
                 initial = false;
                 dirty = true;
@@ -1138,7 +786,7 @@ pub fn run_with_client(mut options: PromptOptions, client: Client) -> Result<()>
                 last_render = Instant::now();
             }
 
-            let dragging = state.selection_drag.is_some();
+            let dragging = state.frame.selection_drag.is_some();
             let animating = state.needs_animation() || state.mention_loading();
             let deadline = [
                 dirty.then(|| last_render + UPDATE_FRAME),
@@ -1175,7 +823,7 @@ pub fn run_with_client(mut options: PromptOptions, client: Client) -> Result<()>
                     if initial && matches!(&update, Update::Error(_)) {
                         initial = false;
                     }
-                    if state.update(update) {
+                    if state.update(update, &mut sink) {
                         dirty = true;
                     }
                 }
@@ -1226,7 +874,7 @@ pub fn run_with_client(mut options: PromptOptions, client: Client) -> Result<()>
     drop(updates);
     drop(worker_guard);
     loop_result?;
-    if let Some(id) = state.conversation_id.clone() {
+    if let Some(id) = state.session.conversation_id.clone() {
         eprintln!("{}", exit_conversation_message(&id, &state));
     }
     Ok(())
@@ -1234,9 +882,16 @@ pub fn run_with_client(mut options: PromptOptions, client: Client) -> Result<()>
 
 pub(super) fn exit_conversation_message(id: &str, state: &State) -> String {
     let temporary = state
+        .session
         .conversation_temporary
-        .unwrap_or(state.options.temporary);
-    if state.status["provider_connection"]["transport"] == "grpc" {
+        .unwrap_or(state.session.options.temporary);
+    if state
+        .daemon
+        .status
+        .as_ref()
+        .and_then(|s| s.provider_connection.as_ref())
+        .is_some_and(|c| c.transport == "grpc")
+    {
         let temp_note = if temporary {
             " (temporary mode: not stored on provider server)"
         } else {
