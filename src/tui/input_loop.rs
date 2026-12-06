@@ -388,6 +388,12 @@ mod input_reader {
     struct SendHandle(HANDLE);
     unsafe impl Send for SendHandle {}
 
+    impl SendHandle {
+        fn into_raw(self) -> HANDLE {
+            self.0
+        }
+    }
+
     /// RAII wrapper around a Win32 event handle so early errors (such as a failed
     /// `thread::Builder::spawn`) never leak the kernel handle.
     struct EventHandle(HANDLE);
@@ -439,7 +445,7 @@ mod input_reader {
             let thread = thread::Builder::new()
                 .name("tui-input-reader".into())
                 .spawn(move || {
-                    let event_handle = event_for_thread.0;
+                    let event_handle = event_for_thread.into_raw();
                     // Match `crossterm_winapi::Handle::current_in_handle()` by opening
                     // `CONIN$` directly when available, falling back to STD_INPUT_HANDLE.
                     let owned_conin = OpenOptions::new()
