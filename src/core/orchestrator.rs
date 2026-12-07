@@ -3,10 +3,9 @@
 //! per-call InteractionGate approvals, thoughts persistence, and dual EventBus publishing.
 use crate::{
     agent::{
-        sandbox, AgentBackend, AgentConfig, AgentEvent, AgentStatus, ApprovalOutcome,
-        BrowserControlFn, BrowserFetchFn, CancelToken, CodingAgent, EventSink, OutputStream,
-        RunControl, SharedApprovalPolicy, SteerInbox, ToolApprovalGate, ToolApprovalPolicy,
-        ToolContent,
+        sandbox, AgentBackend, AgentConfig, AgentEvent, AgentStatus, ApprovalOutcome, CancelToken,
+        CodingAgent, EventSink, OutputStream, RunControl, SharedApprovalPolicy, SteerInbox,
+        ToolApprovalGate, ToolApprovalPolicy,
     },
     core::{
         event_bus::{GlobalEventBus, SessionEventBus},
@@ -14,7 +13,7 @@ use crate::{
         model::{
             effective_policy, pack_for_tool, retry_hint_from_str, run_state_from_str, PACK_SHELL,
         },
-        tools::{build_tool_registry_for_policy, SpawnAgentContext},
+        subagent::CoreSubagentRunner,
     },
     domain::{
         digest, now_ms, Account, Block, Message, ProviderTransport, Result, Role, ServiceError,
@@ -24,6 +23,10 @@ use crate::{
     secrets::SecretStore,
     service::Service,
     store::{thoughts::RunThoughtContext, Store},
+    tools::{
+        assemble_for_policy, connect_workspace_servers, BrowserFetchRequest, BrowserRuntime,
+        BuiltinRuntime, ToolError, ToolResponse,
+    },
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -87,107 +90,131 @@ impl RuntimeToolBridges {
             .is_some_and(|p| p.info().transport == ProviderTransport::Api)
     }
 
-    pub fn browser_fetch_fn(&self, default_account_id: String) -> BrowserFetchFn {
-        let service = Arc::clone(&self.service);
-        let providers = Arc::clone(&self.providers);
-        Arc::new(move |url, account_override, wait_ms, max_chars, cancel| {
-            let store = &service.store;
-            let acct_id = account_override
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    if default_account_id.trim().is_empty() {
-                        store
-                            .resolve_active_account_id()
-                            .unwrap_or_else(|_| crate::domain::default_account())
-                    } else {
-                        default_account_id.clone()
-                    }
-                });
-            let account: Account = store
-                .get("local", "account", &acct_id)
-                .map_err(|e| e.message)?;
-            let browser = if providers
-                .resolve(&account.provider)
-                .is_ok_and(|p| p.as_web().is_some())
-            {
-                crate::account::ensure_account_browser(store, &account.id).map_err(|e| e.message)?
-            } else {
-                crate::account::ensure_browser_tools_browser(store).map_err(|e| e.message)?
-            };
-            let out =
-                crate::account::browser_fetch(&browser, url, wait_ms, max_chars, cancel.clone())
-                    .map_err(|e| e.message)?;
-            Ok(format!(
-                "[UNTRUSTED_WEB_PAGE url={} title={}]\n{}\n[/UNTRUSTED_WEB_PAGE]",
-                out.url, out.title, out.text
-            ))
-        })
-    }
-
-    pub fn browser_control_fn(
+    /// Build a session-scoped [`BrowserRuntime`] port backed by live Chrome CDP bridges.
+    pub fn browser_runtime(
         &self,
         default_account_id: String,
         default_session: String,
-    ) -> BrowserControlFn {
-        let service = Arc::clone(&self.service);
-        let providers = Arc::clone(&self.providers);
-        let registry = Arc::clone(&self.browser_control);
-        Arc::new(move |args, cancel| {
-            let store = &service.store;
-            let acct_id = args
-                .get("account_id")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    if default_account_id.trim().is_empty() {
-                        store
-                            .resolve_active_account_id()
-                            .unwrap_or_else(|_| crate::domain::default_account())
-                    } else {
-                        default_account_id.clone()
-                    }
-                });
-            let req = crate::browser_control::request(args, &acct_id, &default_session)?;
-            let account: Account = store
-                .get("local", "account", &acct_id)
-                .map_err(|e| e.message)?;
-            let browser = if providers
-                .resolve(&account.provider)
-                .is_ok_and(|p| p.as_web().is_some())
-            {
-                crate::account::ensure_account_browser(store, &account.id).map_err(|e| e.message)?
-            } else {
-                crate::account::ensure_browser_tools_browser(store).map_err(|e| e.message)?
-            };
-            let mut out = registry
-                .execute(&browser, &account, &req, cancel.clone())
-                .map_err(|e| e.message)?;
-            let mut artifacts = Vec::new();
-            if let Some(shot) = out.page.as_mut().and_then(|p| p.screenshot.as_mut()) {
-                if !shot.png.is_empty() {
-                    let art = store
-                        .artifact(
-                            &account.id,
-                            &format!("{}.png", shot.id),
-                            "image/png",
-                            &shot.png,
-                            "browser",
-                        )
-                        .map_err(|e| e.message)?;
-                    shot.artifact_id = art.id.clone();
-                    shot.png.clear();
-                    artifacts.push(art.id);
-                }
-            }
-            Ok(ToolContent {
-                text: crate::browser_control::format_response(&out),
-                artifacts,
-            })
+    ) -> Arc<dyn BrowserRuntime> {
+        Arc::new(ScopedBrowserRuntime {
+            service: Arc::clone(&self.service),
+            providers: Arc::clone(&self.providers),
+            browser_control: Arc::clone(&self.browser_control),
+            default_account_id,
+            default_session,
         })
+    }
+}
+
+struct ScopedBrowserRuntime {
+    service: Arc<Service>,
+    providers: Arc<ProviderRegistry>,
+    browser_control: Arc<crate::browser_control::BrowserControlRegistry>,
+    default_account_id: String,
+    default_session: String,
+}
+
+impl ScopedBrowserRuntime {
+    fn resolve_account_id(&self, account_override: Option<&str>) -> String {
+        let store = &self.service.store;
+        account_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if self.default_account_id.trim().is_empty() {
+                    store
+                        .resolve_active_account_id()
+                        .unwrap_or_else(|_| crate::domain::default_account())
+                } else {
+                    self.default_account_id.clone()
+                }
+            })
+    }
+
+    fn open_browser_for_account(
+        &self,
+        acct_id: &str,
+    ) -> std::result::Result<(Account, crate::domain::AccountBrowser), ToolError> {
+        let store = &self.service.store;
+        let account: Account = store
+            .get("local", "account", acct_id)
+            .map_err(|e| ToolError::exec(e.message))?;
+        let browser = if self
+            .providers
+            .resolve(&account.provider)
+            .is_ok_and(|p| p.as_web().is_some())
+        {
+            crate::account::ensure_account_browser(store, &account.id)
+                .map_err(|e| ToolError::exec(e.message))?
+        } else {
+            crate::account::ensure_browser_tools_browser(store)
+                .map_err(|e| ToolError::exec(e.message))?
+        };
+        Ok((account, browser))
+    }
+}
+
+impl BrowserRuntime for ScopedBrowserRuntime {
+    fn fetch(
+        &self,
+        req: BrowserFetchRequest<'_>,
+        cancel: &CancelToken,
+    ) -> std::result::Result<String, ToolError> {
+        let acct_id = self.resolve_account_id(req.account_id);
+        let (_, browser) = self.open_browser_for_account(&acct_id)?;
+        let out = crate::account::browser_fetch(
+            &browser,
+            req.url,
+            req.wait_ms,
+            req.max_chars,
+            cancel.clone(),
+        )
+        .map_err(|e| ToolError::exec(e.message))?;
+        Ok(format!(
+            "[UNTRUSTED_WEB_PAGE url={} title={}]\n{}\n[/UNTRUSTED_WEB_PAGE]",
+            out.url, out.title, out.text
+        ))
+    }
+
+    fn control(
+        &self,
+        args: &serde_json::Value,
+        cancel: &CancelToken,
+    ) -> std::result::Result<ToolResponse, ToolError> {
+        // Validate and parse the browser control request BEFORE launching Chrome.
+        let account_override = args.get("account_id").and_then(|v| v.as_str());
+        let acct_id = self.resolve_account_id(account_override);
+        let req = crate::browser_control::request(args, &acct_id, &self.default_session)
+            .map_err(ToolError::invalid)?;
+        let (account, browser) = self.open_browser_for_account(&acct_id)?;
+        let mut out = self
+            .browser_control
+            .execute(&browser, &account, &req, cancel.clone())
+            .map_err(|e| ToolError::exec(e.message))?;
+        let mut artifacts = Vec::new();
+        if let Some(shot) = out.page.as_mut().and_then(|p| p.screenshot.as_mut()) {
+            if !shot.png.is_empty() {
+                let art = self
+                    .service
+                    .store
+                    .artifact(
+                        &account.id,
+                        &format!("{}.png", shot.id),
+                        "image/png",
+                        &shot.png,
+                        "browser",
+                    )
+                    .map_err(|e| ToolError::exec(e.message))?;
+                shot.artifact_id = art.id.clone();
+                shot.png.clear();
+                artifacts.push(art.id);
+            }
+        }
+        Ok(
+            ToolResponse::text(crate::browser_control::format_response(&out))
+                .with_artifacts(artifacts),
+        )
     }
 }
 
@@ -877,13 +904,58 @@ impl SessionOrchestrator {
         let shared_policy = SharedApprovalPolicy::new(approval_policy);
         let gate = ToolApprovalGate::default();
 
-        let delegate_ctx = Some(SpawnAgentContext {
+        let exec_policy = sandbox::ExecutionPolicy::from_proto(&policy);
+        let shared_exec_policy = sandbox::SharedExecutionPolicy::new(exec_policy.clone());
+
+        let volvoxcode_home = self.store.root().to_path_buf();
+        let session_tmp_dir = sandbox::ensure_session_tmp_dir(&volvoxcode_home, session_id).ok();
+        #[cfg(target_os = "linux")]
+        let session_run_dir = sandbox::ensure_session_run_dir(&volvoxcode_home, session_id).ok();
+
+        // Start host network proxy when shell_mode is Allowlist or AllowPublic (shared with write-enabled subagents).
+        let needs_proxy = !exec_policy.is_yolo()
+            && matches!(
+                exec_policy.sandbox.network.shell_mode,
+                sandbox::NetworkMode::Allowlist | sandbox::NetworkMode::AllowPublic
+            );
+        let _active_proxy = if needs_proxy {
+            let pol_for_proxy = shared_exec_policy.clone();
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(run_dir) = &session_run_dir {
+                    let uds_path = run_dir.join("proxy.sock");
+                    runtime
+                        .block_on(sandbox::SandboxNetworkProxy::start_uds(
+                            &uds_path,
+                            pol_for_proxy,
+                        ))
+                        .ok()
+                } else {
+                    runtime
+                        .block_on(sandbox::SandboxNetworkProxy::start_tcp(pol_for_proxy))
+                        .ok()
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                runtime
+                    .block_on(sandbox::SandboxNetworkProxy::start_tcp(pol_for_proxy))
+                    .ok()
+            }
+        } else {
+            None
+        };
+        let proxy_uds_path = _active_proxy.as_ref().and_then(|p| p.uds_path.clone());
+        let proxy_tcp_port = _active_proxy
+            .as_ref()
+            .and_then(|p| p.tcp_addr.map(|a| a.port()));
+
+        let subagent_runner: Arc<dyn crate::tools::SubagentRunner> = Arc::new(CoreSubagentRunner {
             store: self.store.clone(),
             gate: Arc::clone(&self.interactions),
             session_bus: Arc::clone(&self.session_bus),
             backend_factory: Arc::clone(&self.backend_factory),
             bridges: self.bridges.clone(),
-            shared_policy: shared_policy.clone(),
             runtime: runtime.clone(),
             workspace: workspace.clone(),
             session: session.clone(),
@@ -891,28 +963,41 @@ impl SessionOrchestrator {
             parent_model: model_selection.clone(),
             parent_policy: policy.clone(),
             workspace_root: effective_root.clone(),
+            volvoxcode_home: Some(volvoxcode_home.clone()),
+            session_tmp_dir: session_tmp_dir.clone(),
+            proxy_uds_path: proxy_uds_path.clone(),
+            proxy_tcp_port,
+            environment: None,
             run_id: run_id.to_string(),
         });
+        let browser_runtime = self
+            .bridges
+            .as_ref()
+            .map(|b| b.browser_runtime(account_id.clone(), format!("ses:{session_id}")));
 
-        let mut registry = build_tool_registry_for_policy(
+        let mut registry = assemble_for_policy(
             &policy,
-            self.store.clone(),
-            Arc::clone(&self.interactions),
-            runtime.clone(),
-            &workspace.id,
-            session_id,
-            run_id,
-            delegate_ctx,
+            BuiltinRuntime {
+                store: self.store.clone(),
+                gate: Arc::clone(&self.interactions),
+                tokio_handle: runtime.clone(),
+                workspace_id: workspace.id.clone(),
+                session_id: session_id.to_string(),
+                run_id: run_id.to_string(),
+                browser: browser_runtime,
+                subagent: Some(subagent_runner),
+            },
         );
 
         // Connect enabled workspace MCP servers (resolving env_refs from SecretStore).
         let _mcp_connections = if !workspace.mcp_servers.is_empty() && profile.id != "chat" {
             if let Some(bridges) = &self.bridges {
-                match crate::mcp_client::connect_workspace_servers(
+                match connect_workspace_servers(
                     &workspace.mcp_servers,
                     &effective_root,
                     &bridges.secrets,
                     &enabled_packs,
+                    runtime.clone(),
                     &mut registry,
                 ) {
                     Ok(conns) => conns,
@@ -943,9 +1028,6 @@ impl SessionOrchestrator {
         } else {
             None
         };
-
-        let exec_policy = sandbox::ExecutionPolicy::from_proto(&policy);
-        let shared_exec_policy = sandbox::SharedExecutionPolicy::new(exec_policy.clone());
 
         // Bridge AgentEvent -> SessionEventBus + InteractionGate (with per-call approvals & persistence)
         let bus = Arc::clone(&self.session_bus);
@@ -1196,49 +1278,6 @@ impl SessionOrchestrator {
             ));
         }
 
-        let volvoxcode_home = self.store.root().to_path_buf();
-        let session_tmp_dir = sandbox::ensure_session_tmp_dir(&volvoxcode_home, session_id).ok();
-        #[cfg(target_os = "linux")]
-        let session_run_dir = sandbox::ensure_session_run_dir(&volvoxcode_home, session_id).ok();
-
-        // Start host network proxy when shell_mode is Allowlist or AllowPublic
-        let needs_proxy = !exec_policy.is_yolo()
-            && matches!(
-                exec_policy.sandbox.network.shell_mode,
-                sandbox::NetworkMode::Allowlist | sandbox::NetworkMode::AllowPublic
-            );
-        let _active_proxy = if needs_proxy {
-            let pol_for_proxy = shared_exec_policy.clone();
-            #[cfg(target_os = "linux")]
-            {
-                if let Some(run_dir) = &session_run_dir {
-                    let uds_path = run_dir.join("proxy.sock");
-                    runtime
-                        .block_on(sandbox::SandboxNetworkProxy::start_uds(
-                            &uds_path,
-                            pol_for_proxy,
-                        ))
-                        .ok()
-                } else {
-                    runtime
-                        .block_on(sandbox::SandboxNetworkProxy::start_tcp(pol_for_proxy))
-                        .ok()
-                }
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                runtime
-                    .block_on(sandbox::SandboxNetworkProxy::start_tcp(pol_for_proxy))
-                    .ok()
-            }
-        } else {
-            None
-        };
-        let proxy_uds_path = _active_proxy.as_ref().and_then(|p| p.uds_path.clone());
-        let proxy_tcp_port = _active_proxy
-            .as_ref()
-            .and_then(|p| p.tcp_addr.map(|a| a.port()));
-
         let mut config = AgentConfig {
             workspace_root: effective_root.clone(),
             extra_instructions,
@@ -1270,14 +1309,6 @@ impl SessionOrchestrator {
         };
 
         let mut agent = CodingAgent::with_registry(BoxedBackend(backend), registry, config);
-        if let Some(bridges) = &self.bridges {
-            let browser_session_key = format!("ses:{session_id}");
-            agent = agent
-                .with_browser_fetch(bridges.browser_fetch_fn(account_id.clone()))
-                .with_browser_control(
-                    bridges.browser_control_fn(account_id.clone(), browser_session_key),
-                );
-        }
 
         // Skip re-sending the system prompt & tool list when continuing a live web session
         // whose rendered system preamble digest is unchanged since the last completed run.

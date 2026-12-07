@@ -6,7 +6,7 @@ pub mod model;
 pub mod orchestrator;
 pub mod service_backend;
 pub mod store;
-pub mod tools;
+pub mod subagent;
 pub mod triggers;
 pub mod worktree;
 

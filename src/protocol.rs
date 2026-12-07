@@ -98,7 +98,7 @@ pub fn prompt(request: &TurnRequest) -> Result<String> {
         output.push_str("Request at most one client tool per response.\n");
     }
     if !request.tools.is_empty() && !request.omit_tool_contract {
-        output.push_str(crate::tool_codec::INSTRUCTIONS);
+        output.push_str(crate::tools::codec::INSTRUCTIONS);
         output.push_str(&format!(
             "Tool choice constraint: {}\nTool definitions: {}\n",
             request.tool_choice,
@@ -163,7 +163,7 @@ pub fn decode(text: &str, request: &TurnRequest) -> Result<(String, Vec<ToolCall
     }
     let allowed: std::collections::BTreeSet<String> =
         request.tools.iter().map(|s| s.name.clone()).collect();
-    let (raw, clean) = crate::tool_codec::parse_with_tools(text, Some(&allowed))
+    let (raw, clean) = crate::tools::codec::parse_with_tools(text, Some(&allowed))
         .map_err(|e| ServiceError::new(ErrorCode::ToolProtocolInvalid, "decode", e.to_string()))?;
     let mut calls = Vec::new();
     for call in raw {

@@ -44,11 +44,12 @@ Future skills and plugins slot cleanly into four existing seams without changing
 | Area | Entry points |
 |---|---|
 | VolvoxCore control plane | [core/mod.rs](../src/core/mod.rs), [core/orchestrator.rs](../src/core/orchestrator.rs), [core/store.rs](../src/core/store.rs), [core/event_bus.rs](../src/core/event_bus.rs), [core/interaction_gate.rs](../src/core/interaction_gate.rs), [core/auth.rs](../src/core/auth.rs) |
-| Core tools, worktrees & triggers | [core/tools.rs](../src/core/tools.rs), [core/worktree.rs](../src/core/worktree.rs), [core/triggers.rs](../src/core/triggers.rs), [core/service_backend.rs](../src/core/service_backend.rs) |
-| Coding agent engine & sandbox | [agent/engine.rs](../src/agent/engine.rs), [agent/tools.rs](../src/agent/tools.rs), [agent/approval.rs](../src/agent/approval.rs), [agent/sandbox/](../src/agent/sandbox/), [sandboxing.md](sandboxing.md) |
+| Tool subsystem & built-in packs | [tools/mod.rs](../src/tools/mod.rs), [tools/contract.rs](../src/tools/contract.rs), [tools/catalog.rs](../src/tools/catalog.rs), [tools/builtin/](../src/tools/builtin/), [tools/testing.rs](../src/tools/testing.rs), [tools.md](tools.md) |
+| Core subagent, worktrees & triggers | [core/subagent.rs](../src/core/subagent.rs), [core/worktree.rs](../src/core/worktree.rs), [core/triggers.rs](../src/core/triggers.rs), [core/service_backend.rs](../src/core/service_backend.rs) |
+| Coding agent engine & sandbox | [agent/engine.rs](../src/agent/engine.rs), [agent/approval.rs](../src/agent/approval.rs), [agent/sandbox/](../src/agent/sandbox/), [sandboxing.md](sandboxing.md) |
 | CLI & thin-client TUI | [cli.rs](../src/cli.rs), [tui/](../src/tui/), [tui/preferences.rs](../src/tui/preferences.rs) |
 | External channel adapters | [channels/telegram.rs](../src/channels/telegram.rs), [channels/slack.rs](../src/channels/slack.rs), [channels/coalescer.rs](../src/channels/coalescer.rs) |
-| `volvox.v1` Protobuf, gRPC, HTTP & MCP | [proto/volvox/v1/](../proto/volvox/v1/), [rpc/](../src/rpc/), [http.rs](../src/http.rs), [mcp_sdk.rs](../src/mcp_sdk.rs), [mcp_client.rs](../src/mcp_client.rs) |
+| `volvox.v1` Protobuf, gRPC, HTTP & MCP | [proto/volvox/v1/](../proto/volvox/v1/), [rpc/](../src/rpc/), [http.rs](../src/http.rs), [mcp_sdk.rs](../src/mcp_sdk.rs), [tools/builtin/mcp.rs](../src/tools/builtin/mcp.rs) |
 | Providers, APIs & Chrome CDP | [provider/](../src/provider/), [service.rs](../src/service.rs), [tab_pool.rs](../src/tab_pool.rs), [browser_control/](../src/browser_control/), [providers/](../providers/) |
 | Storage, thoughts, secrets & knowledge | [store.rs](../src/store.rs), [store/thoughts.rs](../src/store/thoughts.rs), [store/cache.rs](../src/store/cache.rs), [secrets.rs](../src/secrets.rs), [knowledge.rs](../src/knowledge.rs) |
 | 3-Layer Hybrid Git+AST Diff (`@git:diff+`) | [tree_sitter_diff.rs](../src/tree_sitter_diff.rs), [tree_sitter_diff/](../src/tree_sitter_diff/), [git-diff-hybrid.md](git-diff-hybrid.md) |

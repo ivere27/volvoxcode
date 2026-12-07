@@ -112,12 +112,6 @@ fn test_execution_policy() -> crate::agent::sandbox::ExecutionPolicy {
     policy
 }
 
-fn tool_ctx_for_shell_test(ws: PathBuf) -> ToolContext {
-    let ctx = ToolContext::new(ws);
-    ctx.execution_policy.replace(test_execution_policy());
-    ctx
-}
-
 fn cfg(ws: &Path) -> AgentConfig {
     AgentConfig {
         workspace_root: ws.to_path_buf(),
@@ -135,598 +129,6 @@ fn call(tool: &str, args: Value) -> ToolCallRequest {
         tool: tool.into(),
         args,
     }
-}
-
-// ----------------------------------------------------------------------------- tools
-
-#[test]
-fn atomic_file_tools_report_success_and_changes() {
-    let ws = tempfile::tempdir().unwrap();
-    let context = ToolContext::new(ws.path().to_path_buf());
-    let registry = ToolRegistry::with_builtin_coding_tools();
-    let created = registry.execute_call(
-        &call(
-            "write_file",
-            json!({"path":"nested/result.txt","content":"original"}),
-        ),
-        &context,
-    );
-    assert!(created.ok, "{}", created.output);
-    assert_eq!(
-        fs::read_to_string(ws.path().join("nested/result.txt")).unwrap(),
-        "original"
-    );
-    assert_eq!(context.changed_files(), vec!["nested/result.txt"]);
-
-    let edited = registry.execute_call(
-        &call(
-            "edit_file",
-            json!({"path":"nested/result.txt","old_text":"original","new_text":"updated"}),
-        ),
-        &context,
-    );
-    assert!(edited.ok, "{}", edited.output);
-    assert_eq!(
-        fs::read_to_string(ws.path().join("nested/result.txt")).unwrap(),
-        "updated"
-    );
-    assert_eq!(context.changed_files(), vec!["nested/result.txt"]);
-    assert_eq!(fs::read_dir(ws.path().join("nested")).unwrap().count(), 1);
-}
-
-#[test]
-fn grep_search_regex_smart_case_modes_and_fallback() {
-    let ws = temp_ws("grep_regex");
-    fs::create_dir_all(ws.join("src")).unwrap();
-    fs::write(
-        ws.join("src/a.rs"),
-        "fn alpha() {}\nlet x = 1;\nfn Beta() {}\nfoo(bar)\n",
-    )
-    .unwrap();
-    fs::write(ws.join("src/b.txt"), "fn gamma\r\nnothing\r\n").unwrap();
-    let ctx = ToolContext::new(ws.clone());
-    let reg = ToolRegistry::with_builtin_coding_tools();
-    let grep = |args: Value| {
-        let r = reg.execute_call(&call("grep_search", args), &ctx);
-        assert!(r.ok, "{}", r.output);
-        r.output
-    };
-
-    // Regex + anchors, grouped by file (CRLF-aware `$`).
-    let out = grep(json!({"pattern": r"^fn \w+$|^fn \w+\(\)"}));
-    assert!(out.contains("Found 3 match(es) in 2 file(s):"), "{out}");
-    assert!(
-        out.contains("src/a.rs\n1:fn alpha() {}\n3:fn Beta() {}"),
-        "{out}"
-    );
-    assert!(out.contains("src/b.txt\n1:fn gamma"), "{out}");
-
-    // Smart case: lowercase => insensitive; uppercase => sensitive; (?-i) forces.
-    assert!(grep(json!({"pattern": "beta"})).contains("3:fn Beta"));
-    assert!(grep(json!({"pattern": "BETA"})).starts_with("No matches"));
-    assert!(grep(json!({"pattern": "(?-i)beta"})).starts_with("No matches"));
-    assert!(grep(json!({"pattern": r"\w+eta"})).contains("3:fn Beta"));
-
-    // Invalid regex falls back to literal; fixed_strings is literal.
-    let out = grep(json!({"pattern": "foo(bar", "glob": "*.rs"}));
-    assert!(out.starts_with("[invalid regex"), "{out}");
-    assert!(grep(json!({"pattern": "foo(bar)", "fixed_strings": true})).contains("4:foo(bar)"));
-
-    // Context merges groups and marks context lines with '-'.
-    let out = grep(json!({"pattern": "alpha|Beta", "path": "src/a.rs", "context": 1}));
-    assert!(
-        out.contains("src/a.rs\n1:fn alpha() {}\n2-let x = 1;\n3:fn Beta() {}\n4-foo(bar)"),
-        "{out}"
-    );
-
-    // Output modes and head_limit.
-    let out = grep(json!({"pattern": "fn", "output_mode": "files_with_matches"}));
-    assert!(
-        out.contains("Found 2 file(s):\nsrc/a.rs\nsrc/b.txt"),
-        "{out}"
-    );
-    let out = grep(json!({"pattern": "fn", "output_mode": "count"}));
-    assert!(out.contains("src/a.rs:2\nsrc/b.txt:1"), "{out}");
-    let out = grep(json!({"pattern": "fn", "head_limit": 1}));
-    assert!(
-        out.contains("Found 1 match(es)") && out.contains("[stopped at head_limit=1"),
-        "{out}"
-    );
-
-    let bad = reg.execute_call(
-        &call(
-            "grep_search",
-            json!({"pattern": "x", "output_mode": "nope"}),
-        ),
-        &ctx,
-    );
-    assert!(!bad.ok);
-}
-
-#[cfg(feature = "tree-sitter")]
-#[test]
-fn ast_tools_outline_find_symbol_and_find_references() {
-    let ws = temp_ws("ast_tools");
-    fs::create_dir_all(ws.join("src")).unwrap();
-    fs::write(
-        ws.join("src/lib.rs"),
-        "/// Primary grep engine\npub struct Grep;\n\nimpl Grep {\n    /// Run grep with a multi-line signature\n    pub fn execute(\n        &self,\n        limit: usize,\n    ) -> u8 {\n        1\n    }\n}\n\nfn execute_all() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_runs() {\n        let g = super::Grep;\n        let _ = g.execute(1);\n    }\n}\n",
-    )
-    .unwrap();
-    fs::write(
-        ws.join("src/caller.rs"),
-        "use crate::Grep;\n\nstruct Other;\nimpl Other {\n    fn execute(&self) {}\n}\n\n/// Calls Grep::execute\nfn run_caller(g: &Grep) -> u8 {\n    // g.execute(0) in comment must be ignored\n    let _s = \"execute(9) in string must be ignored\";\n    g.execute(42)\n}\n\nfn run_other() {\n    Other::execute(&Other);\n}\n",
-    )
-    .unwrap();
-    fs::write(
-        ws.join("src/app.ts"),
-        "/** Render item */\nexport function render(g: { execute(n: number): number }) {\n  return g.execute(7);\n}\n",
-    )
-    .unwrap();
-    fs::write(ws.join("src/notes.txt"), "execute\n").unwrap();
-    let ctx = ToolContext::new(ws.clone());
-    let reg = ToolRegistry::with_builtin_coding_tools();
-    let run = |tool: &str, args: Value| {
-        let r = reg.execute_call(&call(tool, args), &ctx);
-        assert!(r.ok, "{}", r.output);
-        r.output
-    };
-
-    // File outline: full collapsed signature (no redundant parent prefix) + doc summary.
-    let out = run("code_outline", json!({"path": "src/lib.rs"}));
-    assert!(
-        out.starts_with("src/lib.rs (rust, 23 lines, 6 definitions)"),
-        "{out}"
-    );
-    assert!(
-        out.contains("2  pub struct Grep;  // Primary grep engine\n4-12  impl Grep\n  6-11  pub fn execute(&self, limit: usize) -> u8  // Run grep with a multi-line signature"),
-        "{out}"
-    );
-
-    // Directory outline: top level only, nested members counted, JSDoc included, unsupported skipped.
-    let out = run("code_outline", json!({"path": "src"}));
-    assert!(
-        out.contains("src/lib.rs (23 lines)\n2  pub struct Grep;  // Primary grep engine\n4-12  impl Grep  (+1)"),
-        "{out}"
-    );
-    assert!(
-        out.contains("export function render(g: { execute(n: number): number })  // Render item"),
-        "{out}"
-    );
-    assert!(!out.contains("notes.txt"), "{out}");
-
-    // find_symbol: exact name path match, signature + doc, substring fallback, and verbatim body.
-    let out = run("find_symbol", json!({"name": "Grep::execute"}));
-    assert!(out.contains("Found 1 definition(s)"), "{out}");
-    assert!(
-        out.contains("src/lib.rs:6-11  Grep/execute  pub fn execute(&self, limit: usize) -> u8  // Run grep with a multi-line signature"),
-        "{out}"
-    );
-    let out = run("find_symbol", json!({"name": "EXEC"}));
-    assert!(
-        out.starts_with("[no exact match") && out.contains("Found 3 definition(s)"),
-        "{out}"
-    );
-    let out = run(
-        "find_symbol",
-        json!({"name": "Grep/execute", "include_body": true}),
-    );
-    assert!(
-        out.contains("   6 |     pub fn execute(\n   7 |         &self,\n   8 |         limit: usize,\n   9 |     ) -> u8 {"),
-        "{out}"
-    );
-    assert!(run("find_symbol", json!({"name": "missing"})).starts_with("No definitions"));
-
-    // find_references: AST-verified (skips comments, strings, imports, definitions, #[cfg(test)]),
-    // includes TS property_identifier, shows enclosing function + call line, supports qualifier filter & include_tests.
-    let out = run("find_references", json!({"name": "Grep::execute"}));
-    assert!(
-        out.contains("Found 2 reference(s) to 'Grep::execute' in 2 file(s):"),
-        "{out}"
-    );
-    assert!(
-        out.contains("src/app.ts\n  3 [export function render(g: { execute(n: number): number })]  return g.execute(7);"),
-        "{out}"
-    );
-    assert!(
-        out.contains("src/caller.rs\n  12 [fn run_caller(g: &Grep) -> u8]  g.execute(42)"),
-        "{out}"
-    );
-    assert!(
-        !out.contains("Other::execute")
-            && !out.contains("in comment")
-            && !out.contains("in string")
-            && !out.contains("it_runs")
-            && !out.contains("src/lib.rs"),
-        "{out}"
-    );
-
-    // include_tests=true surfaces inline #[cfg(test)] references.
-    let out = run(
-        "find_references",
-        json!({"name": "execute", "path": "src/lib.rs", "include_tests": true}),
-    );
-    assert!(out.contains("21 [mod tests::fn it_runs()]"), "{out}");
-
-    let bad = reg.execute_call(
-        &call("code_outline", json!({"path": "src/notes.txt"})),
-        &ctx,
-    );
-    assert!(
-        !bad.ok && bad.output.contains("unsupported language"),
-        "{}",
-        bad.output
-    );
-}
-
-#[test]
-fn workspace_walk_honors_gitignore_and_keeps_dotfiles() {
-    let ws = temp_ws("gitignore_walk");
-    fs::create_dir_all(ws.join("gen")).unwrap();
-    fs::create_dir_all(ws.join("src/build")).unwrap();
-    fs::create_dir_all(ws.join(".github")).unwrap();
-    fs::create_dir_all(ws.join(".git")).unwrap();
-    fs::write(ws.join(".gitignore"), "gen/\n*.log\nbuild/\n").unwrap();
-    fs::write(ws.join("src/.gitignore"), "local.rs\n").unwrap();
-    for f in [
-        "gen/a.rs",
-        "x.log",
-        "src/build/b.rs",
-        "src/local.rs",
-        ".git/config",
-    ] {
-        fs::write(ws.join(f), "needle\n").unwrap();
-    }
-    fs::write(ws.join("src/main.rs"), "needle\n").unwrap();
-    fs::write(ws.join(".github/ci.yml"), "needle\n").unwrap();
-    let ctx = ToolContext::new(ws.clone());
-    let reg = ToolRegistry::with_builtin_coding_tools();
-
-    let g = reg.execute_call(
-        &call(
-            "grep_search",
-            json!({"pattern": "needle", "output_mode": "files_with_matches"}),
-        ),
-        &ctx,
-    );
-    assert!(g.ok, "{}", g.output);
-    assert!(
-        g.output
-            .contains("Found 2 file(s):\n.github/ci.yml\nsrc/main.rs"),
-        "{}",
-        g.output
-    );
-
-    // Parent .gitignore still applies when the search starts in a subdirectory.
-    let g = reg.execute_call(
-        &call(
-            "grep_search",
-            json!({"pattern": "needle", "path": "src", "output_mode": "files_with_matches"}),
-        ),
-        &ctx,
-    );
-    assert!(
-        g.output.contains("Found 1 file(s):\nsrc/main.rs"),
-        "{}",
-        g.output
-    );
-
-    let f = reg.execute_call(&call("find_files", json!({"pattern": "*.rs"})), &ctx);
-    assert!(
-        f.ok && f.output.contains("src/main.rs") && !f.output.contains("gen/"),
-        "{}",
-        f.output
-    );
-}
-
-#[test]
-fn coding_tools_find_grep_read_edit_write_and_shell() {
-    let ws = temp_ws("tools");
-    let ctx = tool_ctx_for_shell_test(ws.clone());
-    let reg = ToolRegistry::with_builtin_coding_tools();
-
-    let w = reg.execute_call(
-        &call("write_file", json!({"path": "src/hello.rs", "content": "pub fn greet() -> &'static str {\n    \"hello\"\n}\n"})),
-        &ctx,
-    );
-    assert!(w.ok, "{}", w.output);
-
-    let f = reg.execute_call(&call("find_files", json!({"pattern": "*.rs"})), &ctx);
-    assert!(f.ok && f.output.contains("src/hello.rs"));
-
-    let g = reg.execute_call(
-        &call("grep_search", json!({"pattern": "greet", "path": "src"})),
-        &ctx,
-    );
-    assert!(
-        g.ok && g.output.contains("src/hello.rs\n1:pub fn greet"),
-        "{}",
-        g.output
-    );
-
-    let e = reg.execute_call(
-        &call(
-            "edit_file",
-            json!({"path": "src/hello.rs", "old_text": "\"hello\"", "new_text": "\"hello agent\""}),
-        ),
-        &ctx,
-    );
-    assert!(e.ok, "{}", e.output);
-
-    let r = reg.execute_call(
-        &call(
-            "read_file",
-            json!({"path": "src/hello.rs", "start_line": 1, "end_line": 3}),
-        ),
-        &ctx,
-    );
-    assert!(r.ok && r.output.contains("\"hello agent\""));
-
-    let b = reg.execute_call(
-        &call(
-            "run_shell",
-            json!({"command": if cfg!(windows) { "Write-Output 'shell-ok'; [Console]::Error.WriteLine('err'); exit 3" } else { "echo shell-ok; echo err >&2; exit 3" }}),
-        ),
-        &ctx,
-    );
-    assert!(b.ok, "{}", b.output);
-    assert!(
-        b.output.contains("exit_code: 3")
-            && b.output.contains("shell-ok")
-            && b.output.contains("err")
-    );
-
-    assert_eq!(ctx.changed_files(), vec!["src/hello.rs".to_string()]);
-    let _ = fs::remove_dir_all(&ws);
-}
-
-#[test]
-fn edit_file_requires_unique_match_and_rejects_unknown_tool() {
-    let ws = temp_ws("edit");
-    let ctx = ToolContext::new(ws.clone());
-    let reg = ToolRegistry::default();
-    fs::write(ws.join("a.txt"), "x x").unwrap();
-    let e = reg.execute_call(
-        &call(
-            "edit_file",
-            json!({"path": "a.txt", "old_text": "x", "new_text": "y"}),
-        ),
-        &ctx,
-    );
-    assert!(!e.ok && e.output.contains("2 locations"));
-    let e = reg.execute_call(
-        &call(
-            "edit_file",
-            json!({"path": "a.txt", "old_text": "x", "new_text": "y", "replace_all": true}),
-        ),
-        &ctx,
-    );
-    assert!(e.ok);
-    assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "y y");
-    let u = reg.execute_call(&call("nope", json!({})), &ctx);
-    assert!(!u.ok && u.output.contains("unknown tool"));
-    let _ = fs::remove_dir_all(&ws);
-}
-
-#[test]
-fn workspace_escape_is_blocked_lexically_and_via_symlink() {
-    let ws = temp_ws("escape");
-    let outside = temp_ws("outside");
-    fs::write(outside.join("secret.txt"), "top secret").unwrap();
-    let ctx = ToolContext::new(ws.clone());
-    // Under WORKSPACE_ONLY, both lexical and symlink reads outside workspace are blocked.
-    ctx.execution_policy
-        .replace(crate::agent::sandbox::ExecutionPolicy::strict());
-
-    assert!(ctx.resolve_workspace_path("../etc/passwd").is_err());
-    assert!(ctx.resolve_workspace_path("/etc/passwd").is_err());
-    assert!(ctx.resolve_workspace_path("a/b/new.txt").is_ok());
-
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(&outside, ws.join("link")).unwrap();
-        let err = ctx.resolve_workspace_path("link/secret.txt").unwrap_err();
-        assert!(err.contains("symlink"), "{err}");
-        // not-yet-existing file below an escaping symlink
-        assert!(ctx.resolve_workspace_path("link/new.txt").is_err());
-        let reg = ToolRegistry::default();
-        let r = reg.execute_call(&call("read_file", json!({"path": "link/secret.txt"})), &ctx);
-        assert!(!r.ok);
-        // Even under default_coding (HOST_EXCEPT_DENIED), writing via escaping symlink is blocked!
-        ctx.execution_policy
-            .replace(crate::agent::sandbox::ExecutionPolicy::default_coding());
-        let w = reg.execute_call(
-            &call(
-                "write_file",
-                json!({"path": "link/pwn.txt", "content": "x"}),
-            ),
-            &ctx,
-        );
-        assert!(!w.ok);
-        assert!(!outside.join("pwn.txt").exists());
-    }
-    let _ = fs::remove_dir_all(&ws);
-    let _ = fs::remove_dir_all(&outside);
-}
-
-#[test]
-fn shell_timeout_returns_partial_output_and_kills_tree() {
-    let ws = temp_ws("timeout");
-    let ctx = tool_ctx_for_shell_test(ws.clone());
-    let reg = ToolRegistry::default();
-    let t = Instant::now();
-    let out = reg.execute_call(
-        &call(
-            "run_shell",
-            json!({"command": if cfg!(windows) { "Write-Output started; Start-Sleep -Seconds 30" } else { "echo started; sleep 30" }, "timeout_secs": 1}),
-        ),
-        &ctx,
-    );
-    assert!(t.elapsed() < Duration::from_secs(10));
-    assert!(!out.ok);
-    assert!(
-        out.output.contains("timed out") && out.output.contains("started"),
-        "{}",
-        out.output
-    );
-    let _ = fs::remove_dir_all(&ws);
-}
-
-#[test]
-fn shell_is_cancellable() {
-    let ws = temp_ws("cancelshell");
-    let ctx = tool_ctx_for_shell_test(ws.clone());
-    let cancel = ctx.cancel.clone();
-    let reg = ToolRegistry::default();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(200));
-        cancel.cancel();
-    });
-    let t = Instant::now();
-    let out = reg.execute_call(
-        &call(
-            "run_shell",
-            json!({"command": if cfg!(windows) { "Start-Sleep -Seconds 30" } else { "sleep 30" }}),
-        ),
-        &ctx,
-    );
-    assert!(t.elapsed() < Duration::from_secs(10));
-    assert!(
-        !out.ok && out.output.contains("cancelled"),
-        "{}",
-        out.output
-    );
-    let _ = fs::remove_dir_all(&ws);
-}
-
-#[test]
-fn background_process_lifecycle() {
-    let ws = temp_ws("bg");
-    let ctx = tool_ctx_for_shell_test(ws.clone());
-    let reg = ToolRegistry::default();
-
-    let go_path = ws.join("go");
-    let win_cmd = format!(
-        "[Console]::Out.WriteLine('first'); [Console]::Out.Flush(); while (-not [System.IO.File]::Exists('{}')) {{ [System.Threading.Thread]::Sleep(50) }}; [Console]::Out.WriteLine('second'); [Console]::Out.Flush(); [System.Threading.Thread]::Sleep(60000)",
-        go_path.display().to_string().replace('\'', "''")
-    );
-    let s = reg.execute_call(
-        &call(
-            "start_process",
-            json!({"command": if cfg!(windows) { win_cmd.as_str() } else { "echo first; while [ ! -f go ]; do sleep 0.05; done; echo second; sleep 30" }}),
-        ),
-        &ctx,
-    );
-    assert!(s.ok, "{}", s.output);
-    let o1 = reg.execute_call(
-        &call(
-            "process_output",
-            json!({"id": 1, "wait_secs": if cfg!(windows) { 30 } else { 5 }}),
-        ),
-        &ctx,
-    );
-    // the command line in the header mentions "first"; only the stdout section matters
-    let o1_stdout = o1.output.split("[stdout]").nth(1).unwrap_or_default();
-    assert!(
-        o1.ok
-            && o1_stdout.contains("first")
-            && !o1_stdout.contains("second")
-            && o1.output.contains("(running)"),
-        "{}",
-        o1.output
-    );
-    fs::write(&go_path, "1").unwrap();
-    let o2 = reg.execute_call(
-        &call(
-            "process_output",
-            json!({"id": 1, "wait_secs": if cfg!(windows) { 15 } else { 5 }}),
-        ),
-        &ctx,
-    );
-    let o2_stdout = o2.output.split("[stdout]").nth(1).unwrap_or_default();
-    assert!(
-        o2.ok && o2_stdout.contains("second") && !o2_stdout.contains("first"),
-        "{}",
-        o2.output
-    );
-    let k = reg.execute_call(&call("stop_process", json!({"id": 1})), &ctx);
-    assert!(k.ok, "{}", k.output);
-    assert!(ctx.background.list()[0].contains("exited"));
-    let bad = reg.execute_call(&call("process_output", json!({"id": 99})), &ctx);
-    assert!(!bad.ok && bad.output.contains("unknown background"));
-    let _ = fs::remove_dir_all(&ws);
-}
-
-struct SleepTool(&'static str, bool);
-
-impl AgentTool for SleepTool {
-    fn name(&self) -> &'static str {
-        self.0
-    }
-    fn description(&self) -> &'static str {
-        "sleeps"
-    }
-    fn parameters_schema(&self) -> Value {
-        json!({})
-    }
-    fn is_read_only(&self) -> bool {
-        self.1
-    }
-    fn execute(&self, _args: &Value, _ctx: &ToolContext) -> Result<String, String> {
-        std::thread::sleep(Duration::from_millis(300));
-        Ok(format!("{} done", self.0))
-    }
-}
-
-#[test]
-fn read_only_calls_run_in_parallel_and_keep_order() {
-    let ws = temp_ws("par");
-    let ctx = ToolContext::new(ws.clone());
-    let mut reg = ToolRegistry::new();
-    for n in ["r1", "r2", "r3"] {
-        reg.register(Box::new(SleepTool(n, true)));
-    }
-    reg.register(Box::new(SleepTool("w1", false)));
-    reg.register(Box::new(SleepTool("w2", false)));
-
-    let started = Mutex::new(Vec::new());
-    let calls: Vec<_> = ["r1", "r2", "r3"]
-        .iter()
-        .map(|n| call(n, json!({})))
-        .collect();
-    let t = Instant::now();
-    let outs = reg.execute_batch(
-        &calls,
-        &ctx,
-        &|i, _| started.lock().unwrap().push(i),
-        &|_, _, _, _| {},
-        &|_, _, _| {},
-    );
-    assert!(
-        t.elapsed() < Duration::from_millis(800),
-        "took {:?}",
-        t.elapsed()
-    );
-    assert_eq!(
-        outs.iter().map(|o| o.output.as_str()).collect::<Vec<_>>(),
-        ["r1 done", "r2 done", "r3 done"]
-    );
-    assert_eq!(started.lock().unwrap().len(), 3);
-
-    // mutating calls stay sequential
-    let calls: Vec<_> = ["w1", "w2"].iter().map(|n| call(n, json!({}))).collect();
-    let t = Instant::now();
-    reg.execute_batch(&calls, &ctx, &|_, _| {}, &|_, _, _, _| {}, &|_, _, _| {});
-    assert!(t.elapsed() >= Duration::from_millis(600));
-    let _ = fs::remove_dir_all(&ws);
-}
-
-#[test]
-fn oversized_output_keeps_head_and_tail() {
-    let s = format!("HEAD{}TAIL", "x".repeat(50_000));
-    let t = tools::truncate_tool_output(&s, 1_000);
-    assert!(t.starts_with("HEAD") && t.ends_with("TAIL") && t.contains("truncated"));
-    assert!(t.chars().count() < 1_100);
 }
 
 // ----------------------------------------------------------------------------- engine
@@ -1020,7 +422,7 @@ fn timeout_survives_shell_exit_with_descendant_holding_pipes() {
     // PID 1 exit immediately reaps `sleep 30 &` so no orphan survives to hold pipes).
     ctx.execution_policy
         .replace(crate::agent::sandbox::ExecutionPolicy::yolo());
-    let registry = ToolRegistry::with_builtin_coding_tools();
+    let registry = ToolRegistry::coding_defaults();
     let start = Instant::now();
     let result = registry.execute_call(&call("run_shell", json!({"command":"sleep 30 &"})), &ctx);
     assert!(!result.ok, "{}", result.output);
@@ -1119,25 +521,30 @@ fn screenshot_tool_images_reach_only_the_next_model_turn() {
     let count = AtomicUsize::new(0);
     let mut config = cfg(&ws);
     config.max_steps = 20;
-    let mut agent = CodingAgent::new(
+    let browser = Arc::new(crate::tools::testing::MockBrowserRuntime::new().on_control(
+        move |args, _| {
+            Ok(if args["action"] == "screenshot" {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                ToolResponse::text(format!("Screenshot shot_{n}"))
+                    .with_artifact(format!("artifact_{n}"))
+            } else {
+                ToolResponse::text("Tabs: tab_1")
+            })
+        },
+    ));
+    let registry = ToolRegistry::builder()
+        .with_coding_tools()
+        .with_browser(browser)
+        .build();
+    let mut agent = CodingAgent::with_registry(
         Images {
             seen: seen.clone(),
             pending: vec![],
             turn: 0,
         },
+        registry,
         config,
-    )
-    .with_browser_control(Arc::new(move |args, _| {
-        Ok(if args["action"] == "screenshot" {
-            let n = count.fetch_add(1, Ordering::SeqCst);
-            ToolContent {
-                text: format!("Screenshot shot_{n}"),
-                artifacts: vec![format!("artifact_{n}")],
-            }
-        } else {
-            "Tabs: tab_1".into()
-        })
-    }));
+    );
     let result = agent
         .run("Inspect the page", &RunControl::default())
         .unwrap();
@@ -1155,113 +562,8 @@ fn screenshot_tool_images_reach_only_the_next_model_turn() {
 }
 
 #[test]
-fn web_tools_remove_web_search_and_support_browser_fetch_and_progressive_browser_control() {
+fn web_tools_browser_runtime_integrates_with_agent_and_progressive_browser_control() {
     let ws = temp_ws("webtools");
-    let reg = ToolRegistry::with_builtin_coding_tools();
-    assert!(!reg.contains("web_search"), "web_search must not be a tool");
-    for name in ["web_fetch", "browser_fetch", "browser_control"] {
-        assert!(reg.contains(name), "missing tool {name}");
-    }
-    let initial = reg
-        .list_initial_schemas_with_overrides(&Default::default())
-        .into_iter()
-        .find(|tool| tool["name"] == "browser_control")
-        .unwrap();
-    assert!(crate::schema::is_valid(&initial["parameters"], &json!({"action":"help"})).unwrap());
-    assert!(!crate::schema::is_valid(
-        &initial["parameters"],
-        &json!({"action":"open","url":"https://example.com/"})
-    )
-    .unwrap());
-    let full = reg
-        .list_schemas_with_overrides(&Default::default())
-        .into_iter()
-        .find(|tool| tool["name"] == "browser_control")
-        .unwrap();
-    assert_eq!(full["parameters"], crate::browser_control::schema());
-
-    // Without a runtime bridge, browser_fetch and browser_control actions fail explicitly,
-    // while browser_control action='help' needs no browser for progressive disclosure.
-    let ctx_no_browser = ToolContext::new(ws.clone());
-    let missing = reg.execute_call(
-        &call("browser_fetch", json!({"url": "https://example.com/"})),
-        &ctx_no_browser,
-    );
-    assert!(!missing.ok);
-    assert!(missing.output.contains("unavailable"), "{}", missing.output);
-
-    let help = reg.execute_call(
-        &call("browser_control", json!({"action": "help"})),
-        &ctx_no_browser,
-    );
-    assert!(help.ok, "{}", help.output);
-    assert!(
-        help.output.contains("\"action\": \"open\""),
-        "{}",
-        help.output
-    );
-    assert!(
-        help.output.contains("\"action\": \"click\""),
-        "{}",
-        help.output
-    );
-    // The guide and full schema must survive normal tool-output truncation.
-    let (_, schema) = help
-        .output
-        .split_once(
-            "Full browser_control argument schema (replaces the initial help-only schema):\n",
-        )
-        .unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(schema).unwrap(),
-        crate::browser_control::schema()
-    );
-    assert!(help
-        .output
-        .contains("Never insert an empty or nested tool_calls"));
-    // Normally the engine acknowledges help after returning the entire batch.
-    ctx_no_browser.acknowledge_browser_help();
-
-    let missing_ctrl = reg.execute_call(
-        &call(
-            "browser_control",
-            json!({"action": "open", "url": "https://example.com/"}),
-        ),
-        &ctx_no_browser,
-    );
-    assert!(!missing_ctrl.ok);
-    assert!(
-        missing_ctrl.output.contains("unavailable"),
-        "{}",
-        missing_ctrl.output
-    );
-
-    // Schema validation rejects unknown keys or invalid URLs/limits.
-    let bad_args = reg.execute_call(
-        &call(
-            "web_fetch",
-            json!({"url": "https://example.com/", "extra": 1}),
-        ),
-        &ctx_no_browser,
-    );
-    assert!(!bad_args.ok);
-    assert!(bad_args.output.contains("schema"), "{}", bad_args.output);
-
-    let ssrf = reg.execute_call(
-        &call(
-            "web_fetch",
-            json!({"url": "http://127.0.0.1:9222/json/list"}),
-        ),
-        &ctx_no_browser,
-    );
-    assert!(!ssrf.ok);
-    assert!(
-        ssrf.output.contains("Private/local") || ssrf.output.contains("private/local"),
-        "{}",
-        ssrf.output
-    );
-
-    // CodingAgent::with_browser_fetch and with_browser_control pass bridges into ToolContext.
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let rec_clone = recorded.clone();
     let ctrl_recorded = Arc::new(Mutex::new(Vec::new()));
@@ -1282,28 +584,33 @@ fn web_tools_remove_web_search_and_support_browser_fetch_and_progressive_browser
     agent_cfg
         .execution_policy
         .grant_network_domains(&["spa.example".to_string()]);
-    let mut agent = CodingAgent::new(mock, agent_cfg)
-        .with_browser_fetch(Arc::new(
-            move |url, account, wait_ms, max_chars, _cancel| {
+    let browser = Arc::new(
+        crate::tools::testing::MockBrowserRuntime::new()
+            .on_fetch(move |req, _cancel| {
                 rec_clone.lock().unwrap().push((
-                    url.to_string(),
-                    account.map(str::to_string),
-                    wait_ms,
-                    max_chars,
+                    req.url.to_owned(),
+                    req.account_id.map(str::to_owned),
+                    req.wait_ms,
+                    req.max_chars,
                 ));
                 Ok(crate::web::format_untrusted_web_page(
-                    url,
+                    req.url,
                     None,
                     Some("SPA Title"),
                     "Dynamic content",
-                    max_chars,
+                    req.max_chars,
                 ))
-            },
-        ))
-        .with_browser_control(Arc::new(move |args, _cancel| {
-            ctrl_clone.lock().unwrap().push(args.clone());
-            Ok("TabID: btab_1\nRendered".into())
-        }));
+            })
+            .on_control(move |args, _cancel| {
+                ctrl_clone.lock().unwrap().push(args.clone());
+                Ok(ToolResponse::text("TabID: btab_1\nRendered"))
+            }),
+    );
+    let registry = ToolRegistry::builder()
+        .with_coding_tools()
+        .with_browser(browser)
+        .build();
+    let mut agent = CodingAgent::with_registry(mock, registry, agent_cfg);
     let res = agent.run("Check SPA", &RunControl::default()).unwrap();
     assert_eq!(res.status, AgentStatus::Completed);
     assert_eq!(res.steps[0].observations.len(), 1);
@@ -1353,11 +660,17 @@ fn browser_actions_wait_for_help_from_an_earlier_model_turn_in_each_run() {
         tool_block("browser_control", open.clone()),
         "Done".into(),
     ]);
-    let mut agent =
-        CodingAgent::new(mock, cfg(&ws)).with_browser_control(Arc::new(move |args, _| {
+    let browser = Arc::new(crate::tools::testing::MockBrowserRuntime::new().on_control(
+        move |args, _| {
             observed.lock().unwrap().push(args.clone());
-            Ok("Opened page".into())
-        }));
+            Ok(ToolResponse::text("Opened page"))
+        },
+    ));
+    let registry = ToolRegistry::builder()
+        .with_coding_tools()
+        .with_browser(browser)
+        .build();
+    let mut agent = CodingAgent::with_registry(mock, registry, cfg(&ws));
     let result = agent.run("Inspect a page", &RunControl::default()).unwrap();
     assert_eq!(result.status, AgentStatus::Completed);
     assert!(!result.steps[0].observations[0].ok);
@@ -1381,22 +694,6 @@ fn browser_actions_wait_for_help_from_an_earlier_model_turn_in_each_run() {
 #[test]
 fn spawn_agent_runs_parallel_workers_isolates_context_and_blocks_recursive_spawning() {
     let ws = temp_ws("spawn_agent");
-    let reg = ToolRegistry::with_builtin_coding_tools();
-    assert!(reg.contains("spawn_agent"));
-
-    // Without a spawn_agent runner (e.g. inside a worker sub-agent), recursive calls are rejected.
-    let ctx_worker = ToolContext::new(ws.clone());
-    let blocked = reg.execute_call(
-        &call("spawn_agent", json!({"task": "recursive work"})),
-        &ctx_worker,
-    );
-    assert!(!blocked.ok);
-    assert!(
-        blocked.output.contains("unavailable") || blocked.output.contains("recursively"),
-        "{}",
-        blocked.output
-    );
-
     // Temp-chat CodingAgent automatically removes spawn_agent from its registry.
     let (temp_mock, temp_prompts) = MockBackend::replies(vec!["done".into()]);
     let mut temp_cfg = cfg(&ws);
@@ -1410,50 +707,61 @@ fn spawn_agent_runs_parallel_workers_isolates_context_and_blocks_recursive_spawn
         "temp_chat worker must not advertise spawn_agent"
     );
 
-    // Batched spawn_agent calls execute concurrently across threads and return compact summaries.
+    // Batched read-only spawn_agent calls execute concurrently; write-enabled worker runs
+    // sequentially afterward and propagates files_changed into the parent run result.
     let batched_calls = json!({
         "tool_calls": [
             {"tool": "spawn_agent", "args": {"label": "Trace auth", "task": "Inspect auth module", "read_only": true}},
+            {"tool": "spawn_agent", "args": {"label": "Trace rpc", "task": "Inspect rpc module", "read_only": true}},
             {"tool": "spawn_agent", "args": {"label": "Patch config", "task": "Update config defaults", "read_only": false}}
         ]
     });
     let (master_mock, master_prompts) = MockBackend::replies(vec![
         format!("```json\n{batched_calls}\n```"),
-        "Combined both worker findings.".into(),
+        "Combined worker findings.".into(),
     ]);
     let active_workers = Arc::new(AtomicUsize::new(0));
     let peak_workers = Arc::new(AtomicUsize::new(0));
     let active_clone = active_workers.clone();
     let peak_clone = peak_workers.clone();
 
-    let mut master = CodingAgent::new(master_mock, cfg(&ws)).with_spawn_agent(Arc::new(
-        move |label, task, read_only, _cancel| {
+    let runner = Arc::new(crate::tools::testing::MockSubagentRunner::new(
+        move |req, _cancel| {
             let cur = active_clone.fetch_add(1, Ordering::SeqCst) + 1;
             peak_clone.fetch_max(cur, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(120));
             active_clone.fetch_sub(1, Ordering::SeqCst);
-            let files_changed = if read_only {
+            let files_changed = if req.read_only {
                 Vec::new()
             } else {
                 vec!["src/config.rs".to_string()]
             };
-            Ok(SpawnAgentOutcome {
-                summary: format!("[{label}] summary for '{task}' (read_only={read_only})"),
+            Ok(crate::tools::SubagentOutcome {
+                summary: format!(
+                    "[{}] summary for '{}' (read_only={})",
+                    req.label, req.task, req.read_only
+                ),
                 files_changed,
             })
         },
     ));
+    let registry = ToolRegistry::builder()
+        .with_coding_tools()
+        .with_subagent(runner)
+        .build();
+    let mut master = CodingAgent::with_registry(master_mock, registry, cfg(&ws));
     let res = master
-        .run("Coordinate two sub-tasks", &RunControl::default())
+        .run("Coordinate sub-tasks", &RunControl::default())
         .unwrap();
     assert_eq!(res.status, AgentStatus::Completed);
     assert!(
         peak_workers.load(Ordering::SeqCst) >= 2,
-        "batched spawn_agent calls must execute in parallel"
+        "batched read-only spawn_agent calls must execute in parallel"
     );
     assert_eq!(res.files_changed, vec!["src/config.rs".to_string()]);
     let prompts = master_prompts.lock().unwrap();
     assert!(prompts[1].contains("[Trace auth] summary for 'Inspect auth module' (read_only=true)"));
+    assert!(prompts[1].contains("[Trace rpc] summary for 'Inspect rpc module' (read_only=true)"));
     assert!(prompts[1]
         .contains("[Patch config] summary for 'Update config defaults' (read_only=false)"));
     let _ = fs::remove_dir_all(&ws);
@@ -1466,7 +774,7 @@ fn runtime_prompts_tool_overrides_and_agents_md_reload_without_recompile() {
     fs::create_dir_all(prompts_dir.join("tools")).unwrap();
 
     // 1. Seed starter files once; subsequent calls never overwrite existing user edits.
-    let reg = ToolRegistry::with_builtin_coding_tools();
+    let reg = ToolRegistry::coding_defaults();
     let (seeded_dir, created) = init_prompt_files(Some(&prompts_dir), &reg).unwrap();
     assert_eq!(seeded_dir, prompts_dir);
     assert_eq!(created, vec!["system.md", "tools.toml", "subagent.md"]);
@@ -1545,79 +853,6 @@ fn runtime_prompts_tool_overrides_and_agents_md_reload_without_recompile() {
     assert!(!second.contains("Always prefer zero-copy parsing."));
 
     let _ = fs::remove_dir_all(&ws);
-}
-
-#[test]
-fn compact_tool_signatures_rendering_contract() {
-    let reg = ToolRegistry::with_builtin_coding_tools();
-    let block = reg.render_compact_tools_block(&Default::default());
-
-    // 1. edit_file: required params first, optional ? suffix
-    assert!(
-        block.contains("- edit_file(path: str, old_text: str, new_text: str, replace_all?: bool) \u{2014} Replace exact old_text with new_text in a file."),
-        "actual: {block}"
-    );
-
-    // 2. read_file: path required, start_line before end_line optional
-    assert!(
-        block.contains("- read_file(path: str, start_line?: int, end_line?: int) \u{2014} Read file lines (1-based start_line..end_line, default: first 500 lines)."),
-        "actual: {block}"
-    );
-
-    // 3. browser_control: const literal in initial schema
-    assert!(
-        block.contains("- browser_control(action: \"help\") \u{2014} Interactive browser session. Call with {\"action\":\"help\"} alone first."),
-        "actual: {block}"
-    );
-
-    // 4. web_fetch: enum union formatting
-    assert!(
-        block.contains("- web_fetch(url: str, format?: \"text\"|\"raw\", max_chars?: int) \u{2014} Fast local HTTP/HTTPS fetch (clean Markdown/text or raw, max_chars <= 16000)."),
-        "actual: {block}"
-    );
-
-    // 5. grep_search: pattern required, optional params
-    assert!(
-        block.contains("- grep_search(pattern: str, path?: str, context?: int, fixed_strings?: bool, glob?: str, head_limit?: int, output_mode?: \"content\"|\"files_with_matches\"|\"count\") \u{2014} Regex search across workspace files (ripgrep syntax; smart case, force with (?i)/(?-i); invalid regex falls back to literal). Output is grouped by file as `N:line`."),
-        "actual: {block}"
-    );
-
-    // 6. spawn_agent: task required, label/read_only optional
-    assert!(
-        block.contains("- spawn_agent(task: str, label?: str, read_only?: bool) \u{2014} Delegate isolated broad exploration or 2+ parallel sub-tasks to a worker tab (read_only=true by default)."),
-        "actual: {block}"
-    );
-
-    // 7. Overrides and multiline collapse test
-    let mut overrides = std::collections::BTreeMap::new();
-    overrides.insert(
-        "write_file".to_string(),
-        "Line 1 custom description.\n   Line 2 indented notes.  \nLine 3 final.".to_string(),
-    );
-    let custom_block = reg.render_compact_tools_block(&overrides);
-    assert!(
-        custom_block.contains("- write_file(path: str, content: str) \u{2014} Line 1 custom description. Line 2 indented notes. Line 3 final."),
-        "actual: {custom_block}"
-    );
-
-    // 8. Array and items type formatting test
-    let custom_schema = json!({
-        "type": "object",
-        "required": ["pattern"],
-        "properties": {
-            "pattern": { "type": "string" },
-            "include_globs": { "type": "array", "items": { "type": "string" } }
-        }
-    });
-    let custom_sig = crate::agent::tools::format_tool_signature(
-        "custom_grep",
-        "Custom grep description",
-        &custom_schema,
-    );
-    assert_eq!(
-        custom_sig,
-        "- custom_grep(pattern: str, include_globs?: list[str]) \u{2014} Custom grep description"
-    );
 }
 
 #[test]
@@ -2113,75 +1348,6 @@ fn shell_tool_streams_output_chunks_with_coalescing_and_64kib_cap() {
         step2_bytes <= 64 * 1024,
         "streamed shell output exceeded 64 KiB cap: {step2_bytes}"
     );
-    let _ = fs::remove_dir_all(&ws);
-}
-
-#[test]
-fn tool_context_with_output_callback_shares_files_changed_and_read_cache_in_parallel() {
-    let ws = temp_ws("ctx_shared_arc");
-    fs::write(ws.join("base.txt"), "hello world\n").unwrap();
-    let reg = ToolRegistry::with_builtin_coding_tools();
-    let mut ctx = ToolContext::new(ws.clone());
-    ctx.dedup_reads = true;
-
-    // Parallel read_file calls populate shared read_cache via cloned contexts.
-    let read_calls = vec![
-        ToolCallRequest {
-            call_id: None,
-            tool: "read_file".into(),
-            args: json!({"path": "base.txt"}),
-        },
-        ToolCallRequest {
-            call_id: None,
-            tool: "read_file".into(),
-            args: json!({"path": "base.txt"}),
-        },
-    ];
-    let outputs = reg.execute_batch(
-        &read_calls,
-        &ctx,
-        &|_, _| {},
-        &|_, _, _, _| {},
-        &|_, _, _| {},
-    );
-    assert!(outputs.iter().all(|o| o.ok));
-    // Subsequent read on original ctx must observe the shared read_cache entry!
-    let cached = reg.execute_call(&read_calls[0], &ctx);
-    assert!(cached.ok);
-    assert!(
-        cached.output.contains("[unchanged since earlier read"),
-        "read_cache must be shared across with_output_callback clones: {}",
-        cached.output
-    );
-
-    // Mutating tools executed via execute_batch (using with_output_callback) must record
-    // changed_files into the parent ToolContext AND invalidate read_cache.
-    let edit_calls = vec![
-        ToolCallRequest {
-            call_id: None,
-            tool: "write_file".into(),
-            args: json!({"path": "created.txt", "content": "fresh"}),
-        },
-        ToolCallRequest {
-            call_id: None,
-            tool: "edit_file".into(),
-            args: json!({"path": "base.txt", "old_text": "hello", "new_text": "updated"}),
-        },
-    ];
-    let edit_out = reg.execute_batch(
-        &edit_calls,
-        &ctx,
-        &|_, _| {},
-        &|_, _, _, _| {},
-        &|_, _, _| {},
-    );
-    assert!(edit_out.iter().all(|o| o.ok));
-    assert_eq!(ctx.changed_files(), vec!["base.txt", "created.txt"]);
-
-    // After edit_file invalidated shared read_cache, reading base.txt returns fresh content.
-    let fresh = reg.execute_call(&read_calls[0], &ctx);
-    assert!(fresh.ok);
-    assert!(fresh.output.contains("updated world"));
     let _ = fs::remove_dir_all(&ws);
 }
 

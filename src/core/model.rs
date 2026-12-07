@@ -4,77 +4,28 @@ use std::collections::BTreeSet;
 
 pub const PERSONAL_WORKSPACE_ID: &str = "ws_personal";
 
-pub const PACK_FS_READ: &str = "fs_read";
-pub const PACK_FS_EDIT: &str = "fs_edit";
-pub const PACK_SHELL: &str = "shell";
-pub const PACK_BROWSER: &str = "browser";
-pub const PACK_KNOWLEDGE: &str = "knowledge";
-pub const PACK_DELEGATE: &str = "delegate";
-pub const PACK_INTERACT: &str = "interact";
-pub const PACK_SCHEDULE: &str = "schedule";
+pub const PACK_FS_READ: &str = crate::tools::BuiltinPack::FsRead.as_str();
+pub const PACK_FS_EDIT: &str = crate::tools::BuiltinPack::FsEdit.as_str();
+pub const PACK_SHELL: &str = crate::tools::BuiltinPack::Shell.as_str();
+pub const PACK_BROWSER: &str = crate::tools::BuiltinPack::Browser.as_str();
+pub const PACK_KNOWLEDGE: &str = crate::tools::BuiltinPack::Knowledge.as_str();
+pub const PACK_DELEGATE: &str = crate::tools::BuiltinPack::Delegate.as_str();
+pub const PACK_INTERACT: &str = crate::tools::BuiltinPack::Interact.as_str();
+pub const PACK_SCHEDULE: &str = crate::tools::BuiltinPack::Schedule.as_str();
 
-/// Maps a named ToolPack to its constituent tool names.
-pub fn tool_names_for_pack(pack: &str) -> &'static [&'static str] {
-    match pack {
-        PACK_FS_READ => &[
-            "find_files",
-            "grep_search",
-            "read_file",
-            "code_outline",
-            "find_symbol",
-            "find_references",
-        ],
-        PACK_FS_EDIT => &["edit_file", "write_file"],
-        PACK_SHELL => &[
-            "run_shell",
-            "start_process",
-            "process_output",
-            "stop_process",
-        ],
-        PACK_BROWSER => &["web_fetch", "browser_fetch", "browser_control"],
-        PACK_KNOWLEDGE => &["search_knowledge", "save_note", "list_notes"],
-        PACK_DELEGATE => &["spawn_agent"],
-        PACK_INTERACT => &["ask_user"],
-        PACK_SCHEDULE => &["create_trigger", "list_triggers", "cancel_trigger"],
-        _ => &[],
-    }
+/// Maps a named ToolPack to its constituent built-in tool names (SSOT: `tools::catalog`).
+pub fn tool_names_for_pack(pack: &str) -> Vec<&'static str> {
+    crate::tools::catalog::tool_names_for_pack(pack)
 }
 
 /// Returns the ToolPack name a built-in tool belongs to (or `mcp:<server>` for MCP tools).
 pub fn pack_for_tool(tool_name: &str) -> String {
-    for pack in [
-        PACK_FS_READ,
-        PACK_FS_EDIT,
-        PACK_SHELL,
-        PACK_BROWSER,
-        PACK_KNOWLEDGE,
-        PACK_DELEGATE,
-        PACK_INTERACT,
-        PACK_SCHEDULE,
-    ] {
-        if tool_names_for_pack(pack).contains(&tool_name) {
-            return pack.to_string();
-        }
-    }
-    if let Some(rest) = tool_name.strip_prefix("mcp__") {
-        if let Some((server, _)) = rest.split_once("__") {
-            return format!("mcp:{server}");
-        }
-    }
-    "custom".to_string()
+    crate::tools::catalog::pack_id_for_tool(tool_name)
 }
 
 /// Collects all enabled built-in tool names for an ExecutionPolicy.
 pub fn enabled_tool_names(policy: &pb::ExecutionPolicy) -> BTreeSet<String> {
-    let mut set = BTreeSet::new();
-    if let Some(caps) = &policy.capabilities {
-        for pack in &caps.enabled_packs {
-            for &tool in tool_names_for_pack(pack) {
-                set.insert(tool.to_string());
-            }
-        }
-    }
-    set
+    crate::tools::catalog::enabled_tool_names(policy)
 }
 
 /// Returns true if the given tool is auto-approved under `policy`.
@@ -83,32 +34,10 @@ pub fn is_tool_auto_approved(policy: &pb::ExecutionPolicy, tool_name: &str) -> b
     if parsed.is_yolo() || parsed.approval.mode == crate::agent::sandbox::ApprovalMode::BypassAll {
         return true;
     }
-    if parsed.approval.mode == crate::agent::sandbox::ApprovalMode::AutoInSandbox {
-        // Under AUTO_IN_SANDBOX, in-boundary reads/edits/sandboxed shell auto-approve;
-        // background daemons (`start_process`), `browser_control`, and MCP tools still prompt unless in auto_approve_packs.
-        if matches!(
-            tool_name,
-            "find_files"
-                | "grep_search"
-                | "read_file"
-                | "code_outline"
-                | "find_symbol"
-                | "find_references"
-                | "edit_file"
-                | "write_file"
-                | "run_shell"
-                | "process_output"
-                | "stop_process"
-                | "web_fetch"
-                | "browser_fetch"
-                | "search_knowledge"
-                | "save_note"
-                | "list_notes"
-                | "ask_user"
-                | "spawn_agent"
-        ) {
-            return true;
-        }
+    if parsed.approval.mode == crate::agent::sandbox::ApprovalMode::AutoInSandbox
+        && crate::tools::catalog::is_auto_approved_in_sandbox(tool_name)
+    {
+        return true;
     }
     let pack = pack_for_tool(tool_name);
     parsed

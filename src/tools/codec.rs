@@ -1,11 +1,15 @@
 //! Tool call codec using a single Markdown ```json {"tool_calls": [...]} code fence.
+//!
 //! A single fenced block renders as one verbatim `<pre><code>` DOM node in web chats,
-//! avoiding Markdown mangling and multi-node split failures.
+//! avoiding Markdown mangling and multi-node split failures. Consolidates the legacy
+//! `tool_codec.rs` and `agent/parser.rs` into one cohesive module.
+
 use std::collections::BTreeSet;
 use std::fmt;
 
-use crate::agent::ToolCallRequest;
 use serde_json::Value;
+
+use crate::agent::events::ToolCallRequest;
 
 pub const INSTRUCTIONS: &str = "To request CLIENT tools, emit a single ```json code block with a \"tool_calls\" array. Never invent tool results. Stop and wait after requests. Example format:\n```json\n{\"tool_calls\": [{\"tool\": \"exact_name\", \"args\": {}}]}\n```\n";
 
@@ -28,6 +32,55 @@ impl fmt::Display for ToolParseError {
             Self::TooManyCalls => write!(f, "maximum 128 tool calls per response"),
         }
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedResponse {
+    pub calls: Vec<ToolCallRequest>,
+    pub prose: String,
+    pub malformed: Vec<String>,
+    pub parse_error: Option<ToolParseError>,
+}
+
+pub fn parse_response_with_tools(
+    response: &str,
+    allowed_tools: &BTreeSet<String>,
+) -> ParsedResponse {
+    match parse_with_tools(response, Some(allowed_tools)) {
+        Ok((calls, prose)) => ParsedResponse {
+            calls,
+            prose,
+            malformed: Vec::new(),
+            parse_error: None,
+        },
+        Err(error) => ParsedResponse {
+            calls: Vec::new(),
+            prose: String::new(),
+            malformed: vec![error.to_string()],
+            parse_error: Some(error),
+        },
+    }
+}
+
+pub fn parse_response(response: &str) -> ParsedResponse {
+    match parse_with_tools(response, None) {
+        Ok((calls, prose)) => ParsedResponse {
+            calls,
+            prose,
+            malformed: Vec::new(),
+            parse_error: None,
+        },
+        Err(error) => ParsedResponse {
+            calls: Vec::new(),
+            prose: String::new(),
+            malformed: vec![error.to_string()],
+            parse_error: Some(error),
+        },
+    }
+}
+
+pub fn parse_tool_calls(response: &str) -> Vec<ToolCallRequest> {
+    parse_response(response).calls
 }
 
 pub(crate) fn toggle_fence(trimmed: &str, fence: &mut Option<char>) -> bool {
@@ -146,7 +199,7 @@ fn classify_fenced_json(
         return Ok(EnvelopeMatch::Prose);
     }
 
-    let parsed = calls(value)?;
+    let parsed = extract_calls(value)?;
     match allowed_tools {
         Some(allowed) => {
             let known_count = parsed.iter().filter(|c| allowed.contains(&c.tool)).count();
@@ -279,7 +332,7 @@ pub fn visible_prose(text: &str) -> String {
     output
 }
 
-fn calls(value: Value) -> Result<Vec<ToolCallRequest>, ToolParseError> {
+fn extract_calls(value: Value) -> Result<Vec<ToolCallRequest>, ToolParseError> {
     if let Some(values) = value
         .as_array()
         .or_else(|| value.get("tool_calls").and_then(Value::as_array))
@@ -291,7 +344,7 @@ fn calls(value: Value) -> Result<Vec<ToolCallRequest>, ToolParseError> {
         }
         let mut result = Vec::new();
         for value in values {
-            result.extend(calls(value.clone())?);
+            result.extend(extract_calls(value.clone())?);
         }
         return Ok(result);
     }
@@ -398,7 +451,7 @@ pub fn parse(text: &str) -> Result<(Vec<ToolCallRequest>, String), String> {
 }
 
 #[cfg(test)]
-mod display_tests {
+mod tests {
     use super::*;
 
     fn allowed(names: &[&str]) -> BTreeSet<String> {
@@ -447,7 +500,6 @@ mod display_tests {
             "~~~json\n{\"tool_calls\": [{\"tool\":\"read_file\",\"args\":{\"path\":\"a\"}}]}\n~~~";
         assert_eq!(parse_with_tools(tildes, Some(&set)).unwrap().0.len(), 1);
 
-        // Unregistered tool names in ```json stay as ordinary prose examples.
         let example =
             "Format:\n```json\n{\"tool_calls\": [{\"tool\": \"<name>\", \"args\": {}}]}\n```";
         let (calls, prose) = parse_with_tools(example, Some(&set)).unwrap();
@@ -460,7 +512,6 @@ mod display_tests {
         assert!(calls.is_empty());
         assert!(prose.contains("not_a_real_tool"));
 
-        // Mixed known + unknown tool in one batch is an error (never partially executed).
         let mixed = "```json\n{\"tool_calls\": [{\"tool\":\"read_file\",\"args\":{}}, {\"tool\":\"unknown\",\"args\":{}}]}\n```";
         assert!(matches!(
             parse_with_tools(mixed, Some(&set)),
@@ -489,15 +540,12 @@ mod display_tests {
             Err(ToolParseError::InvalidSchema(_))
         ));
 
-        // Stray token after closing fence (e.g. "``` 방" swallowed into <code> by CommonMark)
-        // is silently discarded while keeping the valid tool_calls payload.
         let stray_fence_tail = "```json\n{\"tool_calls\": [{\"tool\": \"read_file\", \"args\": {\"path\": \"src/wire.rs\"}}]}\n``` 방\n```";
         let (calls, prose) = parse_with_tools(stray_fence_tail, Some(&set)).unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].tool, "read_file");
         assert!(prose.is_empty());
 
-        // Duplicate JSON objects without a closing fence still fail as InvalidJson.
         let dup_json = "```json\n{\"tool_calls\": [{\"tool\": \"read_file\", \"args\": {}}]}\n{\"tool_calls\": [{\"tool\": \"read_file\", \"args\": {}}]}\n```";
         assert!(matches!(
             parse_with_tools(dup_json, Some(&set)),

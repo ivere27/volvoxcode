@@ -4100,7 +4100,7 @@ fn render_grep_search(
     let pattern = args["pattern"].as_str().unwrap_or("");
     let fixed = args["fixed_strings"].as_bool().unwrap_or(false);
     let allow_context = args["context"].as_u64().unwrap_or(0) > 0;
-    let re = crate::agent::tools::compile_grep_regex(pattern, fixed);
+    let re = crate::tools::builtin::fs::compile_grep_regex(pattern, fixed);
 
     enum GrepRow<'a> {
         Empty,

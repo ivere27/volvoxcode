@@ -178,36 +178,13 @@ impl ToolApprovalPolicy {
         };
 
         for pack in &policy.approval.auto_approve_packs {
-            for &tool in crate::core::model::tool_names_for_pack(pack) {
+            for tool in crate::tools::catalog::tool_names_for_pack(pack) {
                 allow_tool(tool);
             }
         }
 
         if policy.approval.mode == ApprovalMode::AutoInSandbox {
-            // In-boundary file reads/edits, sandboxed `run_shell`, `web_fetch`/`browser_fetch`,
-            // knowledge, interact, and delegate auto-approve when OS sandbox is active.
-            // `start_process` (background daemons) and `browser_control` stay Ask unless explicitly
-            // in `auto_approve_packs`.
-            for &tool in &[
-                "find_files",
-                "grep_search",
-                "read_file",
-                "code_outline",
-                "find_symbol",
-                "find_references",
-                "edit_file",
-                "write_file",
-                "run_shell",
-                "process_output",
-                "stop_process",
-                "web_fetch",
-                "browser_fetch",
-                "search_knowledge",
-                "save_note",
-                "list_notes",
-                "ask_user",
-                "spawn_agent",
-            ] {
+            for tool in crate::tools::catalog::auto_in_sandbox_tools() {
                 allow_tool(tool);
             }
         }

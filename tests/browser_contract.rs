@@ -62,7 +62,7 @@ fn tool_urls_survive_provider_autolinks_without_changing_prose_or_code_examples(
         {"tool":"browser_control","args":{"action":"open","url":urls[2],"wait_ms":3000}}
     ]});
     let original = format!("```json\n{payload}\n```");
-    let expected = volvoxcode::tool_codec::parse(&original).unwrap().0;
+    let expected = volvoxcode::tools::codec::parse(&original).unwrap().0;
     let link = "<a href='https://example.com/destination'>https://example.com/label</a>";
     let prose_link = "[https://example.com/label](https://example.com/destination)";
     for provider in ["gemini-web", "claude-web", "chatgpt-web"] {
@@ -75,7 +75,7 @@ fn tool_urls_survive_provider_autolinks_without_changing_prose_or_code_examples(
         set_response(&mut cdp, &content);
         let result = eval(&mut cdp, &script);
         let text = result["text"].as_str().unwrap();
-        let (calls, prose) = volvoxcode::tool_codec::parse(text).unwrap();
+        let (calls, prose) = volvoxcode::tools::codec::parse(text).unwrap();
         assert_eq!(&calls[..3], expected.as_slice(), "{provider}: {text}");
         assert_eq!(calls.len(), 3);
         assert!(prose.contains(&format!("Before {prose_link}")));
@@ -243,7 +243,7 @@ fn locale_independent_ui_and_markdown_contract() {
         assert_eq!(extracted["hasStop"], false);
         assert_eq!(extracted["hasActionBar"], true);
         let (calls, text) =
-            volvoxcode::tool_codec::parse(extracted["text"].as_str().unwrap()).unwrap();
+            volvoxcode::tools::codec::parse(extracted["text"].as_str().unwrap()).unwrap();
         assert!(calls.is_empty());
         assert!(text.contains("read_file"));
         eval(
@@ -252,7 +252,7 @@ fn locale_independent_ui_and_markdown_contract() {
         );
         let marked = eval(&mut cdp, &adapter::script("extract-response.js").unwrap());
         assert_eq!(
-            volvoxcode::tool_codec::parse(marked["text"].as_str().unwrap())
+            volvoxcode::tools::codec::parse(marked["text"].as_str().unwrap())
                 .unwrap()
                 .0
                 .len(),

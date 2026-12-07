@@ -262,7 +262,7 @@ fn run_prompts(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> bool
             state.log("Use `/prompts init` to write default system.md, tools.toml, and subagent.md templates.");
         }
         "init" => {
-            let registry = crate::agent::ToolRegistry::with_builtin_coding_tools();
+            let registry = crate::tools::ToolRegistry::coding_defaults();
             match crate::agent::init_prompt_files(None, &registry) {
                 Ok((dir, created)) => {
                     if created.is_empty() {

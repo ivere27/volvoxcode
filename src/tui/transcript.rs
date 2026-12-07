@@ -731,7 +731,7 @@ impl Transcript {
                 cache.visible_stream_len = 0;
                 cache.stream_pending_highlight = false;
             } else {
-                let prose = crate::tool_codec::visible_prose(stream);
+                let prose = crate::tools::codec::visible_prose(stream);
                 if prose.trim().is_empty() {
                     cache.stream = Rc::new(Vec::new());
                     cache.visible_stream_len = 0;
@@ -883,7 +883,7 @@ mod tests {
         }
         if !stream.is_empty() {
             lines.extend(markdown::lines(
-                &crate::tool_codec::visible_prose(stream),
+                &crate::tools::codec::visible_prose(stream),
                 w,
             ));
         }
