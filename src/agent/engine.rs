@@ -2,7 +2,10 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::domain::{Block, Message, Role, TokenUsage};
-use crate::tool_codec::ToolParseError;
+use crate::tools::{
+    codec::{parse_response, ToolParseError},
+    ToolContext, ToolPack, ToolRegistry,
+};
 
 use super::approval::PermissionDecision;
 use super::backend::{AgentBackend, AgentStepRequest};
@@ -10,9 +13,7 @@ use super::events::{
     AgentConfig, AgentEvent, AgentRunResult, AgentStatus, AgentStepRecord, OutputStream,
     RunControl, ToolCallRequest, ToolOutput,
 };
-use super::parser::parse_response;
 use super::prompts::{LoadedPrompts, PromptContext, DEFAULT_AST_NOTE, DEFAULT_SUBAGENT_NOTE};
-use super::tools::{BrowserControlFn, BrowserFetchFn, SpawnAgentFn, ToolContext, ToolRegistry};
 use super::transcript::{MessageHistory, Transcript};
 
 /// Consecutive replies with an unparsable tool envelope before the feedback adds a stronger hint.
@@ -20,39 +21,27 @@ const MAX_MALFORMED_STREAK: u32 = 3;
 /// Identical consecutive tool-call sets before the model gets an explicit "you are looping" hint.
 const REPEAT_WARN_THRESHOLD: u32 = 3;
 
-pub(crate) const SHELL_TOOLS: [&str; 4] = [
-    "run_shell",
-    "start_process",
-    "process_output",
-    "stop_process",
-];
-
-/// ReAct style coding agent: ask the model, run the tools it requests (read-only ones in
+/// ReAct style coding agent: ask the model, run the tools it requests (parallelizable ones in
 /// parallel), feed observations back, repeat until it answers without tool calls.
 ///
-/// The loop is blocking by design (one CDP round-trip per step) but fully controllable from the
+/// The loop is blocking by design (one round-trip per step) but fully controllable from the
 /// outside through [`RunControl`]: cancel it, steer it with new user messages, and observe every
 /// step as an [`AgentEvent`]. The workspace host runs it on a supervised blocking worker.
 pub struct CodingAgent<B: AgentBackend> {
     backend: B,
     registry: ToolRegistry,
     config: AgentConfig,
-    browser_fetch: Option<BrowserFetchFn>,
-    browser_control: Option<BrowserControlFn>,
-    spawn_agent: Option<SpawnAgentFn>,
     cached_prompts: OnceLock<LoadedPrompts>,
 }
 
 impl<B: AgentBackend> CodingAgent<B> {
     pub fn new(backend: B, config: AgentConfig) -> Self {
-        let mut registry = ToolRegistry::with_builtin_coding_tools();
+        let mut registry = ToolRegistry::coding_defaults();
         if !config.allow_shell {
-            for name in SHELL_TOOLS {
-                registry.remove(name);
-            }
+            registry.remove_pack(&ToolPack::SHELL);
         }
         if config.temp_chat {
-            registry.remove("spawn_agent");
+            registry.remove_pack(&ToolPack::DELEGATE);
         }
         Self::with_registry(backend, registry, config)
     }
@@ -62,26 +51,8 @@ impl<B: AgentBackend> CodingAgent<B> {
             backend,
             registry,
             config,
-            browser_fetch: None,
-            browser_control: None,
-            spawn_agent: None,
             cached_prompts: OnceLock::new(),
         }
-    }
-
-    pub fn with_browser_fetch(mut self, fetcher: BrowserFetchFn) -> Self {
-        self.browser_fetch = Some(fetcher);
-        self
-    }
-
-    pub fn with_browser_control(mut self, controller: BrowserControlFn) -> Self {
-        self.browser_control = Some(controller);
-        self
-    }
-
-    pub fn with_spawn_agent(mut self, runner: SpawnAgentFn) -> Self {
-        self.spawn_agent = Some(runner);
-        self
     }
 
     fn load_prompts(&self) -> &LoadedPrompts {
@@ -121,7 +92,7 @@ impl<B: AgentBackend> CodingAgent<B> {
         } else {
             ""
         };
-        let shell_note = if self.config.allow_shell {
+        let shell_note = if self.config.allow_shell && self.registry.has_pack(&ToolPack::SHELL) {
             " with run_shell (use start_process for long-running processes)"
         } else {
             " (shell access is disabled)"
@@ -229,9 +200,6 @@ impl<B: AgentBackend> CodingAgent<B> {
         ctx.shell_timeout = self.config.shell_timeout;
         ctx.allow_shell = self.config.allow_shell;
         ctx.cancel = control.cancel.clone();
-        ctx.browser_fetch = self.browser_fetch.clone();
-        ctx.browser_control = self.browser_control.clone();
-        ctx.spawn_agent = self.spawn_agent.clone();
         ctx.dedup_reads = !self.config.temp_chat;
         ctx.execution_policy = self.config.execution_policy.clone();
         ctx.volvoxcode_home = self.config.volvoxcode_home.clone();
@@ -853,13 +821,8 @@ impl<B: AgentBackend> CodingAgent<B> {
                     })
                     .collect()
             };
-            // Help must reach the model before an action can use it. A help call
-            // cannot unlock browser actions from the same model response.
-            if calls.iter().zip(&observations).any(|(call, out)| {
-                call.tool == "browser_control" && call.args["action"] == "help" && out.ok
-            }) {
-                ctx.acknowledge_browser_help();
-            }
+            // Notify tools that this step batch has completed (e.g. progressive help unlock).
+            self.registry.on_step_complete(&calls, &observations, &ctx);
             let artifacts = observations
                 .iter()
                 .filter(|out| out.ok)

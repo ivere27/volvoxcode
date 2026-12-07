@@ -349,7 +349,7 @@ pub(crate) fn find_bracketed_mention_spans_with_literals(
         let trimmed = line.trim_start();
         let marker_start = offset + line.len() - trimmed.len();
         if !(marker_start..marker_start + 3).any(is_literal)
-            && crate::tool_codec::toggle_fence(trimmed, &mut outer_fenced)
+            && crate::tools::codec::toggle_fence(trimmed, &mut outer_fenced)
         {
             continue;
         }
@@ -363,7 +363,7 @@ pub(crate) fn find_bracketed_mention_spans_with_literals(
                     active_paste = Some(p_idx);
                     paste_fenced = None;
                 }
-                if crate::tool_codec::toggle_fence(trimmed, &mut paste_fenced) {
+                if crate::tools::codec::toggle_fence(trimmed, &mut paste_fenced) {
                     pos = literals[p_idx].end.saturating_sub(offset).min(line.len());
                     if pos >= line.len() {
                         continue;
@@ -991,7 +991,7 @@ fn prepare_internal(
         let trimmed = line.trim_start();
         let marker_start = offset + line.len() - trimmed.len();
         if !(marker_start..marker_start + 3).any(is_literal)
-            && crate::tool_codec::toggle_fence(trimmed, &mut outer_fenced)
+            && crate::tools::codec::toggle_fence(trimmed, &mut outer_fenced)
         {
             output.push_str(line);
             display_text.push_str(line);
@@ -1009,7 +1009,7 @@ fn prepare_internal(
                     active_paste = Some(p_idx);
                     paste_fenced = None;
                 }
-                if crate::tool_codec::toggle_fence(trimmed, &mut paste_fenced) {
+                if crate::tools::codec::toggle_fence(trimmed, &mut paste_fenced) {
                     let paste_end_in_line =
                         literals[p_idx].end.saturating_sub(offset).min(line.len());
                     output.push_str(&line[..paste_end_in_line]);

@@ -40,17 +40,14 @@ pub use shell_parse::{
 };
 pub use shell_policy::{evaluate_shell_command, CompiledShellRules};
 
-/// Tool names whose `command` argument is subject to `shell_rules` (`deny` and `allow`).
-pub const SHELL_COMMAND_TOOLS: [&str; 2] = ["run_shell", "start_process"];
-
-/// Tool names eligible for `[A] Always` automatic prefix extraction.
-/// `start_process` launches background daemons and intentionally requires one-time `Y` approval.
-pub const REMEMBERABLE_SHELL_TOOLS: [&str; 1] = ["run_shell"];
-
+/// True for tools whose `command` argument is subject to `shell_rules` (`deny` and `allow`).
+/// Derived from `tools::catalog` SSOT (`ShellPolicyClass`).
 pub fn is_shell_command_tool(tool: &str) -> bool {
-    SHELL_COMMAND_TOOLS.contains(&tool)
+    crate::tools::catalog::is_shell_command_tool(tool)
 }
 
+/// True for shell tools eligible for `[A] Always` automatic prefix extraction.
+/// Derived from `tools::catalog` SSOT (`ShellPolicyClass::RememberableCommand`).
 pub fn is_rememberable_shell_tool(tool: &str) -> bool {
-    REMEMBERABLE_SHELL_TOOLS.contains(&tool)
+    crate::tools::catalog::is_rememberable_shell_tool(tool)
 }

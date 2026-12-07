@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::tools::ToolRegistry;
+use crate::tools::ToolRegistry;
 
 const MAX_PROMPT_FILE_BYTES: usize = 128 * 1024;
 

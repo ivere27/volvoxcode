@@ -2800,6 +2800,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "rustls-pemfile",
+ "schemars",
  "semver",
  "serde",
  "serde_json",

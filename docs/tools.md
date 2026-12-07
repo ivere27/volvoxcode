@@ -1,83 +1,161 @@
 # Tools and ToolPacks
 
-In Agent mode, `volvoxcode` assembles the active tool registry from layered `ToolPolicy` packs (`AgentProfile → Workspace override → Session override`). Full tool implementations live in [`src/agent/tools.rs`](../src/agent/tools.rs) and [`src/core/tools.rs`](../src/core/tools.rs).
+In Agent mode, `volvoxcode` assembles the active tool registry from layered `ExecutionPolicy` packs (`AgentProfile → Workspace override → Session override`). The entire tool subsystem lives in [`src/tools/`](../src/tools/mod.rs) and ships **23 built-in tools** across **8 built-in packs** plus dynamic `mcp:<server>` packs.
+
+## Architecture Overview
+
+| Module | Responsibility |
+|---|---|
+| [`src/tools/contract.rs`](../src/tools/contract.rs) | Core traits (`Tool`, `TypedTool<Args>`), `ToolMeta`, `ToolPack`, `BuiltinPack`, `Concurrency`, `SandboxApproval`, `ShellPolicyClass`, `ToolResponse`, `ToolError` |
+| [`src/tools/catalog.rs`](../src/tools/catalog.rs) | **Single Source of Truth (SSOT)** for all 23 built-in `ToolSpec`s: pack membership, concurrency, `AutoInSandbox` eligibility, shell policy classification, and output caps |
+| [`src/tools/schema.rs`](../src/tools/schema.rs) | Automatic `schemars` → normalized LLM JSON Schema conversion, field-level argument validation diagnostics, and compact prompt signatures |
+| [`src/tools/context.rs`](../src/tools/context.rs) | Tool-agnostic `ToolContext` (workspace jail, cancellation, output streaming, read dedup cache, changed-file tracking, and per-run `RunState`) |
+| [`src/tools/registry.rs`](../src/tools/registry.rs) | `ToolRegistry`, `ToolRegistryBuilder`, parallel read-only batch scheduler, panic/cancel/schema/truncation pipeline, and `on_step_complete` lifecycle hooks |
+| [`src/tools/codec.rs`](../src/tools/codec.rs) | Markdown ```` ```json {"tool_calls": [...]} ```` parser & streaming prose filter |
+| [`src/tools/builtin/`](../src/tools/builtin/mod.rs) | Per-pack implementations (`fs/`, `ast/`, `shell/`, `web/`, `interact.rs`, `knowledge.rs`, `schedule.rs`, `delegate.rs`, `mcp.rs`) + policy assembly (`assemble_for_policy`) |
+| [`src/tools/testing.rs`](../src/tools/testing.rs) | Reusable `ToolHarness`, mock runtime ports (`MockBrowserRuntime`, `MockSubagentRunner`), and universal contract assertions (`assert_tool_contract`, `assert_registry_contracts`) |
+
+## Adding a New Tool (3 Steps)
+
+1. **Declare metadata once** in [`src/tools/catalog.rs`](../src/tools/catalog.rs) (`BUILTIN_SPECS`) with its `pack`, `concurrency`, `sandbox_approval`, `shell_policy`, and `max_output_chars`. Policy, approval, shell rules, and contract tests all derive from this table automatically.
+2. **Implement `TypedTool`** in a small file under `src/tools/builtin/<pack>/`:
+   ```rust
+   #[derive(Debug, Deserialize, JsonSchema)]
+   #[serde(deny_unknown_fields)]
+   pub struct MyToolArgs {
+       /// Parameter description (automatically exported to JSON Schema).
+       pub target: String,
+   }
+
+   pub struct MyTool;
+
+   impl TypedTool for MyTool {
+       type Args = MyToolArgs;
+       fn meta(&self) -> ToolMeta { catalog::MY_TOOL.into() }
+       fn run(&self, args: MyToolArgs, ctx: &ToolContext) -> ToolResult {
+           Ok(ToolResponse::text(format!("Handled {}", args.target)))
+       }
+   }
+   ```
+   All built-in tools derive `#[serde(deny_unknown_fields)]` (enforced by `assert_registry_contracts`) so typos in LLM tool arguments fail fast with field-level schema errors.
+3. **Register & test**: register in [`src/tools/builtin/mod.rs`](../src/tools/builtin/mod.rs) and add a concise test using [`ToolHarness`](../src/tools/testing.rs):
+   ```rust
+   let h = ToolHarness::for_typed_tool("my_tool", MyTool);
+   assert_registry_contracts(&h.registry);
+   let out = h.call_ok("my_tool", json!({ "target": "demo" }));
+   assert!(out.output.contains("demo"));
+   ```
+
+## Permissions & Approval Model
+
+Tool permissions are grouped by **`ToolPack`** and enforced across three orthogonal layers defined in [`src/agent/sandbox/policy.rs`](../src/agent/sandbox/policy.rs) and [`src/agent/approval.rs`](../src/agent/approval.rs):
+
+1. **Capability Exposure (`capabilities.enabled_packs`)**:
+   - Disabled packs are excluded during `assemble_for_policy()` and never registered in `ToolRegistry` (the model cannot see or invoke them).
+2. **Call Approval (`approval.mode`, `approval.auto_approve_packs`, `shell_rules`, `ToolPermissionRule`)**:
+   - `AskAll` (default in `coding`): only packs listed in `auto_approve_packs` (`fs_read`, `interact`) auto-approve; all other calls prompt for batch `Y/N` confirmation.
+   - `AutoInSandbox`: tools marked `SandboxApproval::AutoInSandbox` in [`catalog.rs`](../src/tools/catalog.rs) auto-approve inside sandbox boundaries, while high-impact tools marked `SandboxApproval::RequireApproval` (`start_process`, `browser_control`, `create_trigger`, `list_triggers`, `cancel_trigger`, and external MCP tools) still prompt unless their pack is in `auto_approve_packs`.
+   - `NeverAsk` (CI/headless): any call requiring approval is immediately denied.
+   - `BypassAll` (`--yolo`): bypasses all approval prompts.
+   - Fine-grained overrides are supported via `shell_rules` (`allow` / `ask` / `deny` command rules, with `[A] Always` prefix memory on `ShellPolicyClass::RememberableCommand` tools like `run_shell`) and `ToolPermissionRule` (`PathPrefix`, `CommandPrefix`, `UrlHost`, `FieldEquals`).
+3. **Runtime Sandbox Enforcement (`sandbox`)**:
+   - Even when a tool call is approved, `WorkspaceJail` and the OS sandbox (`bwrap`/Seatbelt) still enforce `SandboxMode` (`ReadOnly` / `WorkspaceWrite` / `Unrestricted`), filesystem boundaries, secret env scrubbing, and network allowlists/SSRF blocks.
+
+### Built-in Profile Defaults
+
+| Profile | Enabled Packs | Approval Mode | Auto-Approved Packs | Sandbox Mode |
+|---|---|---|---|---|
+| `coding` | `fs_read`, `fs_edit`, `shell`, `browser`, `delegate`, `interact` | `AskAll` | `fs_read`, `interact` | `WorkspaceWrite` |
+| `notebook` | `knowledge`, `browser`, `interact` | `AutoInSandbox` | `knowledge`, `interact` | `ReadOnly` |
+| `assistant` | `knowledge`, `browser`, `schedule`, `interact` | `AutoInSandbox` | `knowledge`, `interact`, `schedule` | `ReadOnly` |
+| `chat` | _(none)_ | `NeverAsk` / no tools | _(none)_ | `ReadOnly` |
+
+### TUI `/permissions` Quick Reference
+
+Policies layer `AgentProfile → Workspace override → Session override` and can be adjusted interactively in the TUI ([`src/tui/features/policy.rs`](../src/tui/features/policy.rs)):
+
+- Presets: `/permissions readonly | strict | default | all`
+- Toggle packs: `/permissions +/-read +/-edit +/-shell +/-browser +/-subagent` (aliases: `ast`→`fs_read`, `write`→`fs_edit`, `web`→`browser`, `subagents`→`delegate`)
+- Toggle pack auto-approval: `/permissions +auto:edit`, `/permissions -auto:shell`
+- Shell rules: `/permissions allow <prefix>`, `/permissions deny <prefix>`, `/permissions rules`
 
 ## ToolPack Overview
 
-| Pack | Tools | Default in `coding` |
-|---|---|---|
-| `fs_read` | `find_files`, `grep_search`, `read_file`, `code_outline`, `find_symbol`, `find_references` | Enabled & auto-approved |
-| `fs_edit` | `edit_file`, `write_file` | Enabled (requires approval in `--agent`) |
-| `shell` | `run_shell`, `start_process`, `process_output`, `stop_process` | Enabled (requires approval + shell rules) |
-| `browser` | `web_fetch`, `browser_fetch`, `browser_control` | Enabled |
-| `knowledge` | `search_knowledge`, `save_note`, `list_notes` | Enabled in `notebook`/`assistant` & CLI sessions |
-| `delegate` | `spawn_agent` | Enabled |
-| `interact` | `ask_user` | Enabled & auto-approved |
-| `schedule` | `create_trigger`, `list_triggers`, `cancel_trigger` | Enabled in `assistant` |
-| `mcp:<server>` | External MCP server tools (`mcp__<server>__<tool>`) | Per-workspace `mcp_servers` |
+| Pack | TUI Alias | Tools | Default in `coding` (`AskAll`) | `AutoInSandbox` Behavior |
+|---|---|---|---|---|
+| `fs_read` | `read`, `ast` | `find_files`, `grep_search`, `read_file`, `code_outline`, `find_symbol`, `find_references` | Enabled & **auto-approved** | All auto-approved |
+| `fs_edit` | `edit`, `write` | `edit_file`, `write_file` | Enabled (requires `Y/N`) | All auto-approved |
+| `shell` | `shell` | `run_shell`, `start_process`, `process_output`, `stop_process` | Enabled (requires `Y/N` + shell rules) | `start_process` still prompts; others auto-approved |
+| `browser` | `browser`, `web` | `web_fetch`, `browser_fetch`, `browser_control` | Enabled (requires `Y/N`) | `browser_control` still prompts; `web_fetch`/`browser_fetch` auto-approved |
+| `delegate` | `subagent` | `spawn_agent` | Enabled (requires `Y/N`) | Auto-approved |
+| `interact` | — | `ask_user` | Enabled & **auto-approved** | Auto-approved |
+| `knowledge` | — | `search_knowledge`, `save_note`, `list_notes` | Enabled in `notebook`/`assistant` | All auto-approved |
+| `schedule` | — | `create_trigger`, `list_triggers`, `cancel_trigger` | Enabled in `assistant` | All prompt unless `schedule` is in `auto_approve_packs` |
+| `mcp:<server>` | — | External MCP server tools (`mcp__<server>__<tool>`) | Per-workspace `mcp_servers` | Prompts unless `mcp:<server>` is in `auto_approve_packs` |
 
 ## Workspace & AST Tools (`fs_read`, `fs_edit`)
 
 Paths are relative to the session's workspace root (or isolated git worktree).
 
-| Tool | Purpose |
-|---|---|
-| `find_files` | Find files by glob or filename |
-| `grep_search` | Regex search (ripgrep syntax, smart case, `fixed_strings`, `glob`, `output_mode`, `context`, `head_limit`) |
-| `code_outline` | Tree-sitter definitions of a file or directory with signatures and doc comments |
-| `find_symbol` | Find symbol definitions by name or `Parent/child` path (`include_body` returns numbered source) |
-| `find_references` | AST-verified references skipping comments, strings, imports, and definitions |
-| `read_file` | Read UTF-8 text with 1-based inclusive line ranges (up to 2,000 lines) |
-| `edit_file` | Replace exact text (unique match required unless `replace_all` is set) |
-| `write_file` | Create or overwrite a text file |
+| Tool | Concurrency | Purpose |
+|---|---|---|
+| `find_files` | Parallel | Find files by glob or substring (`.gitignore`-aware, max 500) |
+| `grep_search` | Parallel | Regex search (ripgrep syntax, smart case, `fixed_strings`, `glob`, `output_mode`: `content`\|`files_with_matches`\|`count`, `context`, `head_limit`) |
+| `code_outline` | Parallel | Tree-sitter definitions of a file or directory with signatures and doc comments |
+| `find_symbol` | Parallel | Find symbol definitions by name or `Parent/child` path (`include_body` returns numbered source) |
+| `find_references` | Parallel | AST-verified references skipping comments, strings, imports, definitions, and tests by default |
+| `read_file` | Parallel | Read UTF-8 text with 1-based inclusive line ranges (default 500 lines; session deduplication cache) |
+| `edit_file` | Sequential | Replace exact text atomically (unique match required unless `replace_all` is set) |
+| `write_file` | Sequential | Create or overwrite a text file atomically |
 
 ## Shell & Background Processes (`shell`)
 
-| Tool | Purpose |
-|---|---|
-| `run_shell` | Run a command (Bash on Unix, PowerShell on Windows; default 60s, max 600s) |
-| `start_process` | Start a background process and return its ID |
-| `process_output` | Read incremental stdout/stderr and status (waits up to 60s) |
-| `stop_process` | Terminate the process and its children |
-
-Shell calls respect configured allow/deny `shell_rules` and support rememberable command-prefix approval in interactive Agent mode.
+| Tool | Shell Policy | Purpose |
+|---|---|---|
+| `run_shell` | `RememberableCommand` | Run a sandboxed command (Bash on Unix, PowerShell on Windows; default 60s, max 600s; live streaming capped at 64 KiB) |
+| `start_process` | `Command` | Start a background sandboxed process and return its ID (one-time approval; not rememberable via `[A] Always`) |
+| `process_output` | `None` | Read incremental stdout/stderr and status (waits up to 60s) |
+| `stop_process` | `None` | Terminate the process and its children |
 
 ## Knowledge, Interaction & Scheduling (`knowledge`, `interact`, `schedule`)
 
-| Tool | Purpose |
-|---|---|
-| `ask_user` | Ask the human a structured multiple-choice or free-text question across all connected channels (TUI, remote app, Telegram, Slack) and wait for their reply |
-| `search_knowledge` | Full-text FTS5 search scoped to the current workspace's notes and authorized knowledge sources |
-| `save_note` | Persist a Markdown note to SQLite, `<VOLVOXCODE_HOME>/spaces/<workspace_id>/notes/<slug>.md`, and FTS5 |
-| `list_notes` | List saved Markdown notes in the current workspace |
-| `create_trigger` | Create a recurring 5-field UTC Cron or authenticated Webhook trigger in the current workspace |
-| `list_triggers` | List triggers configured for the current workspace |
-| `cancel_trigger` | Delete a trigger belonging to the current workspace |
+| Tool | Concurrency | Purpose |
+|---|---|---|
+| `ask_user` | Sequential | Ask the human a structured multiple-choice or free-text question across all connected channels (TUI, remote app, Telegram, Slack) and wait for their reply |
+| `search_knowledge` | Parallel | Full-text FTS5 search scoped to the current workspace's notes and authorized knowledge sources (`limit` default 8, clamped `1..=50`) |
+| `save_note` | Sequential | Persist a Markdown note to SQLite, `<VOLVOXCODE_HOME>/spaces/<workspace_id>/notes/<slug>.md`, and FTS5 |
+| `list_notes` | Parallel | List saved Markdown notes in the current workspace |
+| `create_trigger` | Sequential | Create a recurring 5-field UTC Cron (`cron_expr`) or authenticated Webhook (`webhook_slug` + optional `webhook_secret_ref`) trigger (mutually exclusive) |
+| `list_triggers` | Parallel | List triggers configured for the current workspace |
+| `cancel_trigger` | Sequential | Delete a trigger belonging to the current workspace |
 
 ## Multi-Provider Subagents (`delegate`)
 
-`spawn_agent` delegates a focused sub-task to an isolated ephemeral child session and streams live progress to the parent timeline.
+`spawn_agent` delegates a focused sub-task to an isolated ephemeral child session via the `SubagentRunner` port ([`src/tools/builtin/delegate.rs`](../src/tools/builtin/delegate.rs), [`src/core/subagent.rs`](../src/core/subagent.rs)) and streams live progress to the parent timeline.
 
-- Arguments: `task` (required), `label`, `read_only` (default `true`), `max_steps` (default `6`, max `20`), plus optional `account_id`, `model`, and `thinking` overrides to invoke a different LLM provider/model for the sub-task.
-- Read-only subagents are auto-approved for `fs_read` and `knowledge`; write-enabled subagents (`read_only: false`) inherit the parent's `ToolPolicy` and `InteractionGate` approvals (and never receive `delegate`, preventing unbounded recursion).
+- Arguments: `task` (required), `label` (optional; trimmed/truncated to 60 chars, falls back to first line of `task`), `read_only` (default `true`), `max_steps` (default `6`, clamped `1..=20`), plus optional `account_id`, `model`, and `thinking` overrides to invoke a different LLM provider/model for the sub-task.
+- Concurrency & policy attenuation (`ExecutionPolicy::attenuate_for_subagent`):
+  - Every subagent drops the `delegate` pack (preventing unbounded recursion) and inherits the parent's `volvoxcode_home` / `session_tmp_dir` sandbox boundaries.
+  - Read-only subagents (`read_only: true`) execute in parallel in a batch, drop `fs_edit`, lock `sandbox.mode` to `ReadOnly`, set `shell_mode = NetworkMode::Off` (no host proxy), disable escalation, and downgrade `BypassAll` to `AutoInSandbox`.
+  - Write-enabled subagents (`read_only: false`) run sequentially, inherit the parent's `ExecutionPolicy` (minus `delegate`), share the parent's host network proxy when enabled, and propagate `files_changed` back into the parent `ToolContext` (invalidating cached reads).
 
 ## Web and Browser Tools (`browser`)
 
-| Tool | Purpose |
-|---|---|
-| `web_fetch` | Fetch public HTTP/HTTPS content (text or `format: "raw"`) |
-| `browser_fetch` | Read a JS-rendered page in an isolated Chrome context |
-| `browser_control` | Stateful page navigation, DOM snapshots, element interaction, and coordinate-based visual screenshots |
+| Tool | Concurrency | Purpose |
+|---|---|---|
+| `web_fetch` | Parallel | Fetch public HTTP/HTTPS content (`format`: `"text"`\|`"raw"`, `max_chars` `200..=16000`; enforces `ExecutionPolicy` and SSRF checks) |
+| `browser_fetch` | Sequential | Read a JS-rendered page in an isolated Chrome context (`wait_ms` `0..=10000`, `max_chars` `200..=16000`) |
+| `browser_control` | Sequential | Stateful page navigation, DOM snapshots, element interaction, and coordinate-based visual screenshots |
 
 Browser contexts use separate cookies from signed-in provider sessions. Set `VOLVOXCODE_ALLOW_PRIVATE_FETCH=1` on the host before daemon startup to permit private/local URLs.
 
 ### Terminal Browser Shell & Visual Control
 
-Run `vxc browser` (or `/browser COMMAND` in TUI) for direct commands (`open`, `snapshot`, `click`, `fill`, `screenshot`, `click-point`, `wheel`, `type`, `press`, `tabs`, `close`, `reset`). `browser_control` enforces an initial `{"action":"help"}` handshake per run and validates screenshot IDs against DOM/viewport changes before executing coordinate actions.
+Run `vxc browser` (or `/browser COMMAND` in TUI) for direct commands (`open`, `snapshot`, `click`, `fill`, `screenshot`, `click-point`, `wheel`, `type`, `press`, `tabs`, `close`, `reset`). `browser_control` enforces an initial `{"action":"help"}` handshake per run (tracked cleanly via `ToolContext::run_state()` + `Tool::on_step_complete`) and validates screenshot IDs against DOM/viewport changes before executing coordinate actions.
 
 ## External MCP Servers (`mcp:<server>`)
 
-Configure stdio MCP servers per workspace (`Workspace.mcp_servers`) with optional `args`, `enabled_tools`, and `env_refs` (secret keys resolved strictly from `SecretStore` — never from arbitrary host environment variables). Connected tools are exposed as `mcp__<server>__<tool>`. Implementation: [`src/mcp_client.rs`](../src/mcp_client.rs).
+Configure stdio MCP servers per workspace (`Workspace.mcp_servers`) with `args`, `env_refs` (secret keys resolved strictly from `SecretStore` — never from arbitrary host environment variables), `enabled`, and `sandboxed`. Connected tools are exposed as `mcp__<server>__<tool>` and reuse the daemon's Tokio runtime handle. Implementation: [`src/tools/builtin/mcp.rs`](../src/tools/builtin/mcp.rs).
 
 ## Tools Exposed by `vxc mcp`
 

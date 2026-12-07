@@ -405,7 +405,7 @@ impl State {
         self.turn.stream.clear();
         self.turn.thinking_preview.clear();
         self.tool_blocks.finish_active_thought(None);
-        let parse_res = crate::tool_codec::parse(response);
+        let parse_res = crate::tools::codec::parse(response);
         if self.debug.level >= 2 {
             let call_count = parse_res
                 .as_ref()
@@ -425,7 +425,7 @@ impl State {
         if let Ok((_, prose)) = parse_res {
             if !prose.is_empty() {
                 self.log_markdown(&format!("\n{prose}"));
-                self.turn.copy_response = crate::tool_codec::visible_prose(response);
+                self.turn.copy_response = crate::tools::codec::visible_prose(response);
             }
         }
         self.turn.last_response = response.into();

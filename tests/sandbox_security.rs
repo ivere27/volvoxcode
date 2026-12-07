@@ -19,7 +19,7 @@ use volvoxcode::agent::sandbox::{
 use volvoxcode::agent::sandbox::{
     ensure_session_run_dir, probe_host_sandbox_fresh, SandboxNetworkProxy,
 };
-use volvoxcode::agent::{ToolCallRequest, ToolContext, ToolRegistry};
+use volvoxcode::agent::ToolCallRequest;
 use volvoxcode::core::auth::CallerIdentity;
 use volvoxcode::core::worktree::{create_worktree_in_base, prune_worktrees};
 #[cfg(target_os = "linux")]
@@ -28,6 +28,7 @@ use volvoxcode::core::VolvoxCore;
 use volvoxcode::domain::ErrorCode;
 use volvoxcode::rpc::pb;
 use volvoxcode::store::Store;
+use volvoxcode::tools::{ToolContext, ToolRegistry};
 
 #[cfg(target_os = "linux")]
 fn bwrap_available() -> bool {
@@ -64,7 +65,7 @@ fn path_escape_hardlinks_and_sensitive_credentials_blocked_in_tools() {
     ctx.volvoxcode_home = Some(vxc_home.clone());
     ctx.session_tmp_dir = Some(session_tmp.clone());
 
-    let reg = ToolRegistry::with_builtin_coding_tools();
+    let reg = ToolRegistry::coding_defaults();
 
     // 1. Sensitive credential inside VOLVOXCODE_HOME is hard-denied in read_file
     let cred_path = vxc_home
@@ -218,7 +219,7 @@ fn vcs_metadata_and_worktree_dot_git_pointer_protected_in_jail_and_os_sandbox() 
         let mut ctx = ToolContext::new(wt.path.clone());
         ctx.volvoxcode_home = Some(vxc_home.clone());
         ctx.session_tmp_dir = Some(session_tmp.clone());
-        let reg = ToolRegistry::with_builtin_coding_tools();
+        let reg = ToolRegistry::coding_defaults();
 
         // Attempting to overwrite `.git` pointer inside OS sandbox fails (EROFS)
         let res = reg.execute_call(
@@ -290,7 +291,7 @@ fn linux_bwrap_workspace_only_hides_home_and_blocks_network_off() {
     ctx.volvoxcode_home = Some(vxc_home);
     ctx.session_tmp_dir = Some(session_tmp);
     ctx.execution_policy.replace(ExecutionPolicy::strict());
-    let reg = ToolRegistry::with_builtin_coding_tools();
+    let reg = ToolRegistry::coding_defaults();
 
     // 1. Outside write returns EROFS (root tmpfs is remounted RO in WORKSPACE_ONLY)
     let outside_write = reg.execute_call(
@@ -370,7 +371,7 @@ async fn linux_bwrap_uds_proxy_relay_allows_configured_port_and_blocks_others() 
     ctx.execution_policy = shared;
     ctx.proxy_uds_path = Some(uds_path);
 
-    let reg = ToolRegistry::with_builtin_coding_tools();
+    let reg = ToolRegistry::coding_defaults();
     // Request through HTTP_PROXY inside --unshare-net bwrap succeeds via 2-process `vxc __sandbox-exec` relay!
     let ok_res = tokio::task::spawn_blocking(move || {
         reg.execute_call(
@@ -598,7 +599,7 @@ fn linux_bwrap_masks_workspace_interior_deny_read_paths_and_protects_proxy_run_d
         ctx.session_tmp_dir = Some(session_tmp.clone());
         ctx.proxy_uds_path = Some(fake_sock.clone());
         ctx.execution_policy.replace(pol);
-        let reg = ToolRegistry::with_builtin_coding_tools();
+        let reg = ToolRegistry::coding_defaults();
 
         // Reading `.env` inside the workspace must NOT leak its contents!
         let env_res = reg.execute_call(&call("run_shell", json!({"command": "cat .env"})), &ctx);
