@@ -8,7 +8,7 @@ mod overlay;
 mod transcript;
 
 #[cfg(test)]
-pub(in crate::tui) use chrome::{safe_row_width, SPINNER_FRAMES};
+pub(in crate::tui) use chrome::{clip_path_left, safe_row_width, SPINNER_FRAMES};
 
 use crate::{
     domain::{Result, ServiceError},

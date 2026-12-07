@@ -1354,3 +1354,59 @@ fn footer_shows_shortcuts_hint_when_idle_and_empty_and_hides_otherwise() {
     state.open_shortcuts();
     assert!(!state.status_text(120).contains("? for shortcuts"));
 }
+
+#[test]
+fn clip_path_left_preserves_trailing_components_and_handles_unicode() {
+    use crate::tui::render::clip_path_left;
+
+    // Fits without truncation.
+    assert_eq!(
+        clip_path_left("~/hynix/open/volvoxcode", 32),
+        "~/hynix/open/volvoxcode"
+    );
+    // Aligns to path separator boundary so directory names stay intact.
+    assert_eq!(
+        clip_path_left("~/hynix/open/volvoxcode", 18),
+        "…/open/volvoxcode"
+    );
+    assert_eq!(
+        clip_path_left("~/hynix/open/volvoxcode", 14),
+        "…/volvoxcode"
+    );
+    // When even the final component doesn't fit with `…/`, keep the trailing chars.
+    assert_eq!(clip_path_left("~/hynix/open/volvoxcode", 8), "…voxcode");
+    // Handles Windows backslashes and wide CJK characters without exceeding budget.
+    assert_eq!(
+        clip_path_left(r"C:\Users\dev\projects\volvoxcode", 18),
+        r"…\volvoxcode"
+    );
+    let cjk = clip_path_left("/home/dev/프로젝트/volvoxcode", 16);
+    assert!(cjk.ends_with("volvoxcode"), "{cjk}");
+    assert!(unicode_width::UnicodeWidthStr::width(cjk.as_str()) <= 16);
+}
+
+#[test]
+fn footer_workspace_path_uses_available_width_and_left_truncates_when_constrained() {
+    let long_ws = "/opt/workspaces/very/deep/nested/project/volvoxcode";
+    let mut state = State::new(PromptOptions {
+        workspace: long_ws.into(),
+        ..Default::default()
+    });
+    // Hide shortcut hint so we can also test full-width usage cleanly.
+    state.composer.editor.set("draft".into());
+
+    // Wide terminal: full path (> 32 chars) is shown without clipping the tail.
+    let wide = state.status_text(180);
+    assert!(
+        wide.contains(long_ws),
+        "wide footer should show full path: {wide}"
+    );
+
+    // Narrower terminal: path is left-truncated with `…/` so `volvoxcode` remains intact.
+    let medium = state.status_text(110);
+    assert!(
+        medium.contains("…/") && medium.contains("volvoxcode"),
+        "medium footer should left-truncate path while preserving project name: {medium}"
+    );
+    assert_eq!(unicode_width::UnicodeWidthStr::width(medium.as_str()), 110);
+}

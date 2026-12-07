@@ -23,6 +23,40 @@ pub(super) fn spans_width(parts: &[(String, Face)]) -> usize {
         .sum()
 }
 
+pub(in crate::tui) fn clip_path_left(text: &str, max_width: usize) -> String {
+    let cleaned = markdown::clean(text);
+    let sanitized: String = markdown::strip_controls(&cleaned, false).collect();
+    if sanitized.width() <= max_width {
+        return sanitized;
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    if max_width == 1 {
+        return "…".to_owned();
+    }
+
+    let avail = max_width - 1;
+    let mut used = 0usize;
+    let mut start_byte = sanitized.len();
+    for (idx, ch) in sanitized.char_indices().rev() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > avail {
+            break;
+        }
+        used += w;
+        start_byte = idx;
+    }
+    let suffix = &sanitized[start_byte..];
+    if let Some(sep_pos) = suffix.find(['/', '\\']) {
+        let from_sep = &suffix[sep_pos..];
+        if from_sep.len() > 1 {
+            return format!("…{from_sep}");
+        }
+    }
+    format!("…{suffix}")
+}
+
 pub(super) fn clip_spans(parts: Vec<(String, Face)>, max_width: usize) -> Vec<(String, Face)> {
     let mut out = Vec::new();
     let mut used = 0usize;
@@ -161,17 +195,10 @@ impl State {
     }
 
     pub(in crate::tui) fn status_spans(&self, width: usize) -> Vec<(String, Face)> {
-        let path = if width >= 130 {
-            self.session.options.workspace.display().to_string()
-        } else {
-            self.session
-                .options
-                .workspace
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned()
-        };
+        if width == 0 {
+            return Vec::new();
+        }
+        let full_path = Self::format_workspace_home(&self.session.options.workspace);
         let quota = self
             .daemon
             .web_usage
@@ -313,7 +340,8 @@ impl State {
             ));
         }
         parts.push((" · ".into(), Face::MUTED));
-        parts.push((clip(&path, if width < 100 { 10 } else { 32 }), Face::TEXT));
+        let path_part_idx = parts.len();
+        parts.push((String::new(), Face::TEXT));
         parts.push((" · ".into(), Face::MUTED));
         let status_usage = self.daemon.status.as_ref().and_then(|s| s.usage.as_ref());
         let token_str = if self.turn.in_tokens > 0 || self.turn.out_tokens > 0 {
@@ -398,9 +426,6 @@ impl State {
         parts.push((" · ".into(), Face::MUTED));
         parts.push((acct_label, acct_face));
 
-        if width == 0 {
-            return Vec::new();
-        }
         let peer_alerts = self.peer_workspace_alert_spans();
         let right_text = clip(&daemon_text, width);
         let mut right_parts: Vec<(String, Face)> = Vec::new();
@@ -417,6 +442,21 @@ impl State {
         right_parts.push((right_text, daemon_face));
         let right_w = spans_width(&right_parts);
         let reserved_right = right_w + 2;
+        let left_max = width.saturating_sub(reserved_right);
+        let other_left_w = spans_width(&parts);
+        let min_path_w = if width < 100 { 12 } else { 20 };
+        let hint_reserve = if self.show_footer_shortcut_hint() {
+            "? for shortcuts".len() + 2
+        } else {
+            0
+        };
+        let spare_for_path = if left_max >= other_left_w + hint_reserve + min_path_w {
+            left_max - other_left_w - hint_reserve
+        } else {
+            left_max.saturating_sub(other_left_w)
+        };
+        let path_budget = spare_for_path.max(min_path_w);
+        parts[path_part_idx].0 = clip_path_left(&full_path, path_budget);
         if priority_w > 0 && priority_w + reserved_right > width {
             let left_max = priority_w.min(width);
             let mut left = clip_spans(parts.clone(), left_max);
@@ -429,7 +469,6 @@ impl State {
             }
             return clip_spans(parts, width);
         }
-        let left_max = width.saturating_sub(reserved_right);
         if left_max == 0 {
             return right_parts;
         }
