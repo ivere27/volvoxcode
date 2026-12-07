@@ -87,9 +87,10 @@ impl State {
         self.push_entry(plain, Entry::Spans(parts));
     }
 
-    fn format_workspace_home(workspace: &std::path::Path) -> String {
+    pub(in crate::tui) fn format_workspace_home(workspace: &std::path::Path) -> String {
         if let Some(home) = std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
             .map(PathBuf::from)
         {
             if let Ok(rel) = workspace.strip_prefix(&home) {
