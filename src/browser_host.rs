@@ -1142,9 +1142,11 @@ pub fn create_tab(port: u16, target_url: &str) -> Result<TargetInfo, String> {
     // A single mutation: a lost create reply must not create a second target.
     let version = fetch_version(port)?;
     let ws_path = ws_path_from_url(&version.ws_url)?;
+    // `fetch_version` already proved `port` is alive; inspect metadata before
+    // opening the browser WebSocket to avoid a redundant `/json/version` probe
+    // (which also deadlocks single-threaded mock CDP servers while WS is open).
+    let meta = inspect_running_cdp_alive(port);
     let mut cdp = CdpClient::connect(port, &ws_path)?;
-
-    let meta = inspect_running_cdp(port);
     let policy = crate::browser_surface::target_window_policy(meta.as_ref());
     let win_w = meta
         .as_ref()
