@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -423,7 +423,7 @@ fn timeout_survives_shell_exit_with_descendant_holding_pipes() {
     ctx.execution_policy
         .replace(crate::agent::sandbox::ExecutionPolicy::yolo());
     let registry = ToolRegistry::coding_defaults();
-    let start = Instant::now();
+    let start = std::time::Instant::now();
     let result = registry.execute_call(&call("run_shell", json!({"command":"sleep 30 &"})), &ctx);
     assert!(!result.ok, "{}", result.output);
     assert!(start.elapsed() < Duration::from_secs(2));
@@ -1215,12 +1215,6 @@ fn permission_matchers_block_path_traversal_prefix_boundary_and_shell_chaining()
                 decision: PermissionDecision::Allow,
             },
         ],
-    };
-
-    let call = |tool: &str, args: serde_json::Value| ToolCallRequest {
-        call_id: None,
-        tool: tool.into(),
-        args,
     };
 
     assert_eq!(
