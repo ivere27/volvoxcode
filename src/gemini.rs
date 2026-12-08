@@ -36,7 +36,8 @@ pub use pages::{fetch_page, BrowserFetchOutput};
 pub(crate) use stream::{emit_observed, is_stream_finished, next_stream_delta, StreamWaitTracker};
 pub use stream::{AskResult, StreamUpdate};
 pub(crate) use system_tab::{
-    is_nav_context_error, navigate_tab_commit, wait_for_default_context, SystemGeminiTab,
+    is_nav_context_error, mark_pending_nav, navigate_tab_commit, poll_pending_nav,
+    wait_for_default_context, SystemGeminiTab,
 };
 pub use url::is_reusable_gemini_url;
 pub(crate) use url::{is_gemini_origin, is_gemini_page_url, is_gemini_usage_url, url_has_chat_id};
@@ -228,6 +229,131 @@ pub struct GeminiTab {
     pub(super) ready_probe: Value,
 }
 
+pub(crate) const MISSING_MODELS_RELOAD_GRACE: Duration = Duration::from_secs(6);
+pub(crate) const READINESS_WARNING_DELAY: Duration = Duration::from_secs(15);
+pub(crate) const MIN_DEADLINE_FOR_RELOAD: Duration = Duration::from_secs(4);
+pub(crate) const RELOAD_COMMIT_TIMEOUT: Duration = Duration::from_secs(6);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReadinessPolicy {
+    pub(crate) reload_after: Duration,
+    pub(crate) warn_after: Duration,
+    pub(crate) min_deadline_for_reload: Duration,
+    pub(crate) reload_commit_timeout: Duration,
+}
+
+impl Default for ReadinessPolicy {
+    fn default() -> Self {
+        Self {
+            reload_after: MISSING_MODELS_RELOAD_GRACE,
+            warn_after: READINESS_WARNING_DELAY,
+            min_deadline_for_reload: MIN_DEADLINE_FOR_RELOAD,
+            reload_commit_timeout: RELOAD_COMMIT_TIMEOUT,
+        }
+    }
+}
+
+pub(crate) type StageCallback<'a> = &'a mut dyn FnMut(&str, &str);
+
+pub(crate) struct ReadinessWatch {
+    wait_started: Instant,
+    policy: ReadinessPolicy,
+    mode: ChatSessionMode,
+    allow_reload: bool,
+    missing_models_since: Option<Instant>,
+    reloaded_for_missing_models: bool,
+    warned_slow_readiness: bool,
+}
+
+impl ReadinessWatch {
+    pub(crate) fn new(policy: ReadinessPolicy, mode: ChatSessionMode, allow_reload: bool) -> Self {
+        Self {
+            wait_started: Instant::now(),
+            policy,
+            mode,
+            allow_reload,
+            missing_models_since: None,
+            reloaded_for_missing_models: false,
+            warned_slow_readiness: false,
+        }
+    }
+
+    pub(crate) fn reset_missing_models(&mut self) {
+        self.missing_models_since = None;
+    }
+
+    pub(crate) fn maybe_emit_warning(
+        &mut self,
+        last_probe: &Value,
+        on_stage: &mut Option<StageCallback<'_>>,
+    ) {
+        if !self.warned_slow_readiness && self.wait_started.elapsed() >= self.policy.warn_after {
+            self.warned_slow_readiness = true;
+            if let Some(cb) = on_stage.as_deref_mut() {
+                let msg = readiness_delay_warning(last_probe);
+                cb("browser_warning", &msg);
+            }
+        }
+    }
+
+    pub(crate) fn should_reload(&mut self, probe: &Value, deadline: Instant) -> bool {
+        if !self.allow_reload || self.reloaded_for_missing_models {
+            return false;
+        }
+        if deadline.saturating_duration_since(Instant::now()) <= self.policy.min_deadline_for_reload
+        {
+            self.missing_models_since = None;
+            return false;
+        }
+        if can_reload_missing_models(probe, self.mode) {
+            let since = *self.missing_models_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= self.policy.reload_after {
+                self.reloaded_for_missing_models = true;
+                self.missing_models_since = None;
+                return true;
+            }
+        } else {
+            self.missing_models_since = None;
+        }
+        false
+    }
+}
+
+pub(crate) fn can_reload_missing_models(probe: &Value, mode: ChatSessionMode) -> bool {
+    let doc_ready = probe["ready"].as_bool().unwrap_or(true);
+    let editor_ready = probe["editor"] == true;
+    let signed_in = probe["signed_in"] == true;
+    let models_missing = probe["models"] == false;
+    let not_verifying = probe["verification"] != true;
+    let not_generating = probe["generating"] != true;
+    // Never reload a temporary chat when continuing a session (even if response_count
+    // transiently reads 0 during hydration) or when it already has responses.
+    let temp_protected = probe["temporary"] == true
+        && (mode == ChatSessionMode::Continue || probe["response_count"].as_u64().unwrap_or(0) > 0);
+    doc_ready
+        && editor_ready
+        && signed_in
+        && models_missing
+        && not_verifying
+        && not_generating
+        && !temp_protected
+}
+
+pub(crate) fn readiness_delay_warning(last_probe: &Value) -> String {
+    let flag = |name: &str| match last_probe[name].as_bool() {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "unknown",
+    };
+    format!(
+        "Browser page is taking longer than expected to become ready (editor={}, models={}, signed_in={}, verification={}). Run /account view or `vxc account view` to inspect the browser.",
+        flag("editor"),
+        flag("models"),
+        flag("signed_in"),
+        flag("verification")
+    )
+}
+
 fn readiness_error(error: String, last_probe: &Value) -> String {
     let lower = error.to_ascii_lowercase();
     if !lower.contains("deadline") && !lower.contains("timed out") {
@@ -392,6 +518,33 @@ impl GeminiTab {
             cancel,
             deadline,
             capture_media,
+            ReadinessPolicy::default(),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_with_home_url_and_stage(
+        port: u16,
+        target: TargetInfo,
+        home_url: &str,
+        mode: ChatSessionMode,
+        cancel: CancelToken,
+        deadline: Instant,
+        capture_media: bool,
+        on_stage: &mut dyn FnMut(&str, &str),
+    ) -> Result<Self, String> {
+        Self::attach_inner(
+            port,
+            target,
+            home_url.to_owned(),
+            mode,
+            false,
+            cancel,
+            deadline,
+            capture_media,
+            ReadinessPolicy::default(),
+            Some(on_stage),
         )
     }
 
@@ -434,20 +587,55 @@ impl GeminiTab {
             cancel,
             deadline,
             capture_media,
+            ReadinessPolicy::default(),
+            None,
         )
     }
 
-    fn wait_ready(&mut self) -> Result<Value, String> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_reused_with_home_url_and_stage(
+        port: u16,
+        target: TargetInfo,
+        home_url: &str,
+        mode: ChatSessionMode,
+        cancel: CancelToken,
+        deadline: Instant,
+        capture_media: bool,
+        on_stage: &mut dyn FnMut(&str, &str),
+    ) -> Result<Self, String> {
+        Self::attach_inner(
+            port,
+            target,
+            home_url.to_owned(),
+            mode,
+            true,
+            cancel,
+            deadline,
+            capture_media,
+            ReadinessPolicy::default(),
+            Some(on_stage),
+        )
+    }
+
+    fn wait_ready(
+        &mut self,
+        mode: ChatSessionMode,
+        policy: ReadinessPolicy,
+        on_stage: &mut Option<StageCallback<'_>>,
+    ) -> Result<Value, String> {
         const VERIFICATION_GRACE: Duration = Duration::from_secs(6);
         let mut last_probe = Value::Null;
         let mut saw_transition = false;
         let mut verification_since: Option<Instant> = None;
+        let mut watch = ReadinessWatch::new(policy, mode, true);
         let prepared: Result<Value, String> = (|| loop {
             self.check()?;
             let probed = match self.action("probe", json!({})) {
                 Ok(v) => v,
                 Err(err) if is_nav_context_error(&err) => {
                     saw_transition = true;
+                    watch.reset_missing_models();
+                    watch.maybe_emit_warning(&last_probe, on_stage);
                     self.pause_jitter(150, 260)?;
                     continue;
                 }
@@ -456,6 +644,7 @@ impl GeminiTab {
             last_probe = probed;
             if last_probe["verification"] == true {
                 saw_transition = true;
+                watch.reset_missing_models();
                 if self.deadline.saturating_duration_since(Instant::now()) <= Duration::from_secs(3)
                 {
                     return Err("verification required".into());
@@ -464,6 +653,7 @@ impl GeminiTab {
                 if started.elapsed() >= VERIFICATION_GRACE {
                     return Err("verification required".into());
                 }
+                watch.maybe_emit_warning(&last_probe, on_stage);
                 self.pause_jitter(220, 380)?;
                 continue;
             }
@@ -476,6 +666,7 @@ impl GeminiTab {
             }
             let doc_ready = last_probe["ready"].as_bool().unwrap_or(true);
             if doc_ready && last_probe["editor"] == true && last_probe["models"] == true {
+                watch.reset_missing_models();
                 if !saw_transition {
                     return Ok(last_probe.clone());
                 }
@@ -493,10 +684,12 @@ impl GeminiTab {
                     }
                     Ok(other) => {
                         last_probe = other;
+                        watch.maybe_emit_warning(&last_probe, on_stage);
                         self.pause_jitter(150, 260)?;
                         continue;
                     }
                     Err(err) if is_nav_context_error(&err) => {
+                        watch.maybe_emit_warning(&last_probe, on_stage);
                         self.pause_jitter(150, 260)?;
                         continue;
                     }
@@ -504,12 +697,45 @@ impl GeminiTab {
                 }
             }
             saw_transition = true;
+            if watch.should_reload(&last_probe, self.deadline) {
+                if let Some(cb) = on_stage.as_deref_mut() {
+                    cb(
+                        "reloading_tab",
+                        "model selector missing while signed in; reloading Gemini page",
+                    );
+                }
+                let pending_nav = system_tab::mark_pending_nav(&mut self.cdp);
+                self.cdp.call("Page.reload", json!({}))?;
+                if pending_nav {
+                    let commit_deadline =
+                        (Instant::now() + policy.reload_commit_timeout).min(self.deadline);
+                    while Instant::now() < commit_deadline {
+                        self.check()?;
+                        if !system_tab::poll_pending_nav(&mut self.cdp)? {
+                            break;
+                        }
+                        watch.maybe_emit_warning(&last_probe, on_stage);
+                        self.pause(40)?;
+                    }
+                } else {
+                    watch.maybe_emit_warning(&last_probe, on_stage);
+                    self.pause_jitter(250, 400)?;
+                }
+                continue;
+            }
+            watch.maybe_emit_warning(&last_probe, on_stage);
             self.pause_jitter(110, 190)?;
         })();
         prepared.map_err(|error| readiness_error(error, &last_probe))
     }
 
-    fn reset_in_tab_to_new_chat(&mut self, want_persistent: bool) -> Result<Value, String> {
+    fn reset_in_tab_to_new_chat(
+        &mut self,
+        mode: ChatSessionMode,
+        policy: ReadinessPolicy,
+        on_stage: &mut Option<StageCallback<'_>>,
+    ) -> Result<Value, String> {
+        let want_persistent = mode == ChatSessionMode::NewChat;
         let is_clean = |probe: &Value| {
             probe["editor"] == true
                 && probe["models"] == true
@@ -551,7 +777,7 @@ impl GeminiTab {
         // Fallback: navigate within the exact same existing tab rather than opening a new tab.
         self.cdp
             .call("Page.navigate", json!({"url": self.home_url}))?;
-        self.wait_ready()?;
+        self.wait_ready(mode, policy, on_stage)?;
         let settle_deadline = Instant::now() + Duration::from_secs(6);
         loop {
             self.check()?;
@@ -585,6 +811,8 @@ impl GeminiTab {
         cancel: CancelToken,
         deadline: Instant,
         capture_media: bool,
+        policy: ReadinessPolicy,
+        mut on_stage: Option<StageCallback<'_>>,
     ) -> Result<Self, String> {
         let cdp = CdpClient::connect(port, &browser_host::ws_path_from_url(&target.ws_url)?)?;
         let network = cdp.subscribe();
@@ -616,9 +844,9 @@ impl GeminiTab {
                 json!({"maxTotalBufferSize":67108864,"maxResourceBufferSize":33554432}),
             )?;
         }
-        tab.ready_probe = tab.wait_ready()?;
+        tab.ready_probe = tab.wait_ready(mode, policy, &mut on_stage)?;
         if reset_reused && mode != ChatSessionMode::Continue {
-            tab.ready_probe = tab.reset_in_tab_to_new_chat(mode == ChatSessionMode::NewChat)?;
+            tab.ready_probe = tab.reset_in_tab_to_new_chat(mode, policy, &mut on_stage)?;
         }
         if mode == ChatSessionMode::NewChat
             && tab.ready_probe["response_count"].as_u64().unwrap_or(0) != 0
@@ -928,6 +1156,403 @@ mod tests {
         let auth = tab.check_auth_status_expecting(true).unwrap();
         assert!(auth.signed_in);
         assert!(eval_count.load(Ordering::SeqCst) >= 3);
+        drop(tab);
+        server.join();
+    }
+
+    #[test]
+    fn can_reload_missing_models_respects_safety_guards() {
+        assert!(can_reload_missing_models(
+            &json!({
+                "ready": true,
+                "editor": true,
+                "signed_in": true,
+                "models": false,
+                "verification": false,
+                "generating": false,
+                "temporary": false,
+                "response_count": 0
+            }),
+            ChatSessionMode::NewChat
+        ));
+        // Signed-out or anonymous pages should not reload.
+        assert!(!can_reload_missing_models(
+            &json!({
+                "ready": true, "editor": true, "signed_in": false, "models": false
+            }),
+            ChatSessionMode::NewChat
+        ));
+        // Generating or verifying tabs must not be interrupted.
+        assert!(!can_reload_missing_models(
+            &json!({
+                "ready": true, "editor": true, "signed_in": true, "models": false, "generating": true
+            }),
+            ChatSessionMode::NewChat
+        ));
+        assert!(!can_reload_missing_models(
+            &json!({
+                "ready": true, "editor": true, "signed_in": true, "models": false, "verification": true
+            }),
+            ChatSessionMode::NewChat
+        ));
+        // Temporary chats with existing responses must not lose history on reload.
+        assert!(!can_reload_missing_models(
+            &json!({
+                "ready": true, "editor": true, "signed_in": true, "models": false,
+                "temporary": true, "response_count": 1
+            }),
+            ChatSessionMode::TempChat
+        ));
+        // Continuing a temporary chat must never reload even if response_count transiently reads 0.
+        assert!(!can_reload_missing_models(
+            &json!({
+                "ready": true, "editor": true, "signed_in": true, "models": false,
+                "temporary": true, "response_count": 0
+            }),
+            ChatSessionMode::Continue
+        ));
+        // A fresh temporary chat with 0 responses is safe to reload.
+        assert!(can_reload_missing_models(
+            &json!({
+                "ready": true, "editor": true, "signed_in": true, "models": false,
+                "temporary": true, "response_count": 0
+            }),
+            ChatSessionMode::TempChat
+        ));
+    }
+
+    #[test]
+    fn attach_reloads_once_when_models_missing_and_recovers() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let reloads = Arc::new(AtomicU64::new(0));
+        let reload_counter = reloads.clone();
+        let server = MockCdpServer::start(1, Duration::from_secs(6), move |request, _| {
+            if request["method"] == "Page.reload" {
+                reload_counter.fetch_add(1, Ordering::SeqCst);
+                json!({"id": request["id"], "result": {}})
+            } else if request["method"] == "Runtime.evaluate" {
+                let reloaded = reload_counter.load(Ordering::SeqCst) > 0;
+                json!({
+                    "id": request["id"],
+                    "result": {"result": {"type": "object", "value": {
+                        "ready": true,
+                        "editor": true,
+                        "models": reloaded,
+                        "signed_in": true,
+                        "verification": false,
+                        "generating": false,
+                        "temporary": false,
+                        "response_count": 0,
+                        "url": "https://gemini.google.com/app"
+                    }}}
+                })
+            } else {
+                json!({"id": request["id"], "result": {}})
+            }
+        });
+        let mut stages: Vec<(String, String)> = Vec::new();
+        let mut on_stage = |stage: &str, detail: &str| {
+            stages.push((stage.to_owned(), detail.to_owned()));
+        };
+        let tab = GeminiTab::attach_inner(
+            server.port,
+            server.gemini_target(),
+            browser_host::GEMINI_APP_URL.to_owned(),
+            ChatSessionMode::NewChat,
+            false,
+            CancelToken::new(),
+            Instant::now() + Duration::from_secs(6),
+            false,
+            ReadinessPolicy {
+                reload_after: Duration::from_millis(120),
+                warn_after: Duration::from_secs(5),
+                min_deadline_for_reload: Duration::from_millis(200),
+                ..ReadinessPolicy::default()
+            },
+            Some(&mut on_stage),
+        )
+        .unwrap();
+        assert_eq!(reloads.load(Ordering::SeqCst), 1);
+        assert_eq!(tab.initial_probe()["models"], true);
+        assert!(stages.iter().any(|(s, _)| s == "reloading_tab"));
+        assert!(!stages.iter().any(|(s, _)| s == "browser_warning"));
+        drop(tab);
+        server.join();
+    }
+
+    #[test]
+    fn attach_emits_browser_warning_once_when_readiness_stalls() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let reloads = Arc::new(AtomicU64::new(0));
+        let reload_counter = reloads.clone();
+        let server = MockCdpServer::start(1, Duration::from_secs(4), move |request, _| {
+            if request["method"] == "Page.reload" {
+                reload_counter.fetch_add(1, Ordering::SeqCst);
+                json!({"id": request["id"], "result": {}})
+            } else if request["method"] == "Runtime.evaluate" {
+                json!({
+                    "id": request["id"],
+                    "result": {"result": {"type": "object", "value": {
+                        "ready": true,
+                        "editor": true,
+                        "models": false,
+                        "signed_in": true,
+                        "verification": false,
+                        "generating": false,
+                        "temporary": false,
+                        "response_count": 0,
+                        "url": "https://gemini.google.com/app"
+                    }}}
+                })
+            } else {
+                json!({"id": request["id"], "result": {}})
+            }
+        });
+        let mut stages: Vec<(String, String)> = Vec::new();
+        let mut on_stage = |stage: &str, detail: &str| {
+            stages.push((stage.to_owned(), detail.to_owned()));
+        };
+        let err = GeminiTab::attach_inner(
+            server.port,
+            server.gemini_target(),
+            browser_host::GEMINI_APP_URL.to_owned(),
+            ChatSessionMode::NewChat,
+            false,
+            CancelToken::new(),
+            Instant::now() + Duration::from_millis(900),
+            false,
+            ReadinessPolicy {
+                reload_after: Duration::from_millis(100),
+                warn_after: Duration::from_millis(250),
+                min_deadline_for_reload: Duration::from_millis(200),
+                ..ReadinessPolicy::default()
+            },
+            Some(&mut on_stage),
+        )
+        .err()
+        .unwrap();
+        server.join();
+        assert!(err.contains("models=false"), "unexpected err: {err}");
+        // Reload must be attempted at most once even if models stays false.
+        assert_eq!(reloads.load(Ordering::SeqCst), 1);
+        let warnings: Vec<&String> = stages
+            .iter()
+            .filter(|(s, _)| s == "browser_warning")
+            .map(|(_, d)| d)
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("/account view"), "{warnings:?}");
+        assert!(warnings[0].contains("vxc account view"), "{warnings:?}");
+        assert!(warnings[0].contains("models=false"), "{warnings:?}");
+    }
+
+    #[test]
+    fn attach_skips_reload_when_deadline_is_nearly_exhausted() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let reloads = Arc::new(AtomicU64::new(0));
+        let reload_counter = reloads.clone();
+        let server = MockCdpServer::start(1, Duration::from_secs(3), move |request, _| {
+            if request["method"] == "Page.reload" {
+                reload_counter.fetch_add(1, Ordering::SeqCst);
+                json!({"id": request["id"], "result": {}})
+            } else if request["method"] == "Runtime.evaluate" {
+                json!({
+                    "id": request["id"],
+                    "result": {"result": {"type": "object", "value": {
+                        "ready": true,
+                        "editor": true,
+                        "models": false,
+                        "signed_in": true,
+                        "verification": false,
+                        "url": "https://gemini.google.com/app"
+                    }}}
+                })
+            } else {
+                json!({"id": request["id"], "result": {}})
+            }
+        });
+        let err = GeminiTab::attach_inner(
+            server.port,
+            server.gemini_target(),
+            browser_host::GEMINI_APP_URL.to_owned(),
+            ChatSessionMode::NewChat,
+            false,
+            CancelToken::new(),
+            Instant::now() + Duration::from_millis(450),
+            false,
+            ReadinessPolicy {
+                reload_after: Duration::from_millis(50),
+                warn_after: Duration::from_secs(5),
+                min_deadline_for_reload: Duration::from_secs(4),
+                ..ReadinessPolicy::default()
+            },
+            None,
+        )
+        .err()
+        .unwrap();
+        server.join();
+        assert_eq!(reloads.load(Ordering::SeqCst), 0);
+        assert!(err.contains("editor=true, models=false, signed_in=true"));
+    }
+
+    #[test]
+    fn attach_emits_browser_warning_during_repeated_nav_context_errors() {
+        let server = MockCdpServer::start(1, Duration::from_secs(3), move |request, _| {
+            if request["method"] == "Runtime.evaluate" {
+                json!({
+                    "id": request["id"],
+                    "error": {"code": -32000, "message": "Execution context was destroyed."}
+                })
+            } else {
+                json!({"id": request["id"], "result": {}})
+            }
+        });
+        let mut warnings = Vec::new();
+        let mut on_stage = |stage: &str, detail: &str| {
+            if stage == "browser_warning" {
+                warnings.push(detail.to_owned());
+            }
+        };
+        let _ = GeminiTab::attach_inner(
+            server.port,
+            server.gemini_target(),
+            browser_host::GEMINI_APP_URL.to_owned(),
+            ChatSessionMode::NewChat,
+            false,
+            CancelToken::new(),
+            Instant::now() + Duration::from_millis(650),
+            false,
+            ReadinessPolicy {
+                reload_after: Duration::from_secs(5),
+                warn_after: Duration::from_millis(180),
+                min_deadline_for_reload: Duration::from_millis(200),
+                ..ReadinessPolicy::default()
+            },
+            Some(&mut on_stage),
+        );
+        server.join();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("/account view"), "{warnings:?}");
+    }
+
+    #[test]
+    fn attach_waits_for_pending_nav_commit_after_reload() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let reloads = Arc::new(AtomicU64::new(0));
+        let poll_count = Arc::new(AtomicU64::new(0));
+        let r = reloads.clone();
+        let p = poll_count.clone();
+        let server = MockCdpServer::start(1, Duration::from_secs(6), move |request, _| {
+            if request["method"] == "Page.reload" {
+                r.fetch_add(1, Ordering::SeqCst);
+                json!({"id": request["id"], "result": {}})
+            } else if request["method"] == "Runtime.evaluate" {
+                let expr = request["params"]["expression"].as_str().unwrap_or("");
+                if expr.contains("window.__volvoxcodePendingNav = true") {
+                    json!({"id": request["id"], "result": {"result": {"type": "boolean", "value": true}}})
+                } else if expr == "window.__volvoxcodePendingNav === true" {
+                    // Simulate 2 polls still on old DOM before reload commits.
+                    let n = p.fetch_add(1, Ordering::SeqCst) + 1;
+                    let still_old = n <= 2;
+                    json!({"id": request["id"], "result": {"result": {"type": "boolean", "value": still_old}}})
+                } else {
+                    // Only report models=true once reload has committed (poll_count >= 3).
+                    let committed = p.load(Ordering::SeqCst) >= 3;
+                    json!({
+                        "id": request["id"],
+                        "result": {"result": {"type": "object", "value": {
+                            "ready": true,
+                            "editor": true,
+                            "models": committed,
+                            "signed_in": true,
+                            "verification": false,
+                            "url": "https://gemini.google.com/app"
+                        }}}
+                    })
+                }
+            } else {
+                json!({"id": request["id"], "result": {}})
+            }
+        });
+        let tab = GeminiTab::attach_inner(
+            server.port,
+            server.gemini_target(),
+            browser_host::GEMINI_APP_URL.to_owned(),
+            ChatSessionMode::NewChat,
+            false,
+            CancelToken::new(),
+            Instant::now() + Duration::from_secs(6),
+            false,
+            ReadinessPolicy {
+                reload_after: Duration::from_millis(80),
+                warn_after: Duration::from_secs(5),
+                min_deadline_for_reload: Duration::from_millis(200),
+                ..ReadinessPolicy::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(reloads.load(Ordering::SeqCst), 1);
+        assert!(poll_count.load(Ordering::SeqCst) >= 3);
+        assert_eq!(tab.initial_probe()["models"], true);
+        drop(tab);
+        server.join();
+    }
+
+    #[test]
+    fn attach_caps_pending_nav_wait_when_reload_never_commits() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let reloads = Arc::new(AtomicU64::new(0));
+        let r = reloads.clone();
+        let server = MockCdpServer::start(1, Duration::from_secs(4), move |request, _| {
+            if request["method"] == "Page.reload" {
+                r.fetch_add(1, Ordering::SeqCst);
+                json!({"id": request["id"], "result": {}})
+            } else if request["method"] == "Runtime.evaluate" {
+                let expr = request["params"]["expression"].as_str().unwrap_or("");
+                if expr.contains("window.__volvoxcodePendingNav = true")
+                    || expr == "window.__volvoxcodePendingNav === true"
+                {
+                    // Simulate a reload that never clears the pending-nav marker.
+                    json!({"id": request["id"], "result": {"result": {"type": "boolean", "value": true}}})
+                } else {
+                    let reloaded = r.load(Ordering::SeqCst) > 0;
+                    json!({
+                        "id": request["id"],
+                        "result": {"result": {"type": "object", "value": {
+                            "ready": true,
+                            "editor": true,
+                            "models": reloaded,
+                            "signed_in": true,
+                            "verification": false,
+                            "url": "https://gemini.google.com/app"
+                        }}}
+                    })
+                }
+            } else {
+                json!({"id": request["id"], "result": {}})
+            }
+        });
+        let tab = GeminiTab::attach_inner(
+            server.port,
+            server.gemini_target(),
+            browser_host::GEMINI_APP_URL.to_owned(),
+            ChatSessionMode::NewChat,
+            false,
+            CancelToken::new(),
+            Instant::now() + Duration::from_secs(4),
+            false,
+            ReadinessPolicy {
+                reload_after: Duration::from_millis(80),
+                warn_after: Duration::from_secs(5),
+                min_deadline_for_reload: Duration::from_millis(200),
+                reload_commit_timeout: Duration::from_millis(150),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(reloads.load(Ordering::SeqCst), 1);
+        assert_eq!(tab.initial_probe()["models"], true);
         drop(tab);
         server.join();
     }
