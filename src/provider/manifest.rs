@@ -237,12 +237,12 @@ impl ProviderManifest {
         let mut manifest: Self = serde_json::from_str(&raw).map_err(ServiceError::storage)?;
         if let Some(scripts_dir) = &mut manifest.scripts_dir {
             if scripts_dir.is_relative() {
-                let provider_dir = path
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."))
-                    .canonicalize()
-                    .map_err(ServiceError::storage)?;
+                let provider_dir = crate::domain::canonicalize_clean(
+                    path.parent()
+                        .filter(|parent| !parent.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new(".")),
+                )
+                .map_err(ServiceError::storage)?;
                 *scripts_dir = provider_dir.join(&*scripts_dir);
             }
         }

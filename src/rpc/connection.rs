@@ -140,7 +140,10 @@ impl Setup {
                 "--token" => token = Some(value.clone()),
                 "--tls-pin" => pin = Some(tls::normalize_pin(value)?),
                 "--ca-file" => {
-                    ca_file = Some(fs::canonicalize(value).map_err(ServiceError::storage)?)
+                    ca_file = Some(
+                        crate::domain::canonicalize_clean(Path::new(value))
+                            .map_err(ServiceError::storage)?,
+                    )
                 }
                 "--server-name" => server_name = Some(value.clone()),
                 _ => unreachable!(),
@@ -238,7 +241,7 @@ fn configure(setup: Setup) -> Result<Connection> {
         private_directory(&directory)?;
         let path = directory.join(format!("{}.pem", tls::certificate_fingerprint(&der)));
         atomic_private_write(&path, tls::certificate_der_to_pem(&der).as_bytes())?;
-        ca_file = Some(fs::canonicalize(path).map_err(ServiceError::storage)?);
+        ca_file = Some(crate::domain::canonicalize_clean(&path).map_err(ServiceError::storage)?);
     }
     let connection = Connection::Grpc {
         endpoint: setup.endpoint.clone(),

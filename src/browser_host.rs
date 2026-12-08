@@ -172,14 +172,14 @@ pub fn volvoxcode_home() -> PathBuf {
         let trimmed = dir.to_string_lossy();
         let trimmed = trimmed.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+            return crate::domain::strip_windows_verbatim_prefix(PathBuf::from(trimmed));
         }
     }
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    home.join(".volvoxcode")
+    crate::domain::strip_windows_verbatim_prefix(home.join(".volvoxcode"))
 }
 
 pub fn account_profile_dir(account_id: &str) -> PathBuf {
@@ -677,10 +677,11 @@ struct PublicBrowser {
 impl PublicBrowser {
     fn start(proxy: SocketAddr) -> Result<Self, String> {
         let chrome = find_chrome_binary().ok_or("Chrome/Chromium executable not found")?;
-        let profile = std::env::temp_dir().join(format!(
-            "volvoxcode-public-browser-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
+        let profile =
+            crate::domain::strip_windows_verbatim_prefix(std::env::temp_dir()).join(format!(
+                "volvoxcode-public-browser-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
         let directory = fs::DirBuilder::new();
         #[cfg(unix)]
         let directory = {
@@ -2349,11 +2350,12 @@ pub fn launch_browser(opts: &LaunchOptions) -> Result<BrowserSession, String> {
         }
     }
 
-    fs::create_dir_all(&opts.profile_dir)
-        .map_err(|e| format!("create profile dir '{}': {e}", opts.profile_dir.display()))?;
-    wait_for_profile_unlock(&opts.profile_dir, Duration::from_secs(2));
+    let clean_profile_dir = crate::domain::strip_windows_verbatim_prefix(opts.profile_dir.clone());
+    fs::create_dir_all(&clean_profile_dir)
+        .map_err(|e| format!("create profile dir '{}': {e}", clean_profile_dir.display()))?;
+    wait_for_profile_unlock(&clean_profile_dir, Duration::from_secs(2));
 
-    let port_file = opts.profile_dir.join("DevToolsActivePort");
+    let port_file = clean_profile_dir.join("DevToolsActivePort");
     let _ = fs::remove_file(&port_file);
 
     let sub_dir = opts
@@ -2436,7 +2438,7 @@ pub fn launch_browser(opts: &LaunchOptions) -> Result<BrowserSession, String> {
 
     cmd.arg(format!("--window-size={win_w},{win_h}"))
         .arg(format!("--remote-debugging-port={}", opts.port))
-        .arg(format!("--user-data-dir={}", opts.profile_dir.display()));
+        .arg(format!("--user-data-dir={}", clean_profile_dir.display()));
     if let Some(sub) = sub_dir {
         cmd.arg(format!("--profile-directory={sub}"));
     }
@@ -2484,7 +2486,7 @@ pub fn launch_browser(opts: &LaunchOptions) -> Result<BrowserSession, String> {
     };
 
     let finalize_launch = |ready_port: u16| {
-        let user_data_dir = opts.profile_dir.to_string_lossy().to_string();
+        let user_data_dir = clean_profile_dir.to_string_lossy().to_string();
         let account_label =
             crate::browser_surface::derive_account_label(&user_data_dir, ready_port);
 
@@ -2597,7 +2599,7 @@ pub fn launch_browser(opts: &LaunchOptions) -> Result<BrowserSession, String> {
             }
             return Err(format!(
                 "browser exited immediately with status {status}. Check if another Chrome instance is locking '{}'.",
-                opts.profile_dir.display()
+                clean_profile_dir.display()
             ));
         }
 
@@ -2608,7 +2610,7 @@ pub fn launch_browser(opts: &LaunchOptions) -> Result<BrowserSession, String> {
                     return Ok(BrowserSession {
                         port: opts.port,
                         ws_path,
-                        profile_dir: opts.profile_dir.clone(),
+                        profile_dir: clean_profile_dir.clone(),
                         child: Some(child),
                         detached: opts.detached,
                         launched_new: true,
@@ -2627,7 +2629,7 @@ pub fn launch_browser(opts: &LaunchOptions) -> Result<BrowserSession, String> {
                         return Ok(BrowserSession {
                             port,
                             ws_path,
-                            profile_dir: opts.profile_dir.clone(),
+                            profile_dir: clean_profile_dir.clone(),
                             child: Some(child),
                             detached: opts.detached,
                             launched_new: true,

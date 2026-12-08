@@ -569,8 +569,10 @@ impl Store {
         root_path: &str,
         create_if_missing: bool,
     ) -> Result<pb::Workspace> {
-        let canonical = std::fs::canonicalize(root_path)
-            .unwrap_or_else(|_| PathBuf::from(root_path))
+        let canonical = crate::domain::canonicalize_clean(Path::new(root_path))
+            .unwrap_or_else(|_| {
+                crate::domain::strip_windows_verbatim_prefix(PathBuf::from(root_path))
+            })
             .to_string_lossy()
             .into_owned();
         {

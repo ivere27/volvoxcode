@@ -209,7 +209,9 @@ fn prepare_account_for_disk(account_id: &str, mut value: Value) -> Value {
         if managed {
             if let Some(dir_str) = browser.get("user_data_dir").and_then(Value::as_str) {
                 let default_dir = crate::browser_host::account_profile_dir(account_id);
-                if dir_str.is_empty() || Path::new(dir_str) == default_dir {
+                let normalized =
+                    crate::domain::strip_windows_verbatim_prefix(PathBuf::from(dir_str));
+                if dir_str.is_empty() || normalized == default_dir {
                     browser.remove("user_data_dir");
                 }
             }

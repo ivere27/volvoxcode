@@ -675,7 +675,8 @@ fn sandbox_command(args: &[String]) -> Result<()> {
                     "usage: vxc sandbox run [--sandbox read-only|workspace-write] [--read-boundary ...] [--net off|allowlist|allow-public] -- <command...>",
                 ));
             }
-            let workspace = workspace.canonicalize().map_err(ServiceError::storage)?;
+            let workspace = crate::domain::canonicalize_clean(&workspace)
+                .map_err(ServiceError::storage)?;
             let vxc_home = app_dir();
             let tmp_dir = crate::agent::sandbox::ensure_session_tmp_dir(&vxc_home, "sandbox_cli")
                 .map_err(ServiceError::storage)?;
@@ -1102,9 +1103,10 @@ impl PromptOptions {
                 _ => o.words.push(arg.clone()),
             }
         }
-        o.workspace = o.workspace.canonicalize().map_err(ServiceError::storage)?;
+        o.workspace =
+            crate::domain::canonicalize_clean(&o.workspace).map_err(ServiceError::storage)?;
         if let Some(path) = &o.mcp {
-            o.mcp = Some(path.canonicalize().map_err(ServiceError::storage)?);
+            o.mcp = Some(crate::domain::canonicalize_clean(path).map_err(ServiceError::storage)?);
         }
         if !o.workspace.is_dir() {
             return Err(ServiceError::invalid(
@@ -3640,8 +3642,7 @@ fn read_provider_manifest_for_add(path: &Path) -> Result<Value> {
     };
     let mut manifest = crate::provider::ProviderManifest::read_file(&manifest_path)?;
     if manifest.scripts_dir.is_none() {
-        if let Some(provider_dir) = manifest_path
-            .canonicalize()
+        if let Some(provider_dir) = crate::domain::canonicalize_clean(&manifest_path)
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf))
         {
@@ -4900,8 +4901,10 @@ fn workspaces_command(args: &[String]) -> Result<()> {
                         let p = rest
                             .get(i)
                             .ok_or_else(|| ServiceError::invalid("--path requires a directory"))?;
-                        let resolved = std::fs::canonicalize(p)
-                            .unwrap_or_else(|_| PathBuf::from(p))
+                        let resolved = crate::domain::canonicalize_clean(Path::new(p))
+                            .unwrap_or_else(|_| {
+                                crate::domain::strip_windows_verbatim_prefix(PathBuf::from(p))
+                            })
                             .to_string_lossy()
                             .into_owned();
                         root_path = Some(resolved);
@@ -5534,7 +5537,8 @@ mod tests {
         std::fs::write(provider_dir.join("scripts/driver.js"), "() => ({})").unwrap();
         let manifest_path = provider_dir.join("provider.json");
         assert_ne!(std::env::current_dir().unwrap(), provider_dir);
-        let expected_scripts = provider_dir.join("scripts").canonicalize().unwrap();
+        let expected_scripts =
+            crate::domain::canonicalize_clean(&provider_dir.join("scripts")).unwrap();
         for scripts_dir in [None, Some("scripts")] {
             std::fs::write(
                 &manifest_path,
