@@ -379,12 +379,18 @@ impl State {
                     self.log_debug(stage, detail);
                 }
             }
+            "browser_warning" => {
+                if !detail.is_empty() {
+                    self.log_warning(detail);
+                }
+            }
             _ => {
                 if self.debug.level >= 1 {
                     let mapped = match stage {
                         "acquiring_tab" => "tab:open",
                         "checking_tab" => "tab:check",
                         "navigating_tab" => "tab:nav",
+                        "reloading_tab" => "tab:reload",
                         "selecting_model" => "set model",
                         "uploading" => "uploading",
                         "prompt_prepared" => "prompting",

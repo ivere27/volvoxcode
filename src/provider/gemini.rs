@@ -880,8 +880,11 @@ fn acquire_tab(
     };
     session.target_id = Some(target.id.clone());
     store.put("local", "session", &session.id, session)?;
+    let mut on_stage = |stage: &str, detail: &str| {
+        let _ = emit("browser_stage", json!({"stage": stage, "detail": detail}));
+    };
     let mut tab = if reused {
-        GeminiTab::attach_reused_with_home_url(
+        GeminiTab::attach_reused_with_home_url_and_stage(
             host.port,
             target,
             &route.entry_url,
@@ -889,9 +892,10 @@ fn acquire_tab(
             cancel.clone(),
             deadline,
             request.generate_image,
+            &mut on_stage,
         )
     } else {
-        GeminiTab::attach_with_home_url(
+        GeminiTab::attach_with_home_url_and_stage(
             host.port,
             target,
             &route.entry_url,
@@ -899,6 +903,7 @@ fn acquire_tab(
             cancel.clone(),
             deadline,
             request.generate_image,
+            &mut on_stage,
         )
     }
     .map_err(|e| ServiceError::backend(e, false))?;

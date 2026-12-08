@@ -1410,3 +1410,26 @@ fn footer_workspace_path_uses_available_width_and_left_truncates_when_constraine
     );
     assert_eq!(unicode_width::UnicodeWidthStr::width(medium.as_str()), 110);
 }
+
+#[test]
+fn browser_warning_stage_is_logged_even_without_debug_mode() {
+    let mut state = State::new(PromptOptions::default());
+    assert_eq!(state.debug.level, 0);
+    apply(
+        &mut state,
+        ev_stage(
+            1,
+            "run_1",
+            "browser_warning",
+            "Browser page is taking longer than expected (models=false). Run `/account view` to inspect the browser.",
+        ),
+    );
+    assert!(
+        state
+            .logs()
+            .contains("Warning: Browser page is taking longer than expected"),
+        "expected browser warning in transcript: {}",
+        state.logs()
+    );
+    assert!(state.logs().contains("/account view"));
+}

@@ -278,17 +278,26 @@ impl WebChatTab {
                 .is_some_and(|u| self.config.is_chat_url(u))
     }
 
-    fn wait_ready(&mut self) -> Result<Value, String> {
+    fn wait_ready(
+        &mut self,
+        mode: ChatSessionMode,
+        policy: crate::gemini::ReadinessPolicy,
+        on_stage: &mut Option<&mut dyn FnMut(&str, &str)>,
+    ) -> Result<Value, String> {
         const VERIFICATION_GRACE: Duration = Duration::from_secs(6);
         let mut last_probe = Value::Null;
         let mut saw_transition = false;
         let mut verification_since: Option<Instant> = None;
+        let mut watch =
+            crate::gemini::ReadinessWatch::new(policy, mode, self.config.requires_models_control);
         let prepared: Result<Value, String> = (|| loop {
             self.check()?;
             let probed = match self.action("probe", json!({})) {
                 Ok(v) => v,
                 Err(err) if is_nav_context_error(&err) => {
                     saw_transition = true;
+                    watch.reset_missing_models();
+                    watch.maybe_emit_warning(&last_probe, on_stage);
                     self.pause_jitter(150, 260)?;
                     continue;
                 }
@@ -297,6 +306,7 @@ impl WebChatTab {
             last_probe = probed;
             if last_probe["verification"] == true {
                 saw_transition = true;
+                watch.reset_missing_models();
                 if self.deadline.saturating_duration_since(Instant::now()) <= Duration::from_secs(3)
                 {
                     return Err("verification required".into());
@@ -305,6 +315,7 @@ impl WebChatTab {
                 if started.elapsed() >= VERIFICATION_GRACE {
                     return Err("verification required".into());
                 }
+                watch.maybe_emit_warning(&last_probe, on_stage);
                 self.pause_jitter(220, 380)?;
                 continue;
             }
@@ -319,6 +330,7 @@ impl WebChatTab {
             let editor_ready = last_probe["editor"] == true;
             let models_ready = !self.config.requires_models_control || last_probe["models"] == true;
             if doc_ready && editor_ready && models_ready {
+                watch.reset_missing_models();
                 if !saw_transition {
                     return Ok(last_probe.clone());
                 }
@@ -337,10 +349,12 @@ impl WebChatTab {
                     }
                     Ok(other) => {
                         last_probe = other;
+                        watch.maybe_emit_warning(&last_probe, on_stage);
                         self.pause_jitter(150, 260)?;
                         continue;
                     }
                     Err(err) if is_nav_context_error(&err) => {
+                        watch.maybe_emit_warning(&last_probe, on_stage);
                         self.pause_jitter(150, 260)?;
                         continue;
                     }
@@ -348,12 +362,45 @@ impl WebChatTab {
                 }
             }
             saw_transition = true;
+            if watch.should_reload(&last_probe, self.deadline) {
+                if let Some(cb) = on_stage.as_deref_mut() {
+                    cb(
+                        "reloading_tab",
+                        "model selector missing while signed in; reloading browser page",
+                    );
+                }
+                let pending_nav = crate::gemini::mark_pending_nav(&mut self.cdp);
+                self.cdp.call("Page.reload", json!({}))?;
+                if pending_nav {
+                    let commit_deadline =
+                        (Instant::now() + policy.reload_commit_timeout).min(self.deadline);
+                    while Instant::now() < commit_deadline {
+                        self.check()?;
+                        if !crate::gemini::poll_pending_nav(&mut self.cdp)? {
+                            break;
+                        }
+                        watch.maybe_emit_warning(&last_probe, on_stage);
+                        self.pause(40)?;
+                    }
+                } else {
+                    watch.maybe_emit_warning(&last_probe, on_stage);
+                    self.pause_jitter(250, 400)?;
+                }
+                continue;
+            }
+            watch.maybe_emit_warning(&last_probe, on_stage);
             self.pause_jitter(110, 190)?;
         })();
         prepared.map_err(|error| readiness_error(error, &last_probe))
     }
 
-    fn reset_in_tab_to_new_chat(&mut self, want_persistent: bool) -> Result<Value, String> {
+    fn reset_in_tab_to_new_chat(
+        &mut self,
+        mode: ChatSessionMode,
+        policy: crate::gemini::ReadinessPolicy,
+        on_stage: &mut Option<&mut dyn FnMut(&str, &str)>,
+    ) -> Result<Value, String> {
+        let want_persistent = mode == ChatSessionMode::NewChat;
         let is_clean = |tab: &Self, probe: &Value| {
             probe["editor"] == true
                 && (!tab.config.requires_models_control || probe["models"] == true)
@@ -394,7 +441,7 @@ impl WebChatTab {
         }
         self.cdp
             .call("Page.navigate", json!({"url": self.config.entry_url}))?;
-        self.wait_ready()?;
+        self.wait_ready(mode, policy, on_stage)?;
         let settle_deadline = Instant::now() + Duration::from_secs(6);
         loop {
             self.check()?;
@@ -436,6 +483,33 @@ impl WebChatTab {
             cancel,
             deadline,
             capture_media,
+            crate::gemini::ReadinessPolicy::default(),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_with_stage(
+        port: u16,
+        target: TargetInfo,
+        mode: ChatSessionMode,
+        config: Arc<WebChatConfig>,
+        cancel: CancelToken,
+        deadline: Instant,
+        capture_media: bool,
+        on_stage: &mut dyn FnMut(&str, &str),
+    ) -> Result<Self, String> {
+        Self::attach_inner(
+            port,
+            target,
+            mode,
+            false,
+            config,
+            cancel,
+            deadline,
+            capture_media,
+            crate::gemini::ReadinessPolicy::default(),
+            Some(on_stage),
         )
     }
 
@@ -457,6 +531,33 @@ impl WebChatTab {
             cancel,
             deadline,
             capture_media,
+            crate::gemini::ReadinessPolicy::default(),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_reused_with_stage(
+        port: u16,
+        target: TargetInfo,
+        mode: ChatSessionMode,
+        config: Arc<WebChatConfig>,
+        cancel: CancelToken,
+        deadline: Instant,
+        capture_media: bool,
+        on_stage: &mut dyn FnMut(&str, &str),
+    ) -> Result<Self, String> {
+        Self::attach_inner(
+            port,
+            target,
+            mode,
+            true,
+            config,
+            cancel,
+            deadline,
+            capture_media,
+            crate::gemini::ReadinessPolicy::default(),
+            Some(on_stage),
         )
     }
 
@@ -470,6 +571,8 @@ impl WebChatTab {
         cancel: CancelToken,
         deadline: Instant,
         capture_media: bool,
+        policy: crate::gemini::ReadinessPolicy,
+        mut on_stage: Option<&mut dyn FnMut(&str, &str)>,
     ) -> Result<Self, String> {
         let cdp = CdpClient::connect(port, &browser_host::ws_path_from_url(&target.ws_url)?)?;
         let network = cdp.subscribe();
@@ -501,9 +604,9 @@ impl WebChatTab {
                 json!({"maxTotalBufferSize":67108864,"maxResourceBufferSize":33554432}),
             )?;
         }
-        tab.ready_probe = tab.wait_ready()?;
+        tab.ready_probe = tab.wait_ready(mode, policy, &mut on_stage)?;
         if reset_reused && mode != ChatSessionMode::Continue {
-            tab.ready_probe = tab.reset_in_tab_to_new_chat(mode == ChatSessionMode::NewChat)?;
+            tab.ready_probe = tab.reset_in_tab_to_new_chat(mode, policy, &mut on_stage)?;
         }
         if mode == ChatSessionMode::NewChat
             && tab.ready_probe["response_count"].as_u64().unwrap_or(0) != 0
@@ -1795,5 +1898,113 @@ mod tests {
         assert_eq!(eval_count.load(Ordering::SeqCst), 4);
         drop(tab);
         server.join();
+    }
+
+    #[test]
+    fn web_chat_does_not_reload_when_models_control_not_required() {
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let r = reloads.clone();
+        let server = MockCdpServer::start(1, Duration::from_secs(4), move |request, _| {
+            if request["method"] == "Page.reload" {
+                r.fetch_add(1, Ordering::SeqCst);
+                json!({"id": request["id"], "result": {}})
+            } else if request["method"] == "Runtime.evaluate" {
+                json!({
+                    "id": request["id"],
+                    "result": {"result": {"type": "object", "value": {
+                        "ready": true, "editor": true, "models": false,
+                        "signed_in": true, "verification": false,
+                        "url": "https://claude.ai/new", "response_count": 0
+                    }}}
+                })
+            } else {
+                json!({"id": request["id"], "result": {}})
+            }
+        });
+        let target = server.target("claude-tab", "https://claude.ai/new");
+        let cfg = test_web_chat_config();
+        assert!(!cfg.requires_models_control);
+        let tab = WebChatTab::attach_inner(
+            server.port,
+            target,
+            ChatSessionMode::NewChat,
+            false,
+            cfg,
+            CancelToken::new(),
+            Instant::now() + Duration::from_secs(5),
+            false,
+            crate::gemini::ReadinessPolicy {
+                reload_after: Duration::from_millis(50),
+                warn_after: Duration::from_secs(5),
+                min_deadline_for_reload: Duration::from_millis(200),
+                ..crate::gemini::ReadinessPolicy::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(reloads.load(Ordering::SeqCst), 0);
+        assert_eq!(tab.initial_probe()["editor"], true);
+        drop(tab);
+        server.join();
+    }
+
+    #[test]
+    fn web_chat_reloads_once_when_models_control_required_and_emits_warning_on_stall() {
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let r = reloads.clone();
+        let server = MockCdpServer::start(1, Duration::from_secs(4), move |request, _| {
+            if request["method"] == "Page.reload" {
+                r.fetch_add(1, Ordering::SeqCst);
+                json!({"id": request["id"], "result": {}})
+            } else if request["method"] == "Runtime.evaluate" {
+                json!({
+                    "id": request["id"],
+                    "result": {"result": {"type": "object", "value": {
+                        "ready": true, "editor": true, "models": false,
+                        "signed_in": true, "verification": false,
+                        "url": "https://claude.ai/new", "response_count": 0
+                    }}}
+                })
+            } else {
+                json!({"id": request["id"], "result": {}})
+            }
+        });
+        let target = server.target("claude-tab", "https://claude.ai/new");
+        let mut cfg = (*test_web_chat_config()).clone();
+        cfg.requires_models_control = true;
+        let mut stages: Vec<(String, String)> = Vec::new();
+        let mut on_stage = |stage: &str, detail: &str| {
+            stages.push((stage.to_owned(), detail.to_owned()));
+        };
+        let err = WebChatTab::attach_inner(
+            server.port,
+            target,
+            ChatSessionMode::NewChat,
+            false,
+            Arc::new(cfg),
+            CancelToken::new(),
+            Instant::now() + Duration::from_millis(900),
+            false,
+            crate::gemini::ReadinessPolicy {
+                reload_after: Duration::from_millis(100),
+                warn_after: Duration::from_millis(250),
+                min_deadline_for_reload: Duration::from_millis(200),
+                ..crate::gemini::ReadinessPolicy::default()
+            },
+            Some(&mut on_stage),
+        )
+        .err()
+        .unwrap();
+        server.join();
+        assert!(err.contains("models=false"), "unexpected err: {err}");
+        assert_eq!(reloads.load(Ordering::SeqCst), 1);
+        assert!(stages.iter().any(|(s, _)| s == "reloading_tab"));
+        let warnings: Vec<&String> = stages
+            .iter()
+            .filter(|(s, _)| s == "browser_warning")
+            .map(|(_, d)| d)
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("/account view"), "{warnings:?}");
     }
 }

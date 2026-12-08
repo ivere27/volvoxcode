@@ -665,8 +665,11 @@ impl ManifestWebProvider {
         };
         session.target_id = Some(target.id.clone());
         store.put("local", "session", &session.id, session)?;
+        let mut on_stage = |stage: &str, detail: &str| {
+            let _ = emit("browser_stage", json!({"stage": stage, "detail": detail}));
+        };
         let mut tab = if reused {
-            WebChatTab::attach_reused(
+            WebChatTab::attach_reused_with_stage(
                 host.port,
                 target,
                 mode,
@@ -674,9 +677,10 @@ impl ManifestWebProvider {
                 cancel.clone(),
                 deadline,
                 request.generate_image,
+                &mut on_stage,
             )
         } else {
-            WebChatTab::attach(
+            WebChatTab::attach_with_stage(
                 host.port,
                 target,
                 mode,
@@ -684,6 +688,7 @@ impl ManifestWebProvider {
                 cancel.clone(),
                 deadline,
                 request.generate_image,
+                &mut on_stage,
             )
         }
         .map_err(|e| ServiceError::backend(e, false))?;
