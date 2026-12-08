@@ -282,7 +282,7 @@ impl WebChatTab {
         &mut self,
         mode: ChatSessionMode,
         policy: crate::gemini::ReadinessPolicy,
-        on_stage: &mut Option<&mut dyn FnMut(&str, &str)>,
+        on_stage: &mut Option<crate::gemini::StageCallback<'_>>,
     ) -> Result<Value, String> {
         const VERIFICATION_GRACE: Duration = Duration::from_secs(6);
         let mut last_probe = Value::Null;
@@ -398,7 +398,7 @@ impl WebChatTab {
         &mut self,
         mode: ChatSessionMode,
         policy: crate::gemini::ReadinessPolicy,
-        on_stage: &mut Option<&mut dyn FnMut(&str, &str)>,
+        on_stage: &mut Option<crate::gemini::StageCallback<'_>>,
     ) -> Result<Value, String> {
         let want_persistent = mode == ChatSessionMode::NewChat;
         let is_clean = |tab: &Self, probe: &Value| {
@@ -572,7 +572,7 @@ impl WebChatTab {
         deadline: Instant,
         capture_media: bool,
         policy: crate::gemini::ReadinessPolicy,
-        mut on_stage: Option<&mut dyn FnMut(&str, &str)>,
+        mut on_stage: Option<crate::gemini::StageCallback<'_>>,
     ) -> Result<Self, String> {
         let cdp = CdpClient::connect(port, &browser_host::ws_path_from_url(&target.ws_url)?)?;
         let network = cdp.subscribe();

@@ -253,6 +253,8 @@ impl Default for ReadinessPolicy {
     }
 }
 
+pub(crate) type StageCallback<'a> = &'a mut dyn FnMut(&str, &str);
+
 pub(crate) struct ReadinessWatch {
     wait_started: Instant,
     policy: ReadinessPolicy,
@@ -283,7 +285,7 @@ impl ReadinessWatch {
     pub(crate) fn maybe_emit_warning(
         &mut self,
         last_probe: &Value,
-        on_stage: &mut Option<&mut dyn FnMut(&str, &str)>,
+        on_stage: &mut Option<StageCallback<'_>>,
     ) {
         if !self.warned_slow_readiness && self.wait_started.elapsed() >= self.policy.warn_after {
             self.warned_slow_readiness = true;
@@ -619,7 +621,7 @@ impl GeminiTab {
         &mut self,
         mode: ChatSessionMode,
         policy: ReadinessPolicy,
-        on_stage: &mut Option<&mut dyn FnMut(&str, &str)>,
+        on_stage: &mut Option<StageCallback<'_>>,
     ) -> Result<Value, String> {
         const VERIFICATION_GRACE: Duration = Duration::from_secs(6);
         let mut last_probe = Value::Null;
@@ -731,7 +733,7 @@ impl GeminiTab {
         &mut self,
         mode: ChatSessionMode,
         policy: ReadinessPolicy,
-        on_stage: &mut Option<&mut dyn FnMut(&str, &str)>,
+        on_stage: &mut Option<StageCallback<'_>>,
     ) -> Result<Value, String> {
         let want_persistent = mode == ChatSessionMode::NewChat;
         let is_clean = |probe: &Value| {
@@ -810,7 +812,7 @@ impl GeminiTab {
         deadline: Instant,
         capture_media: bool,
         policy: ReadinessPolicy,
-        mut on_stage: Option<&mut dyn FnMut(&str, &str)>,
+        mut on_stage: Option<StageCallback<'_>>,
     ) -> Result<Self, String> {
         let cdp = CdpClient::connect(port, &browser_host::ws_path_from_url(&target.ws_url)?)?;
         let network = cdp.subscribe();
