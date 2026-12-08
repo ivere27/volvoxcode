@@ -130,7 +130,7 @@ impl State {
             .workspace
             .to_string_lossy()
             .into_owned();
-        let own_canon = std::fs::canonicalize(&self.session.options.workspace)
+        let own_canon = crate::domain::canonicalize_clean(&self.session.options.workspace)
             .ok()
             .map(|p| p.to_string_lossy().into_owned());
 

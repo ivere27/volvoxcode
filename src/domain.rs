@@ -33,6 +33,42 @@ pub fn now_ms() -> i64 {
         .unwrap_or_default()
         .as_millis() as i64
 }
+
+/// Strips Windows extended-length verbatim path prefixes (`\\?\C:\...` -> `C:\...`,
+/// `\\?\UNC\server\share` -> `\\server\share`) while leaving device/volume paths
+/// (`\\?\Volume{...}`), malformed drive-relative verbatim paths (`\\?\C:foo`),
+/// and non-Windows paths untouched.
+///
+/// Rust's `std::fs::canonicalize` always adds `\\?\` on Windows, which breaks
+/// Chrome's `--user-data-dir` / `DOM.setFileInputFiles` and leaks `\\?\C:\...`
+/// paths into `VOLVOXCODE_HOME`, config files, and the TUI status bar.
+pub fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path;
+    };
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest.len() >= 4 && rest.as_bytes()[..4].eq_ignore_ascii_case(b"UNC\\") {
+            return PathBuf::from(format!(r"\\{}", &rest[4..]));
+        }
+        let bytes = rest.as_bytes();
+        // Only strip for standard drive-root/absolute paths (`C:` or `C:\...`),
+        // not Win32 device/volume namespaces (`\\?\Volume{...}`) or drive-relative
+        // forms (`\\?\C:foo`).
+        if bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes.len() == 2 || bytes[2] == b'\\')
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+/// Canonicalizes `path` and removes any Windows `\\?\` verbatim prefix.
+pub fn canonicalize_clean(path: &std::path::Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(strip_windows_verbatim_prefix)
+}
 pub fn digest(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
@@ -1694,4 +1730,46 @@ pub struct WebHistoryScope {
 pub struct RuntimeSelection {
     pub model: Option<String>,
     pub thinking: Option<String>,
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::strip_windows_verbatim_prefix;
+    use std::path::PathBuf;
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_unc_and_edge_cases() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\egnes\.volvoxcode")),
+            PathBuf::from(r"C:\Users\egnes\.volvoxcode")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:")),
+            PathBuf::from(r"C:")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:foo")),
+            PathBuf::from(r"\\?\C:foo")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\volvoxcode")),
+            PathBuf::from(r"\\server\share\volvoxcode")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\unc\server\share\volvoxcode")),
+            PathBuf::from(r"\\server\share\volvoxcode")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\Volume{1234-5678}\data")),
+            PathBuf::from(r"\\?\Volume{1234-5678}\data")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"C:\Users\egnes")),
+            PathBuf::from(r"C:\Users\egnes")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from("/home/egnes/.volvoxcode")),
+            PathBuf::from("/home/egnes/.volvoxcode")
+        );
+    }
 }

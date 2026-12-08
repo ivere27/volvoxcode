@@ -126,8 +126,10 @@ impl Paths {
     fn new() -> Result<Self> {
         let directory = crate::cli::app_dir().join("run");
         private_directory(&directory)?;
-        let directory = fs::canonicalize(directory).map_err(ServiceError::storage)?;
-        let home = fs::canonicalize(crate::cli::app_dir()).map_err(ServiceError::storage)?;
+        let directory =
+            crate::domain::canonicalize_clean(&directory).map_err(ServiceError::storage)?;
+        let home = crate::domain::canonicalize_clean(&crate::cli::app_dir())
+            .map_err(ServiceError::storage)?;
         let endpoint = platform::endpoint(&home, &directory)?;
         Ok(Self {
             directory,
@@ -161,8 +163,8 @@ fn configuration(connection: &Connection) -> pb::ConnectClientRequest {
             endpoint: endpoint.clone(),
             token: token.clone(),
             ca_file: ca_file.as_ref().map(|path| {
-                fs::canonicalize(path)
-                    .unwrap_or_else(|_| path.clone())
+                crate::domain::canonicalize_clean(path)
+                    .unwrap_or_else(|_| crate::domain::strip_windows_verbatim_prefix(path.clone()))
                     .to_string_lossy()
                     .into_owned()
             }),
@@ -255,7 +257,8 @@ async fn ensure(paths: &Paths) -> Result<()> {
             // VOLVOXCODE_HOME may have been relative to the invoking terminal.
             command.env(
                 "VOLVOXCODE_HOME",
-                fs::canonicalize(crate::cli::app_dir()).map_err(ServiceError::storage)?,
+                crate::domain::canonicalize_clean(&crate::cli::app_dir())
+                    .map_err(ServiceError::storage)?,
             );
             platform::detach(&mut command);
             child = Some(command.spawn().map_err(ServiceError::storage)?);

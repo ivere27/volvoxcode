@@ -656,7 +656,8 @@ pub fn attach(store: &Store, account_id: &str, port: u16) -> Result<BrowserStatu
     }
     account.browser = Some(AccountBrowser::external(
         port,
-        std::fs::canonicalize(&running.user_data_dir).map_err(ServiceError::storage)?,
+        crate::domain::canonicalize_clean(std::path::Path::new(&running.user_data_dir))
+            .map_err(ServiceError::storage)?,
         Some(running.profile_dir),
     ));
     // Switching to an external browser profile unbinds the prior profile's identity so

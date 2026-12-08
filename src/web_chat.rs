@@ -741,7 +741,7 @@ impl WebChatTab {
             return Err(format!("maximum {} attachments", crate::input::MAX_FILES));
         }
         for file in files {
-            let file = std::fs::canonicalize(file).map_err(|e| e.to_string())?;
+            let file = crate::domain::canonicalize_clean(file).map_err(|e| e.to_string())?;
             let name = file
                 .file_name()
                 .ok_or("missing filename")?
