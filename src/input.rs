@@ -96,14 +96,23 @@ pub(crate) struct GlobResolution {
     pub skipped: usize,
 }
 
+pub(crate) struct GlobPreview {
+    pub files: Vec<String>,
+    pub total_matched: usize,
+    pub truncated: bool,
+}
+
 const MAX_GLOB_WALK_ENTRIES: usize = 25_000;
+pub(crate) const GLOB_PREVIEW_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+pub(crate) const MAX_GLOB_PREVIEW_FILES: usize = MAX_FILES;
 
 fn resolve_glob_files_internal(
     workspace: &Path,
     raw_pattern: &str,
     cancel: Option<(&std::sync::atomic::AtomicU64, u64)>,
     preview_only: bool,
-) -> Option<GlobResolution> {
+    deadline: Option<std::time::Instant>,
+) -> Option<(GlobResolution, Vec<String>, bool)> {
     let is_cancelled = || {
         cancel.is_some_and(|(counter, id)| counter.load(std::sync::atomic::Ordering::Relaxed) != id)
     };
@@ -116,19 +125,27 @@ fn resolve_glob_files_internal(
         || pattern.starts_with("~/")
         || pattern.split('/').any(|s| s == "..")
     {
-        return Some(GlobResolution {
-            files: Vec::new(),
-            total_matched: 0,
-            skipped: 0,
-        });
+        return Some((
+            GlobResolution {
+                files: Vec::new(),
+                total_matched: 0,
+                skipped: 0,
+            },
+            Vec::new(),
+            false,
+        ));
     }
     let pat_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
     if pat_segs.is_empty() {
-        return Some(GlobResolution {
-            files: Vec::new(),
-            total_matched: 0,
-            skipped: 0,
-        });
+        return Some((
+            GlobResolution {
+                files: Vec::new(),
+                total_matched: 0,
+                skipped: 0,
+            },
+            Vec::new(),
+            false,
+        ));
     }
     let first_wild = pat_segs
         .iter()
@@ -144,11 +161,15 @@ fn resolve_glob_files_internal(
         workspace.to_path_buf()
     };
     if !walk_root.exists() {
-        return Some(GlobResolution {
-            files: Vec::new(),
-            total_matched: 0,
-            skipped: 0,
-        });
+        return Some((
+            GlobResolution {
+                files: Vec::new(),
+                total_matched: 0,
+                skipped: 0,
+            },
+            Vec::new(),
+            false,
+        ));
     }
     let has_globstar = pat_segs.contains(&"**");
     let include_hidden = pat_segs.iter().any(|s| s.starts_with('.'));
@@ -187,15 +208,24 @@ fn resolve_glob_files_internal(
     });
 
     let mut matched: Vec<(String, PathBuf)> = Vec::new();
+    let mut preview_rel: Vec<String> = Vec::new();
     let mut total_matched = 0usize;
     let mut skipped = 0usize;
     let mut visited = 0usize;
+    let mut truncated = false;
     for entry in builder.build().flatten() {
         visited += 1;
-        if visited.is_multiple_of(128) && is_cancelled() {
-            return None;
+        if visited.is_multiple_of(128) {
+            if is_cancelled() {
+                return None;
+            }
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                truncated = true;
+                break;
+            }
         }
         if visited > MAX_GLOB_WALK_ENTRIES {
+            truncated = true;
             break;
         }
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
@@ -225,7 +255,11 @@ fn resolve_glob_files_internal(
             continue;
         }
         total_matched += 1;
-        if !preview_only && total_matched <= MAX_FILES {
+        if preview_only {
+            if preview_rel.len() < MAX_GLOB_PREVIEW_FILES {
+                preview_rel.push(rel_str);
+            }
+        } else if total_matched <= MAX_FILES {
             if let Ok(canon) = entry.path().canonicalize() {
                 matched.push((rel_str, canon));
             }
@@ -234,12 +268,29 @@ fn resolve_glob_files_internal(
     if is_cancelled() {
         return None;
     }
+    if preview_only {
+        preview_rel.sort();
+        preview_rel.dedup();
+        return Some((
+            GlobResolution {
+                files: Vec::new(),
+                total_matched,
+                skipped,
+            },
+            preview_rel,
+            truncated,
+        ));
+    }
     if total_matched > MAX_FILES {
-        return Some(GlobResolution {
-            files: Vec::new(),
-            total_matched,
-            skipped,
-        });
+        return Some((
+            GlobResolution {
+                files: Vec::new(),
+                total_matched,
+                skipped,
+            },
+            Vec::new(),
+            truncated,
+        ));
     }
     matched.sort_by(|a, b| a.0.cmp(&b.0));
     let mut files = Vec::with_capacity(matched.len());
@@ -248,19 +299,40 @@ fn resolve_glob_files_internal(
             files.push(path);
         }
     }
-    Some(GlobResolution {
-        files,
-        total_matched,
-        skipped,
-    })
+    Some((
+        GlobResolution {
+            files,
+            total_matched,
+            skipped,
+        },
+        Vec::new(),
+        truncated,
+    ))
 }
 
 pub(crate) fn resolve_glob_files(workspace: &Path, raw_pattern: &str) -> GlobResolution {
-    resolve_glob_files_internal(workspace, raw_pattern, None, false).unwrap_or(GlobResolution {
-        files: Vec::new(),
-        total_matched: 0,
-        skipped: 0,
-    })
+    resolve_glob_files_internal(workspace, raw_pattern, None, false, None)
+        .map(|(res, _, _)| res)
+        .unwrap_or(GlobResolution {
+            files: Vec::new(),
+            total_matched: 0,
+            skipped: 0,
+        })
+}
+
+pub(crate) fn preview_glob(
+    workspace: &Path,
+    raw_pattern: &str,
+    cancel: Option<(&std::sync::atomic::AtomicU64, u64)>,
+) -> Option<GlobPreview> {
+    let deadline = Some(std::time::Instant::now() + GLOB_PREVIEW_TIMEOUT);
+    resolve_glob_files_internal(workspace, raw_pattern, cancel, true, deadline).map(
+        |(res, files, truncated)| GlobPreview {
+            files,
+            total_matched: res.total_matched,
+            truncated,
+        },
+    )
 }
 
 pub(crate) fn preview_glob_count(
@@ -268,7 +340,7 @@ pub(crate) fn preview_glob_count(
     raw_pattern: &str,
     cancel: Option<(&std::sync::atomic::AtomicU64, u64)>,
 ) -> Option<usize> {
-    resolve_glob_files_internal(workspace, raw_pattern, cancel, true).map(|res| res.total_matched)
+    preview_glob(workspace, raw_pattern, cancel).map(|p| p.total_matched)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -590,7 +662,7 @@ pub(crate) fn sanitize_pathspec_slug(ps: &str) -> String {
     slug.trim_end_matches('-').to_owned()
 }
 
-fn validate_git_pathspec(raw: &str) -> Result<String> {
+pub(crate) fn validate_git_pathspec(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(ServiceError::invalid("empty git pathspec"));
@@ -626,6 +698,17 @@ pub fn git_diff_file(workspace: &Path, staged: bool) -> Result<PathBuf> {
     git_diff_file_with_pathspec(workspace, staged, None)
 }
 
+pub(crate) fn git_pathspec_mode_flag(pathspec: Option<&str>) -> Option<&'static str> {
+    let ps = pathspec?;
+    if ps.starts_with(":(") {
+        None
+    } else if is_glob_pattern(ps) {
+        Some("--glob-pathspecs")
+    } else {
+        Some("--literal-pathspecs")
+    }
+}
+
 fn git_diff_file_with_pathspec(
     workspace: &Path,
     staged: bool,
@@ -636,11 +719,15 @@ fn git_diff_file_with_pathspec(
         .filter(|s| !s.is_empty())
         .map(|s| format!("-{s}"))
         .unwrap_or_default();
-    let mut args: Vec<&str> = if staged {
-        vec!["diff", "--staged", "--no-color", "--no-ext-diff"]
+    let mut args: Vec<&str> = Vec::new();
+    if let Some(flag) = git_pathspec_mode_flag(pathspec) {
+        args.push(flag);
+    }
+    if staged {
+        args.extend(["diff", "--staged", "--no-color", "--no-ext-diff"]);
     } else {
-        vec!["diff", "--no-color", "--no-ext-diff"]
-    };
+        args.extend(["diff", "--no-color", "--no-ext-diff"]);
+    }
     if let Some(ps) = pathspec {
         args.push("--");
         args.push(ps);
@@ -710,19 +797,25 @@ fn git_commit_patch_for_sha(
     full_sha: &str,
     pathspec: Option<&str>,
 ) -> Result<PathBuf> {
+    let mode_flag = git_pathspec_mode_flag(pathspec);
     if let Some(ps) = pathspec {
+        let mut check_args: Vec<&str> = Vec::new();
+        if let Some(flag) = mode_flag {
+            check_args.push(flag);
+        }
+        check_args.extend([
+            "show",
+            "--name-only",
+            "--format=",
+            "-m",
+            "--first-parent",
+            full_sha,
+            "--",
+            ps,
+        ]);
         let check = std::process::Command::new("git")
             .current_dir(workspace)
-            .args([
-                "show",
-                "--name-only",
-                "--format=",
-                "-m",
-                "--first-parent",
-                full_sha,
-                "--",
-                ps,
-            ])
+            .args(&check_args)
             .output()
             .map_err(|e| ServiceError::invalid(format!("git command failed: {e}")))?;
         if check.status.success() && String::from_utf8_lossy(&check.stdout).trim().is_empty() {
@@ -738,14 +831,18 @@ fn git_commit_patch_for_sha(
         .map(|s| format!("-{s}"))
         .unwrap_or_default();
     let filename = format!("git-{short}{suffix}.patch");
-    let mut args = vec![
+    let mut args: Vec<&str> = Vec::new();
+    if let Some(flag) = mode_flag {
+        args.push(flag);
+    }
+    args.extend([
         "show",
         "-m",
         "--first-parent",
         "--no-color",
         "--no-ext-diff",
         full_sha,
-    ];
+    ]);
     if let Some(ps) = pathspec {
         args.push("--");
         args.push(ps);
@@ -1219,11 +1316,31 @@ fn prepare_internal(
                     .find(char::is_whitespace)
                     .map(|n| 1 + n)
                     .unwrap_or(line.len() - pos);
-                // Never cross into a pasted range.
-                for (rel_i, _) in line[pos + 1..pos + end_rel].char_indices() {
-                    if is_literal(offset + pos + 1 + rel_i) {
-                        end_rel = 1 + rel_i;
-                        break;
+                let mut pasted_file_override: Option<PathBuf> = None;
+                // If the user typed `@` and immediately pasted a single-line file path containing
+                // spaces (e.g. `@` + paste `my notes.md`), resolve the whole pasted path if it exists.
+                if let Some(p_idx) = literal_index_at(offset + pos + 1) {
+                    let paste_range = &literals[p_idx];
+                    if paste_range.start == offset + pos + 1
+                        && paste_range.end <= offset + line.len()
+                    {
+                        let paste_end_rel = paste_range.end - offset - pos;
+                        let candidate = &line[pos + 1..pos + paste_end_rel];
+                        let next_is_boundary = line[pos + paste_end_rel..]
+                            .chars()
+                            .next()
+                            .is_none_or(char::is_whitespace);
+                        if paste_end_rel > end_rel
+                            && next_is_boundary
+                            && !candidate.contains(['\n', '\r'])
+                            && !candidate.starts_with("git:")
+                            && !candidate.starts_with("thoughts:")
+                        {
+                            if let Ok(resolved_path) = file(workspace, Path::new(candidate)) {
+                                end_rel = paste_end_rel;
+                                pasted_file_override = Some(resolved_path);
+                            }
+                        }
                     }
                 }
                 let path = &line[pos + 1..pos + end_rel];
@@ -1235,13 +1352,17 @@ fn prepare_internal(
                 }
                 let raw_mention = &line[pos..pos + end_rel];
                 let is_virtual_mention = path.starts_with("git:") || path.starts_with("thoughts:");
-                match resolve_mention_target(
-                    workspace,
-                    path,
-                    &mut git_cache,
-                    temp_files,
-                    &mut warnings,
-                ) {
+                let resolved = match pasted_file_override {
+                    Some(resolved_path) => Ok(resolved_path),
+                    None => resolve_mention_target(
+                        workspace,
+                        path,
+                        &mut git_cache,
+                        temp_files,
+                        &mut warnings,
+                    ),
+                };
+                match resolved {
                     Ok(resolved_path) => {
                         let mention_display = if is_virtual_mention {
                             path.to_owned()
@@ -2583,5 +2704,213 @@ fn other() -> i32 {
                 .iter()
                 .any(|w| w.contains("invalid git pathspec")));
         }
+    }
+
+    #[test]
+    fn git_mentions_support_glob_pathspecs_across_diff_staged_commit_and_plus() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init"]);
+        run(&["config", "user.name", "test"]);
+        run(&["config", "user.email", "test@example.com"]);
+        std::fs::create_dir_all(dir.path().join("docs/sub")).unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("routes/[id]")).unwrap();
+        std::fs::write(dir.path().join("A.md"), "# Root v1\n").unwrap();
+        std::fs::write(dir.path().join("docs/B.md"), "# Docs v1\n").unwrap();
+        std::fs::write(dir.path().join("docs/sub/C.md"), "# Sub v1\n").unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.path().join("routes/[id]/page.tsx"), "v1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "init"]);
+
+        // Modify all files (unstaged first)
+        std::fs::write(dir.path().join("A.md"), "# Root v2\n").unwrap();
+        std::fs::write(dir.path().join("docs/B.md"), "# Docs v2\n").unwrap();
+        std::fs::write(dir.path().join("docs/sub/C.md"), "# Sub v2\n").unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "fn main() { let _ = 1; }\n").unwrap();
+        std::fs::write(dir.path().join("routes/[id]/page.tsx"), "v2\n").unwrap();
+
+        let assert_patch = |prompt: &str, must_have: &[&str], must_not_have: &[&str]| {
+            let res = prepare(prompt, dir.path(), &[]).unwrap();
+            assert_eq!(
+                res.files.len(),
+                1,
+                "{prompt} should attach 1 patch, warnings={:?}",
+                res.warnings
+            );
+            let body = std::fs::read_to_string(&res.files[0]).unwrap();
+            for item in must_have {
+                assert!(body.contains(item), "{prompt} missing {item}\n{body}");
+            }
+            for item in must_not_have {
+                assert!(
+                    !body.contains(item),
+                    "{prompt} unexpectedly contained {item}\n{body}"
+                );
+            }
+            cleanup_temp_files(&res.temp_files);
+        };
+
+        // Unstaged diff & diff+
+        for mention in ["@[git:diff *.md]", "@[git:diff+ *.md]"] {
+            assert_patch(
+                mention,
+                &["A.md"],
+                &["docs/B.md", "docs/sub/C.md", "src/lib.rs"],
+            );
+        }
+        for mention in ["@[git:diff **/*.md]", "@[git:diff+ **/*.md]"] {
+            assert_patch(
+                mention,
+                &["A.md", "docs/B.md", "docs/sub/C.md"],
+                &["src/lib.rs"],
+            );
+        }
+
+        // Stage all changes and test staged & staged+
+        run(&["add", "."]);
+        for mention in ["@[git:staged *.md]", "@[git:staged+ *.md]"] {
+            assert_patch(
+                mention,
+                &["A.md"],
+                &["docs/B.md", "docs/sub/C.md", "src/lib.rs"],
+            );
+        }
+        for mention in ["@[git:staged docs/*.md]", "@[git:staged+ docs/*.md]"] {
+            assert_patch(
+                mention,
+                &["docs/B.md"],
+                &["A.md", "docs/sub/C.md", "src/lib.rs"],
+            );
+        }
+        for mention in ["@[git:staged docs/**/*.md]", "@[git:staged+ docs/**/*.md]"] {
+            assert_patch(
+                mention,
+                &["docs/B.md", "docs/sub/C.md"],
+                &["A.md", "src/lib.rs"],
+            );
+        }
+        // Literal bracket path still works without glob interpretation
+        for mention in [
+            "@[git:staged routes/[id]/page.tsx]",
+            "@[git:staged+ routes/[id]/page.tsx]",
+        ] {
+            assert_patch(mention, &["routes/[id]/page.tsx"], &["A.md", "docs/B.md"]);
+        }
+
+        // Commit (`head` and explicit commit SHA), both with and without `+`
+        run(&["commit", "-m", "update docs and routes"]);
+        let sha_out = std::process::Command::new("git")
+            .args(["rev-parse", "--short", "HEAD"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let sha = String::from_utf8_lossy(&sha_out.stdout).trim().to_owned();
+
+        for mention in [
+            "@[git:head *.md]".to_owned(),
+            "@[git:head+ *.md]".to_owned(),
+            format!("@[git:{sha} *.md]"),
+            format!("@[git:{sha}+ *.md]"),
+        ] {
+            assert_patch(
+                &mention,
+                &["A.md"],
+                &["docs/B.md", "docs/sub/C.md", "src/lib.rs"],
+            );
+        }
+        for mention in [
+            format!("@[git:{sha} docs/*.md]"),
+            format!("@[git:{sha}+ docs/*.md]"),
+        ] {
+            assert_patch(
+                &mention,
+                &["docs/B.md"],
+                &["A.md", "docs/sub/C.md", "src/lib.rs"],
+            );
+        }
+        for mention in [
+            format!("@[git:{sha} **/*.md]"),
+            format!("@[git:{sha}+ **/*.md]"),
+        ] {
+            assert_patch(
+                &mention,
+                &["A.md", "docs/B.md", "docs/sub/C.md"],
+                &["src/lib.rs"],
+            );
+        }
+    }
+
+    #[test]
+    fn typed_at_followed_by_pasted_path_attaches_and_promotes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a/b")).unwrap();
+        std::fs::write(dir.path().join("a/b/c.d"), "hello").unwrap();
+        std::fs::write(dir.path().join("my notes.md"), "spaced").unwrap();
+
+        // 1. Typed `@` + pasted `a/b/c.d` + space + prompt text
+        let text = "@a/b/c.d explain this";
+        let pasted_range = 1..8; // "a/b/c.d"
+        let prepared =
+            prepare_with_literals(text, dir.path(), &[], std::slice::from_ref(&pasted_range))
+                .unwrap();
+        assert_eq!(prepared.files.len(), 1);
+        assert_eq!(prepared.text, "[Attached file: c.d] explain this");
+        assert_eq!(prepared.display_text, "@[a/b/c.d] explain this");
+        assert_eq!(prepared.promotions, vec![0..8]);
+        assert!(prepared.warnings.is_empty());
+
+        // 2. Typed `@` + pasted single-line path with spaces
+        let spaced_text = "@my notes.md summarize";
+        let spaced_paste = 1..12; // "my notes.md"
+        let spaced = prepare_with_literals(
+            spaced_text,
+            dir.path(),
+            &[],
+            std::slice::from_ref(&spaced_paste),
+        )
+        .unwrap();
+        assert_eq!(spaced.files.len(), 1);
+        assert_eq!(spaced.text, "[Attached file: my notes.md] summarize");
+        assert_eq!(spaced.display_text, "@[my notes.md] summarize");
+        assert_eq!(spaced.promotions, vec![0..12]);
+
+        // 3. `@` inside pasted text is still ignored
+        let all_pasted = "@a/b/c.d explain this";
+        let all_range = 0..all_pasted.len();
+        let ignored = prepare_with_literals(
+            all_pasted,
+            dir.path(),
+            &[],
+            std::slice::from_ref(&all_range),
+        )
+        .unwrap();
+        assert!(ignored.files.is_empty());
+        assert_eq!(ignored.text, all_pasted);
+        assert!(ignored.promotions.is_empty());
+        assert!(ignored.warnings.is_empty());
+
+        // 4. Typed `@` + pasted non-existent path stays literal silently
+        let missing_text = "@no/such.file explain";
+        let missing_paste = 1..13;
+        let missing = prepare_with_literals(
+            missing_text,
+            dir.path(),
+            &[],
+            std::slice::from_ref(&missing_paste),
+        )
+        .unwrap();
+        assert!(missing.files.is_empty());
+        assert_eq!(missing.text, missing_text);
+        assert!(missing.promotions.is_empty());
+        assert!(missing.warnings.is_empty());
     }
 }

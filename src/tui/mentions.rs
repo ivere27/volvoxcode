@@ -365,7 +365,6 @@ pub(super) fn parse_at_cursor(editor: &Editor) -> Option<MentionQuery> {
     }
     let line_start = prefix.rfind('\n').map_or(0, |idx| idx + 1);
     let line_prefix = &prefix[line_start..];
-    let in_paste = editor.is_literal_before_cursor();
 
     for (rel_i, ch) in line_prefix.char_indices().rev() {
         if ch != '@' {
@@ -406,12 +405,13 @@ pub(super) fn parse_at_cursor(editor: &Editor) -> Option<MentionQuery> {
                 bracketed: true,
             });
         }
-        if !in_paste && crate::input::is_mention_boundary(before) {
+        let at_pos = line_start + rel_i;
+        if !editor.is_literal_at(at_pos) && crate::input::is_mention_boundary(before) {
             if after.starts_with('@') || after.contains(char::is_whitespace) {
                 return None;
             }
             return Some(MentionQuery {
-                start: line_start + rel_i,
+                start: at_pos,
                 end: editor.cursor,
                 query: after.to_owned(),
                 bracketed: false,
@@ -717,6 +717,99 @@ fn resolve_git_mention_spec_entry(workspace: &Path, spec: &str) -> Option<GitCom
     resolve_git_ref_entry(workspace, rev)
 }
 
+const GIT_GLOB_PREVIEW_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+const GIT_GLOB_PREVIEW_MAX_STDOUT: usize = 256 * 1024;
+const MAX_GIT_GLOB_PREVIEW_FILES: usize = 50;
+
+struct GitGlobPreview {
+    files: Vec<String>,
+    total_matched: usize,
+    truncated: bool,
+    timed_out: bool,
+}
+
+fn git_glob_preview_files(
+    workspace: &Path,
+    base: &str,
+    raw_pathspec: &str,
+) -> Option<GitGlobPreview> {
+    let ps = crate::input::validate_git_pathspec(raw_pathspec).ok()?;
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(workspace);
+    if let Some(flag) = crate::input::git_pathspec_mode_flag(Some(&ps)) {
+        cmd.arg(flag);
+    }
+    cmd.args(["-c", "core.quotePath=false"]);
+    let base_lower = base.to_ascii_lowercase();
+    match base_lower.as_str() {
+        "diff" | "diff+" => {
+            cmd.args(["diff", "--name-only", "--relative", "--", &ps]);
+        }
+        "staged" | "staged+" => {
+            cmd.args(["diff", "--cached", "--name-only", "--relative", "--", &ps]);
+        }
+        _ => {
+            let rev = base.strip_suffix('+').unwrap_or(base);
+            if rev.is_empty() || rev.starts_with('-') || rev.chars().any(char::is_control) {
+                return None;
+            }
+            let normalized = crate::input::normalize_git_rev(rev);
+            cmd.args([
+                "show",
+                "--name-only",
+                "--relative",
+                "--format=",
+                "-m",
+                "--first-parent",
+                normalized.as_ref(),
+                "--",
+                &ps,
+            ]);
+        }
+    }
+    let output = crate::tree_sitter_diff::run_cmd_with_timeout(
+        cmd,
+        GIT_GLOB_PREVIEW_TIMEOUT,
+        Some(GIT_GLOB_PREVIEW_MAX_STDOUT),
+    )
+    .ok()?;
+    if output.timed_out {
+        return Some(GitGlobPreview {
+            files: Vec::new(),
+            total_matched: 0,
+            truncated: true,
+            timed_out: true,
+        });
+    }
+    if !output.status.is_some_and(|s| s.success()) {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut files = Vec::new();
+    let mut total_matched = 0usize;
+    let mut lines = stdout.lines().peekable();
+    while let Some(line) = lines.next() {
+        // When stdout hit the byte cap, drop the potentially partial final line.
+        if output.truncated && lines.peek().is_none() {
+            break;
+        }
+        let path = line.trim();
+        if path.is_empty() {
+            continue;
+        }
+        total_matched += 1;
+        if files.len() < MAX_GIT_GLOB_PREVIEW_FILES {
+            files.push(path.to_owned());
+        }
+    }
+    Some(GitGlobPreview {
+        files,
+        total_matched,
+        truncated: output.truncated,
+        timed_out: false,
+    })
+}
+
 fn git_diff_changed_dirs(workspace: &Path, staged: bool) -> (usize, Vec<(String, usize)>) {
     let mut cmd = std::process::Command::new("git");
     cmd.current_dir(workspace)
@@ -939,6 +1032,46 @@ pub(super) fn search_mentions_with_recent(
     let mut results: Vec<MentionMatch> = Vec::new();
 
     if let Some(git_prefix) = query.strip_prefix("git:") {
+        // Git glob preview: `@[git:staged+ *.md`, `@[git:diff **/*.md`, `@[git:head+ docs/*.md`, etc.
+        if let Some((raw_base, raw_rest)) = git_prefix.split_once(' ') {
+            let ps = raw_rest.trim();
+            if !raw_base.is_empty() && !ps.is_empty() && crate::input::is_glob_pattern(ps) {
+                if let Some(preview) = git_glob_preview_files(workspace, raw_base, ps) {
+                    if is_cancelled() {
+                        return None;
+                    }
+                    let detail = if preview.timed_out {
+                        "timed out".to_owned()
+                    } else if preview.truncated {
+                        format!("{}+ files · partial", preview.total_matched)
+                    } else if preview.total_matched == 1 {
+                        "1 file".to_owned()
+                    } else {
+                        format!("{} files", preview.total_matched)
+                    };
+                    let mut matches = Vec::with_capacity(1 + preview.files.len());
+                    matches.push(MentionMatch {
+                        display: format!("git:{raw_base} {ps}"),
+                        kind: MentionKind::Git,
+                        detail,
+                        score: 300_000,
+                        recent: false,
+                    });
+                    for (idx, file_path) in preview.files.into_iter().enumerate() {
+                        matches.push(MentionMatch {
+                            display: format!("git:{raw_base} {file_path}"),
+                            kind: MentionKind::Git,
+                            detail: "matched".to_owned(),
+                            score: 299_000 - idx as i64,
+                            recent: false,
+                        });
+                    }
+                    let total = 1 + preview.total_matched;
+                    return Some((matches, total));
+                }
+            }
+        }
+
         let (prefix_core, has_plus) = if let Some(p) = git_prefix.strip_suffix('+') {
             (p, true)
         } else {
@@ -1113,22 +1246,40 @@ pub(super) fn search_mentions_with_recent(
     // Glob preview: when the user types `*` or `?` in a non-virtual mention query.
     if !query.starts_with("thoughts:") && crate::input::is_glob_pattern(query) {
         let cancel_pair = cancel_counter.map(|c| (c, request_id));
-        let count = crate::input::preview_glob_count(workspace, query, cancel_pair)?;
+        let preview = crate::input::preview_glob(workspace, query, cancel_pair)?;
+        let count = preview.total_matched;
         let detail = if count > crate::input::MAX_FILES {
-            format!("{count} files · over limit")
+            if preview.truncated {
+                format!("{count}+ files · over limit")
+            } else {
+                format!("{count} files · over limit")
+            }
+        } else if preview.truncated {
+            format!("{count}+ files · partial")
         } else if count == 1 {
             "1 file".to_owned()
         } else {
             format!("{count} files")
         };
-        let matches = vec![MentionMatch {
+        let mut matches = Vec::with_capacity(1 + preview.files.len());
+        matches.push(MentionMatch {
             display: query.to_owned(),
             kind: MentionKind::File,
             detail,
             score: 300_000,
             recent: false,
-        }];
-        return Some((matches, 1));
+        });
+        for (idx, rel_path) in preview.files.into_iter().enumerate() {
+            matches.push(MentionMatch {
+                display: rel_path,
+                kind: MentionKind::File,
+                detail: "matched".to_owned(),
+                score: 299_000 - idx as i64,
+                recent: false,
+            });
+        }
+        let total = 1 + count;
+        return Some((matches, total));
     }
 
     if !query.starts_with("~/") {
@@ -2183,25 +2334,32 @@ mod tests {
         fs::write(root.join("proto/b.proto"), "syntax = \"proto3\";").unwrap();
         fs::write(root.join("proto/sub/c.proto"), "syntax = \"proto3\";").unwrap();
 
-        // `@[proto/*` previews direct match count.
+        // `@[proto/*` previews direct match count AND lists the matched files below it.
         let (preview, total) = search_mentions(&root, "proto/*", None, 1).unwrap();
-        assert_eq!(total, 1);
+        assert_eq!(total, 3);
+        assert_eq!(preview.len(), 3);
         assert_eq!(preview[0].display, "proto/*");
         assert_eq!(preview[0].detail, "2 files");
+        assert_eq!(preview[1].display, "proto/a.proto");
+        assert_eq!(preview[1].detail, "matched");
+        assert_eq!(preview[2].display, "proto/b.proto");
+        assert_eq!(preview[2].detail, "matched");
 
         // `@[proto/` directory drill-down exposes `proto/*` at the top.
         let (drill, _) = search_mentions(&root, "proto/", None, 2).unwrap();
         assert_eq!(drill[0].display, "proto/*");
         assert_eq!(drill[0].detail, "2 files");
 
-        // Over-limit glob shows `· over limit`.
+        // Over-limit glob shows `· over limit` and caps previewed files at MAX_GLOB_PREVIEW_FILES.
         fs::create_dir_all(root.join("big")).unwrap();
         for i in 0..=crate::input::MAX_FILES {
             fs::write(root.join(format!("big/f_{i:02}.txt")), "x").unwrap();
         }
-        let (over, _) = search_mentions(&root, "big/*", None, 3).unwrap();
+        let (over, over_total) = search_mentions(&root, "big/*", None, 3).unwrap();
         assert_eq!(over[0].display, "big/*");
         assert_eq!(over[0].detail, "31 files · over limit");
+        assert_eq!(over.len(), 1 + crate::input::MAX_GLOB_PREVIEW_FILES);
+        assert_eq!(over_total, 1 + 31);
 
         fs::remove_dir_all(&root).unwrap();
     }
@@ -2346,6 +2504,101 @@ mod tests {
         // Glob preview honors cancellation counter.
         let cancel = AtomicU64::new(99);
         assert!(search_mentions(&root, "proto/*", Some(&cancel), 1).is_none());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn parse_at_cursor_keeps_popup_after_typed_at_and_pasted_path_but_ignores_pasted_at() {
+        let mut editor = Editor::default();
+        editor.insert("@");
+        assert!(editor.paste("a/b/c.d"));
+        let parsed = parse_at_cursor(&editor).expect("popup should stay active for typed @");
+        assert_eq!(parsed.start, 0);
+        assert_eq!(parsed.end, 8);
+        assert_eq!(parsed.query, "a/b/c.d");
+        assert!(!parsed.bracketed);
+
+        let mut pasted_at = Editor::default();
+        assert!(pasted_at.paste("@a/b/c.d"));
+        assert!(
+            parse_at_cursor(&pasted_at).is_none(),
+            "@ inside pasted text must not open mention popup"
+        );
+    }
+
+    #[test]
+    fn git_glob_preview_lists_matching_files_for_diff_staged_and_commit() {
+        let root = temp_workspace("git-glob-preview");
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init"]);
+        run(&["config", "user.name", "test"]);
+        run(&["config", "user.email", "test@example.com"]);
+        fs::create_dir_all(root.join("docs/sub")).unwrap();
+        fs::write(root.join("A.md"), "v1\n").unwrap();
+        fs::write(root.join("docs/B.md"), "v1\n").unwrap();
+        fs::write(root.join("docs/sub/C.md"), "v1\n").unwrap();
+        fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "init"]);
+
+        // Unstaged changes
+        fs::write(root.join("A.md"), "v2\n").unwrap();
+        fs::write(root.join("docs/B.md"), "v2\n").unwrap();
+        fs::write(root.join("docs/sub/C.md"), "v2\n").unwrap();
+        fs::write(root.join("main.rs"), "fn main() { let _ = 1; }\n").unwrap();
+
+        let (diff_root_md, total) = search_mentions(&root, "git:diff *.md", None, 1).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(diff_root_md[0].display, "git:diff *.md");
+        assert_eq!(diff_root_md[0].detail, "1 file");
+        assert_eq!(diff_root_md[1].display, "git:diff A.md");
+        assert_eq!(diff_root_md[1].detail, "matched");
+
+        // Staged changes
+        run(&["add", "."]);
+        let (staged_all_md, total_all) =
+            search_mentions(&root, "git:staged+ **/*.md", None, 2).unwrap();
+        assert_eq!(total_all, 4);
+        assert_eq!(staged_all_md[0].display, "git:staged+ **/*.md");
+        assert_eq!(staged_all_md[0].detail, "3 files");
+        let listed: Vec<&str> = staged_all_md[1..]
+            .iter()
+            .map(|m| m.display.as_str())
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                "git:staged+ A.md",
+                "git:staged+ docs/B.md",
+                "git:staged+ docs/sub/C.md",
+            ]
+        );
+
+        let (staged_docs_md, _) = search_mentions(&root, "git:staged+ docs/*.md", None, 3).unwrap();
+        assert_eq!(staged_docs_md[0].detail, "1 file");
+        assert_eq!(staged_docs_md[1].display, "git:staged+ docs/B.md");
+
+        // Commit changes
+        run(&["commit", "-m", "update markdown"]);
+        let (head_docs_md, _) = search_mentions(&root, "git:head+ docs/**/*.md", None, 4).unwrap();
+        assert_eq!(head_docs_md[0].display, "git:head+ docs/**/*.md");
+        assert_eq!(head_docs_md[0].detail, "2 files");
+        let head_listed: Vec<&str> = head_docs_md[1..]
+            .iter()
+            .map(|m| m.display.as_str())
+            .collect();
+        assert_eq!(
+            head_listed,
+            vec!["git:head+ docs/B.md", "git:head+ docs/sub/C.md"]
+        );
 
         fs::remove_dir_all(&root).unwrap();
     }

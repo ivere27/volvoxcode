@@ -306,10 +306,20 @@ fn unquote_c_style(s: &str) -> String {
 }
 
 fn git_cmd(repo_root: &Path) -> Command {
+    git_cmd_for_pathspec(repo_root, None)
+}
+
+fn git_cmd_for_pathspec(repo_root: &Path, pathspec: Option<&str>) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(repo_root);
+    let mode_flag = match pathspec {
+        Some(ps) => crate::input::git_pathspec_mode_flag(Some(ps)),
+        None => Some("--literal-pathspecs"),
+    };
+    if let Some(flag) = mode_flag {
+        cmd.arg(flag);
+    }
     cmd.args([
-        "--literal-pathspecs",
         "-c",
         "core.quotePath=false",
         "-c",
@@ -320,12 +330,12 @@ fn git_cmd(repo_root: &Path) -> Command {
     cmd
 }
 
-pub(super) struct TimedCmdOutput {
-    pub(super) status: Option<std::process::ExitStatus>,
-    pub(super) stdout: Vec<u8>,
-    pub(super) stderr: Vec<u8>,
-    pub(super) timed_out: bool,
-    pub(super) truncated: bool,
+pub(crate) struct TimedCmdOutput {
+    pub(crate) status: Option<std::process::ExitStatus>,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) timed_out: bool,
+    pub(crate) truncated: bool,
 }
 
 pub(super) fn read_stream_bounded<R: Read>(
@@ -373,7 +383,7 @@ pub(super) fn read_stream_bounded<R: Read>(
 }
 
 /// Runs `cmd` with a wall-clock timeout and optional stdout byte cap without pipe deadlocks.
-pub(super) fn run_cmd_with_timeout(
+pub(crate) fn run_cmd_with_timeout(
     mut cmd: Command,
     timeout: Duration,
     max_stdout_bytes: Option<usize>,

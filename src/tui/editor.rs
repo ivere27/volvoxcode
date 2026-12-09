@@ -112,12 +112,26 @@ impl Draft {
             }
             let promoted = format!("@[{}]", &self.text[range.start + 1..range.end]);
             self.text.replace_range(range.clone(), &promoted);
-            for paste in &mut self.pastes {
+            self.pastes.retain_mut(|paste| {
+                if paste.end <= range.start {
+                    return true;
+                }
                 if paste.start >= range.end {
                     paste.start += 2;
                     paste.end += 2;
+                    return true;
                 }
-            }
+                // Paste overlapped the promoted `@target` (e.g. typed `@` + pasted path):
+                // drop the promoted prefix and keep any trailing pasted text after `]`.
+                if paste.end > range.end {
+                    paste.start = range.end + 2;
+                    paste.end += 2;
+                    paste.folded = false;
+                    true
+                } else {
+                    false
+                }
+            });
         }
     }
 }
@@ -498,6 +512,9 @@ impl Editor {
             return true;
         }
         false
+    }
+    pub fn is_literal_at(&self, pos: usize) -> bool {
+        self.pastes.iter().any(|p| p.start <= pos && pos < p.end)
     }
     pub fn is_literal_before_cursor(&self) -> bool {
         self.cursor > 0
@@ -932,5 +949,32 @@ mod tests {
             .map(|s| s.text.as_str())
             .collect();
         assert_eq!(accent, vec!["@[real.txt]"]);
+    }
+
+    #[test]
+    fn apply_promotions_handles_overlapping_pasted_path_without_corrupting_offsets() {
+        // Case 1: typed `@` + pasted `a/b/c.d` + space + pasted `tail`
+        let mut editor = Editor::default();
+        editor.insert("@");
+        assert!(editor.paste("a/b/c.d"));
+        editor.insert(" ");
+        assert!(editor.paste("tail"));
+        let mut draft = editor.draft();
+        draft.apply_promotions(std::slice::from_ref(&(0..8)));
+        assert_eq!(draft.text, "@[a/b/c.d] tail");
+        let ranges = draft.literal_ranges();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(&draft.text[ranges[0].clone()], "tail");
+
+        // Case 2: typed `@` + pasted `a/b/c.d extra` where only `a/b/c.d` is promoted
+        let mut editor2 = Editor::default();
+        editor2.insert("@");
+        assert!(editor2.paste("a/b/c.d extra"));
+        let mut draft2 = editor2.draft();
+        draft2.apply_promotions(std::slice::from_ref(&(0..8)));
+        assert_eq!(draft2.text, "@[a/b/c.d] extra");
+        let ranges2 = draft2.literal_ranges();
+        assert_eq!(ranges2.len(), 1);
+        assert_eq!(&draft2.text[ranges2[0].clone()], " extra");
     }
 }
