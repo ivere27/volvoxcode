@@ -483,3 +483,44 @@ fn gemini_home_without_sidebar_opens_only_the_exact_search_result() {
     );
     assert_eq!(page.eval("actions"), json!(["search", "target"]));
 }
+
+#[test]
+#[ignore = "requires local Chrome CDP; synthetic Island DOM fixture only"]
+fn island_sidebar_deletion_ignores_closed_base_ui_menus_and_scopes_to_exact_row() {
+    let mut page = Page::new();
+    page.fixture(r#"
+      <div data-test-id="side-nav">
+        <div style="overflow-y:auto;height:120px">
+          <div data-test-id="conversation" id="other">
+            <a href="/app/other">Other</a>
+            <button data-test-id="actions-menu-button" onclick="actions.push('other')">more_vert</button>
+          </div>
+          <div data-test-id="conversation" id="target">
+            <a href="/app/target">Target</a>
+            <button data-test-id="actions-menu-button" onclick="actions.push('target-menu'); const m=document.getElementById('active-menu'); m.removeAttribute('data-closed'); m.setAttribute('data-open',''); m.style.opacity='1'; m.style.pointerEvents='auto';">more_vert</button>
+          </div>
+        </div>
+      </div>
+      <!-- Stale keep-mounted Base UI menu left closed in DOM -->
+      <div role="menu" id="stale-menu" data-closed="" style="opacity:0;pointer-events:none">
+        <div role="menuitem" data-test-id="delete-button" onclick="actions.push('wrong-stale-delete')">Delete</div>
+      </div>
+      <div role="menu" id="active-menu" data-closed="" style="opacity:0;pointer-events:none">
+        <div role="menuitem" data-test-id="delete-button" onclick="actions.push('target-delete'); this.parentElement.setAttribute('data-closed',''); this.parentElement.style.opacity='0'; document.getElementById('confirm').hidden=false;">Delete</div>
+      </div>
+      <div role="dialog" id="confirm" hidden>
+        <button data-test-id="confirm-button" onclick="actions.push('target-confirm'); this.parentElement.hidden=true; document.getElementById('target').remove();">Delete</button>
+      </div>
+    "#);
+    page.eval("fixtureLocation.href='https://gemini.google.com/app'");
+    for _ in 0..4 {
+        assert_eq!(page.step()["state"], "waiting");
+    }
+    assert_eq!(
+        page.eval("actions"),
+        json!(["target-menu", "target-delete", "target-confirm"])
+    );
+    assert_eq!(page.eval("!!document.getElementById('other')"), true);
+    page.eval("window.__volvoxcodeChatDeletion.absentSince=Date.now()-1600");
+    assert_eq!(page.step()["state"], "deleted");
+}

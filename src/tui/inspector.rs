@@ -5463,17 +5463,22 @@ mod tests {
             before.push((lines.len(), plain_of(&lines)));
         }
 
-        // Wait for parallel background worker jobs to finish and apply into HighlightCache.
+        // Wait for all scheduled background worker jobs to finish and apply into HighlightCache.
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             while let Ok(Update::HighlightReady { key, doc }) = rx.try_recv() {
                 hl.apply_result(key, doc);
             }
-            if hl.rev() >= 5 {
+            if hl.in_flight_len() == 0 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert_eq!(
+            hl.in_flight_len(),
+            0,
+            "all scheduled highlight jobs must finish before deadline"
+        );
 
         // Re-render every item: exact same line count and plain text (ZERO reflow), now syntax-colored!
         for (idx, (before_len, before_text)) in before.iter().enumerate() {

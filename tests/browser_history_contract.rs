@@ -217,3 +217,46 @@ fn delayed_and_virtualized_rows_are_observed_without_claiming_completion() {
     page.eval("fixtureLocation=new URL('https://accounts.google.com/signin')");
     assert_eq!(page.step(true)["state"], "auth_required");
 }
+
+#[test]
+#[ignore = "requires local Chrome CDP; synthetic Island DOM fixture only"]
+fn island_sidebar_lists_urls_and_scrolls_without_legacy_custom_tags() {
+    let mut page = Page::new();
+    let tree = page.cdp.call("Page.getFrameTree", json!({})).unwrap();
+    page.cdp.call("Page.setDocumentContent", json!({
+        "frameId": tree["frameTree"]["frame"]["id"],
+        "html": r#"<!doctype html><html><body>
+          <div data-test-id="side-nav">
+            <button data-test-id="side-nav-open-button" hidden onclick="window.openedSidebar=true">side_nav</button>
+            <div id="island-scroll" style="overflow-y:auto;height:80px">
+              <div style="height:300px">
+                <div data-test-id="conversation"><a href="/app/island1">Chat 1</a></div>
+                <div data-test-id="conversation"><a href="/app/island2">Chat 2</a></div>
+                <div data-test-id="conversation"><a href="/app">New chat</a></div>
+              </div>
+            </div>
+          </div>
+        </body></html>"#
+    })).unwrap();
+    page.eval("window.fixtureLocation=new URL('https://gemini.google.com/app?authuser=1'); window.islandScrolls=0; document.getElementById('island-scroll').addEventListener('scroll',()=>islandScrolls++);");
+    let first = page.step(false);
+    assert_eq!(first["state"], "ready");
+    assert_eq!(
+        first["urls"],
+        json!([
+            "https://gemini.google.com/app/island1?authuser=1",
+            "https://gemini.google.com/app/island2?authuser=1"
+        ])
+    );
+    assert_eq!(page.eval("islandScrolls"), 0);
+    page.step(true);
+    assert!(page.eval("islandScrolls").as_u64().unwrap() > 0);
+    // When already expanded with visible links, a persistent toggle open button is not clicked.
+    page.eval("window.openedSidebar=false; document.querySelector('[data-test-id=\"side-nav-open-button\"]').hidden=false;");
+    assert_eq!(page.step(false)["state"], "ready");
+    assert_eq!(page.eval("openedSidebar"), false);
+    // When collapsed (conversation list hidden), side-nav-open-button is clicked and state is waiting.
+    page.eval("document.getElementById('island-scroll').hidden=true;");
+    assert_eq!(page.step(false)["state"], "waiting");
+    assert_eq!(page.eval("openedSidebar"), true);
+}
