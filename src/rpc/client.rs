@@ -113,6 +113,9 @@ pub struct ArtifactBytes {
 }
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(45);
 const ARTIFACT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
+pub(super) const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+pub(super) const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 
 fn unary_timeout(path: &str) -> Duration {
     match path {
@@ -181,6 +184,16 @@ impl RpcClient {
     }
     pub(crate) fn downgrade(&self) -> WeakRpcClient {
         WeakRpcClient(Arc::downgrade(&self.transport))
+    }
+    #[cfg(test)]
+    pub(super) fn from_grpc_channel(channel: Channel, token: String) -> Self {
+        Self {
+            transport: Arc::new(Transport::Grpc {
+                channel,
+                token: Some(token),
+                local: None,
+            }),
+        }
     }
     pub(crate) fn local(channel: Channel, connection: super::local::ClientConnection) -> Self {
         Self {
@@ -274,7 +287,11 @@ impl RpcClient {
         }
         let mut builder = Endpoint::from_shared(endpoint.to_string())
             .map_err(ServiceError::storage)?
-            .connect_timeout(Duration::from_secs(5));
+            .connect_timeout(Duration::from_secs(5))
+            .tcp_keepalive(Some(TCP_KEEPALIVE))
+            .http2_keep_alive_interval(HTTP2_KEEPALIVE_INTERVAL)
+            .keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT)
+            .keep_alive_while_idle(true);
         if url.scheme() == "https" {
             let mut tls = ClientTlsConfig::new().with_native_roots();
             if let Some(path) = ca_file {

@@ -299,6 +299,25 @@ pub(super) async fn connect(
     ca_file: Option<&Path>,
     server_name: Option<&str>,
 ) -> Result<Channel> {
+    connect_with_keepalive(
+        endpoint,
+        pin,
+        ca_file,
+        server_name,
+        super::client::HTTP2_KEEPALIVE_INTERVAL,
+        super::client::HTTP2_KEEPALIVE_TIMEOUT,
+    )
+    .await
+}
+
+pub(super) async fn connect_with_keepalive(
+    endpoint: &crate::url_lite::Url,
+    pin: &str,
+    ca_file: Option<&Path>,
+    server_name: Option<&str>,
+    keepalive_interval: Duration,
+    keepalive_timeout: Duration,
+) -> Result<Channel> {
     let pin = normalize_pin(pin)?;
     let (host, port, name) = peer_address(endpoint, server_name)?;
     let roots = if let Some(path) = ca_file {
@@ -360,6 +379,9 @@ pub(super) async fn connect(
         .map_err(ServiceError::storage)?
         .origin(origin.parse().map_err(ServiceError::storage)?)
         .connect_timeout(Duration::from_secs(5))
+        .http2_keep_alive_interval(keepalive_interval)
+        .keep_alive_timeout(keepalive_timeout)
+        .keep_alive_while_idle(true)
         .connect_with_connector(connector)
         .await
         .map_err(|error| {
@@ -512,5 +534,201 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pinned_channel_recovers_from_half_open_blackhole_via_http2_keepalive() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut ca_params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::DigitalSignature,
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "volvoxcode Root CA");
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+        let mut leaf_params = rcgen::CertificateParams::new(vec!["daemon.example".into()]).unwrap();
+        leaf_params.is_ca = rcgen::IsCa::ExplicitNoCa;
+        leaf_params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        leaf_params.use_authority_key_identifier_extension = true;
+        let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+
+        let pin = certificate_fingerprint(ca_cert.der().as_ref());
+        let cert_pem = format!("{}{}", leaf_cert.pem(), ca_cert.pem()).into_bytes();
+        let key_pem = leaf_key.serialize_pem().into_bytes();
+        let identity = super::super::server::TlsIdentity::from_pem(cert_pem, key_pem);
+
+        let backend_dir = tempfile::tempdir().unwrap();
+        let host = super::super::host::Host::provider(backend_dir.path()).unwrap();
+        let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend_listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(backend_listener);
+        let server_host = host.clone();
+        let server_task = tokio::spawn(async move {
+            let _ = super::super::server::serve(
+                server_host,
+                Some("test-keepalive-token".into()),
+                incoming,
+                Some(identity),
+            )
+            .await;
+        });
+
+        // TCP proxy that turns the first connection into a half-open blackhole
+        // once `blackhole` is flipped, while forwarding subsequent connections normally.
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let blackhole = Arc::new(AtomicBool::new(false));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let held_sockets = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let proxy_blackhole = blackhole.clone();
+        let proxy_accepted = accepted.clone();
+        let proxy_held = held_sockets.clone();
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut client_stream, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                let conn_idx = proxy_accepted.fetch_add(1, Ordering::SeqCst);
+                let Ok(mut server_stream) = tokio::net::TcpStream::connect(backend_addr).await
+                else {
+                    break;
+                };
+                let bh = proxy_blackhole.clone();
+                let held = proxy_held.clone();
+                tokio::spawn(async move {
+                    if conn_idx == 0 {
+                        let (mut cr, mut cw) = client_stream.into_split();
+                        let (mut sr, mut sw) = server_stream.into_split();
+                        let bh1 = bh.clone();
+                        let c2s = tokio::spawn(async move {
+                            let mut buf = [0u8; 4096];
+                            loop {
+                                if bh1.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                match tokio::time::timeout(
+                                    Duration::from_millis(20),
+                                    cr.read(&mut buf),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(0)) | Ok(Err(_)) => break,
+                                    Ok(Ok(n)) => {
+                                        if bh1.load(Ordering::SeqCst)
+                                            || sw.write_all(&buf[..n]).await.is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => continue,
+                                }
+                            }
+                            (cr, sw)
+                        });
+                        let bh2 = bh.clone();
+                        let s2c = tokio::spawn(async move {
+                            let mut buf = [0u8; 4096];
+                            loop {
+                                if bh2.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                match tokio::time::timeout(
+                                    Duration::from_millis(20),
+                                    sr.read(&mut buf),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(0)) | Ok(Err(_)) => break,
+                                    Ok(Ok(n)) => {
+                                        if bh2.load(Ordering::SeqCst)
+                                            || cw.write_all(&buf[..n]).await.is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => continue,
+                                }
+                            }
+                            (sr, cw)
+                        });
+                        // Keep the halves alive so no FIN/RST is sent (true half-open blackhole).
+                        let halves1 = c2s.await.unwrap();
+                        let halves2 = s2c.await.unwrap();
+                        held.lock().await.push((halves1, halves2));
+                    } else {
+                        let _ =
+                            tokio::io::copy_bidirectional(&mut client_stream, &mut server_stream)
+                                .await;
+                    }
+                });
+            }
+        });
+
+        let endpoint = crate::url_lite::Url::parse(&format!("https://{proxy_addr}")).unwrap();
+        let channel = connect_with_keepalive(
+            &endpoint,
+            &pin,
+            None,
+            Some("daemon.example"),
+            Duration::from_millis(100),
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap();
+
+        let call_get_info = |channel: Channel| async move {
+            let mut grpc = tonic::client::Grpc::new(channel);
+            grpc.ready().await.map_err(|e| e.to_string())?;
+            let mut req = tonic::Request::new(super::super::pb::Empty {});
+            req.metadata_mut().insert(
+                "authorization",
+                "Bearer test-keepalive-token".parse().unwrap(),
+            );
+            grpc.unary::<_, super::super::pb::HostInfo, _>(
+                req,
+                tonic::codegen::http::uri::PathAndQuery::from_static(
+                    "/volvox.v1.PlatformService/GetInfo",
+                ),
+                tonic::codec::ProstCodec::default(),
+            )
+            .await
+            .map(|r| r.into_inner())
+            .map_err(|e| e.to_string())
+        };
+
+        // 1. Initial RPC succeeds over the first connection.
+        let info = call_get_info(channel.clone()).await.unwrap();
+        assert_eq!(info.role, "provider");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        // 2. Blackhole the first connection (no FIN/RST) and wait for HTTP/2 keepalive timeout.
+        blackhole.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        // 3. Subsequent RPC automatically reconnects via a fresh TCP+TLS connection and succeeds.
+        let info2 = tokio::time::timeout(Duration::from_secs(5), call_get_info(channel.clone()))
+            .await
+            .expect("RPC after half-open blackhole should not hang")
+            .expect("channel should reconnect and succeed after keepalive timeout");
+        assert_eq!(info2.role, "provider");
+        assert!(
+            accepted.load(Ordering::SeqCst) >= 2,
+            "expected a second TCP connection after keepalive teardown"
+        );
+
+        host.shutdown();
+        proxy_task.abort();
+        drop(held_sockets);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
     }
 }

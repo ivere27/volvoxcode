@@ -551,7 +551,7 @@ where
                 }
             });
         let shutdown = shutdown(host.clone());
-        serve_routes(GrpcApi::new(host, token), secure, shutdown).await
+        serve_routes(GrpcApi::new(host, token), secure, shutdown, true).await
     } else {
         let shutdown = shutdown(host.clone());
         let active = active_clients.clone();
@@ -585,7 +585,7 @@ where
                 }))
             }
         });
-        serve_routes(GrpcApi::new(host, token), logged, shutdown).await
+        serve_routes(GrpcApi::new(host, token), logged, shutdown, true).await
     }
 }
 
@@ -608,13 +608,17 @@ where
         + 'static,
     IO::ConnectInfo: Clone + Send + Sync + 'static,
 {
-    serve_routes(GrpcApi::local(), incoming, shutdown).await
+    serve_routes(GrpcApi::local(), incoming, shutdown, false).await
 }
+
+const SERVER_HTTP2_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+const SERVER_HTTP2_KEEPALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 async fn serve_routes<I, IO>(
     api: GrpcApi,
     incoming: I,
     shutdown: impl std::future::Future<Output = ()>,
+    network_keepalive: bool,
 ) -> Result<()>
 where
     I: Stream<Item = std::io::Result<IO>> + Send + 'static,
@@ -629,6 +633,11 @@ where
     let mut builder = Server::builder()
         .accept_http1(true)
         .concurrency_limit_per_connection(64);
+    if network_keepalive {
+        builder = builder
+            .http2_keepalive_interval(Some(SERVER_HTTP2_KEEPALIVE_INTERVAL))
+            .http2_keepalive_timeout(Some(SERVER_HTTP2_KEEPALIVE_TIMEOUT));
+    }
     macro_rules! service {
         ($module:ident,$name:ident) => {
             pb::$module::$name::new(api.clone())
