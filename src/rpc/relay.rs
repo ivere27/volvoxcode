@@ -31,8 +31,23 @@ impl Relay {
         Ok(value.id)
     }
     fn artifact_to_local(&self, account: &str, id: &str) -> Result<String> {
-        self.runtime
-            .block_on(download_artifact(&self.client, &self.store, account, id))
+        self.runtime.block_on(async {
+            let mut backoff = WATCH_RECONNECT_INITIAL;
+            for attempt in 0..ARTIFACT_DOWNLOAD_MAX_ATTEMPTS {
+                match download_artifact(&self.client, &self.store, account, id).await {
+                    Ok(local_id) => return Ok(local_id),
+                    Err(err)
+                        if is_transient_transport(&err)
+                            && attempt + 1 < ARTIFACT_DOWNLOAD_MAX_ATTEMPTS =>
+                    {
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(WATCH_RECONNECT_MAX);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            unreachable!("loop always returns on final attempt")
+        })
     }
     fn verify_remote_session(
         &self,
@@ -236,9 +251,6 @@ impl Backend for Relay {
         turn_ref.run_id = Some(run.id.clone());
         self.store.put(&session.id, "remote", "turn", &turn_ref)?;
         let result = self.runtime.block_on(async {
-            let mut stream = self.client.watch_turn_events(pb::TurnEventCursor {
-                turn_id: run.id.clone(), after: 0
-            }).await.map_err(uncertain)?;
             let idle_timeout = Duration::from_secs(request.timeout_secs + 15);
             let effective_base = request
                 .timeout_secs
@@ -247,13 +259,99 @@ impl Backend for Relay {
                 + Duration::from_secs(
                     crate::domain::max_turn_timeout_secs(effective_base) + 15,
                 );
-            let mut deadline = tokio::time::Instant::now() + idle_timeout;
-            let mut cancel_deadline = None;
+            let mut deadline =
+                (tokio::time::Instant::now() + Duration::from_secs(effective_base + 15))
+                    .min(hard_cap);
+            let mut cancel_deadline: Option<tokio::time::Instant> = None;
+            let mut last_seq: i64 = 0;
+            let mut stream: Option<super::client::TurnEventStream> = None;
+            let mut reconnect_backoff = WATCH_RECONNECT_INITIAL;
+            let mut next_reconnect_at = tokio::time::Instant::now();
             loop {
+                if stream.is_none() {
+                    let now = tokio::time::Instant::now();
+                    if let Some(end) = cancel_deadline {
+                        if now >= end {
+                            return Err(ServiceError::new(
+                                ErrorCode::SubmissionOutcomeUnknown,
+                                "relay",
+                                "remote cancellation outcome is unknown",
+                            ));
+                        }
+                    } else if cancel.is_cancelled() || now >= deadline {
+                        request_remote_cancel(&self.client, run.clone()).await?;
+                        cancel_deadline =
+                            Some(tokio::time::Instant::now() + REMOTE_CANCEL_TIMEOUT);
+                        next_reconnect_at = tokio::time::Instant::now();
+                        reconnect_backoff = WATCH_RECONNECT_INITIAL;
+                        continue;
+                    }
+                    let active_deadline = cancel_deadline.unwrap_or(deadline);
+                    if now < next_reconnect_at {
+                        let wake = next_reconnect_at.min(active_deadline);
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(wake) => continue,
+                            _ = cancel.cancelled(), if cancel_deadline.is_none() => continue,
+                        }
+                    }
+                    let cursor = pb::TurnEventCursor {
+                        turn_id: run.id.clone(),
+                        after: last_seq,
+                    };
+                    let opened = tokio::select! {
+                        res = self.client.watch_turn_events(cursor) => Some(res),
+                        _ = tokio::time::sleep_until(active_deadline) => None,
+                        _ = cancel.cancelled(), if cancel_deadline.is_none() => None,
+                    };
+                    match opened {
+                        Some(Ok(new_stream)) => {
+                            stream = Some(new_stream);
+                            reconnect_backoff = WATCH_RECONNECT_INITIAL;
+                        }
+                        Some(Err(err))
+                            if is_transient_transport(&err)
+                                && (cancel_deadline.is_some() || !cancel.is_cancelled())
+                                && tokio::time::Instant::now() < active_deadline =>
+                        {
+                            next_reconnect_at = tokio::time::Instant::now() + reconnect_backoff;
+                            reconnect_backoff =
+                                (reconnect_backoff * 2).min(WATCH_RECONNECT_MAX);
+                        }
+                        Some(Err(err)) => return Err(uncertain(err)),
+                        None => continue,
+                    }
+                    continue;
+                }
+                let active_deadline = cancel_deadline.unwrap_or(deadline);
+                let active_stream = stream.as_mut().expect("checked above");
                 tokio::select! {
-                    item = stream.next() => match item {
-                        Some(event) => {
-                            let event = codec::event_from(event.map_err(uncertain)?)?;
+                    biased;
+                    _ = cancel.cancelled(), if cancel_deadline.is_none() => {
+                        request_remote_cancel(&self.client, run.clone()).await?;
+                        cancel_deadline =
+                            Some(tokio::time::Instant::now() + REMOTE_CANCEL_TIMEOUT);
+                    }
+                    _ = tokio::time::sleep_until(active_deadline) => {
+                        if cancel_deadline.is_some() {
+                            return Err(ServiceError::new(
+                                ErrorCode::SubmissionOutcomeUnknown,
+                                "relay",
+                                "remote cancellation outcome is unknown",
+                            ));
+                        }
+                        request_remote_cancel(&self.client, run.clone()).await?;
+                        cancel_deadline =
+                            Some(tokio::time::Instant::now() + REMOTE_CANCEL_TIMEOUT);
+                    }
+                    item = active_stream.next() => match item {
+                        Some(Ok(raw_event)) => {
+                            let event = codec::event_from(raw_event)?;
+                            if event.sequence > 0 && event.sequence <= last_seq {
+                                continue;
+                            }
+                            if event.sequence > last_seq {
+                                last_seq = event.sequence;
+                            }
                             if event.kind == "session" {
                                 session.remote_session_id = event.data["session_id"].as_str().map(str::to_owned);
                                 self.store.put("local", "session", &session.id, session)?;
@@ -280,21 +378,69 @@ impl Backend for Relay {
                                 }
                             }
                         }
+                        Some(Err(err)) => {
+                            if is_transient_transport(&err)
+                                && (cancel_deadline.is_some() || !cancel.is_cancelled())
+                                && tokio::time::Instant::now() < active_deadline
+                            {
+                                stream = None;
+                                next_reconnect_at =
+                                    tokio::time::Instant::now() + reconnect_backoff;
+                                reconnect_backoff =
+                                    (reconnect_backoff * 2).min(WATCH_RECONNECT_MAX);
+                            } else {
+                                return Err(uncertain(err));
+                            }
+                        }
                         None => break,
                     },
-                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                        let now = tokio::time::Instant::now();
-                        if (cancel.is_cancelled() || now >= deadline) && cancel_deadline.is_none() {
-                            self.client.cancel_turn(run.clone()).await.map_err(uncertain)?;
-                            cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(5));
-                        }
-                        if cancel_deadline.is_some_and(|end| now >= end) {
-                            return Err(ServiceError::new(ErrorCode::SubmissionOutcomeUnknown, "relay", "remote cancellation outcome is unknown"));
-                        }
-                    }
                 }
             }
-            let turn = codec::turn_from(self.client.get_turn(run).await.map_err(uncertain)?)?;
+            let get_deadline = cancel_deadline.unwrap_or(deadline);
+            let mut get_backoff = WATCH_RECONNECT_INITIAL;
+            let raw_turn = loop {
+                let now = tokio::time::Instant::now();
+                if now >= get_deadline || (cancel_deadline.is_none() && cancel.is_cancelled()) {
+                    return Err(ServiceError::new(
+                        ErrorCode::SubmissionOutcomeUnknown,
+                        "relay",
+                        "remote outcome is unknown; reconcile the recorded run and idempotency key before retrying",
+                    ));
+                }
+                let fetched = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled(), if cancel_deadline.is_none() => None,
+                    _ = tokio::time::sleep_until(get_deadline) => None,
+                    res = self.client.get_turn(run.clone()) => Some(res),
+                };
+                match fetched {
+                    Some(Ok(turn)) => break turn,
+                    Some(Err(err))
+                        if is_transient_transport(&err)
+                            && (cancel_deadline.is_some() || !cancel.is_cancelled())
+                            && tokio::time::Instant::now() < get_deadline =>
+                    {
+                        let wake = (tokio::time::Instant::now() + get_backoff).min(get_deadline);
+                        get_backoff = (get_backoff * 2).min(WATCH_RECONNECT_MAX);
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled(), if cancel_deadline.is_none() => {
+                                return Err(uncertain(err));
+                            }
+                            _ = tokio::time::sleep_until(wake) => {}
+                        }
+                    }
+                    Some(Err(err)) => return Err(uncertain(err)),
+                    None => {
+                        return Err(ServiceError::new(
+                            ErrorCode::SubmissionOutcomeUnknown,
+                            "relay",
+                            "remote outcome is unknown; reconcile the recorded run and idempotency key before retrying",
+                        ));
+                    }
+                }
+            };
+            let turn = codec::turn_from(raw_turn)?;
             if let Some(error) = turn.error { return Err(error); }
             turn.result.ok_or_else(|| ServiceError::new(ErrorCode::SubmissionOutcomeUnknown, "relay", "event stream ended before a terminal outcome was recorded"))
         })?;
@@ -443,6 +589,28 @@ pub(crate) async fn workspace_with_provider(
     )
 }
 
+const WATCH_RECONNECT_INITIAL: Duration = Duration::from_millis(250);
+const WATCH_RECONNECT_MAX: Duration = Duration::from_secs(5);
+const REMOTE_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+const ARTIFACT_DOWNLOAD_MAX_ATTEMPTS: usize = 3;
+
+async fn request_remote_cancel(client: &RpcClient, run: pb::TurnRef) -> Result<()> {
+    match tokio::time::timeout(REMOTE_CANCEL_TIMEOUT, client.cancel_turn(run)).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(err)) => Err(uncertain(err)),
+        Err(_) => Err(ServiceError::new(
+            ErrorCode::SubmissionOutcomeUnknown,
+            "relay",
+            "remote cancellation outcome is unknown",
+        )),
+    }
+}
+
+fn is_transient_transport(error: &ServiceError) -> bool {
+    error.code == ErrorCode::TransportDisconnected
+        || (error.code == ErrorCode::DeadlineExceeded && error.stage == "rpc")
+}
+
 fn uncertain(error: ServiceError) -> ServiceError {
     if matches!(
         error.code,
@@ -451,5 +619,461 @@ fn uncertain(error: ServiceError) -> ServiceError {
         ServiceError::new(ErrorCode::SubmissionOutcomeUnknown, "relay", "remote outcome is unknown; reconcile the recorded run and idempotency key before retrying")
     } else {
         error
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Mutex,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct SlowStreamingBackend;
+    impl Backend for SlowStreamingBackend {
+        fn generate(
+            &self,
+            _account: &Account,
+            session: &mut Session,
+            _request: &TurnRequest,
+            _cancel: CancelToken,
+            emit: Emit<'_>,
+        ) -> Result<TurnResult> {
+            emit("text_delta", json!({ "text": "part-1" }))?;
+            std::thread::sleep(Duration::from_millis(500));
+            emit("text_delta", json!({ "text": "part-2" }))?;
+            Ok(TurnResult {
+                session_id: session.id.clone(),
+                text: "part-1part-2".into(),
+                tool_calls: Vec::new(),
+                artifacts: Vec::new(),
+                model: Some("test-model".into()),
+                elapsed_ms: 500,
+                usage: None,
+                finish_reason: Some("stop".into()),
+                thoughts: Vec::new(),
+                timing: StepTiming::default(),
+            })
+        }
+        fn close(&self, _account: &Account, _session: &Session) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn relay_resumes_watch_turn_events_after_mid_turn_blackhole() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let mut ca_params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::DigitalSignature,
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "volvoxcode Root CA");
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+        let mut leaf_params = rcgen::CertificateParams::new(vec!["daemon.example".into()]).unwrap();
+        leaf_params.is_ca = rcgen::IsCa::ExplicitNoCa;
+        leaf_params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        leaf_params.use_authority_key_identifier_extension = true;
+        let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+
+        let pin = super::super::tls::certificate_fingerprint(ca_cert.der().as_ref());
+        let cert_pem = format!("{}{}", leaf_cert.pem(), ca_cert.pem()).into_bytes();
+        let key_pem = leaf_key.serialize_pem().into_bytes();
+        let identity = super::super::server::TlsIdentity::from_pem(cert_pem, key_pem);
+
+        let server_dir = tempfile::tempdir().unwrap();
+        let server_store = Store::open(server_dir.path()).unwrap();
+        let account = Account {
+            id: "acc-test".into(),
+            provider: "gemini-web".into(),
+            state: "ready".into(),
+            identity: None,
+            label: Some("Test".into()),
+            browser: None,
+            api_key_env: None,
+            user_field: None,
+            header_names: Vec::new(),
+            credentials_configured: true,
+        };
+        server_store
+            .put("local", "account", &account.id, &account)
+            .unwrap();
+        let server_service =
+            crate::service::Service::new(server_store, Arc::new(SlowStreamingBackend)).unwrap();
+        let server_host = super::super::host::Host::with_connection(
+            server_service,
+            None,
+            "provider",
+            None,
+            None,
+            crate::provider::ProviderRegistry::with_builtins(),
+        )
+        .unwrap();
+
+        let blackhole = Arc::new(AtomicBool::new(false));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let held_sockets = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+        let (proxy_addr, server_task, proxy_task) = rt.block_on(async {
+            let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backend_addr = backend_listener.local_addr().unwrap();
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(backend_listener);
+            let sh = server_host.clone();
+            let server_task = tokio::spawn(async move {
+                let _ = super::super::server::serve(
+                    sh,
+                    Some("test-relay-token".into()),
+                    incoming,
+                    Some(identity),
+                )
+                .await;
+            });
+
+            let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_addr = proxy_listener.local_addr().unwrap();
+            let proxy_bh = blackhole.clone();
+            let proxy_acc = accepted.clone();
+            let proxy_held = held_sockets.clone();
+            let proxy_task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut client_stream, _)) = proxy_listener.accept().await else {
+                        break;
+                    };
+                    let conn_idx = proxy_acc.fetch_add(1, Ordering::SeqCst);
+                    let Ok(mut server_stream) = tokio::net::TcpStream::connect(backend_addr).await
+                    else {
+                        break;
+                    };
+                    let bh = proxy_bh.clone();
+                    let held = proxy_held.clone();
+                    tokio::spawn(async move {
+                        if conn_idx == 0 {
+                            let (mut cr, mut cw) = client_stream.into_split();
+                            let (mut sr, mut sw) = server_stream.into_split();
+                            let bh1 = bh.clone();
+                            let c2s = tokio::spawn(async move {
+                                let mut buf = [0u8; 4096];
+                                loop {
+                                    if bh1.load(Ordering::SeqCst) {
+                                        break;
+                                    }
+                                    match tokio::time::timeout(
+                                        Duration::from_millis(20),
+                                        cr.read(&mut buf),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(0)) | Ok(Err(_)) => break,
+                                        Ok(Ok(n)) => {
+                                            if bh1.load(Ordering::SeqCst)
+                                                || sw.write_all(&buf[..n]).await.is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        Err(_) => continue,
+                                    }
+                                }
+                                (cr, sw)
+                            });
+                            let bh2 = bh.clone();
+                            let s2c = tokio::spawn(async move {
+                                let mut buf = [0u8; 4096];
+                                loop {
+                                    if bh2.load(Ordering::SeqCst) {
+                                        break;
+                                    }
+                                    match tokio::time::timeout(
+                                        Duration::from_millis(20),
+                                        sr.read(&mut buf),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(0)) | Ok(Err(_)) => break,
+                                        Ok(Ok(n)) => {
+                                            if bh2.load(Ordering::SeqCst)
+                                                || cw.write_all(&buf[..n]).await.is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        Err(_) => continue,
+                                    }
+                                }
+                                (sr, cw)
+                            });
+                            let h1 = c2s.await.unwrap();
+                            let h2 = s2c.await.unwrap();
+                            held.lock().await.push((h1, h2));
+                        } else {
+                            let _ = tokio::io::copy_bidirectional(
+                                &mut client_stream,
+                                &mut server_stream,
+                            )
+                            .await;
+                        }
+                    });
+                }
+            });
+            (proxy_addr, server_task, proxy_task)
+        });
+
+        let endpoint = crate::url_lite::Url::parse(&format!("https://{proxy_addr}")).unwrap();
+        let channel = rt
+            .block_on(super::super::tls::connect_with_keepalive(
+                &endpoint,
+                &pin,
+                None,
+                Some("daemon.example"),
+                Duration::from_millis(100),
+                Duration::from_millis(150),
+            ))
+            .unwrap();
+        let client = RpcClient::from_grpc_channel(channel, "test-relay-token".into());
+
+        let local_dir = tempfile::tempdir().unwrap();
+        let local_store = Store::open(local_dir.path()).unwrap();
+        let relay = Relay {
+            client,
+            runtime: rt.handle().clone(),
+            store: local_store,
+            peer: server_host.info().server_id,
+        };
+
+        let mut session = Session {
+            id: "sess-1".into(),
+            provider: account.provider.clone(),
+            account_id: account.id.clone(),
+            mode: SessionMode::Temporary,
+            target_id: None,
+            remote_url: None,
+            remote_session_id: None,
+            history: Vec::new(),
+            state: SessionState::default(),
+            model: Some("test-model".into()),
+            thinking: None,
+            tool_digest: String::new(),
+            remote_turns: 0,
+            last_used: 0,
+            reuse_scope: None,
+            transport: ProviderTransport::Web,
+        };
+        let mut request = TurnRequest::text("hello");
+        request.account_id = account.id.clone();
+        request.mode = SessionMode::Temporary;
+        request.retention = SessionRetention::Retain;
+        request.model = Some("test-model".into());
+        request.timeout_secs = 15;
+
+        let deltas = Arc::new(Mutex::new(Vec::<String>::new()));
+        let deltas_cb = deltas.clone();
+        let bh_cb = blackhole.clone();
+        let mut emit = |kind: &str, data: serde_json::Value| -> Result<()> {
+            if kind == "text_delta" {
+                if let Some(text) = data.get("text").and_then(|v| v.as_str()) {
+                    deltas_cb.lock().unwrap().push(text.to_owned());
+                    if text == "part-1" {
+                        // Simulate router reboot right after the first chunk arrives.
+                        bh_cb.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        let result = relay
+            .generate(
+                &account,
+                &mut session,
+                &request,
+                CancelToken::new(),
+                &mut emit,
+            )
+            .expect("relay should recover from mid-turn blackhole and finish");
+
+        assert_eq!(result.text, "part-1part-2");
+        assert_eq!(*deltas.lock().unwrap(), vec!["part-1", "part-2"]);
+        assert!(
+            accepted.load(Ordering::SeqCst) >= 2,
+            "expected automatic reconnect after blackhole"
+        );
+
+        server_host.shutdown();
+        proxy_task.abort();
+        drop(held_sockets);
+        rt.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+        });
+    }
+
+    #[test]
+    fn transient_transport_excludes_server_domain_deadlines() {
+        assert!(is_transient_transport(&ServiceError::new(
+            ErrorCode::TransportDisconnected,
+            "rpc",
+            "broken pipe",
+        )));
+        assert!(is_transient_transport(&ServiceError::new(
+            ErrorCode::DeadlineExceeded,
+            "rpc",
+            "event stream did not start within 45 seconds",
+        )));
+        assert!(!is_transient_transport(&ServiceError::new(
+            ErrorCode::DeadlineExceeded,
+            "backend",
+            "provider timed out",
+        )));
+        assert!(!is_transient_transport(&ServiceError::new(
+            ErrorCode::AuthRequired,
+            "rpc",
+            "invalid token",
+        )));
+    }
+
+    struct FastStreamingBackend;
+    impl Backend for FastStreamingBackend {
+        fn generate(
+            &self,
+            _account: &Account,
+            session: &mut Session,
+            _request: &TurnRequest,
+            cancel: CancelToken,
+            emit: Emit<'_>,
+        ) -> Result<TurnResult> {
+            for i in 0..500 {
+                if cancel.is_cancelled() {
+                    return Err(ServiceError::new(
+                        ErrorCode::Cancelled,
+                        "backend",
+                        "cancelled",
+                    ));
+                }
+                emit("text_delta", json!({ "text": format!("c{i}") }))?;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(TurnResult {
+                session_id: session.id.clone(),
+                text: "done".into(),
+                tool_calls: Vec::new(),
+                artifacts: Vec::new(),
+                model: Some("test-model".into()),
+                elapsed_ms: 5000,
+                usage: None,
+                finish_reason: Some("stop".into()),
+                thoughts: Vec::new(),
+                timing: StepTiming::default(),
+            })
+        }
+        fn close(&self, _account: &Account, _session: &Session) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn relay_cancels_promptly_during_fast_token_streaming() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let server_dir = tempfile::tempdir().unwrap();
+        let server_store = Store::open(server_dir.path()).unwrap();
+        let account = Account {
+            id: "acc-fast".into(),
+            provider: "gemini-web".into(),
+            state: "ready".into(),
+            identity: None,
+            label: Some("Fast".into()),
+            browser: None,
+            api_key_env: None,
+            user_field: None,
+            header_names: Vec::new(),
+            credentials_configured: true,
+        };
+        server_store
+            .put("local", "account", &account.id, &account)
+            .unwrap();
+        let server_service =
+            crate::service::Service::new(server_store, Arc::new(FastStreamingBackend)).unwrap();
+        let server_host = super::super::host::Host::with_connection(
+            server_service,
+            None,
+            "provider",
+            None,
+            None,
+            crate::provider::ProviderRegistry::with_builtins(),
+        )
+        .unwrap();
+
+        let client = RpcClient::embedded(server_host.clone(), rt.handle().clone()).unwrap();
+        let local_dir = tempfile::tempdir().unwrap();
+        let local_store = Store::open(local_dir.path()).unwrap();
+        let relay = Relay {
+            client,
+            runtime: rt.handle().clone(),
+            store: local_store,
+            peer: server_host.info().server_id,
+        };
+
+        let mut session = Session {
+            id: "sess-fast".into(),
+            provider: account.provider.clone(),
+            account_id: account.id.clone(),
+            mode: SessionMode::Temporary,
+            target_id: None,
+            remote_url: None,
+            remote_session_id: None,
+            history: Vec::new(),
+            state: SessionState::default(),
+            model: Some("test-model".into()),
+            thinking: None,
+            tool_digest: String::new(),
+            remote_turns: 0,
+            last_used: 0,
+            reuse_scope: None,
+            transport: ProviderTransport::Web,
+        };
+        let mut request = TurnRequest::text("fast");
+        request.account_id = account.id.clone();
+        request.mode = SessionMode::Temporary;
+        request.retention = SessionRetention::Retain;
+        request.timeout_secs = 15;
+
+        let cancel = CancelToken::new();
+        let cancel_trigger = cancel.clone();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_cb = seen.clone();
+        let mut emit = |kind: &str, _data: serde_json::Value| -> Result<()> {
+            if kind == "text_delta" && seen_cb.fetch_add(1, Ordering::SeqCst) == 2 {
+                cancel_trigger.cancel();
+            }
+            Ok(())
+        };
+
+        let started = std::time::Instant::now();
+        let err = relay
+            .generate(&account, &mut session, &request, cancel, &mut emit)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Cancelled);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancellation during fast streaming took too long: {:?}",
+            started.elapsed()
+        );
+        server_host.shutdown();
     }
 }
