@@ -1,8 +1,34 @@
 use crate::browser_host::{self, TargetInfo};
 use serde_json::{json, Value};
+use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+fn accept_tcp(listener: &TcpListener) -> std::net::TcpStream {
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => return stream,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => panic!("MockCdpServer accept failed: {e}"),
+        }
+    }
+}
+
+fn accept_ws(
+    stream: std::net::TcpStream,
+) -> tokio_tungstenite::tungstenite::WebSocket<std::net::TcpStream> {
+    let mut res = tokio_tungstenite::tungstenite::accept(stream);
+    loop {
+        match res {
+            Ok(socket) => return socket,
+            Err(tokio_tungstenite::tungstenite::HandshakeError::Interrupted(mid)) => {
+                res = mid.handshake();
+            }
+            Err(e) => panic!("MockCdpServer WebSocket handshake failed: {e}"),
+        }
+    }
+}
 
 pub struct MockCdpServer {
     pub port: u16,
@@ -19,10 +45,26 @@ impl MockCdpServer {
         let port = listener.local_addr().unwrap().port();
         let thread = std::thread::spawn(move || {
             for conn in 0..connections {
-                let (stream, _) = listener.accept().unwrap();
+                let stream = accept_tcp(&listener);
                 stream.set_read_timeout(Some(timeout)).unwrap();
-                let mut socket = tokio_tungstenite::tungstenite::accept(stream).unwrap();
-                while let Ok(message) = socket.read() {
+                let mut socket = accept_ws(stream);
+                let mut idle_deadline = Instant::now() + timeout;
+                loop {
+                    let message = match socket.read() {
+                        Ok(m) => {
+                            idle_deadline = Instant::now() + timeout;
+                            m
+                        }
+                        Err(tokio_tungstenite::tungstenite::Error::Io(ref e))
+                            if e.kind() == ErrorKind::Interrupted
+                                && Instant::now() < idle_deadline =>
+                        {
+                            // Linux never auto-restarts recv() on sockets with SO_RCVTIMEO
+                            // after a signal (EINTR); retry until the real idle timeout.
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
                     if !message.is_text() {
                         continue;
                     }
@@ -31,12 +73,16 @@ impl MockCdpServer {
                     };
                     let request: Value = serde_json::from_str(text).unwrap();
                     let payload = respond(&request, conn);
-                    if socket
-                        .send(tokio_tungstenite::tungstenite::Message::Text(
-                            payload.to_string().into(),
-                        ))
-                        .is_err()
-                    {
+                    let mut send_res = socket.send(tokio_tungstenite::tungstenite::Message::Text(
+                        payload.to_string().into(),
+                    ));
+                    while let Err(tokio_tungstenite::tungstenite::Error::Io(ref e)) = send_res {
+                        if e.kind() != ErrorKind::Interrupted {
+                            break;
+                        }
+                        send_res = socket.flush();
+                    }
+                    if send_res.is_err() {
                         break;
                     }
                 }

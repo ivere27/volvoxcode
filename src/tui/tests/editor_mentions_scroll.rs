@@ -1808,7 +1808,7 @@ fn conversation_load_and_new_resets_scroll_and_anchor_regions() {
         "request": { "task": "hello" },
         "result": { "final_response": "world" }
     });
-    state.load(conversation(job));
+    state.load(*conversation(job));
     assert_eq!(state.scroll.offset, 0);
     assert!(!state.scroll.relative);
     assert_eq!(state.scroll.anchor_width, 0);

@@ -117,38 +117,86 @@ fn copy_tracks_assistant_source_and_does_not_copy_status_or_tool_output() {
 #[test]
 fn load_replays_multiturn_transcript_and_separates_conversation_from_active_turn() {
     let mut state = State::new(PromptOptions::default());
-    let turn1 = crate::domain::AgentRecord {
-        id: "agent-1".into(),
-        conversation_id: "conv-multi".into(),
-        state: "completed".into(),
-        request: PromptOptions::default()
-            .agent_request("first prompt".into(), Some("conv-multi".into())),
-        result: Some(crate::agent::AgentRunResult {
-            status: crate::agent::AgentStatus::Completed,
-            final_response: "first answer".into(),
-            ..Default::default()
+    let text_part = |s: &str| pb::ContentPart {
+        kind: Some(pb::content_part::Kind::Text(s.into())),
+    };
+    let session = pb::Session {
+        id: "conv-multi".into(),
+        workspace_id: "ws_1".into(),
+        title: "first prompt".into(),
+        status: pb::SessionStatus::Running as i32,
+        isolation: pb::SessionIsolation::SharedDir as i32,
+        profile_id: "coding".into(),
+        model: Some(pb::ModelSelection {
+            account_id: "default".into(),
+            model: None,
+            thinking: None,
         }),
-        error: None,
-        created_at: 10,
-        updated_at: 11,
+        policy_override: None,
+        active_run_id: Some("run-2".into()),
+        worktree_path: None,
+        worktree_branch: None,
+        last_seq: 3,
+        pending_interactions: 0,
+        created_at_ms: 10,
+        updated_at_ms: 20,
+        temporary: false,
     };
-    let turn2 = crate::domain::AgentRecord {
-        id: "agent-2".into(),
-        conversation_id: "conv-multi".into(),
-        state: "running".into(),
-        request: PromptOptions::default()
-            .agent_request("second prompt".into(), Some("conv-multi".into())),
-        result: None,
-        error: None,
-        created_at: 20,
-        updated_at: 20,
-    };
-    let conv =
-        crate::domain::ConversationRecord::from_turns("conv-multi", vec![turn2, turn1]).unwrap();
-    apply(&mut state, Update::Loaded(conv));
+    // Intentionally pass out-of-order seqs to confirm chronological sorting.
+    let items = vec![
+        pb::TimelineItem {
+            id: "ti-3".into(),
+            session_id: "conv-multi".into(),
+            seq: 3,
+            run_id: Some("run-2".into()),
+            created_at_ms: 20,
+            body: Some(pb::timeline_item::Body::UserMessage(pb::UserMessageItem {
+                origin: None,
+                parts: vec![text_part("second prompt")],
+                steered: false,
+            })),
+        },
+        pb::TimelineItem {
+            id: "ti-1".into(),
+            session_id: "conv-multi".into(),
+            seq: 1,
+            run_id: Some("run-1".into()),
+            created_at_ms: 10,
+            body: Some(pb::timeline_item::Body::UserMessage(pb::UserMessageItem {
+                origin: None,
+                parts: vec![text_part("first prompt")],
+                steered: false,
+            })),
+        },
+        pb::TimelineItem {
+            id: "ti-2".into(),
+            session_id: "conv-multi".into(),
+            seq: 2,
+            run_id: Some("run-1".into()),
+            created_at_ms: 11,
+            body: Some(pb::timeline_item::Body::AssistantMessage(
+                pb::AssistantMessageItem {
+                    parts: vec![text_part("first answer")],
+                    model: None,
+                    usage: None,
+                    timing: None,
+                    files_changed: vec![],
+                },
+            )),
+        },
+    ];
+    let restored = crate::session_restore::reconstruct_session(
+        session,
+        items,
+        PromptOptions::default().workspace,
+        "default",
+        false,
+    );
+    apply(&mut state, Update::Loaded(Box::new(restored)));
 
     assert_eq!(state.session.conversation_id.as_deref(), Some("conv-multi"));
-    assert_eq!(state.turn.active.as_deref(), Some("agent-2"));
+    // Active handle must be the session ID (`conv-multi`) so CancelRun/Steer target the session.
+    assert_eq!(state.turn.active.as_deref(), Some("conv-multi"));
     assert_eq!(state.activity, Activity::Running);
     assert_eq!(state.turn.copy_response, "first answer");
     let logs = state.logs();

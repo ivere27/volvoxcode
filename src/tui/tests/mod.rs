@@ -50,13 +50,75 @@ pub(super) fn summary(
     }
 }
 
-/// Wraps a single-turn job fixture as a one-turn conversation keyed by the job id.
-pub(super) fn conversation(mut job: serde_json::Value) -> crate::domain::ConversationRecord {
-    // Fixtures carry a partial `result`; the conversation loader does not need it here.
-    job.as_object_mut().unwrap().remove("result");
+/// Wraps a single-turn job fixture as a one-turn `RestoredSession` keyed by the job id.
+pub(super) fn conversation(
+    mut job: serde_json::Value,
+) -> Box<crate::session_restore::RestoredSession> {
+    let final_response = job
+        .as_object_mut()
+        .and_then(|o| o.remove("result"))
+        .and_then(|r| {
+            r.get("final_response")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
     let turn: crate::domain::AgentRecord = serde_json::from_value(job).unwrap();
-    let id = turn.id.clone();
-    crate::domain::ConversationRecord::from_turns(id, vec![turn]).unwrap()
+    let status = match turn.state.as_str() {
+        "running" | "queued" => pb::SessionStatus::Running,
+        "failed" => pb::SessionStatus::Error,
+        _ => pb::SessionStatus::Idle,
+    };
+    let account_id = if turn.request.account_id.is_empty() {
+        "default".to_owned()
+    } else {
+        turn.request.account_id.clone()
+    };
+    Box::new(crate::session_restore::RestoredSession {
+        session: pb::Session {
+            id: turn.id.clone(),
+            workspace_id: "ws_test".into(),
+            title: turn.request.task.clone(),
+            status: status as i32,
+            isolation: pb::SessionIsolation::SharedDir as i32,
+            profile_id: if turn.request.chat_only {
+                "chat".into()
+            } else {
+                "coding".into()
+            },
+            model: Some(pb::ModelSelection {
+                account_id: account_id.clone(),
+                model: turn.request.model.clone(),
+                thinking: turn.request.thinking.clone(),
+            }),
+            policy_override: turn.request.policy_override.as_ref().map(|p| p.to_proto()),
+            active_run_id: turn.is_active().then(|| turn.id.clone()),
+            worktree_path: None,
+            worktree_branch: None,
+            last_seq: 2,
+            pending_interactions: 0,
+            created_at_ms: turn.created_at,
+            updated_at_ms: turn.updated_at,
+            temporary: turn.request.is_temporary(),
+        },
+        workspace: turn.request.workspace,
+        account_id,
+        last_seq: 2,
+        truncated: false,
+        turns: vec![crate::session_restore::RestoredTurn {
+            run_id: Some(turn.id),
+            state: turn.state,
+            prompt: turn.request.task,
+            steered_prompts: Vec::new(),
+            activities: Vec::new(),
+            final_response,
+            files_changed: Vec::new(),
+            model: turn.request.model,
+            usage: None,
+            error: turn.error.map(|e| e.to_string()),
+            created_at_ms: turn.created_at,
+        }],
+    })
 }
 pub(super) use crate::cli::PromptOptions;
 pub(super) use crate::rpc::{

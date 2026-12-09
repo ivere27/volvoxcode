@@ -14,23 +14,44 @@ use crate::{
 use std::time::Instant;
 
 impl State {
-    pub(in crate::tui) fn load(&mut self, conversation: crate::domain::ConversationRecord) {
-        let Some(latest) = conversation.latest_turn() else {
-            return;
-        };
+    pub(in crate::tui) fn load(&mut self, restored: crate::session_restore::RestoredSession) {
         let mut next_options = self.session.options.clone();
         if !next_options.overrides.contains("temporary") {
             next_options.temporary = self.saved_temporary_preference();
         }
+        if !next_options.overrides.contains("policy") {
+            if let Some(mut saved_pol) = self
+                .session
+                .preferences
+                .as_ref()
+                .and_then(|prefs| prefs.execution_policy())
+            {
+                if next_options.overrides.contains("no_shell") {
+                    saved_pol.set_pack(crate::core::model::PACK_SHELL, !next_options.no_shell);
+                }
+                next_options.no_shell = !saved_pol.has_pack(crate::core::model::PACK_SHELL);
+                next_options.policy = saved_pol;
+            } else {
+                let shell_rules = next_options.policy.approval.shell_rules.clone();
+                let mut def = crate::agent::sandbox::ExecutionPolicy::default_coding();
+                def.approval.shell_rules = shell_rules;
+                if next_options.overrides.contains("no_shell") {
+                    def.set_pack(crate::core::model::PACK_SHELL, !next_options.no_shell);
+                }
+                next_options.no_shell = !def.has_pack(crate::core::model::PACK_SHELL);
+                next_options.policy = def;
+            }
+        }
         let was_temporary = next_options.temporary;
-        if let Err(e) = next_options.inherit(&latest.request) {
+        if let Err(e) = next_options.inherit_session(&restored) {
             self.error(&e.to_string());
             return;
         }
-        let conv_id = conversation.summary.id.clone();
-        let latest_id = latest.id.clone();
-        let is_temp = conversation.summary.is_temporary();
-        let turn_count = conversation.turns.len();
+        let conv_id = restored.session.id.clone();
+        let is_temp = restored.is_temporary();
+        let is_active = restored.is_active();
+        let turn_count = restored.turns.len();
+        let state_str = restored.status_label().to_owned();
         self.session.options = next_options;
         self.session.conversation_id = Some(conv_id.clone());
         self.session.conversation_temporary = Some(is_temp);
@@ -38,10 +59,10 @@ impl State {
         self.transcript.clear();
         self.tool_blocks.clear();
         self.highlights.clear();
-        let state_str = conversation.summary.state.as_str();
-        let state_face = match state_str {
-            "completed" | "ready" => Face::HIGHLIGHT_BOLD,
-            "failed" | "cancelled" | "outcome_unknown" | "awaiting_human" => Face::DANGER_BOLD,
+        let state_face = match state_str.as_str() {
+            "completed" | "ready" | "idle" => Face::HIGHLIGHT_BOLD,
+            "failed" | "error" | "cancelled" | "interrupted" | "outcome_unknown"
+            | "awaiting_human" => Face::DANGER_BOLD,
             _ => Face::ACCENT,
         };
         let turns_label = if turn_count == 1 {
@@ -63,38 +84,63 @@ impl State {
             resumed_spans.push(("[temp]".into(), Face::CODE_BOLD));
         }
         resumed_spans.push((" · ".into(), Face::MUTED));
-        resumed_spans.push((state_str.into(), state_face));
+        resumed_spans.push((state_str, state_face));
         resumed_spans.push((" · ".into(), Face::MUTED));
         resumed_spans.push((turns_label, Face::MUTED));
         self.log_spans(&plain_resumed, resumed_spans);
-        for turn in &conversation.turns {
-            let task = turn.request.task.as_str();
-            self.push_entry(&format!("› {task}"), Entry::Prompt(task.into()));
-            if let Some(result) = &turn.result {
-                if !result.steps.is_empty() {
-                    if let Some((block_id, plain)) = self.tool_blocks.build_from_turn_steps(
-                        &result.steps,
-                        result.inspector_pruned,
-                        self.layout.inspector.after_turn,
-                        self.layout.inspector.follow,
-                    ) {
+        if restored.truncated {
+            self.log(&format!(
+                "  Showing the latest {} timeline items (older history omitted).",
+                crate::session_restore::MAX_RESTORED_TIMELINE_ITEMS
+            ));
+        }
+        if self.session.options.temporary && self.session.conversation_temporary == Some(false) {
+            self.log("  Temp chat remains ON: next turn starts a new temporary chat with local context instead of continuing the server chat (use /temp off to continue on server).");
+        } else if !was_temporary && self.session.options.temporary && is_temp {
+            self.log("  Temp chat turned ON for this resumed temporary conversation (no server history; /new returns to saved normal mode).");
+        }
+        self.warn_if_temporary_unsupported();
+        for (turn_idx, turn) in restored.turns.iter().enumerate() {
+            let is_last_turn = turn_idx + 1 == turn_count;
+            if !turn.prompt.is_empty() {
+                self.push_entry(
+                    &format!("› {}", turn.prompt),
+                    Entry::Prompt(turn.prompt.clone()),
+                );
+            }
+            for steered in &turn.steered_prompts {
+                self.push_entry(&format!("› {steered}"), Entry::Prompt(steered.clone()));
+            }
+            if !turn.activities.is_empty() {
+                let keep_active = is_last_turn && is_active && turn.is_active();
+                if let Some((block_id, plain)) = self.tool_blocks.build_from_activities(
+                    &turn.activities,
+                    self.layout.inspector.after_turn,
+                    self.layout.inspector.follow,
+                    keep_active,
+                ) {
+                    if !keep_active {
                         self.push_entry_raw(&plain, Entry::ToolBlock(block_id));
                     }
                 }
-                if !result.final_response.is_empty() {
-                    self.log_markdown(&result.final_response);
-                    self.turn.copy_response = result.final_response.clone();
-                }
-                if !result.files_changed.is_empty()
-                    || (turn.state != "completed" && !turn.is_active())
-                {
-                    let changed = result.files_changed.len();
+            }
+            if !turn.final_response.is_empty() {
+                self.log_markdown(&turn.final_response);
+                self.turn.copy_response = turn.final_response.clone();
+            }
+            if !turn.files_changed.is_empty()
+                || (!matches!(turn.state.as_str(), "completed" | "ready")
+                    && !turn.is_active()
+                    && turn.error.is_none())
+            {
+                let changed = turn.files_changed.len();
+                let turn_face = if turn.state == "completed" {
+                    Face::HIGHLIGHT_BOLD
+                } else {
+                    Face::DANGER_BOLD
+                };
+                if changed > 0 || !turn.final_response.is_empty() {
                     let files_label = format!("{changed} file(s) changed");
-                    let turn_face = if turn.state == "completed" {
-                        Face::HIGHLIGHT_BOLD
-                    } else {
-                        Face::DANGER_BOLD
-                    };
                     self.log_spans(
                         &format!("  {} · {files_label}", turn.state),
                         vec![
@@ -111,26 +157,20 @@ impl State {
                             ),
                         ],
                     );
+                } else {
+                    self.log_spans(
+                        &format!("  {}", turn.state),
+                        vec![("  ".into(), Face::MUTED), (turn.state.clone(), turn_face)],
+                    );
                 }
-            } else if !matches!(turn.state.as_str(), "completed" | "ready")
-                && !turn.is_active()
-                && turn.error.is_none()
-            {
-                self.log_spans(
-                    &format!("  {}", turn.state),
-                    vec![
-                        ("  ".into(), Face::MUTED),
-                        (turn.state.clone(), Face::DANGER_BOLD),
-                    ],
-                );
             }
             if let Some(error) = &turn.error {
                 self.log_error(&format!("! {error}"));
             }
         }
         self.load_history();
-        if latest.is_active() {
-            self.turn.active = Some(latest_id);
+        if is_active {
+            self.turn.active = Some(conv_id);
             self.activity = Activity::Running;
             self.turn.started = Instant::now();
         } else {
@@ -138,12 +178,6 @@ impl State {
             self.turn.active = None;
             self.log("Send a follow-up to continue. Previous actions will not be replayed automatically.");
         }
-        if self.session.options.temporary && self.session.conversation_temporary == Some(false) {
-            self.log("  Temp chat remains ON: next turn starts a new temporary chat with local context instead of continuing the server chat (use /temp off to continue on server).");
-        } else if !was_temporary && self.session.options.temporary && is_temp {
-            self.log("  Temp chat turned ON for this resumed temporary conversation (no server history; /new returns to saved normal mode).");
-        }
-        self.warn_if_temporary_unsupported();
     }
 
     pub(in crate::tui) fn update(&mut self, update: Update, sink: &mut dyn EffectSink) -> bool {
@@ -237,7 +271,7 @@ impl State {
                 conversation_id,
             } => self.handle_started(id, conversation_id),
             Update::Error(error) => self.error(&error),
-            Update::Loaded(conversation) => self.load(conversation),
+            Update::Loaded(restored) => self.load(*restored),
             Update::Conversations(conversations) => self.handle_conversations(conversations),
             Update::ConversationDeleted(id) => self.handle_conversation_deleted(id),
             Update::ConversationDeleteError(error) => {

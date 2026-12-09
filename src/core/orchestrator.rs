@@ -1406,12 +1406,38 @@ impl SessionOrchestrator {
                 })?;
                 self.session_bus.publish_item(item);
             }
-            for (idx, obs) in step.observations.iter().enumerate() {
-                let args_json = step
-                    .tool_calls
-                    .get(idx)
-                    .map(|c| c.args.to_string())
-                    .unwrap_or_else(|| "{}".into());
+            let tool_count = step.tool_calls.len().max(step.observations.len());
+            for idx in 0..tool_count {
+                let tc = step.tool_calls.get(idx);
+                let obs = step.observations.get(idx);
+                let (tool_name, args_json, call_id, ok, output, elapsed_ms, cancelled) =
+                    match (tc, obs) {
+                        (tc, Some(obs)) => (
+                            obs.tool.clone(),
+                            tc.map(|c| c.args.to_string())
+                                .unwrap_or_else(|| "{}".into()),
+                            obs.call_id
+                                .clone()
+                                .or_else(|| tc.and_then(|c| c.call_id.clone()))
+                                .unwrap_or_else(|| format!("s{}_c{idx}", step.step)),
+                            obs.ok,
+                            obs.output.clone(),
+                            obs.elapsed_ms,
+                            false,
+                        ),
+                        (Some(tc), None) => (
+                            tc.tool.clone(),
+                            tc.args.to_string(),
+                            tc.call_id
+                                .clone()
+                                .unwrap_or_else(|| format!("s{}_c{idx}", step.step)),
+                            false,
+                            String::new(),
+                            0,
+                            true,
+                        ),
+                        (None, None) => continue,
+                    };
                 let item = self.store.append_timeline_item(pb::TimelineItem {
                     id: String::new(),
                     session_id: session_id.to_string(),
@@ -1421,16 +1447,15 @@ impl SessionOrchestrator {
                     body: Some(pb::timeline_item::Body::ToolExecution(
                         pb::ToolExecutionItem {
                             step: step.step as u32,
-                            call_id: obs
-                                .call_id
-                                .clone()
-                                .unwrap_or_else(|| format!("s{}_c{idx}", step.step)),
-                            tool_name: obs.tool.clone(),
+                            call_id,
+                            tool_name,
                             args_json,
-                            ok: obs.ok,
-                            output: obs.output.clone(),
+                            ok,
+                            output,
                             artifacts: Vec::new(),
-                            elapsed_ms: obs.elapsed_ms,
+                            elapsed_ms,
+                            pruned: false,
+                            cancelled,
                         },
                     )),
                 })?;
