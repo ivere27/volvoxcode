@@ -111,7 +111,7 @@ pub(in crate::tui) enum Update {
     },
     SessionEvent(pb::SessionEvent),
     Finished(TurnFinished),
-    Loaded(ConversationRecord),
+    Loaded(Box<crate::session_restore::RestoredSession>),
     Conversations(Vec<ConversationSummary>),
     ConversationDeleted(String),
     ConversationDeleteError(String),
@@ -554,18 +554,15 @@ pub(in crate::tui) async fn worker(
                             let _ = tx.send(update).await;
                         }
                         Command::LoadConversation(id, mut options) => {
-                            let conv = client
-                                .conversation_async(&id, &options.workspace, &options.account)
+                            let restored = client
+                                .restore_session_async(&id, &options.workspace, &options.account)
                                 .await?;
-                            let latest = conv
-                                .latest_turn()
-                                .ok_or_else(|| ServiceError::invalid("conversation has no turns"))?;
-                            options.inherit(&latest.request)?;
-                            if latest.is_active() {
-                                let live_session = client.agent_async(&latest.id).await.ok();
-                                let start_seq = live_session.as_ref().map_or(0, |s| s.last_seq);
-                                let active_run = live_session.and_then(|s| s.active_run_id);
-                                active = Some(latest.id.clone());
+                            options.inherit_session(&restored)?;
+                            if restored.is_active() {
+                                let session_id = restored.session.id.clone();
+                                let start_seq = restored.last_seq.max(0);
+                                let active_run = restored.session.active_run_id.clone();
+                                active = Some(session_id.clone());
                                 after = start_seq;
                                 run_tracker = RunTracker {
                                     run_id: active_run,
@@ -575,7 +572,7 @@ pub(in crate::tui) async fn worker(
                                 reconnect_delay = STREAM_RECONNECT_MIN;
                                 match open_agent_stream(
                                     &client,
-                                    &latest.id,
+                                    &session_id,
                                     after,
                                     run_tracker.run_id.as_deref(),
                                 )
@@ -596,7 +593,25 @@ pub(in crate::tui) async fn worker(
                                 event_stream = None;
                                 reconnect_at = None;
                             }
-                            let _ = tx.send(Update::Loaded(conv)).await;
+                            let active_session_id = restored
+                                .is_active()
+                                .then(|| restored.session.id.clone());
+                            let _ = tx.send(Update::Loaded(Box::new(restored))).await;
+                            if let Some(session_id) = active_session_id {
+                                if let Ok(true) = finish_if_terminal(
+                                    &client,
+                                    &session_id,
+                                    &mut run_tracker,
+                                    &tx,
+                                )
+                                .await
+                                {
+                                    active = None;
+                                    event_stream = None;
+                                    reconnect_at = None;
+                                    run_tracker = RunTracker::default();
+                                }
+                            }
                         }
                         Command::RefreshAccountSession { account_id, seq } => {
                             if let Some(handle) = refresh_task.take() {

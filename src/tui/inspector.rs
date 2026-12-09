@@ -6,8 +6,10 @@ use super::{
     reducer::PendingToolApproval,
     transcript::clip,
 };
+#[cfg(test)]
+use crate::agent::AgentStepRecord;
 use crate::{
-    agent::{AgentStepRecord, OutputStream},
+    agent::OutputStream,
     domain::{
         digest, StepThought, ThoughtBlock, ThoughtStatus, ThoughtsConfig, ThoughtsDisplayMode,
     },
@@ -1669,6 +1671,107 @@ impl ToolBlockStore {
         Some((id, plain))
     }
 
+    pub(super) fn build_from_activities(
+        &mut self,
+        activities: &[crate::session_restore::RestoredActivity],
+        after_turn: AfterTurnPolicy,
+        follow_default: bool,
+        keep_active: bool,
+    ) -> Option<(BlockId, String)> {
+        use crate::session_restore::RestoredActivity;
+        let mut items = Vec::new();
+        let mut added_bytes = 0usize;
+        let mut tool_count = 0usize;
+        let mut pruned_tool_count = 0usize;
+        for activity in activities {
+            match activity {
+                RestoredActivity::Thought {
+                    step,
+                    thought,
+                    thinking_ms,
+                } => {
+                    let ta = ThoughtActivity::from_step_thought(*step, thought, *thinking_ms);
+                    added_bytes = added_bytes.saturating_add(ta.estimated_payload_bytes());
+                    items.push(ActivityItem::Thought(ta));
+                }
+                RestoredActivity::Tool {
+                    step,
+                    index,
+                    tool,
+                    args,
+                    ok,
+                    cancelled,
+                    output,
+                    elapsed_ms,
+                    pruned,
+                } => {
+                    tool_count += 1;
+                    if *pruned {
+                        pruned_tool_count += 1;
+                    }
+                    let status = if *cancelled {
+                        ToolStatus::Cancelled
+                    } else {
+                        ToolStatus::Done(*ok)
+                    };
+                    let item = ToolItem {
+                        step: *step,
+                        index: *index,
+                        approval_id: None,
+                        source: None,
+                        subagent_id: None,
+                        tool: tool.clone(),
+                        args: args.clone(),
+                        status,
+                        started_at: None,
+                        elapsed_ms: (!*cancelled || *elapsed_ms > 0).then_some(*elapsed_ms),
+                        live_chunks: Vec::new(),
+                        live_bytes: 0,
+                        live_capped: false,
+                        subagent_logs: Vec::new(),
+                        subagent_log_bytes: 0,
+                        output: (!*pruned && !*cancelled).then(|| output.clone()),
+                        ok: Some(if *cancelled { false } else { *ok }),
+                        payload_pruned: *pruned,
+                        rev: 1,
+                    };
+                    added_bytes = added_bytes.saturating_add(item.estimated_payload_bytes());
+                    items.push(ActivityItem::Tool(item));
+                }
+            }
+        }
+        if items.is_empty() {
+            return None;
+        }
+        let id = BlockId(self.next_id);
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let selected = items.len().saturating_sub(1);
+        let all_tools_pruned = tool_count > 0 && pruned_tool_count == tool_count;
+        let block = ToolBlock {
+            id,
+            items,
+            selected,
+            follow_tool: follow_default,
+            scroll_from_bottom: 0,
+            active: keep_active,
+            collapsed: !keep_active && after_turn == AfterTurnPolicy::Collapse,
+            expanded_override: None,
+            pruned: all_tools_pruned,
+        };
+        let plain = block.plain_summary();
+        self.blocks.insert(id, block);
+        self.order.push(id);
+        self.focused = Some(id);
+        if keep_active {
+            self.active_block = Some(id);
+        }
+        self.payload_bytes = self.payload_bytes.saturating_add(added_bytes);
+        self.content_rev = self.content_rev.wrapping_add(1);
+        self.enforce_payload_budget();
+        Some((id, plain))
+    }
+
+    #[cfg(test)]
     pub(super) fn build_from_turn_steps(
         &mut self,
         steps: &[AgentStepRecord],

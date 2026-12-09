@@ -1082,12 +1082,6 @@ fn inspector_live_feed_and_bottom_space_expansion_fill_viewport() {
 
 #[test]
 fn inspector_resume_cjk_divider_alignment_and_menu_preview_revert() {
-    use crate::agent::{AgentRunResult, AgentStatus, AgentStepRecord, ToolCallRequest, ToolOutput};
-    use crate::domain::{
-        AgentRecord, AgentRequest, ConversationRecord, ConversationSummary, SessionMode,
-        SessionRetention,
-    };
-
     let dir = tempfile::tempdir().unwrap();
     let prefs = crate::tui::preferences::Preferences::open(dir.path()).unwrap();
     let mut state = State::new(PromptOptions {
@@ -1098,156 +1092,192 @@ fn inspector_resume_cjk_divider_alignment_and_menu_preview_revert() {
         Some(crate::tui::preferences::Preferences::open(dir.path()).unwrap());
     let (mut tx, _rx) = mpsc::sync_channel(16);
 
-    let make_req = |task: &str| AgentRequest {
-        environment: None,
-        task: task.into(),
-        workspace: dir.path().into(),
-        account_id: "default".into(),
-        model: None,
-        thinking: None,
-        session_mode: SessionMode::Chat,
-        no_shell: false,
-        max_steps: 4,
-        knowledge: None,
-        mcp_config: None,
-        artifacts: vec![],
-        conversation_id: Some("conv-resume-insp".into()),
-        chat_only: false,
-        policy_override: Some(crate::agent::sandbox::ExecutionPolicy::yolo()),
-        session_retention: SessionRetention::Retain,
+    let text_part = |s: &str| pb::ContentPart {
+        kind: Some(pb::content_part::Kind::Text(s.into())),
     };
-
-    let conv = ConversationRecord {
-        summary: ConversationSummary {
-            id: "conv-resume-insp".into(),
-            workspace: dir.path().into(),
+    let session = pb::Session {
+        id: "conv-resume-insp".into(),
+        workspace_id: "ws_1".into(),
+        title: "Resume inspector".into(),
+        status: pb::SessionStatus::Idle as i32,
+        isolation: pb::SessionIsolation::SharedDir as i32,
+        profile_id: "coding".into(),
+        model: Some(pb::ModelSelection {
             account_id: "default".into(),
-            session_mode: SessionMode::Chat,
-            chat_only: false,
             model: None,
             thinking: None,
-            state: "completed".into(),
-            turn_count: 3,
-            latest_agent_id: "t3".into(),
-            title: "Resume inspector".into(),
-            created_at: 1,
-            updated_at: 30,
-        },
-        turns: vec![
-            // Turn 1: recent full steps with CJK path + ANSI output
-            AgentRecord {
-                id: "t1".into(),
-                conversation_id: "conv-resume-insp".into(),
-                state: "completed".into(),
-                request: make_req("First turn"),
-                result: Some(AgentRunResult {
-                    status: AgentStatus::Completed,
-                    final_response: "First done".into(),
-                    files_changed: vec!["문서/테스트.rs".into()],
-                    elapsed_ms: 100,
-                    inspector_pruned: false,
-                    steps: vec![AgentStepRecord {
-                        step: 1,
-                        model_response: String::new(),
-                        tool_calls: vec![ToolCallRequest {
-                            call_id: None,
-                            tool: "run_shell".into(),
-                            args: json!({"command": "echo 한글"}),
-                        }],
-                        observations: vec![ToolOutput {
-                            call_id: None,
-                            tool: "run_shell".into(),
-                            ok: true,
-                            output: "\x1b[31m한글결과\x1b[0m\n".into(),
-                            artifacts: vec![],
-                            elapsed_ms: 12,
-                        }],
-                        notes: vec![],
-                        thought: None,
-                        timing: crate::domain::StepTiming::default(),
-                        usage: None,
-                    }],
-                    ..Default::default()
-                }),
-                error: None,
-                created_at: 1,
-                updated_at: 10,
-            },
-            // Turn 2: cancelled turn with missing observation -> ToolStatus::Cancelled
-            AgentRecord {
-                id: "t2".into(),
-                conversation_id: "conv-resume-insp".into(),
-                state: "cancelled".into(),
-                request: make_req("Cancelled turn"),
-                result: Some(AgentRunResult {
-                    status: AgentStatus::Cancelled,
-                    final_response: String::new(),
-                    files_changed: vec![],
-                    elapsed_ms: 50,
-                    inspector_pruned: false,
-                    steps: vec![AgentStepRecord {
-                        step: 1,
-                        model_response: String::new(),
-                        tool_calls: vec![ToolCallRequest {
-                            call_id: None,
-                            tool: "write_file".into(),
-                            args: json!({"path": "aborted.txt", "content": "nope"}),
-                        }],
-                        observations: vec![],
-                        notes: vec![],
-                        thought: None,
-                        timing: crate::domain::StepTiming::default(),
-                        usage: None,
-                    }],
-                    ..Default::default()
-                }),
-                error: None,
-                created_at: 11,
-                updated_at: 20,
-            },
-            // Turn 3: retention-pruned turn (inspector_pruned == true)
-            AgentRecord {
-                id: "t3".into(),
-                conversation_id: "conv-resume-insp".into(),
-                state: "completed".into(),
-                request: make_req("Old pruned turn"),
-                result: Some(AgentRunResult {
-                    status: AgentStatus::Completed,
-                    final_response: "Old summary".into(),
-                    files_changed: vec![],
-                    elapsed_ms: 80,
-                    inspector_pruned: true,
-                    steps: vec![AgentStepRecord {
-                        step: 1,
-                        model_response: String::new(),
-                        tool_calls: vec![ToolCallRequest {
-                            call_id: None,
-                            tool: "edit_file".into(),
-                            args: json!({"path": "legacy.rs"}),
-                        }],
-                        observations: vec![ToolOutput {
-                            call_id: None,
-                            tool: "edit_file".into(),
-                            ok: true,
-                            output: String::new(),
-                            artifacts: vec![],
-                            elapsed_ms: 25,
-                        }],
-                        notes: vec![],
-                        thought: None,
-                        timing: crate::domain::StepTiming::default(),
-                        usage: None,
-                    }],
-                    ..Default::default()
-                }),
-                error: None,
-                created_at: 21,
-                updated_at: 30,
-            },
-        ],
+        }),
+        policy_override: Some(crate::agent::sandbox::ExecutionPolicy::yolo().to_proto()),
+        active_run_id: None,
+        worktree_path: None,
+        worktree_branch: None,
+        last_seq: 9,
+        pending_interactions: 0,
+        created_at_ms: 1,
+        updated_at_ms: 30,
+        temporary: false,
     };
+    let items = vec![
+        // Turn 1: recent full step with CJK path + ANSI output
+        pb::TimelineItem {
+            id: "ti-1".into(),
+            session_id: "conv-resume-insp".into(),
+            seq: 1,
+            run_id: Some("t1".into()),
+            created_at_ms: 1,
+            body: Some(pb::timeline_item::Body::UserMessage(pb::UserMessageItem {
+                origin: None,
+                parts: vec![text_part("First turn")],
+                steered: false,
+            })),
+        },
+        pb::TimelineItem {
+            id: "ti-2".into(),
+            session_id: "conv-resume-insp".into(),
+            seq: 2,
+            run_id: Some("t1".into()),
+            created_at_ms: 5,
+            body: Some(pb::timeline_item::Body::ToolExecution(
+                pb::ToolExecutionItem {
+                    step: 1,
+                    call_id: "s1_c0".into(),
+                    tool_name: "run_shell".into(),
+                    args_json: json!({"command": "echo 한글"}).to_string(),
+                    ok: true,
+                    output: "\x1b[31m한글결과\x1b[0m\n".into(),
+                    artifacts: vec![],
+                    elapsed_ms: 12,
+                    pruned: false,
+                    cancelled: false,
+                },
+            )),
+        },
+        pb::TimelineItem {
+            id: "ti-3".into(),
+            session_id: "conv-resume-insp".into(),
+            seq: 3,
+            run_id: Some("t1".into()),
+            created_at_ms: 10,
+            body: Some(pb::timeline_item::Body::AssistantMessage(
+                pb::AssistantMessageItem {
+                    parts: vec![text_part("First done")],
+                    model: None,
+                    usage: None,
+                    timing: None,
+                    files_changed: vec!["문서/테스트.rs".into()],
+                },
+            )),
+        },
+        // Turn 2: cancelled turn -> ToolStatus::Cancelled
+        pb::TimelineItem {
+            id: "ti-4".into(),
+            session_id: "conv-resume-insp".into(),
+            seq: 4,
+            run_id: Some("t2".into()),
+            created_at_ms: 11,
+            body: Some(pb::timeline_item::Body::UserMessage(pb::UserMessageItem {
+                origin: None,
+                parts: vec![text_part("Cancelled turn")],
+                steered: false,
+            })),
+        },
+        pb::TimelineItem {
+            id: "ti-5".into(),
+            session_id: "conv-resume-insp".into(),
+            seq: 5,
+            run_id: Some("t2".into()),
+            created_at_ms: 15,
+            body: Some(pb::timeline_item::Body::ToolExecution(
+                pb::ToolExecutionItem {
+                    step: 1,
+                    call_id: "s1_c0".into(),
+                    tool_name: "write_file".into(),
+                    args_json: json!({"path": "aborted.txt", "content": "nope"}).to_string(),
+                    ok: false,
+                    output: String::new(),
+                    artifacts: vec![],
+                    elapsed_ms: 0,
+                    pruned: false,
+                    cancelled: true,
+                },
+            )),
+        },
+        pb::TimelineItem {
+            id: "ti-6".into(),
+            session_id: "conv-resume-insp".into(),
+            seq: 6,
+            run_id: Some("t2".into()),
+            created_at_ms: 20,
+            body: Some(pb::timeline_item::Body::AssistantMessage(
+                pb::AssistantMessageItem {
+                    parts: vec![text_part("")],
+                    model: None,
+                    usage: None,
+                    timing: None,
+                    files_changed: vec![],
+                },
+            )),
+        },
+        // Turn 3: retention-pruned turn (pruned == true)
+        pb::TimelineItem {
+            id: "ti-7".into(),
+            session_id: "conv-resume-insp".into(),
+            seq: 7,
+            run_id: Some("t3".into()),
+            created_at_ms: 21,
+            body: Some(pb::timeline_item::Body::UserMessage(pb::UserMessageItem {
+                origin: None,
+                parts: vec![text_part("Old pruned turn")],
+                steered: false,
+            })),
+        },
+        pb::TimelineItem {
+            id: "ti-8".into(),
+            session_id: "conv-resume-insp".into(),
+            seq: 8,
+            run_id: Some("t3".into()),
+            created_at_ms: 25,
+            body: Some(pb::timeline_item::Body::ToolExecution(
+                pb::ToolExecutionItem {
+                    step: 1,
+                    call_id: "s1_c0".into(),
+                    tool_name: "edit_file".into(),
+                    args_json: json!({"path": "legacy.rs"}).to_string(),
+                    ok: true,
+                    output: String::new(),
+                    artifacts: vec![],
+                    elapsed_ms: 25,
+                    pruned: true,
+                    cancelled: false,
+                },
+            )),
+        },
+        pb::TimelineItem {
+            id: "ti-9".into(),
+            session_id: "conv-resume-insp".into(),
+            seq: 9,
+            run_id: Some("t3".into()),
+            created_at_ms: 30,
+            body: Some(pb::timeline_item::Body::AssistantMessage(
+                pb::AssistantMessageItem {
+                    parts: vec![text_part("Old summary")],
+                    model: None,
+                    usage: None,
+                    timing: None,
+                    files_changed: vec![],
+                },
+            )),
+        },
+    ];
+    let restored = crate::session_restore::reconstruct_session(
+        session,
+        items,
+        dir.path().into(),
+        "default",
+        false,
+    );
 
-    state.load(conv);
+    state.load(restored);
     let mut out = Vec::new();
     state.render_frame(&mut out, 110, 26).unwrap();
     let rendered = String::from_utf8(out).unwrap();
@@ -1702,28 +1732,49 @@ fn shift_tab_toggles_chat_and_yolo_only_when_explicitly_opted_in() {
     resumed.session.preferences = Some(Preferences::open(dir.path()).unwrap());
     resumed.load_model_preference();
 
-    let yolo_turn = crate::domain::AgentRecord {
-        id: "turn-yolo".into(),
-        conversation_id: "conv-yolo".into(),
-        state: "completed".into(),
-        request: PromptOptions::parse(&[
-            "-C".into(),
-            dir.path().display().to_string(),
-            "--yolo".into(),
-        ])
-        .unwrap()
-        .agent_request("old yolo task".into(), Some("conv-yolo".into())),
-        result: Some(crate::agent::AgentRunResult {
-            status: crate::agent::AgentStatus::Completed,
-            final_response: "done".into(),
-            ..Default::default()
+    let yolo_session = pb::Session {
+        id: "conv-yolo".into(),
+        workspace_id: "ws_1".into(),
+        title: "old yolo task".into(),
+        status: pb::SessionStatus::Idle as i32,
+        isolation: pb::SessionIsolation::SharedDir as i32,
+        profile_id: "coding".into(),
+        model: Some(pb::ModelSelection {
+            account_id: "default".into(),
+            model: None,
+            thinking: None,
         }),
-        error: None,
-        created_at: 1,
-        updated_at: 2,
+        policy_override: Some(crate::agent::sandbox::ExecutionPolicy::yolo().to_proto()),
+        active_run_id: None,
+        worktree_path: None,
+        worktree_branch: None,
+        last_seq: 2,
+        pending_interactions: 0,
+        created_at_ms: 1,
+        updated_at_ms: 2,
+        temporary: false,
     };
-    let conv = crate::domain::ConversationRecord::from_turns("conv-yolo", vec![yolo_turn]).unwrap();
-    apply(&mut resumed, Update::Loaded(conv));
+    let yolo_restored = crate::session_restore::RestoredSession {
+        session: yolo_session,
+        workspace: dir.path().into(),
+        account_id: "default".into(),
+        last_seq: 2,
+        truncated: false,
+        turns: vec![crate::session_restore::RestoredTurn {
+            run_id: Some("turn-yolo".into()),
+            state: "completed".into(),
+            prompt: "old yolo task".into(),
+            steered_prompts: Vec::new(),
+            activities: Vec::new(),
+            final_response: "done".into(),
+            files_changed: Vec::new(),
+            model: None,
+            usage: None,
+            error: None,
+            created_at_ms: 1,
+        }],
+    };
+    apply(&mut resumed, Update::Loaded(Box::new(yolo_restored)));
     assert!(resumed.session.options.agent && resumed.session.options.yolo);
     assert!(
         !resumed.session.yolo_toggle_armed,
@@ -1735,6 +1786,96 @@ fn shift_tab_toggles_chat_and_yolo_only_when_explicitly_opted_in() {
     crate::tui::input_loop::handle_input(&mut resumed, backtab, &mut tx).unwrap();
     assert!(resumed.session.options.agent && !resumed.session.options.yolo);
     assert_eq!(resumed.session.options.effective_policy(), saved_edit);
+
+    // 5. Resuming a YOLO session followed directly by a normal session (`policy_override: None`)
+    //    must reset policy to saved/default and never leak YOLO.
+    let mut yolo_then_normal = State::new(PromptOptions {
+        workspace: dir.path().to_path_buf(),
+        account: "default".into(),
+        ..Default::default()
+    });
+    yolo_then_normal.session.preferences = Some(Preferences::open(dir.path()).unwrap());
+    yolo_then_normal.load_model_preference();
+    let yolo_again = crate::session_restore::RestoredSession {
+        session: pb::Session {
+            id: "conv-yolo-2".into(),
+            workspace_id: "ws_1".into(),
+            title: "yolo".into(),
+            status: pb::SessionStatus::Idle as i32,
+            isolation: pb::SessionIsolation::SharedDir as i32,
+            profile_id: "coding".into(),
+            model: Some(pb::ModelSelection {
+                account_id: "default".into(),
+                model: None,
+                thinking: None,
+            }),
+            policy_override: Some(crate::agent::sandbox::ExecutionPolicy::yolo().to_proto()),
+            active_run_id: None,
+            worktree_path: None,
+            worktree_branch: None,
+            last_seq: 2,
+            pending_interactions: 0,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            temporary: false,
+        },
+        workspace: dir.path().into(),
+        account_id: "default".into(),
+        last_seq: 2,
+        truncated: false,
+        turns: vec![],
+    };
+    apply(&mut yolo_then_normal, Update::Loaded(Box::new(yolo_again)));
+    assert!(yolo_then_normal.session.options.yolo);
+    assert!(yolo_then_normal
+        .session
+        .options
+        .effective_policy()
+        .is_yolo());
+
+    let normal_session = crate::session_restore::RestoredSession {
+        session: pb::Session {
+            id: "conv-normal".into(),
+            workspace_id: "ws_1".into(),
+            title: "normal".into(),
+            status: pb::SessionStatus::Idle as i32,
+            isolation: pb::SessionIsolation::SharedDir as i32,
+            profile_id: "coding".into(),
+            model: Some(pb::ModelSelection {
+                account_id: "default".into(),
+                model: None,
+                thinking: None,
+            }),
+            policy_override: None,
+            active_run_id: None,
+            worktree_path: None,
+            worktree_branch: None,
+            last_seq: 2,
+            pending_interactions: 0,
+            created_at_ms: 3,
+            updated_at_ms: 4,
+            temporary: false,
+        },
+        workspace: dir.path().into(),
+        account_id: "default".into(),
+        last_seq: 2,
+        truncated: false,
+        turns: vec![],
+    };
+    apply(
+        &mut yolo_then_normal,
+        Update::Loaded(Box::new(normal_session)),
+    );
+    assert!(!yolo_then_normal.session.options.yolo);
+    assert!(!yolo_then_normal
+        .session
+        .options
+        .effective_policy()
+        .is_yolo());
+    assert_eq!(
+        yolo_then_normal.session.options.effective_policy(),
+        saved_edit
+    );
 }
 
 #[test]

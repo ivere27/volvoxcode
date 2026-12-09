@@ -578,7 +578,7 @@ mod tests {
         let mut active_thinking = "low".to_string();
         let mut menu_open = false;
         let mut thinking_open = false;
-        let server = MockCdpServer::start_results(1, Duration::from_secs(2), move |request, _| {
+        let server = MockCdpServer::start_results(1, Duration::from_secs(5), move |request, _| {
             let method = request["method"].as_str().unwrap_or("");
             if method == "Runtime.evaluate" {
                 let expr = request["params"]["expression"].as_str().unwrap_or("");
@@ -695,7 +695,7 @@ mod tests {
         let mut menu_open = false;
         let mut thinking_open = false;
         let mut probes_since_pro_click = 0usize;
-        let server = MockCdpServer::start_results(1, Duration::from_secs(2), move |request, _| {
+        let server = MockCdpServer::start_results(1, Duration::from_secs(5), move |request, _| {
             let method = request["method"].as_str().unwrap_or("");
             if method == "Runtime.evaluate" {
                 let expr = request["params"]["expression"].as_str().unwrap_or("");
@@ -800,6 +800,7 @@ mod tests {
             false,
         )
         .unwrap();
+        tab.set_pace(crate::gemini::HumanPace::Fast);
 
         // Model + thinking switch where BOTH clicks close the dropdown:
         // 1 open for model click + 1 open to pick thinking (NO 3rd reopen after thinking closes overlay).

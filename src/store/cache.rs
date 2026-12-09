@@ -292,6 +292,9 @@ fn compact_timeline_tool_item(item: &mut crate::rpc::pb::TimelineItem) -> bool {
             changed = true;
         }
     }
+    if changed && !tool.pruned {
+        tool.pruned = true;
+    }
     changed
 }
 
@@ -1164,6 +1167,8 @@ mod tests {
                         output: "test output ".repeat(30),
                         artifacts: vec![],
                         elapsed_ms: 350,
+                        pruned: false,
+                        cancelled: false,
                     },
                 )),
             };
@@ -1351,6 +1356,7 @@ mod tests {
             .find(|i| i.seq == old_item.seq)
             .unwrap();
         if let Some(pb::timeline_item::Body::ToolExecution(t)) = &compacted.body {
+            assert!(t.pruned, "compacted tool item must set pruned=true");
             assert!(t.output.is_empty());
             let args: serde_json::Value = serde_json::from_str(&t.args_json).unwrap();
             assert_eq!(args["path"], "src/main.rs");
@@ -1376,6 +1382,7 @@ mod tests {
             .find(|i| i.seq == recent_item.seq)
             .unwrap();
         if let Some(pb::timeline_item::Body::ToolExecution(t)) = &kept.body {
+            assert!(!t.pruned, "recent tool item must stay pruned=false");
             assert!(t.output.starts_with("test output"));
             let args: serde_json::Value = serde_json::from_str(&t.args_json).unwrap();
             assert!(args["old_text"].as_str().unwrap().starts_with("old_body"));

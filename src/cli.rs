@@ -1115,6 +1115,7 @@ impl PromptOptions {
         }
         Ok(o)
     }
+    #[cfg(test)]
     pub(crate) fn inherit(&mut self, request: &crate::domain::AgentRequest) -> Result<()> {
         if self.overrides.contains("workspace") && self.workspace != request.workspace {
             return Err(ServiceError::invalid("resume requires the original working directory; omit -C or start a new conversation"));
@@ -1170,6 +1171,59 @@ impl PromptOptions {
         if !self.overrides.contains("knowledge") {
             self.knowledge = request.knowledge.clone();
         }
+        Ok(())
+    }
+    pub(crate) fn inherit_session(
+        &mut self,
+        restored: &crate::session_restore::RestoredSession,
+    ) -> Result<()> {
+        if self.overrides.contains("workspace") && self.workspace != restored.workspace {
+            return Err(ServiceError::invalid("resume requires the original working directory; omit -C or start a new conversation"));
+        }
+        if (self.overrides.contains("account") || self.overrides.contains("provider"))
+            && self.account != restored.account_id
+        {
+            return Err(ServiceError::invalid(
+                "resume requires the original account",
+            ));
+        }
+        self.workspace = restored.workspace.clone();
+        self.account = restored.account_id.clone();
+        if !self.overrides.contains("model") {
+            self.model = restored.effective_model();
+        }
+        if !self.overrides.contains("thinking") {
+            self.thinking = restored.effective_thinking();
+        }
+        let restored_policy = restored.effective_policy();
+        if !self.overrides.contains("agent") {
+            self.agent = !restored.chat_only();
+            self.yolo = self.agent
+                && restored_policy.as_ref().is_some_and(|p| p.is_yolo())
+                && !self.overrides.contains("policy")
+                && !(self.overrides.contains("no_shell") && self.no_shell);
+        }
+        if !self.overrides.contains("policy") {
+            if let Some(pol) = restored_policy {
+                if !pol.is_yolo() || self.yolo {
+                    let existing_shell_rules = self.policy.approval.shell_rules.clone();
+                    let mut next = pol;
+                    if next.approval.shell_rules.is_empty() && !existing_shell_rules.is_empty() {
+                        next.approval.shell_rules = existing_shell_rules;
+                    }
+                    if !self.overrides.contains("no_shell") {
+                        self.no_shell = !next.has_pack(crate::core::model::PACK_SHELL);
+                    }
+                    self.policy = next;
+                } else if self.overrides.contains("no_shell") {
+                    self.policy
+                        .set_pack(crate::core::model::PACK_SHELL, !self.no_shell);
+                }
+            } else if !self.overrides.contains("no_shell") {
+                self.no_shell = !self.policy.has_pack(crate::core::model::PACK_SHELL);
+            }
+        }
+        self.temporary = self.temporary || restored.is_temporary();
         Ok(())
     }
     pub(crate) fn apply_worker_override(&self) {
@@ -1397,12 +1451,9 @@ fn run_agent(mut o: PromptOptions) -> Result<()> {
     let client = Client::connect()?;
     o.resolve_account(&client)?;
     let conversation_id = if let Some(id) = &o.resume {
-        let conv = client.conversation(id, &o.workspace, &o.account)?;
-        let latest = conv
-            .latest_turn()
-            .ok_or_else(|| ServiceError::invalid("conversation has no turns"))?;
-        o.inherit(&latest.request)?;
-        Some(conv.summary.id.clone())
+        let restored = client.restore_session(id, &o.workspace, &o.account)?;
+        o.inherit_session(&restored)?;
+        Some(restored.session.id)
     } else {
         None
     };
@@ -3975,12 +4026,66 @@ impl Client {
             })
             .collect())
     }
-    pub(crate) async fn conversation_async(
+    pub(crate) async fn fetch_full_timeline_async(
+        &self,
+        session_id: &str,
+    ) -> Result<(Vec<crate::rpc::pb::TimelineItem>, bool)> {
+        use crate::session_restore::{MAX_RESTORED_TIMELINE_ITEMS, TIMELINE_PAGE_LIMIT};
+        let mut chunks: Vec<Vec<crate::rpc::pb::TimelineItem>> = Vec::new();
+        let mut before_seq: Option<i64> = None;
+        let mut total = 0usize;
+        let mut truncated = false;
+        loop {
+            let remaining = MAX_RESTORED_TIMELINE_ITEMS.saturating_sub(total);
+            if remaining == 0 {
+                truncated = true;
+                break;
+            }
+            let limit = (remaining as u32).min(TIMELINE_PAGE_LIMIT);
+            let page = self
+                .rpc
+                .session()
+                .get_timeline(crate::rpc::pb::GetTimelineRequest {
+                    session_id: session_id.to_owned(),
+                    before_seq,
+                    after_seq: None,
+                    limit,
+                })
+                .await?;
+            if page.items.is_empty() {
+                break;
+            }
+            let earliest = page.items.first().map(|i| i.seq);
+            total = total.saturating_add(page.items.len());
+            chunks.push(page.items);
+            if !page.has_more {
+                break;
+            }
+            let Some(next_before) = earliest else {
+                break;
+            };
+            if before_seq.is_some_and(|prev| next_before >= prev) {
+                break;
+            }
+            before_seq = Some(next_before);
+            if total >= MAX_RESTORED_TIMELINE_ITEMS {
+                truncated = true;
+                break;
+            }
+        }
+        chunks.reverse();
+        let mut items = Vec::with_capacity(total);
+        for chunk in chunks {
+            items.extend(chunk);
+        }
+        Ok((items, truncated))
+    }
+    pub(crate) async fn restore_session_async(
         &self,
         id: &str,
         workspace: &Path,
         account: &str,
-    ) -> Result<ConversationRecord> {
+    ) -> Result<crate::session_restore::RestoredSession> {
         let conv_id = if id == "last" || id.is_empty() {
             self.conversations_async(workspace, account)
                 .await?
@@ -3993,121 +4098,74 @@ impl Client {
         } else {
             identifier(id)?.to_owned()
         };
-        let s = self
+        let (mut items, truncated) = self.fetch_full_timeline_async(&conv_id).await?;
+        let session = self
             .rpc
             .session()
             .get_session(crate::rpc::pb::SessionRef {
                 id: conv_id.clone(),
             })
             .await?;
-        let timeline = self
-            .rpc
-            .session()
-            .get_timeline(crate::rpc::pb::GetTimelineRequest {
-                session_id: conv_id.clone(),
-                before_seq: None,
-                after_seq: None,
-                limit: 200,
-            })
-            .await?;
-        let summary = ConversationSummary {
-            id: s.id.clone(),
-            latest_agent_id: s.active_run_id.clone().unwrap_or_else(|| s.id.clone()),
-            workspace: workspace.to_path_buf(),
-            account_id: s
-                .model
-                .as_ref()
-                .map(|m| m.account_id.clone())
-                .filter(|a| !a.is_empty())
-                .unwrap_or_else(|| account.to_string()),
-            title: s.title.clone(),
-            state: crate::core::model::session_status_str(s.status).into(),
-            session_mode: if s.temporary {
-                SessionMode::Temporary
-            } else {
-                SessionMode::Chat
-            },
-            chat_only: s.profile_id == "chat",
-            model: s.model.as_ref().and_then(|m| m.model.clone()),
-            thinking: s.model.as_ref().and_then(|m| m.thinking.clone()),
-            turn_count: timeline.items.len() as u32,
-            created_at: s.created_at_ms,
-            updated_at: s.updated_at_ms,
-        };
-        let mut turns = Vec::new();
-        let mut current_task = String::new();
-        for item in timeline.items {
-            match item.body {
-                Some(crate::rpc::pb::timeline_item::Body::UserMessage(u)) => {
-                    let origin_tag = u
-                        .origin
-                        .as_ref()
-                        .filter(|o| !o.channel_id.is_empty() && !o.channel_id.starts_with("tui"))
-                        .map(|o| format!("[via {}] ", o.channel_id))
-                        .unwrap_or_default();
-                    let text: String = u
-                        .parts
-                        .into_iter()
-                        .filter_map(|p| match p.kind {
-                            Some(crate::rpc::pb::content_part::Kind::Text(t)) => Some(t),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    current_task = format!("{origin_tag}{text}");
+        let mut loaded_last_seq = items.iter().map(|i| i.seq).max().unwrap_or(0);
+        if session.last_seq > loaded_last_seq {
+            loop {
+                let page = self
+                    .rpc
+                    .session()
+                    .get_timeline(crate::rpc::pb::GetTimelineRequest {
+                        session_id: conv_id.clone(),
+                        before_seq: None,
+                        after_seq: Some(loaded_last_seq),
+                        limit: crate::session_restore::TIMELINE_PAGE_LIMIT,
+                    })
+                    .await?;
+                if page.items.is_empty() {
+                    break;
                 }
-                Some(crate::rpc::pb::timeline_item::Body::AssistantMessage(a)) => {
-                    let final_response: String = a
-                        .parts
-                        .into_iter()
-                        .filter_map(|p| match p.kind {
-                            Some(crate::rpc::pb::content_part::Kind::Text(t)) => Some(t),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    turns.push(AgentRecord {
-                        id: item.run_id.unwrap_or(item.id),
-                        conversation_id: s.id.clone(),
-                        state: "completed".into(),
-                        request: AgentRequest {
-                            task: std::mem::take(&mut current_task),
-                            workspace: workspace.to_path_buf(),
-                            account_id: summary.account_id.clone(),
-                            conversation_id: Some(s.id.clone()),
-                            model: a.model,
-                            thinking: summary.thinking.clone(),
-                            session_mode: summary.session_mode,
-                            session_retention: SessionRetention::Retain,
-                            chat_only: summary.chat_only,
-                            no_shell: false,
-                            policy_override: None,
-                            max_steps: 0,
-                            artifacts: Vec::new(),
-                            knowledge: None,
-                            mcp_config: None,
-                            environment: None,
-                        },
-                        result: Some(crate::agent::AgentRunResult {
-                            task: String::new(),
-                            status: crate::agent::AgentStatus::Completed,
-                            final_response,
-                            steps: Vec::new(),
-                            files_changed: a.files_changed,
-                            temp_chat: summary.session_mode.is_temporary(),
-                            elapsed_ms: 0,
-                            inspector_pruned: false,
-                            usage: a.usage.map(crate::rpc::codec::token_usage_from),
-                        }),
-                        error: None,
-                        created_at: item.created_at_ms,
-                        updated_at: item.created_at_ms,
-                    });
+                let next_seq = page.items.last().map_or(loaded_last_seq, |i| i.seq);
+                items.extend(page.items);
+                if !page.has_more || next_seq <= loaded_last_seq {
+                    break;
                 }
-                _ => {}
+                loaded_last_seq = next_seq;
             }
         }
-        Ok(ConversationRecord { summary, turns })
+        let resolved_workspace = if let Some(wt) = session
+            .worktree_path
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+        {
+            crate::domain::canonicalize_clean(Path::new(wt)).unwrap_or_else(|_| PathBuf::from(wt))
+        } else if !session.workspace_id.is_empty() {
+            match self
+                .rpc
+                .workspace()
+                .get_workspace(crate::rpc::pb::WorkspaceRef {
+                    id: session.workspace_id.clone(),
+                })
+                .await
+            {
+                Ok(ws) => ws
+                    .root_path
+                    .as_deref()
+                    .filter(|p| !p.trim().is_empty())
+                    .map(|p| {
+                        crate::domain::canonicalize_clean(Path::new(p))
+                            .unwrap_or_else(|_| PathBuf::from(p))
+                    })
+                    .unwrap_or_else(|| workspace.to_path_buf()),
+                Err(_) => workspace.to_path_buf(),
+            }
+        } else {
+            workspace.to_path_buf()
+        };
+        Ok(crate::session_restore::reconstruct_session(
+            session,
+            items,
+            resolved_workspace,
+            account,
+            truncated,
+        ))
     }
     pub(crate) async fn delete_conversation_async(
         &self,
@@ -4249,14 +4307,14 @@ impl Client {
         self.runtime
             .block_on(self.conversations_async(workspace, account))
     }
-    pub fn conversation(
+    pub fn restore_session(
         &self,
         id: &str,
         workspace: &Path,
         account: &str,
-    ) -> Result<ConversationRecord> {
+    ) -> Result<crate::session_restore::RestoredSession> {
         self.runtime
-            .block_on(self.conversation_async(id, workspace, account))
+            .block_on(self.restore_session_async(id, workspace, account))
     }
     pub fn delete_conversation(&self, id: &str, workspace: &Path, account: &str) -> Result<()> {
         self.runtime

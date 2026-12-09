@@ -32,6 +32,7 @@ pub mod rpc;
 pub(crate) mod schema;
 pub mod secrets;
 pub mod service;
+pub mod session_restore;
 pub mod store;
 pub mod tab_pool;
 pub mod tools;
