@@ -20,6 +20,56 @@ pub(crate) enum ChipPollState {
 pub(crate) const CHIP_APPEAR_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const CHIP_UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
+fn label_contains_filename(label: &str, expected_name: &str) -> bool {
+    if expected_name.is_empty() || label.len() < expected_name.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = label[start..].find(expected_name) {
+        let idx = start + rel;
+        let end = idx + expected_name.len();
+        let before_ok = label[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.');
+        let after_ok = label[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + expected_name.len().max(1);
+    }
+    false
+}
+
+fn middle_truncated_matches(displayed: &str, expected_name: &str) -> bool {
+    let Some((prefix, suffix)) = displayed.split_once('…') else {
+        return false;
+    };
+    if prefix.is_empty() || suffix.is_empty() || suffix.contains('…') {
+        return false;
+    }
+    prefix.len() + suffix.len() < expected_name.len()
+        && expected_name.starts_with(prefix)
+        && expected_name.ends_with(suffix)
+}
+
+fn chip_matches_expected(chip: &Value, expected_name: &str) -> bool {
+    if let Some(name) = chip["name"].as_str() {
+        if name == expected_name || middle_truncated_matches(name, expected_name) {
+            return true;
+        }
+    }
+    chip["aria_labels"].as_array().is_some_and(|labels| {
+        labels
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|label| label_contains_filename(label, expected_name))
+    })
+}
+
 pub(crate) fn evaluate_chip_poll(
     chips: &[Value],
     before_chips: &[Value],
@@ -27,7 +77,7 @@ pub(crate) fn evaluate_chip_poll(
 ) -> Result<ChipPollState, String> {
     let exact: Vec<&Value> = chips
         .iter()
-        .filter(|c| c["name"].as_str() == Some(expected_name))
+        .filter(|c| chip_matches_expected(c, expected_name))
         .collect();
     if exact.len() > 1 {
         return Err("ambiguous attachment identity".into());
@@ -48,6 +98,14 @@ pub(crate) fn evaluate_chip_poll(
     // chip relative to the pre-upload snapshot, consuming already-settled chips first
     // so a new pending chip with the same generic label is never masked.
     if chips.len() <= before_chips.len() {
+        // When a UI replaces stale chips from an earlier turn with a newly uploading
+        // chip (e.g. Island composer replacing 1..N leftover chips with 1 pending chip),
+        // treat the new pending chip as Pending so large uploads get the full upload timeout.
+        let pending_before = before_chips.iter().filter(|c| c["pending"] == true).count();
+        let pending_now = chips.iter().filter(|c| c["pending"] == true).count();
+        if pending_now > pending_before {
+            return Ok(ChipPollState::Pending);
+        }
         return Ok(ChipPollState::Absent);
     }
     let mut remaining: Vec<&Value> = chips.iter().collect();
@@ -84,6 +142,32 @@ pub(crate) fn evaluate_chip_poll(
     } else {
         ChipPollState::Pending
     })
+}
+
+/// When a UI replaces stale pre-upload chips with a newly uploading chip so
+/// `chips.len() <= before_chips.len()`, rebase `before_chips` to only the
+/// settled pre-upload chips that are still present. Otherwise an unnamed image
+/// chip would fall back to `Absent` as soon as `pending` flips to `false`.
+pub(crate) fn rebase_replaced_before_chips(chips: &[Value], before_chips: &mut Vec<Value>) {
+    if chips.len() > before_chips.len() {
+        return;
+    }
+    let mut available: Vec<&Value> = chips
+        .iter()
+        .filter(|c| c["pending"] == false && c["failed"] != true)
+        .collect();
+    let mut surviving = Vec::new();
+    for old in before_chips.iter() {
+        let old_name = old["name"].as_str().unwrap_or("");
+        if let Some(pos) = available
+            .iter()
+            .position(|c| c["name"].as_str().unwrap_or("") == old_name)
+        {
+            available.swap_remove(pos);
+            surviving.push(old.clone());
+        }
+    }
+    *before_chips = surviving;
 }
 
 impl GeminiTab {
@@ -268,7 +352,7 @@ impl GeminiTab {
                 }
                 self.pause_jitter(85, 165)?;
             };
-            let before_chips = self
+            let mut before_chips = self
                 .action("chips", json!({}))?
                 .as_array()
                 .ok_or("UI contract changed: attachment state")?
@@ -294,6 +378,7 @@ impl GeminiTab {
                     ChipPollState::Ready => break,
                     ChipPollState::Pending => {
                         seen_chip = true;
+                        rebase_replaced_before_chips(chips, &mut before_chips);
                         if Instant::now() >= upload_deadline {
                             return Err(format!("attachment upload timed out for {name}"));
                         }
@@ -578,6 +663,116 @@ mod tests {
                 ],
                 &first_settled,
                 "1-shot.png"
+            )
+            .unwrap_err(),
+            "attachment rejected"
+        );
+    }
+
+    #[test]
+    fn evaluate_chip_poll_handles_island_truncated_names_aria_labels_and_turn2_replacement() {
+        // Stale Turn-1 chip remains in composer; Turn-2 upload replaces it with a pending chip
+        // and then settles with a middle-truncated span and localized remove button aria-label.
+        let turn1_stale = vec![
+            json!({
+                "name": "0-prompt…1111111.txt",
+                "aria_labels": ["Remove 0-prompt-payload-1111111111111111.txt"],
+                "pending": false,
+                "failed": false
+            }),
+            json!({
+                "name": "1-patch…2222222.patch",
+                "aria_labels": ["Remove 1-patch-payload-2222222222222222.patch"],
+                "pending": false,
+                "failed": false
+            }),
+        ];
+        let expected = "0-prompt-payload-abcdef0123456789.txt";
+
+        // 2 stale chips replaced by 1 pending unnamed chip -> Pending (not Absent)
+        assert_eq!(
+            evaluate_chip_poll(
+                &[json!({"name": "", "aria_labels": [], "pending": true, "failed": false})],
+                &turn1_stale,
+                expected
+            )
+            .unwrap(),
+            ChipPollState::Pending
+        );
+
+        // Settled chip with middle-truncated display name and localized aria-label -> Ready
+        assert_eq!(
+            evaluate_chip_poll(
+                &[json!({
+                    "name": "0-prompt…3456789.txt",
+                    "aria_labels": ["0-prompt-payload-abcdef0123456789.txt 삭제"],
+                    "pending": false,
+                    "failed": false
+                })],
+                &turn1_stale,
+                expected
+            )
+            .unwrap(),
+            ChipPollState::Ready
+        );
+
+        // Middle-truncated display name alone (without aria_labels) still matches
+        assert_eq!(
+            evaluate_chip_poll(
+                &[json!({
+                    "name": "0-prompt…3456789.txt",
+                    "pending": false,
+                    "failed": false
+                })],
+                &turn1_stale,
+                expected
+            )
+            .unwrap(),
+            ChipPollState::Ready
+        );
+
+        // Boundary check: substring inside a different filename must NOT false-match
+        assert_eq!(
+            evaluate_chip_poll(
+                &[json!({
+                    "name": "other.txt",
+                    "aria_labels": ["Remove extra-sample.txt"],
+                    "pending": false,
+                    "failed": false
+                })],
+                &turn1_stale,
+                "sample.txt"
+            )
+            .unwrap(),
+            ChipPollState::Absent
+        );
+
+        // Turn-2 replacement with an unnamed image: after Pending is observed and
+        // stale chips are rebased out, settling reaches Ready and failure rejects immediately.
+        let mut rebased = turn1_stale.clone();
+        let pending_unnamed = vec![
+            json!({"name": "Image preview", "aria_labels": [], "pending": true, "failed": false}),
+        ];
+        assert_eq!(
+            evaluate_chip_poll(&pending_unnamed, &rebased, "0-shot.png").unwrap(),
+            ChipPollState::Pending
+        );
+        rebase_replaced_before_chips(&pending_unnamed, &mut rebased);
+        assert!(rebased.is_empty());
+        assert_eq!(
+            evaluate_chip_poll(
+                &[json!({"name": "Image preview", "aria_labels": [], "pending": false, "failed": false})],
+                &rebased,
+                "0-shot.png"
+            )
+            .unwrap(),
+            ChipPollState::Ready
+        );
+        assert_eq!(
+            evaluate_chip_poll(
+                &[json!({"name": "Image preview", "aria_labels": [], "pending": false, "failed": true})],
+                &rebased,
+                "0-shot.png"
             )
             .unwrap_err(),
             "attachment rejected"

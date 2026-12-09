@@ -317,8 +317,16 @@ impl GeminiTab {
         keep_open_if_selected: bool,
     ) -> Result<(ModelOption, bool), String> {
         let selected = menu
-            .into_iter()
-            .find(|m| m.mode_id == query || m.label == query || m.sublabel == query)
+            .iter()
+            .position(|m| m.mode_id == query || m.label == query || m.sublabel == query)
+            .or_else(|| {
+                menu.iter().position(|m| {
+                    m.mode_id.eq_ignore_ascii_case(query)
+                        || m.label.eq_ignore_ascii_case(query)
+                        || m.sublabel.eq_ignore_ascii_case(query)
+                })
+            })
+            .map(|idx| menu.into_iter().nth(idx).unwrap())
             .ok_or_else(|| format!("unsupported model ID: {query}"))?;
         if selected.locked {
             self.close_overlays();
@@ -400,8 +408,14 @@ impl GeminiTab {
             }
         };
         let Some(selected) = menu
-            .into_iter()
-            .find(|m| m.mode_id == query || m.label == query)
+            .iter()
+            .position(|m| m.mode_id == query || m.label == query)
+            .or_else(|| {
+                menu.iter().position(|m| {
+                    m.mode_id.eq_ignore_ascii_case(query) || m.label.eq_ignore_ascii_case(query)
+                })
+            })
+            .map(|idx| menu.into_iter().nth(idx).unwrap())
         else {
             self.close_overlays();
             return Err("unsupported thinking level".into());

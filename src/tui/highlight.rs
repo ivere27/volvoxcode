@@ -517,6 +517,11 @@ impl HighlightCache {
         self.rev
     }
 
+    #[cfg(test)]
+    pub(super) fn in_flight_len(&self) -> usize {
+        self.in_flight.borrow().len()
+    }
+
     pub(super) fn attach_worker(&mut self, worker: HighlightWorker) {
         self.worker = Some(worker);
     }

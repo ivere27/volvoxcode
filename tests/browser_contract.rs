@@ -771,6 +771,350 @@ fn reused_tab_starts_new_chat_and_temp_chat_in_place() {
 }
 
 #[test]
+#[ignore = "requires a local Chrome CDP endpoint; synthetic Island DOM fixture only"]
+fn island_ui_editor_menus_temp_chat_chips_and_response_contract() {
+    use std::time::{Duration, Instant};
+    use volvoxcode::{
+        agent::CancelToken,
+        gemini::{ChatSessionMode, GeminiTab},
+    };
+
+    let port = std::env::var("VOLVOXCODE_TEST_PORT")
+        .unwrap_or("9222".into())
+        .parse()
+        .unwrap();
+    let target = browser::create_tab(port, "about:blank").unwrap();
+    struct Close(u16, String);
+    impl Drop for Close {
+        fn drop(&mut self) {
+            let _ = browser::close_tab(self.0, &self.1);
+        }
+    }
+    let _close = Close(port, target.id.clone());
+    let mut cdp =
+        CdpClient::connect(port, &browser::ws_path_from_url(&target.ws_url).unwrap()).unwrap();
+
+    let html = r#"<!doctype html><html><body>
+      <div data-test-id="side-nav">
+        <a data-test-id="new-chat-button" href="/app">New chat</a>
+      </div>
+      <div data-test-id="chat-container">
+        <button data-test-id="temp-chat-button" aria-pressed="false" onclick="toggleTemp()">
+          <span aria-hidden="true">gemini_chat_temp</span>
+        </button>
+        <div id="temp-zero" data-test-id="temporary-chat-zero-state" hidden>Temporary zero state</div>
+        <div id="temp-header" data-test-id="temporary-chat-header" hidden>Temporary Chat</div>
+        <div id="turns"></div>
+        <form onsubmit="return false">
+          <ul id="chips" aria-label="Attached files"></ul>
+          <div role="textbox" contenteditable="true" data-test-id="prompt-input" data-lexical-editor="true"><p><br></p></div>
+          <button type="button" aria-haspopup="menu" aria-expanded="false"><span aria-hidden="true">plus</span></button>
+          <button id="mode-btn" type="button" data-test-id="bard-mode-menu-button" aria-haspopup="menu" aria-expanded="false" onclick="toggleModelMenu()">
+            <span id="mode-btn-label">Neon</span><span><span aria-hidden="true">keyboard_arrow_down</span></span>
+          </button>
+          <button id="send-btn" type="submit" data-test-id="send-button" onclick="window.__sent=(window.__sent||0)+1">
+            <span aria-hidden="true">arrow_upward</span>
+          </button>
+          <button id="stop-btn" type="button" data-test-id="stop-button" hidden>
+            <span aria-hidden="true">stop</span>
+          </button>
+        </form>
+      </div>
+      <!-- Keep-mounted closed Base UI menu must never be mistaken for an open menu -->
+      <div id="stale-closed-menu" role="menu" data-closed="" style="opacity:0;pointer-events:none">
+        <div role="menuitemradio" data-test-id="bard-mode-option-stale" aria-checked="false"><span>Stale</span></div>
+      </div>
+      <div id="model-menu" role="menu" aria-labelledby="mode-btn" data-closed="" style="opacity:0;pointer-events:none">
+        <div role="menuitemradio" data-test-id="bard-mode-option-8c46e95b1a07cecc" aria-checked="false" onclick="pickModel('8c46e95b1a07cecc','Auto')">
+          <div><span aria-hidden="true"></span></div>
+          <div><span>Auto</span><span>Adapts to your needs</span></div>
+        </div>
+        <div role="menuitemradio" data-test-id="bard-mode-option-e6fa609c3fa255c0" aria-checked="true" onclick="pickModel('e6fa609c3fa255c0','Neon')">
+          <div><span aria-hidden="true">check_small</span></div>
+          <div><span>Deeper analysis</span><span>4 Neon</span></div>
+        </div>
+        <div id="thinking-trigger" role="menuitem" aria-haspopup="menu" aria-expanded="false" onclick="toggleThinkingMenu()">
+          <div><span>Thinking level</span><span id="thinking-cur">Low</span><span aria-hidden="true">keyboard_arrow_right</span></div>
+        </div>
+      </div>
+      <div id="thinking-menu" role="menu" data-closed="" style="opacity:0;pointer-events:none">
+        <div role="menuitemradio" aria-checked="true" onclick="pickThinking('Low')">
+          <div><span aria-hidden="true">check_small</span></div>
+          <div><span>Low</span><span>Fast and efficient</span></div>
+        </div>
+        <div role="menuitemradio" aria-checked="false" onclick="pickThinking('High')">
+          <div><span aria-hidden="true"></span></div>
+          <div><span>High</span><span>Extra thorough</span></div>
+        </div>
+      </div>
+      <input type="file">
+      <script>
+        let currentModel = 'e6fa609c3fa255c0';
+        let currentThinking = 'Low';
+        function setPopup(el, open) {
+          if (open) {
+            el.removeAttribute('data-closed');
+            el.setAttribute('data-open', '');
+            el.style.opacity = '1';
+            el.style.pointerEvents = 'auto';
+          } else {
+            el.removeAttribute('data-open');
+            el.setAttribute('data-closed', '');
+            el.style.opacity = '0';
+            el.style.pointerEvents = 'none';
+          }
+        }
+        function closeMenus() {
+          const btn = document.getElementById('mode-btn');
+          btn.setAttribute('aria-expanded', 'false');
+          btn.removeAttribute('aria-controls');
+          const trig = document.getElementById('thinking-trigger');
+          trig.setAttribute('aria-expanded', 'false');
+          trig.removeAttribute('aria-controls');
+          setPopup(document.getElementById('model-menu'), false);
+          setPopup(document.getElementById('thinking-menu'), false);
+        }
+        function toggleModelMenu() {
+          const btn = document.getElementById('mode-btn');
+          const open = btn.getAttribute('aria-expanded') !== 'true';
+          if (open) {
+            btn.setAttribute('aria-expanded', 'true');
+            btn.setAttribute('aria-controls', 'model-menu');
+            setPopup(document.getElementById('model-menu'), true);
+          } else {
+            closeMenus();
+          }
+        }
+        function toggleThinkingMenu() {
+          const trig = document.getElementById('thinking-trigger');
+          trig.setAttribute('aria-expanded', 'true');
+          trig.setAttribute('aria-controls', 'thinking-menu');
+          setPopup(document.getElementById('thinking-menu'), true);
+        }
+        function pickModel(id, shortName) {
+          currentModel = id;
+          document.getElementById('mode-btn-label').textContent = shortName;
+          document.querySelectorAll('#model-menu [role="menuitemradio"]').forEach(el => {
+            el.setAttribute('aria-checked', String(el.getAttribute('data-test-id') === 'bard-mode-option-' + id));
+          });
+          document.getElementById('thinking-trigger').hidden = (id === '8c46e95b1a07cecc');
+          closeMenus();
+        }
+        function pickThinking(level) {
+          currentThinking = level;
+          document.getElementById('thinking-cur').textContent = level;
+          document.querySelectorAll('#thinking-menu [role="menuitemradio"]').forEach(el => {
+            const first = el.querySelectorAll('span:not([aria-hidden="true"])')[0]?.textContent;
+            el.setAttribute('aria-checked', String(first === level));
+          });
+          closeMenus();
+        }
+        function toggleTemp() {
+          const btn = document.querySelector('[data-test-id="temp-chat-button"]');
+          const next = btn.getAttribute('aria-pressed') !== 'true';
+          btn.setAttribute('aria-pressed', String(next));
+          document.getElementById('temp-zero').hidden = !next;
+        }
+        document.addEventListener('keydown', e => { if (e.key === 'Escape') closeMenus(); });
+      </script>
+    </body></html>"#;
+
+    let tree = cdp.call("Page.getFrameTree", json!({})).unwrap();
+    cdp.call(
+        "Page.setDocumentContent",
+        json!({"frameId": tree["frameTree"]["frame"]["id"], "html": html}),
+    )
+    .unwrap();
+
+    // 1. Probe sees Lexical editor, clean model label without icon ligature, and ignores closed Base UI menus.
+    let probe = action(&mut cdp, "probe");
+    assert_eq!(probe["editor"], json!(true));
+    assert_eq!(probe["models"], json!(true));
+    assert_eq!(probe["model"], json!("Neon"));
+    assert_eq!(probe["model_button"], json!("Neon"));
+    assert_eq!(probe["temporary"], json!(false));
+    assert_eq!(action(&mut cdp, "overlay_open"), json!(false));
+    assert_eq!(action(&mut cdp, "models"), json!([]));
+
+    // 2. Lexical multi-line paragraph text extraction & verify_input.
+    eval(
+        &mut cdp,
+        r#"document.querySelector('[data-test-id="prompt-input"]').innerHTML='<p><span data-lexical-text="true">Line 1</span></p><p><span data-lexical-text="true">Line 2</span></p>';"#,
+    );
+    let verified = eval(
+        &mut cdp,
+        &format!(
+            "({})({})",
+            adapter::script("driver.js").unwrap(),
+            json!({"op":"verify_input","text":"Line 1\nLine 2"})
+        ),
+    );
+    assert_eq!(verified["ok"], json!(true));
+    eval(
+        &mut cdp,
+        r#"document.querySelector('[data-test-id="prompt-input"]').innerHTML='<p><br></p>';"#,
+    );
+
+    // 3. Base UI model & thinking menu discovery, case-insensitive thinking selection, and catalog scan.
+    let mut tab = GeminiTab::attach(
+        port,
+        target,
+        ChatSessionMode::Continue,
+        CancelToken::new(),
+        Instant::now() + Duration::from_secs(15),
+        false,
+    )
+    .unwrap();
+    tab.set_pace(volvoxcode::gemini::HumanPace::Fast);
+    let catalog = tab.model_catalog().unwrap();
+    assert_eq!(catalog.models.len(), 2);
+    assert_eq!(catalog.models[0].mode_id, "8c46e95b1a07cecc");
+    assert_eq!(catalog.models[0].label, "Auto");
+    assert_eq!(catalog.models[1].mode_id, "e6fa609c3fa255c0");
+    assert_eq!(catalog.models[1].label, "4 Neon");
+    assert_eq!(catalog.models[1].sublabel, "Deeper analysis");
+    assert_eq!(catalog.model_thinking["e6fa609c3fa255c0"].len(), 2);
+    assert!(catalog.model_thinking["8c46e95b1a07cecc"].is_empty());
+    tab.select_thinking("high").unwrap();
+    assert_eq!(eval(&mut cdp, "currentThinking"), json!("High"));
+
+    // 4. Temporary chat: active in zero-state and remains active after button disappears post-turn.
+    assert_eq!(action(&mut cdp, "temporary")["ok"], json!(true));
+    assert_eq!(action(&mut cdp, "probe")["temporary"], json!(true));
+    eval(
+        &mut cdp,
+        r#"document.querySelector('[data-test-id="temp-chat-button"]').remove(); document.getElementById('temp-zero').hidden=true; document.getElementById('temp-header').hidden=false;"#,
+    );
+    assert_eq!(action(&mut cdp, "probe")["temporary"], json!(true));
+
+    // 5. Island attachment chips: uploading progressbar -> settled filename span + aria_labels
+    //    (including middle-truncated filenames where full filename lives in button aria-label).
+    eval(
+        &mut cdp,
+        r#"document.getElementById('chips').innerHTML='<li><div><div><button aria-label="Remove sample.txt"><span aria-hidden="true">close</span></button></div><div role="progressbar"><span aria-hidden="true">progress_activity</span></div></div></li>';"#,
+    );
+    assert_eq!(
+        action(&mut cdp, "chips"),
+        json!([{"name": "", "aria_labels": ["Remove sample.txt"], "pending": true, "failed": false}])
+    );
+    eval(
+        &mut cdp,
+        r#"document.getElementById('chips').innerHTML='<li><div><div><span>TXT</span></div><div><button aria-label="0-prompt-payload-abcdef0123456789.txt 삭제"><span aria-hidden="true">close</span></button></div><span>0-prompt…3456789.txt</span></div></li>';"#,
+    );
+    assert_eq!(
+        action(&mut cdp, "chips"),
+        json!([{"name": "0-prompt…3456789.txt", "aria_labels": ["0-prompt-payload-abcdef0123456789.txt 삭제"], "pending": false, "failed": false}])
+    );
+
+    // 6. Island response extraction: thinking -> mid-stream code block (no false action bar) -> settled markdown.
+    eval(
+        &mut cdp,
+        r#"document.getElementById('stop-btn').hidden=false;
+           document.getElementById('turns').innerHTML='<section data-test-id="user-query">Hello</section><section data-test-id="model-response" data-turn-status="pending"><div data-testid="chat-thought-card"><div data-testid="chat-turn-thinking" role="status"><span aria-hidden="true">...</span><span>Thinking…</span></div></div></section>';"#,
+    );
+    let thinking_state = eval(&mut cdp, &adapter::script("extract-response.js").unwrap());
+    assert_eq!(thinking_state["respCount"], json!(1));
+    assert_eq!(thinking_state["userCount"], json!(1));
+    assert_eq!(thinking_state["hasStop"], json!(true));
+    assert_eq!(thinking_state["ariaBusy"], json!("true"));
+    assert_eq!(thinking_state["hasActionBar"], json!(false));
+    assert_eq!(thinking_state["thinking"], json!(true));
+    assert_eq!(thinking_state["thinkingText"], json!("Thinking…"));
+    assert_eq!(thinking_state["text"], json!(""));
+
+    // Mid-stream code block with gem-copy-button must not trigger hasActionBar.
+    eval(
+        &mut cdp,
+        r#"document.getElementById('turns').innerHTML='<section data-test-id="user-query">Hello</section><section data-test-id="model-response" data-turn-status="streaming"><div data-model-response-turn-id="r_1"><div data-testid="code-block"><div data-suppress-highlight-to-ask=""><span>JSON</span><div><button data-testid="gem-copy-button"><span aria-hidden="true">content_copy</span></button></div></div><div role="region" aria-label="JSON"><pre><code data-testid="code-content">{"ok":true}\n</code></pre></div></div></div></section>';"#,
+    );
+    let streaming_state = eval(&mut cdp, &adapter::script("extract-response.js").unwrap());
+    assert_eq!(streaming_state["hasActionBar"], json!(false));
+    assert_eq!(streaming_state["ariaBusy"], json!("true"));
+
+    // Settled response with table + code block + paragraph + chat-response-action-bar.
+    eval(
+        &mut cdp,
+        r#"document.getElementById('stop-btn').hidden=true;
+           document.getElementById('turns').innerHTML='<section data-test-id="user-query">Hello</section><section data-test-id="model-response" data-turn-status="settled"><div data-model-response-turn-id="r_1"><div><table><thead><tr><th><p><span>Key</span></p><span aria-hidden="true" data-hide-from-message-actions=""></span></th><th><p><span>Value</span></p></th></tr></thead><tbody><tr><td><p><span>A</span></p></td><td><p><span>1</span></p></td></tr></tbody></table><div data-hide-from-message-actions=""><button data-testid="table-more-options-button"><span aria-hidden="true">more_horiz</span></button></div></div><div data-testid="code-block"><div data-suppress-highlight-to-ask=""><span>JSON</span><div><button data-testid="download-code-button"><span aria-hidden="true">arrow_circle_down</span></button><button data-testid="gem-copy-button"><span aria-hidden="true">content_copy</span></button></div></div><div role="region" aria-label="JSON"><pre><code data-testid="code-content"><span>{</span><span>"ok"</span><span>:</span><span>true</span><span>}</span>\n</code></pre></div></div><p><span><span data-stream-chunk="0">Done </span><span data-stream-chunk="1">now.</span></span></p></div><div data-testid="chat-response-action-bar" role="toolbar"><button data-testid="response-copy-button"><span aria-hidden="true">content_copy</span></button></div></section>';"#,
+    );
+    let settled = eval(&mut cdp, &adapter::script("extract-response.js").unwrap());
+    assert_eq!(settled["hasStop"], json!(false));
+    assert_eq!(settled["ariaBusy"], json!("false"));
+    assert_eq!(settled["hasActionBar"], json!(true));
+    assert_eq!(settled["modePill"], json!("Neon"));
+    assert_eq!(
+        settled["text"],
+        json!(
+            "| Key | Value |\n| --- | --- |\n| A | 1 |\n\n```json\n{\"ok\":true}\n```\n\nDone now."
+        )
+    );
+
+    // 6b. Island per-word <span data-stream-chunk> split inline formatting merges into single spans (no "****").
+    eval(
+        &mut cdp,
+        r#"document.getElementById('turns').innerHTML='<section data-test-id="model-response" data-turn-status="settled"><div data-model-response-turn-id="r_chunks"><p dir="ltr"><span><span data-stream-chunk="0">네,</span><span data-stream-chunk="1"> <b>굵은</b></span><span data-stream-chunk="2"><b> 글씨</b></span><span data-stream-chunk="3"><b> 연속</b></span><span data-stream-chunk="4"><b> 테스트</b>,</span><span data-stream-chunk="5"> <i>기울임</i></span><span data-stream-chunk="6"><i> 연속</i>과</span><span data-stream-chunk="7"> <a href="https://example.com"><b>링크</b></a></span><span data-stream-chunk="8"><a href="https://example.com"><b> 전체</b></a>.</span></span></p></div><div data-testid="chat-response-action-bar" role="toolbar"></div></section>';"#,
+    );
+    let merged = eval(&mut cdp, &adapter::script("extract-response.js").unwrap());
+    assert_eq!(
+        merged["text"],
+        json!(
+            "네, **굵은 글씨 연속 테스트**, *기울임 연속*과 [**링크 전체**](https://example.com)."
+        )
+    );
+
+    // 6c. Language-less Island code block must not extract icon ligatures (arrow_circle_down / content_copy)
+    //     and empty header spans must fall back to [role="region"][aria-label].
+    eval(
+        &mut cdp,
+        r#"document.getElementById('turns').innerHTML='<section data-test-id="model-response" data-turn-status="settled"><div data-model-response-turn-id="r_plain"><div data-testid="code-block"><div data-suppress-highlight-to-ask=""><div><button data-testid="download-code-button"><span aria-hidden="true">arrow_circle_down</span></button><button data-testid="gem-copy-button"><span aria-hidden="true">content_copy</span></button></div></div><div role="region"><pre><code data-testid="code-content">plain text\n</code></pre></div></div><div data-testid="code-block"><div data-suppress-highlight-to-ask=""><span></span><div><button><span aria-hidden="true">content_copy</span></button></div></div><div role="region" aria-label="Rust"><pre><code data-testid="code-content">fn main() {}\n</code></pre></div></div></div><div data-testid="chat-response-action-bar" role="toolbar"></div></section>';"#,
+    );
+    let plain_code = eval(&mut cdp, &adapter::script("extract-response.js").unwrap());
+    assert_eq!(
+        plain_code["text"],
+        json!("```\nplain text\n```\n\n```rust\nfn main() {}\n```")
+    );
+
+    // 6d. Folder-only <input type="file" webkitdirectory> must not satisfy uploads_open / probe.uploads.
+    eval(
+        &mut cdp,
+        r#"document.querySelector('input[type="file"]').setAttribute('webkitdirectory', '');"#,
+    );
+    assert_eq!(action(&mut cdp, "probe")["uploads"], json!(false));
+    let upload_rect = eval(
+        &mut cdp,
+        &format!(
+            "({})({})",
+            adapter::script("driver.js").unwrap(),
+            json!({"op":"target_rect","target":"uploads_open"})
+        ),
+    );
+    assert_eq!(upload_rect["already_open"], Value::Null);
+    assert_eq!(upload_rect["ok"], json!(true));
+    eval(
+        &mut cdp,
+        r#"document.querySelector('input[type="file"]').removeAttribute('webkitdirectory');"#,
+    );
+
+    // 7. Island generated image extraction: media op returns image URL and image-only response does not leak Edit button text.
+    eval(
+        &mut cdp,
+        r#"document.getElementById('turns').innerHTML='<section data-test-id="user-query">Draw</section><section data-test-id="model-response" data-turn-status="settled"><div data-model-response-turn-id="r_img"><div data-stream-block="assistant_boq_bard_application_ast_ImageGenerationOutput"><div data-testid="image-media-container"><button aria-label="Expand image"><img id="gen-img" src="data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20width%3D%22256%22%20height%3D%22256%22%3E%3Ccircle%20cx%3D%22128%22%20cy%3D%22128%22%20r%3D%2280%22%20fill%3D%22blue%22/%3E%3C/svg%3E"></button><div><button data-test-id="edit-image-button"><span>Edit</span></button></div></div></div></div><div data-testid="chat-response-action-bar" role="toolbar"><button data-testid="response-thumbs-up-button"><span aria-hidden="true">thumb_up</span></button></div></section>';"#,
+    );
+    std::thread::sleep(Duration::from_millis(120));
+    let media_items = action(&mut cdp, "media");
+    assert_eq!(media_items.as_array().unwrap().len(), 1);
+    assert!(media_items[0]["url"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/svg+xml"));
+    let img_state = eval(&mut cdp, &adapter::script("extract-response.js").unwrap());
+    assert_eq!(img_state["hasMedia"], json!(true));
+    assert_eq!(img_state["mediaReady"], json!(true));
+    assert_eq!(img_state["hasActionBar"], json!(true));
+    assert_eq!(img_state["text"], json!(""));
+}
+
+#[test]
 #[ignore = "live Chrome E2E test against Wikipedia and Google"]
 fn live_browser_control_searches_wikipedia_and_probes_google() {
     let temp = tempfile::tempdir().unwrap();
