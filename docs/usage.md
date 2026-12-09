@@ -60,8 +60,8 @@ Common flags: `--agent`, `--yolo`, `--chat`, `--temp`, `-m/--model`, `--thinking
 vxc -C ./project --file ./notes.txt
 vxc exec -C ./project 'Implement @[docs/spec.md] and @[design notes.txt]'
 vxc exec -C ./project 'Attach multiple files with @[proto/*] or @[proto/**/*.proto]'
-vxc exec -C ./project 'Review @[git:diff+] or @[git:diff proto/] and suggest tests'
-vxc exec -C ./project 'Review @[git:head~1+] with AST context'
+vxc exec -C ./project 'Review @[git:diff+], @[git:diff proto/], or @[git:staged+ docs/*.md] and suggest tests'
+vxc exec -C ./project 'Review @[git:head~1+ **/*.md] with AST context'
 vxc exec -C ./project 'Analyze @[thoughts:last]'
 vxc image 'Draw a minimalist gear icon'
 vxc artifact get gemini ARTIFACT_ID ./result.webp
@@ -73,8 +73,9 @@ vxc account login work
 vxc account view work
 ```
 
-- Canonical attachment syntax is `@[path]` (identical to Antigravity CLI, so prompts copy-paste cleanly in both directions): `@[src/input.rs]`, `@[docs/my spec.md]`, `@[app/[id]/page.tsx]`, `@[~/notes.md]`, `@[proto/*]`, `@[proto/**/*.proto]`, `@[git:diff]`, `@[git:diff+]`, `@[git:staged]`, `@[git:staged+]`, `@[git:head]`, `@[git:head~1+]`, `@[git:diff proto/]`, `@[thoughts:last]`, `--file PATH`, and `-i/--image PATH` (up to `100 MiB` per file, max 30 files per conversation).
-- Escape literal `@[...]` text with `@@[example.md]`. Directly typed bare `@path` tokens also attach when the file exists and are promoted to `@[path]`; inside pasted text, only `@[...]` is parsed so pasted code/logs with `@username` or `@types/node` stay literal.
+- Canonical attachment syntax is `@[path]` (identical to Antigravity CLI, so prompts copy-paste cleanly in both directions): `@[src/input.rs]`, `@[docs/my spec.md]`, `@[app/[id]/page.tsx]`, `@[~/notes.md]`, `@[proto/*]`, `@[proto/**/*.proto]`, `@[git:diff]`, `@[git:diff+]`, `@[git:staged]`, `@[git:staged+]`, `@[git:head]`, `@[git:head~1+]`, `@[git:diff proto/]`, `@[git:staged+ *.md]`, `@[git:staged+ **/*.md]`, `@[git:staged+ docs/*.md]`, `@[thoughts:last]`, `--file PATH`, and `-i/--image PATH` (up to `100 MiB` per file, max 30 files per conversation).
+- Glob pathspecs follow standard glob semantics (`--glob-pathspecs`) across all file and git mentions (`diff`, `staged`, `<commit>`, with or without `+`): `*.md` matches root only, `**/*.md` matches root and all subdirectories, `docs/*.md` matches direct children of `docs/`, and `docs/**/*.md` matches `docs/` recursively. Typing a glob in the TUI previews both the match count and matching file list.
+- Escape literal `@[...]` text with `@@[example.md]`. Directly typed bare `@path` tokens (including typing `@` then pasting an existing file path) attach and promote to `@[path]`; `@` inside pasted text is ignored so pasted code/logs with `@username` or `@types/node` stay literal (explicit `@[...]` inside pasted text still attaches).
 - `@[git:*+]` mentions run the **[3-Layer Hybrid Git+AST Diff pipeline](git-diff-hybrid.md)** (Layer 1 upfront symbol index, Layer 2 Tree-sitter enclosing definition expansion, Layer 3 LSP-free 1-hop external type/signature context).
 - Unresolvable directly typed `@[...]` or virtual (`git:`/`thoughts:`) mentions log a warning and stay literal so your prompt still sends.
 

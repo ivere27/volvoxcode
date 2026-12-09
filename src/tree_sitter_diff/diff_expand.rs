@@ -8,8 +8,8 @@ use super::{
     MAX_TREESITTER_FILE_BYTES, TREESITTER_PARSE_TIMEOUT_MICROS,
 };
 use super::{
-    get_repo_root, git_cmd, hybrid, is_test_file_path, resolve_patch_budget_bytes, unquote_c_style,
-    GitDiffSource, HybridConfig,
+    get_repo_root, git_cmd, git_cmd_for_pathspec, hybrid, is_test_file_path,
+    resolve_patch_budget_bytes, unquote_c_style, GitDiffSource, HybridConfig,
 };
 use crate::domain::{Result, ServiceError};
 #[cfg(feature = "tree-sitter")]
@@ -2151,7 +2151,7 @@ fn git_diff_w_all(
     source: GitDiffSource<'_>,
     pathspec: Option<&str>,
 ) -> Result<String> {
-    let mut cmd = git_cmd(repo_root);
+    let mut cmd = git_cmd_for_pathspec(repo_root, pathspec);
     match source {
         GitDiffSource::Unstaged => {
             cmd.args([
@@ -4801,7 +4801,7 @@ fn generate_diff_preamble(
         GitDiffSource::Commit(_) => return String::new(),
     };
 
-    let mut stat_cmd = git_cmd(repo_root);
+    let mut stat_cmd = git_cmd_for_pathspec(repo_root, pathspec);
     stat_cmd.args([
         "diff",
         "--stat=120",
@@ -5047,7 +5047,7 @@ fn generate_expanded_diff_with_config_and_pathspec(
     #[cfg(feature = "tree-sitter")]
     {
         // 1. Run git diff -U0 -M (or git show -U0 -M) once using histogram diff
-        let mut cmd = git_cmd(&repo_root);
+        let mut cmd = git_cmd_for_pathspec(&repo_root, repo_pathspec.as_deref());
         match source {
             GitDiffSource::Unstaged => {
                 cmd.args([
@@ -5117,7 +5117,7 @@ fn generate_expanded_diff_with_config_and_pathspec(
         }
 
         if let GitDiffSource::Commit(sha) = source {
-            let mut stat_cmd = git_cmd(&repo_root);
+            let mut stat_cmd = git_cmd_for_pathspec(&repo_root, repo_pathspec.as_deref());
             stat_cmd.args([
                 "show",
                 "--stat=120",
