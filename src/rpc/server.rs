@@ -381,6 +381,32 @@ impl ClientStreamReq for pb::PutArtifactChunk {
             .await
     }
 }
+
+#[tonic::async_trait]
+impl ClientStreamReq for pb::SessionLeaseUpdate {
+    type Resp = pb::Empty;
+    async fn handle_client_stream(
+        host: Arc<Host>,
+        caller: crate::core::auth::CallerIdentity,
+        stream: tonic::Streaming<Self>,
+    ) -> Result<Self::Resp> {
+        host.hold_sessions_as(&caller, stream.map(|item| item.map_err(codec::from_status)))
+            .await
+    }
+}
+
+#[tonic::async_trait]
+impl ClientStreamReq for pb::ProviderSessionLease {
+    type Resp = pb::Empty;
+    async fn handle_client_stream(
+        host: Arc<Host>,
+        caller: crate::core::auth::CallerIdentity,
+        stream: tonic::Streaming<Self>,
+    ) -> Result<Self::Resp> {
+        host.hold_provider_sessions_as(&caller, stream.map(|item| item.map_err(codec::from_status)))
+            .await
+    }
+}
 include!(concat!(env!("OUT_DIR"), "/grpc_bindings.rs"));
 
 #[derive(Debug)]

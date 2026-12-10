@@ -126,6 +126,26 @@ impl FfiClientStream for pb::PutArtifactChunk {
     }
 }
 
+impl FfiClientStream for pb::SessionLeaseUpdate {
+    type Resp = pb::Empty;
+    async fn handle(
+        host: Arc<Host>,
+        stream: tokio_stream::wrappers::ReceiverStream<crate::domain::Result<Self>>,
+    ) -> crate::domain::Result<Self::Resp> {
+        host.hold_sessions(stream).await
+    }
+}
+
+impl FfiClientStream for pb::ProviderSessionLease {
+    type Resp = pb::Empty;
+    async fn handle(
+        host: Arc<Host>,
+        stream: tokio_stream::wrappers::ReceiverStream<crate::domain::Result<Self>>,
+    ) -> crate::domain::Result<Self::Resp> {
+        host.hold_provider_sessions(stream).await
+    }
+}
+
 impl FfiApi {
     async fn call<Req: Message, Resp: Message + Default>(
         &self,

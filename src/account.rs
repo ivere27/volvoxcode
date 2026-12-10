@@ -94,6 +94,16 @@ pub fn web_usage_with_store(
     provider: &dyn Provider,
     cancel: crate::agent::CancelToken,
 ) -> Result<WebUsageReport> {
+    web_usage_with_store_and_tab_pool(store, None, account, provider, cancel)
+}
+
+pub fn web_usage_with_store_and_tab_pool(
+    store: Option<&Store>,
+    tab_pool: Option<&std::sync::Arc<crate::tab_pool::TabPool>>,
+    account: &Account,
+    provider: &dyn Provider,
+    cancel: crate::agent::CancelToken,
+) -> Result<WebUsageReport> {
     let Some(web) = provider.as_web() else {
         return Err(ServiceError::new(
             ErrorCode::UnsupportedCapability,
@@ -105,8 +115,8 @@ pub fn web_usage_with_store(
         ));
     };
     let ctx = match store {
-        Some(store) => ProviderContext::with_store(store),
-        None => ProviderContext::stateless(),
+        Some(store) => ProviderContext::with_store(store).with_opt_tab_pool(tab_pool),
+        None => ProviderContext::stateless().with_opt_tab_pool(tab_pool),
     };
     let browser_cfg = ctx.browser_for_account(account)?;
     web.read_usage(&ctx, &browser_cfg, account, cancel)
@@ -336,12 +346,24 @@ pub fn probe_with_input_lock(
     account: &mut Account,
     provider: &dyn Provider,
 ) -> Result<ModelCatalogRecord> {
+    probe_with_context(store, secrets, input_lock, None, account, provider)
+}
+
+pub fn probe_with_context(
+    store: &Store,
+    secrets: Option<&SecretStore>,
+    input_lock: Option<&std::sync::Arc<std::sync::Mutex<()>>>,
+    tab_pool: Option<&std::sync::Arc<crate::tab_pool::TabPool>>,
+    account: &mut Account,
+    provider: &dyn Provider,
+) -> Result<ModelCatalogRecord> {
     let ctx = match (secrets, input_lock) {
         (Some(secrets), Some(lock)) => ProviderContext::with_all(store, secrets, lock),
         (Some(secrets), None) => ProviderContext::with_store_and_secrets(store, secrets),
         (None, Some(lock)) => ProviderContext::with_store_and_input_lock(store, lock),
         (None, None) => ProviderContext::with_store(store),
-    };
+    }
+    .with_opt_tab_pool(tab_pool);
     let result = provider.discover_models(&ctx, account, crate::agent::CancelToken::new());
     persist_probe(store, account, provider.info().transport, &result)?;
     result
@@ -756,7 +778,6 @@ pub(crate) fn invalidate_account_sessions(store: &Store, id: &str) -> Result<()>
             store.put("local", "session", &session.id, &session)?;
         }
     }
-    crate::service::clear_system_tab_id(store, id);
     let _ = crate::tab_pool::save_state(store, id, &crate::tab_pool::TabPoolState::default());
     Ok(())
 }

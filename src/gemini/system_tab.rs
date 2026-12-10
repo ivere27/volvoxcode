@@ -146,44 +146,48 @@ impl SystemGeminiTab {
         reusable: Option<TargetInfo>,
         initial_url: &str,
     ) -> Result<Self, String> {
-        Self::acquire_inner(port, reusable, None, initial_url, false)
+        Self::acquire_inner(None, port, reusable, None, initial_url, false)
     }
 
     pub fn acquire_persistent(
+        tab_pool: Option<&std::sync::Arc<crate::tab_pool::TabPool>>,
         port: u16,
         reusable: Option<TargetInfo>,
         initial_url: &str,
     ) -> Result<Self, String> {
-        Self::acquire_inner(port, reusable, None, initial_url, true)
+        Self::acquire_inner(tab_pool, port, reusable, None, initial_url, true)
     }
 
     pub fn acquire_for_route(
         store: Option<&Store>,
+        tab_pool: Option<&std::sync::Arc<crate::tab_pool::TabPool>>,
         account_id: &str,
         port: u16,
         route: &crate::provider::AccountRoute,
         initial_url: &str,
     ) -> Result<Self, String> {
         let reserved = store.and_then(|s| {
-            crate::tab_pool::reserve_system_gemini_target_for_route(s, account_id, port, route)
+            tab_pool.and_then(|pool| {
+                pool.reserve_system_gemini_target_for_route(s, account_id, port, route)
+            })
         });
         let (reusable, lease) = match reserved {
             Some((target, lease)) => (Some(target), Some(lease)),
             None => (None, None),
         };
         let mut tab = if store.is_some() {
-            Self::acquire_inner(port, reusable, lease, initial_url, true)?
+            Self::acquire_inner(tab_pool, port, reusable, lease, initial_url, true)?
         } else {
-            Self::acquire_inner(port, reusable, lease, initial_url, false)?
+            Self::acquire_inner(tab_pool, port, reusable, lease, initial_url, false)?
         };
-        if let Some(s) = store {
-            tab.keep_persistent =
-                crate::service::record_system_tab_id(s, account_id, port, &tab.target.id);
+        if let (Some(s), Some(pool)) = (store, tab_pool) {
+            tab.keep_persistent = pool.record_system_tab_id(s, account_id, port, &tab.target.id);
         }
         Ok(tab)
     }
 
     fn acquire_inner(
+        tab_pool: Option<&std::sync::Arc<crate::tab_pool::TabPool>>,
         port: u16,
         reusable: Option<TargetInfo>,
         lease: Option<crate::tab_pool::SystemTabLease>,
@@ -191,8 +195,12 @@ impl SystemGeminiTab {
         keep_persistent: bool,
     ) -> Result<Self, String> {
         if let Some(target) = reusable {
-            let lease =
-                lease.or_else(|| Some(crate::tab_pool::SystemTabLease::acquire(target.id.clone())));
+            let lease = lease.or_else(|| {
+                Some(crate::tab_pool::SystemTabLease::acquire(
+                    tab_pool,
+                    target.id.clone(),
+                ))
+            });
             Ok(Self {
                 port,
                 target,
@@ -202,7 +210,10 @@ impl SystemGeminiTab {
             })
         } else {
             let target = browser_host::create_tab(port, initial_url)?;
-            let lease = Some(crate::tab_pool::SystemTabLease::acquire(target.id.clone()));
+            let lease = Some(crate::tab_pool::SystemTabLease::acquire(
+                tab_pool,
+                target.id.clone(),
+            ));
             Ok(Self {
                 port,
                 target,

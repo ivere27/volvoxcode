@@ -566,7 +566,22 @@ pub fn list_web_conversations(
     account: &Account,
     cancel: CancelToken,
 ) -> Result<Vec<String>> {
-    list_web_conversations_at(browser_cfg, account, cancel, browser::GEMINI_APP_URL)
+    list_web_conversations_at(browser_cfg, account, cancel, browser::GEMINI_APP_URL, None)
+}
+
+pub fn list_web_conversations_with_tab_pool(
+    browser_cfg: &AccountBrowser,
+    account: &Account,
+    cancel: CancelToken,
+    tab_pool: Option<&std::sync::Arc<crate::tab_pool::TabPool>>,
+) -> Result<Vec<String>> {
+    list_web_conversations_at(
+        browser_cfg,
+        account,
+        cancel,
+        browser::GEMINI_APP_URL,
+        tab_pool,
+    )
 }
 
 pub(super) fn list_web_conversations_at(
@@ -574,6 +589,7 @@ pub(super) fn list_web_conversations_at(
     _account: &Account,
     cancel: CancelToken,
     start_url: &str,
+    tab_pool: Option<&std::sync::Arc<crate::tab_pool::TabPool>>,
 ) -> Result<Vec<String>> {
     let _scope = validate_start_url(start_url)?;
     cancel.check().map_err(failure)?;
@@ -590,8 +606,9 @@ pub(super) fn list_web_conversations_at(
                     || super::url::is_gemini_usage_url(&t.url))
         })
     });
-    let tab = super::SystemGeminiTab::acquire_persistent(host.port, reusable, "about:blank")
-        .map_err(failure)?;
+    let tab =
+        super::SystemGeminiTab::acquire_persistent(tab_pool, host.port, reusable, "about:blank")
+            .map_err(failure)?;
     list_web_conversations_in_target(host.port, &tab.target, cancel, start_url)
 }
 

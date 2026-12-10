@@ -528,6 +528,17 @@ service SessionService {
   // Always choose an explicit `start_from` cursor (`after_seq` vs `live_only`) and optional
   // `run_id` filter so multi-turn clients never accidentally replay prior turns.
   rpc SubscribeSession(SubscribeSessionRequest) returns (stream SessionEvent);
+
+  // Declares the active Volvox session IDs currently attached by this client (TUI).
+  // Each message is a full snapshot. Closing or dropping the stream releases all
+  // leases held by this client.
+  rpc HoldSessions(stream SessionLeaseUpdate) returns (Empty);
+}
+
+message SessionLeaseUpdate {
+  // Full set of Volvox session IDs currently active on this client.
+  // Empty list means the client is alive but not attached to any session (e.g., idle /new screen).
+  repeated string session_ids = 1;
 }
 
 enum SessionStatus {

@@ -185,6 +185,7 @@ pub(in crate::tui) enum Command {
         account: String,
     },
     SelectWorkspace(Option<String>),
+    SetActiveSession(Option<String>),
     ListConversations(PathBuf, String),
     LoadConversation(String, PromptOptions),
     DeleteConversation(String, PromptOptions),
@@ -322,6 +323,8 @@ pub(in crate::tui) async fn worker(
     let mut next_status_at = Instant::now();
     let mut refresh_task = None::<tokio::task::JoinHandle<()>>;
     let mut usage_task = None::<tokio::task::JoinHandle<()>>;
+    let (lease_tx, lease_rx) = tokio::sync::watch::channel::<Option<String>>(None);
+    let lease_task = spawn_session_lease_task(client.rpc.clone(), lease_rx);
 
     loop {
         tokio::select! {
@@ -532,6 +535,16 @@ pub(in crate::tui) async fn worker(
                         }
                         Command::SelectWorkspace(ws_id) => {
                             selected_workspace_id = ws_id;
+                        }
+                        Command::SetActiveSession(session_id) => {
+                            lease_tx.send_if_modified(|current| {
+                                if *current != session_id {
+                                    *current = session_id;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
                         }
                         Command::ListConversations(path, account) => {
                             let list = client
@@ -1188,7 +1201,65 @@ pub(in crate::tui) async fn worker(
             }
         }
     }
+    drop(lease_tx);
+    lease_task.abort();
     drop(queue);
+}
+
+fn spawn_session_lease_task(
+    rpc: crate::rpc::client::RpcClient,
+    mut rx: tokio::sync::watch::Receiver<Option<String>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut delay = STREAM_RECONNECT_MIN;
+        loop {
+            let started = Instant::now();
+            let (tx, mpsc_rx) = mpsc::channel::<pb::SessionLeaseUpdate>(16);
+            let initial: Vec<String> = rx.borrow_and_update().clone().into_iter().collect();
+            if tx
+                .send(pb::SessionLeaseUpdate {
+                    session_ids: initial,
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+            let mut rx_fwd = rx.clone();
+            let forwarder = tokio::spawn(async move {
+                while rx_fwd.changed().await.is_ok() {
+                    let session_ids: Vec<String> =
+                        rx_fwd.borrow_and_update().clone().into_iter().collect();
+                    if tx
+                        .send(pb::SessionLeaseUpdate { session_ids })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let _ = rpc
+                .hold_sessions(tokio_stream::wrappers::ReceiverStream::new(mpsc_rx))
+                .await;
+            forwarder.abort();
+            if rx.has_changed().is_err() {
+                break;
+            }
+            if started.elapsed() >= Duration::from_secs(5) {
+                delay = STREAM_RECONNECT_MIN;
+            }
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(delay) => {}
+            }
+            delay = next_reconnect_delay(delay);
+        }
+    })
 }
 
 #[cfg(test)]

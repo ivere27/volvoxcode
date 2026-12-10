@@ -1104,6 +1104,14 @@ pub trait CompletionServiceService: synurang_call::Service + 'static {
     ) -> impl synurang_call::ServiceFuture<Result<ArtifactList>>;
 
 
+    fn hold_provider_sessions(&self, context: Context,
+
+        requests: Receiver<ProviderSessionLease>,
+
+
+    ) -> impl synurang_call::ServiceFuture<Result<Empty>>;
+
+
 }
 pub fn register_completion_service<S: CompletionServiceService>(instance: &mut Instance, service: Arc<S>) -> Result<()> {
 
@@ -1364,6 +1372,27 @@ pub fn register_completion_service<S: CompletionServiceService>(instance: &mut I
 
                     let response = service.recover_media(context,
                         request).await?;
+                    responses.send(response).await
+
+                })
+            })?;
+    }
+
+    {
+        let service = service.clone();
+        instance.register("/volvox.v1.CompletionService/HoldProviderSessions",
+            true,
+            false,
+            move |context, requests, responses| {
+                let service = service.clone();
+                Box::pin(async move {
+                    let requests = requests.typed::<ProviderSessionLease>();
+                    let responses = responses.typed::<Empty>();
+
+
+
+                    let response = service.hold_provider_sessions(context,
+                        requests).await?;
                     responses.send(response).await
 
                 })

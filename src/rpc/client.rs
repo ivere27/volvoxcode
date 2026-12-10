@@ -510,6 +510,73 @@ impl RpcClient {
             }
         }
     }
+    /// Long-lived client-streaming RPC declaring active Volvox session IDs (no timeout).
+    pub async fn hold_sessions<S>(&self, updates: S) -> Result<pb::Empty>
+    where
+        S: Stream<Item = pb::SessionLeaseUpdate> + Send + 'static,
+    {
+        self.long_lived_client_stream("/volvox.v1.SessionService/HoldSessions", updates)
+            .await
+    }
+    /// Long-lived client-streaming RPC declaring active remote provider session IDs (no timeout).
+    pub async fn hold_provider_sessions<S>(&self, updates: S) -> Result<pb::Empty>
+    where
+        S: Stream<Item = pb::ProviderSessionLease> + Send + 'static,
+    {
+        self.long_lived_client_stream("/volvox.v1.CompletionService/HoldProviderSessions", updates)
+            .await
+    }
+    async fn long_lived_client_stream<Req, S>(
+        &self,
+        path: &'static str,
+        updates: S,
+    ) -> Result<pb::Empty>
+    where
+        Req: prost::Message + Default + 'static,
+        S: Stream<Item = Req> + Send + 'static,
+    {
+        match self.transport.as_ref() {
+            Transport::Embedded { module: host, .. } => {
+                let encoded = updates.map(|msg| msg.encode_to_vec());
+                let bytes = host
+                    .client_stream(
+                        path,
+                        encoded,
+                        synurang_host::ModuleCallOptions {
+                            timeout: None,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .map_err(codec::from_module)?;
+                pb::Empty::decode(bytes.as_slice()).map_err(ServiceError::storage)
+            }
+            Transport::Grpc {
+                channel,
+                token,
+                local,
+            } => {
+                prepare_local(channel, local.as_deref()).await?;
+                let mut client = tonic::client::Grpc::new(channel.clone())
+                    .max_decoding_message_size(MAX_MESSAGE)
+                    .max_encoding_message_size(MAX_MESSAGE);
+                client.ready().await.map_err(|e| {
+                    ServiceError::new(ErrorCode::TransportDisconnected, "rpc", e.to_string())
+                })?;
+                let mut request = tonic::Request::new(updates);
+                attach_client_headers(&mut request, token.as_deref())?;
+                let response = client
+                    .client_streaming(
+                        request,
+                        tonic::codegen::http::uri::PathAndQuery::from_static(path),
+                        tonic::codec::ProstCodec::default(),
+                    )
+                    .await
+                    .map_err(codec::from_status)?;
+                Ok(response.into_inner())
+            }
+        }
+    }
     pub async fn get_artifact_stream(&self, target: pb::ArtifactRef) -> Result<ArtifactStream> {
         let path = "/volvox.v1.ArtifactService/GetArtifact";
         match self.transport.as_ref() {

@@ -90,13 +90,14 @@ pub fn clear_web_history(
     cancel: CancelToken,
     progress: &mut dyn FnMut(&str, u32) -> Result<()>,
 ) -> Result<u32> {
-    clear_web_history_with_store(None, browser_cfg, account, cancel, progress)
+    clear_web_history_with_store(None, None, browser_cfg, account, cancel, progress)
 }
 
 /// Snapshot and delete all account web conversations inside one serialized
 /// system Gemini tab when `store` provides an unowned target.
 pub fn clear_web_history_with_store(
     store: Option<&crate::store::Store>,
+    tab_pool: Option<&std::sync::Arc<crate::tab_pool::TabPool>>,
     browser_cfg: &AccountBrowser,
     account: &Account,
     cancel: CancelToken,
@@ -113,6 +114,7 @@ pub fn clear_web_history_with_store(
     .map_err(|e| ServiceError::backend(e, false))?;
     let tab = super::SystemGeminiTab::acquire_for_route(
         store,
+        tab_pool,
         &account.id,
         host.port,
         &route,
@@ -187,13 +189,14 @@ pub fn delete_web_conversation(
     session: &Session,
     cancel: CancelToken,
 ) -> Result<()> {
-    delete_web_conversation_with_store(None, browser_cfg, account, session, cancel)
+    delete_web_conversation_with_store(None, None, browser_cfg, account, session, cancel)
 }
 
 /// Delete the recorded web conversation inside an existing unowned Gemini tab
 /// when available, avoiding repeated Chrome tab open/close churn.
 pub fn delete_web_conversation_with_store(
     store: Option<&crate::store::Store>,
+    tab_pool: Option<&std::sync::Arc<crate::tab_pool::TabPool>>,
     browser_cfg: &AccountBrowser,
     account: &Account,
     session: &Session,
@@ -224,6 +227,7 @@ pub fn delete_web_conversation_with_store(
     .map_err(|e| ServiceError::backend(e, false))?;
     let tab = super::SystemGeminiTab::acquire_for_route(
         store,
+        tab_pool,
         &account.id,
         host.port,
         &route,

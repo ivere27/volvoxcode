@@ -202,6 +202,43 @@ impl WebChatTab {
         &self.ready_probe
     }
 
+    pub fn read_tab_health(&mut self) -> crate::tab_pool::TabHealthSnapshot {
+        let probe_deadline = self
+            .deadline
+            .min(Instant::now() + crate::tab_pool::TabHealthPolicy::PROBE_TIMEOUT);
+        self.cdp.set_control(self.cancel.clone(), probe_deadline);
+        let snap = crate::tab_pool::read_tab_health_cdp(&mut self.cdp);
+        self.cdp.set_control(self.cancel.clone(), self.deadline);
+        snap
+    }
+
+    pub fn reload_and_wait_ready(
+        &mut self,
+        mode: ChatSessionMode,
+        on_stage: &mut dyn FnMut(&str, &str),
+    ) -> Result<Value, String> {
+        let pending_nav = crate::gemini::mark_pending_nav(&mut self.cdp);
+        self.cdp.call("Page.reload", json!({}))?;
+        if pending_nav {
+            let nav_deadline = self.deadline.min(Instant::now() + Duration::from_secs(10));
+            while Instant::now() < nav_deadline {
+                self.check()?;
+                if !crate::gemini::poll_pending_nav(&mut self.cdp)? {
+                    break;
+                }
+                self.pause(40)?;
+            }
+        }
+        let mut stage_cb = Some(on_stage);
+        let probed = self.wait_ready(
+            mode,
+            crate::gemini::ReadinessPolicy::default(),
+            &mut stage_cb,
+        )?;
+        self.ready_probe = probed.clone();
+        Ok(probed)
+    }
+
     pub fn into_target(self) -> TargetInfo {
         self.target
     }

@@ -616,6 +616,14 @@ pub trait SessionServiceService: synurang_call::Service + 'static {
     ) -> impl synurang_call::ServiceFuture<Result<()>>;
 
 
+    fn hold_sessions(&self, context: Context,
+
+        requests: Receiver<SessionLeaseUpdate>,
+
+
+    ) -> impl synurang_call::ServiceFuture<Result<Empty>>;
+
+
 }
 pub fn register_session_service<S: SessionServiceService>(instance: &mut Instance, service: Arc<S>) -> Result<()> {
 
@@ -943,6 +951,27 @@ pub fn register_session_service<S: SessionServiceService>(instance: &mut Instanc
 
                     service.subscribe_session(context,
                         request, responses).await
+
+                })
+            })?;
+    }
+
+    {
+        let service = service.clone();
+        instance.register("/volvox.v1.SessionService/HoldSessions",
+            true,
+            false,
+            move |context, requests, responses| {
+                let service = service.clone();
+                Box::pin(async move {
+                    let requests = requests.typed::<SessionLeaseUpdate>();
+                    let responses = responses.typed::<Empty>();
+
+
+
+                    let response = service.hold_sessions(context,
+                        requests).await?;
+                    responses.send(response).await
 
                 })
             })?;

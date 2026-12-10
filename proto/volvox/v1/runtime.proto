@@ -76,6 +76,14 @@ service CompletionService {
   rpc CloseProviderSessions(CloseProviderSessionsRequest) returns (CloseProviderSessionsResult);
   rpc DeleteProviderConversation(ProviderSessionRef) returns (Empty);
   rpc RecoverMedia(ProviderSessionRef) returns (ArtifactList);
+
+  // Declares the active provider session IDs currently leased by a workspace daemon/client.
+  // Each message is a full snapshot. Dropping the stream starts the disconnect grace timer.
+  rpc HoldProviderSessions(stream ProviderSessionLease) returns (Empty);
+}
+
+message ProviderSessionLease {
+  repeated string provider_session_ids = 1;
 }
 
 // =============================================================================

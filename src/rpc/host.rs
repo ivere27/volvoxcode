@@ -25,6 +25,7 @@ pub struct Host {
     pub role: String,
     pub _lease: Option<fs::File>,
     pub(super) cache_cancel: crate::agent::CancelToken,
+    pub(super) session_leases: Arc<super::session_leases::WorkspaceLeaseAggregator>,
     connected_clients: std::sync::OnceLock<Arc<std::sync::atomic::AtomicUsize>>,
 }
 impl Host {
@@ -44,11 +45,13 @@ impl Host {
             providers.load_providers_dir(dir)?;
         }
         providers.load_persisted_manifests(&store)?;
-        let backend = Arc::new(crate::service::WebBackend::with_providers(
+        let tab_pool = Arc::new(crate::tab_pool::TabPool::new());
+        let backend = Arc::new(crate::service::WebBackend::with_providers_and_tab_pool(
             store.clone(),
             providers.clone(),
+            Arc::clone(&tab_pool),
         ));
-        let service = Service::new(store, backend)?;
+        let service = Service::with_tab_pool(store, backend, tab_pool)?;
         Self::with_service_and_providers(service, None, "provider", Some(lease), providers)
     }
     pub fn lease(root: &Path) -> Result<fs::File> {
@@ -111,10 +114,18 @@ impl Host {
         let secrets = SecretStore::for_home(service.store.root());
         let logins = Arc::new(crate::account::login::Monitors::default());
         let browser_control = Arc::new(crate::browser_control::BrowserControlRegistry::default());
-        let backend_factory = crate::core::service_backend::service_backend_factory(
-            Arc::clone(&service),
-            Arc::clone(&providers),
-        );
+        let session_leases = Arc::new(super::session_leases::WorkspaceLeaseAggregator::new());
+        let lease_notify: Arc<dyn Fn() + Send + Sync> = {
+            let leases = Arc::clone(&session_leases);
+            let store = service.store.clone();
+            Arc::new(move || leases.recompute(&store))
+        };
+        let backend_factory =
+            crate::core::service_backend::service_backend_factory_with_lease_notify(
+                Arc::clone(&service),
+                Arc::clone(&providers),
+                Some(lease_notify),
+            );
         let bridges = Arc::new(crate::core::orchestrator::RuntimeToolBridges {
             service: Arc::clone(&service),
             providers: Arc::clone(&providers),
@@ -140,11 +151,18 @@ impl Host {
             role: role.into(),
             _lease: lease,
             cache_cancel: crate::agent::CancelToken::new(),
+            session_leases,
             connected_clients: std::sync::OnceLock::new(),
         });
         host.core.start_background_tasks();
         if role == "workspace" {
             host.service.start_chat_cleanup();
+        }
+        if role == "provider" {
+            host.service.start_tab_reaper();
+        }
+        if host.remote.is_some() {
+            super::session_leases::spawn_provider_lease_sync(&host);
         }
         if host._lease.is_some() {
             host.start_cache_maintenance();
@@ -978,8 +996,9 @@ impl Host {
             "/volvox.v1.AccountService/GetAccountUsage" => {
                 let account: Account = store.get("local", "account", id)?;
                 let provider = self.providers.resolve(&account.provider)?;
-                let mut usage = crate::account::web_usage_with_store(
+                let mut usage = crate::account::web_usage_with_store_and_tab_pool(
                     Some(store),
+                    Some(&self.service.tab_pool),
                     &account,
                     provider.as_ref(),
                     crate::agent::CancelToken::new(),
@@ -1061,10 +1080,11 @@ impl Host {
                 let mut account: Account = store.get("local", "account", id)?;
                 let provider = self.providers.resolve(&account.provider)?;
                 let input_lock = self.service.input_lock(id);
-                let catalog = crate::account::probe_with_input_lock(
+                let catalog = crate::account::probe_with_context(
                     store,
                     Some(&self.secrets),
                     Some(&input_lock),
+                    Some(&self.service.tab_pool),
                     &mut account,
                     provider.as_ref(),
                 )?;
@@ -1110,6 +1130,7 @@ impl Host {
                     browser,
                     provider,
                     self.service.browser_manager(),
+                    self.service.tab_pool.clone(),
                 )?;
                 status = crate::account::browser_status(store, account_id)?;
             }
@@ -1133,6 +1154,7 @@ impl Host {
                     browser,
                     provider,
                     self.service.browser_manager(),
+                    self.service.tab_pool.clone(),
                 )?;
                 Ok(pb::Empty {}.encode_to_vec())
             }
@@ -1156,6 +1178,7 @@ impl Host {
                             browser,
                             provider,
                             self.service.browser_manager(),
+                            self.service.tab_pool.clone(),
                         )?;
                         status = crate::account::browser_status(store, account_id)?;
                     }
@@ -1543,11 +1566,13 @@ impl Host {
                         store,
                         &self.secrets,
                         secret,
-                    ),
+                    )
+                    .with_tab_pool(&self.service.tab_pool),
                     None => crate::provider::ProviderContext::with_store_and_secrets(
                         store,
                         &self.secrets,
-                    ),
+                    )
+                    .with_tab_pool(&self.service.tab_pool),
                 };
                 let start = std::time::Instant::now();
                 let outcome = if let Some(api) = provider.as_api() {
@@ -1722,6 +1747,53 @@ impl Host {
     ) -> Result<pb::ArtifactMeta> {
         self.put_artifact_stream_as(&crate::core::auth::CallerIdentity::LocalOwner, stream)
             .await
+    }
+
+    pub async fn hold_provider_sessions(
+        self: &Arc<Self>,
+        stream: impl Stream<Item = Result<pb::ProviderSessionLease>> + Send,
+    ) -> Result<pb::Empty> {
+        self.hold_provider_sessions_as(&crate::core::auth::CallerIdentity::LocalOwner, stream)
+            .await
+    }
+
+    pub async fn hold_provider_sessions_as(
+        self: &Arc<Self>,
+        caller: &crate::core::auth::CallerIdentity,
+        stream: impl Stream<Item = Result<pb::ProviderSessionLease>> + Send,
+    ) -> Result<pb::Empty> {
+        caller.require_admin("/volvox.v1.CompletionService/HoldProviderSessions")?;
+        struct ProviderLeaseGuard {
+            pool: Arc<crate::tab_pool::TabPool>,
+            lease_id: crate::tab_pool::LeaseId,
+        }
+        impl Drop for ProviderLeaseGuard {
+            fn drop(&mut self) {
+                self.pool.drop_client_lease(self.lease_id);
+            }
+        }
+        let lease_id = self.service.tab_pool.register_client_lease();
+        let _guard = ProviderLeaseGuard {
+            pool: Arc::clone(&self.service.tab_pool),
+            lease_id,
+        };
+        let cancel = self.cache_cancel.clone();
+        tokio::pin!(stream);
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                maybe_item = stream.next() => {
+                    let Some(item) = maybe_item else {
+                        break;
+                    };
+                    let update = item?;
+                    self.service
+                        .tab_pool
+                        .update_client_lease(lease_id, update.provider_session_ids);
+                }
+            }
+        }
+        Ok(pb::Empty {})
     }
 
     pub async fn put_artifact_stream_as(

@@ -185,6 +185,7 @@ pub struct ProviderContext<'a> {
     pub secrets: Option<&'a SecretStore>,
     pub inline_secret: Option<&'a crate::secrets::AccountSecret>,
     pub input_lock: Option<&'a std::sync::Arc<std::sync::Mutex<()>>>,
+    pub tab_pool: Option<&'a std::sync::Arc<crate::tab_pool::TabPool>>,
 }
 
 impl<'a> ProviderContext<'a> {
@@ -194,6 +195,7 @@ impl<'a> ProviderContext<'a> {
             secrets: None,
             inline_secret: None,
             input_lock: None,
+            tab_pool: None,
         }
     }
 
@@ -203,6 +205,7 @@ impl<'a> ProviderContext<'a> {
             secrets: Some(secrets),
             inline_secret: None,
             input_lock: None,
+            tab_pool: None,
         }
     }
 
@@ -216,6 +219,7 @@ impl<'a> ProviderContext<'a> {
             secrets: Some(secrets),
             inline_secret: Some(inline_secret),
             input_lock: None,
+            tab_pool: None,
         }
     }
 
@@ -228,6 +232,7 @@ impl<'a> ProviderContext<'a> {
             secrets: None,
             inline_secret: None,
             input_lock: Some(input_lock),
+            tab_pool: None,
         }
     }
 
@@ -241,6 +246,7 @@ impl<'a> ProviderContext<'a> {
             secrets: Some(secrets),
             inline_secret: None,
             input_lock: Some(input_lock),
+            tab_pool: None,
         }
     }
 
@@ -250,7 +256,27 @@ impl<'a> ProviderContext<'a> {
             secrets: None,
             inline_secret: None,
             input_lock: None,
+            tab_pool: None,
         }
+    }
+
+    pub fn with_tab_pool(mut self, tab_pool: &'a std::sync::Arc<crate::tab_pool::TabPool>) -> Self {
+        self.tab_pool = Some(tab_pool);
+        self
+    }
+
+    pub fn with_opt_tab_pool(
+        mut self,
+        tab_pool: Option<&'a std::sync::Arc<crate::tab_pool::TabPool>>,
+    ) -> Self {
+        self.tab_pool = tab_pool;
+        self
+    }
+
+    pub fn tab_pool_or_ephemeral(&self) -> std::sync::Arc<crate::tab_pool::TabPool> {
+        self.tab_pool
+            .cloned()
+            .unwrap_or_else(|| std::sync::Arc::new(crate::tab_pool::TabPool::new()))
     }
 
     pub fn browser_for_account(&self, account: &Account) -> Result<AccountBrowser> {
@@ -560,6 +586,270 @@ pub(crate) fn verify_continued_session_turns(
     ))
 }
 
+pub(crate) trait RecoverableWebTab {
+    fn initial_probe(&self) -> &serde_json::Value;
+    fn read_tab_health(&mut self) -> crate::tab_pool::TabHealthSnapshot;
+    fn reload_and_wait_ready(
+        &mut self,
+        mode: crate::gemini::ChatSessionMode,
+        on_stage: &mut dyn FnMut(&str, &str),
+    ) -> std::result::Result<serde_json::Value, String>;
+    fn check_auth_status_expecting(
+        &mut self,
+        expect_signed_in: bool,
+    ) -> std::result::Result<bool, String>;
+    fn verify_owned_turns(&mut self, expected: u64) -> std::result::Result<(), String>;
+}
+
+/// Unified pre-submit acquisition, auth/turn verification, preventive health check, and
+/// `Page.reload` / frozen-tab replacement pipeline shared by `GeminiWebProvider` and
+/// `ManifestWebProvider`.
+///
+/// Safety invariants:
+/// - Runs strictly BEFORE `emit("submitted", ...)` (`stream_turn` is never retried).
+/// - `SessionMode::Temporary` is NEVER preventively or automatically reloaded.
+/// - `TabHealthReason::Frozen` bypasses reload cooldown and replaces the dead tab immediately.
+/// - `record_tab_reload` is called only after `reload_and_wait_ready` succeeds.
+/// - Replacement tabs always re-run identity and auth verification before `prepare_tab`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn acquire_and_prepare_web_tab<T: RecoverableWebTab>(
+    store: &Store,
+    pool: &std::sync::Arc<crate::tab_pool::TabPool>,
+    account: &Account,
+    session: &mut Session,
+    allow_anonymous: bool,
+    emit: Emit<'_>,
+    mut acquire: impl FnMut(&mut Session, Emit<'_>) -> Result<(T, bool, bool)>,
+    mut verify_identity: impl FnMut(&serde_json::Value) -> Result<()>,
+    mut close_session_for_temp: impl FnMut(&Session) -> Result<()>,
+    mut close_target: impl FnMut(&str),
+    mut prepare: impl FnMut(&mut T, &mut Session, bool, bool, Emit<'_>) -> Result<()>,
+) -> Result<T> {
+    let can_recover_chat = session.mode == SessionMode::Chat && session.remote_url.is_some();
+
+    let verify_auth = |tab: &mut T,
+                       verify_identity: &mut dyn FnMut(&serde_json::Value) -> Result<()>,
+                       emit: Emit<'_>|
+     -> Result<bool> {
+        let probe = tab.initial_probe().clone();
+        verify_identity(&probe)?;
+        let signed_in = ensure_web_auth(
+            &probe,
+            allow_anonymous,
+            account.identity.is_some(),
+            "prepare",
+            || "account is signed out; use /account login or `vxc account login`".into(),
+            || tab.check_auth_status_expecting(account.identity.is_some()),
+        )?;
+        if !signed_in && account.identity.is_some() {
+            emit(
+                "warning",
+                serde_json::json!({
+                    "message": "Account session is signed out; continuing in anonymous free mode. Use /account login to re-authenticate."
+                }),
+            )?;
+        }
+        Ok(signed_in)
+    };
+
+    // 1. Acquire tab, recovering once if an existing Chat target is already frozen/invalidated.
+    let (mut tab, is_continue, mut same_warm_tab) = match acquire(session, emit) {
+        Ok(res) => res,
+        Err(err)
+            if can_recover_chat
+                && session.target_id.is_some()
+                && crate::tab_pool::is_recoverable_pre_submit_error(&err.message) =>
+        {
+            let old_tid = session.target_id.take().unwrap_or_default();
+            if !old_tid.is_empty() {
+                close_target(&old_tid);
+                pool.record_frozen_close();
+            }
+            let _ = store.put("local", "session", &session.id, session);
+            let res = acquire(session, emit)?;
+            let new_tid = session.target_id.as_deref().unwrap_or("unknown");
+            eprintln!(
+                "replaced frozen tab: {old_tid} -> {new_tid} (account={}, session={})",
+                account.id, session.id
+            );
+            res
+        }
+        Err(err) => return Err(err),
+    };
+
+    let mut signed_in = verify_auth(&mut tab, &mut verify_identity, emit)?;
+    if is_continue {
+        let probe_count = tab.initial_probe()["response_count"].as_u64();
+        if let Some((prev, current)) = verify_continued_session_turns(
+            store,
+            probe_count,
+            session,
+            |expected| tab.verify_owned_turns(expected),
+            |s| close_session_for_temp(s),
+        )? {
+            emit(
+                "warning",
+                serde_json::json!({
+                    "message": format!(
+                        "Reconciled web session turn count ({prev} -> {current}); an earlier interrupted response may exist in the browser tab."
+                    )
+                }),
+            )?;
+        }
+    }
+
+    type AcquireTabFn<'a, T> = dyn FnMut(&mut Session, Emit<'_>) -> Result<(T, bool, bool)> + 'a;
+    let replace_frozen_tab = |tab: T,
+                              session: &mut Session,
+                              acquire: &mut AcquireTabFn<'_, T>,
+                              verify_identity: &mut dyn FnMut(&serde_json::Value) -> Result<()>,
+                              close_target: &mut dyn FnMut(&str),
+                              emit: Emit<'_>|
+     -> Result<(T, bool)> {
+        drop(tab);
+        let old_tid = session.target_id.take().unwrap_or_default();
+        if !old_tid.is_empty() {
+            close_target(&old_tid);
+            pool.record_frozen_close();
+        }
+        let _ = store.put("local", "session", &session.id, session);
+        let (mut fresh_tab, _, _) = acquire(session, emit)?;
+        let new_tid = session.target_id.as_deref().unwrap_or("unknown");
+        eprintln!(
+            "replaced frozen tab: {old_tid} -> {new_tid} (account={}, session={})",
+            account.id, session.id
+        );
+        let fresh_signed_in = verify_auth(&mut fresh_tab, verify_identity, emit)?;
+        Ok((fresh_tab, fresh_signed_in))
+    };
+
+    // 2. Preventive health check on warm Chat tabs (never Temporary).
+    if same_warm_tab && can_recover_chat && tab.initial_probe()["generating"] != true {
+        let health = tab.read_tab_health();
+        if let Some(reason) = crate::tab_pool::TabHealthPolicy::needs_reload(&health) {
+            if reason == crate::tab_pool::TabHealthReason::Frozen {
+                // Frozen tab: bypass cooldown and replace immediately so invalidated CDP never leaks into stream_turn.
+                let (fresh_tab, fresh_signed_in) = replace_frozen_tab(
+                    tab,
+                    session,
+                    &mut acquire,
+                    &mut verify_identity,
+                    &mut close_target,
+                    emit,
+                )?;
+                tab = fresh_tab;
+                signed_in = fresh_signed_in;
+                same_warm_tab = false;
+            } else if let Some(tid) = session.target_id.clone() {
+                let now = std::time::Instant::now();
+                if pool.can_reload_tab(&tid, now) {
+                    let _ = emit(
+                        "browser_stage",
+                        serde_json::json!({"stage": "reloading_tab", "detail": format!("reloading unhealthy tab ({})", reason.as_str())}),
+                    );
+                    let mut on_stage = |stage: &str, detail: &str| {
+                        let _ = emit(
+                            "browser_stage",
+                            serde_json::json!({"stage": stage, "detail": detail}),
+                        );
+                    };
+                    match tab.reload_and_wait_ready(
+                        crate::gemini::ChatSessionMode::Continue,
+                        &mut on_stage,
+                    ) {
+                        Ok(_) => {
+                            pool.record_tab_reload(&tid, now);
+                            eprintln!(
+                                "reloaded unhealthy tab: {tid} (reason={}, heap_mb={}, listeners={})",
+                                reason.as_str(),
+                                health.js_heap_used_bytes / (1024 * 1024),
+                                health.js_event_listeners
+                            );
+                        }
+                        Err(reload_err)
+                            if crate::tab_pool::is_recoverable_pre_submit_error(&reload_err) =>
+                        {
+                            let (fresh_tab, fresh_signed_in) = replace_frozen_tab(
+                                tab,
+                                session,
+                                &mut acquire,
+                                &mut verify_identity,
+                                &mut close_target,
+                                emit,
+                            )?;
+                            tab = fresh_tab;
+                            signed_in = fresh_signed_in;
+                        }
+                        Err(reload_err) => {
+                            return Err(ServiceError::backend(reload_err, false));
+                        }
+                    }
+                    same_warm_tab = false;
+                }
+            }
+        }
+    }
+
+    // 3. Pre-submit prepare_tab with 1x Page.reload or frozen-tab replacement on recoverable errors.
+    if let Err(err) = prepare(&mut tab, session, same_warm_tab, signed_in, emit) {
+        if can_recover_chat && crate::tab_pool::is_recoverable_pre_submit_error(&err.message) {
+            let old_tid = session.target_id.clone().unwrap_or_default();
+            let mut recovered = false;
+            if !crate::tab_pool::is_cdp_disconnect_or_timeout(&err.message)
+                && !old_tid.is_empty()
+                && pool.can_reload_tab(&old_tid, std::time::Instant::now())
+            {
+                let mut on_stage = |stage: &str, detail: &str| {
+                    let _ = emit(
+                        "browser_stage",
+                        serde_json::json!({"stage": stage, "detail": detail}),
+                    );
+                };
+                match tab
+                    .reload_and_wait_ready(crate::gemini::ChatSessionMode::Continue, &mut on_stage)
+                {
+                    Ok(_) => {
+                        pool.record_tab_reload(&old_tid, std::time::Instant::now());
+                        eprintln!(
+                            "reloaded unhealthy tab: {old_tid} (reason=empty_model_menu, heap_mb=0, listeners=0)"
+                        );
+                        match prepare(&mut tab, session, false, signed_in, emit) {
+                            Ok(()) => recovered = true,
+                            Err(retry_err)
+                                if crate::tab_pool::is_recoverable_pre_submit_error(
+                                    &retry_err.message,
+                                ) => {}
+                            Err(retry_err) => return Err(retry_err),
+                        }
+                    }
+                    Err(reload_err)
+                        if crate::tab_pool::is_recoverable_pre_submit_error(&reload_err) => {}
+                    Err(reload_err) => {
+                        return Err(ServiceError::backend(reload_err, false));
+                    }
+                }
+            }
+            if !recovered {
+                let (fresh_tab, fresh_signed_in) = replace_frozen_tab(
+                    tab,
+                    session,
+                    &mut acquire,
+                    &mut verify_identity,
+                    &mut close_target,
+                    emit,
+                )?;
+                tab = fresh_tab;
+                signed_in = fresh_signed_in;
+                prepare(&mut tab, session, false, signed_in, emit)?;
+            }
+        } else {
+            return Err(err);
+        }
+    }
+
+    Ok(tab)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -831,5 +1121,435 @@ mod tests {
         assert!(parse("chatgpt-web").allow_anonymous);
         assert!(parse("gemini-web").allow_anonymous);
         assert!(!parse("claude-web").allow_anonymous);
+    }
+
+    struct FakeWebTab {
+        probe: serde_json::Value,
+        health: crate::tab_pool::TabHealthSnapshot,
+        reload_ok: bool,
+        reloads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl RecoverableWebTab for FakeWebTab {
+        fn initial_probe(&self) -> &serde_json::Value {
+            &self.probe
+        }
+        fn read_tab_health(&mut self) -> crate::tab_pool::TabHealthSnapshot {
+            self.health.clone()
+        }
+        fn reload_and_wait_ready(
+            &mut self,
+            _mode: crate::gemini::ChatSessionMode,
+            _on_stage: &mut dyn FnMut(&str, &str),
+        ) -> std::result::Result<serde_json::Value, String> {
+            self.reloads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.reload_ok {
+                Ok(self.probe.clone())
+            } else {
+                Err("CDP connection invalidated".into())
+            }
+        }
+        fn check_auth_status_expecting(&mut self, _: bool) -> std::result::Result<bool, String> {
+            Ok(true)
+        }
+        fn verify_owned_turns(&mut self, _: u64) -> std::result::Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn test_account() -> Account {
+        Account {
+            id: "default".into(),
+            provider: default_provider(),
+            state: "ready".into(),
+            identity: None,
+            label: None,
+            browser: None,
+            api_key_env: None,
+            user_field: None,
+            header_names: vec![],
+            credentials_configured: false,
+        }
+    }
+
+    #[test]
+    fn pre_submit_recovery_reloads_on_empty_model_menu_and_replaces_frozen_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let account = test_account();
+        let signed_in_probe = serde_json::json!({
+            "signed_in": true, "signed_out": false, "editor": true, "generating": false, "response_count": 2
+        });
+
+        // 14a: prepare_tab fails with empty model menu -> 1x Page.reload succeeds, 0 frozen closes.
+        let pool = std::sync::Arc::new(crate::tab_pool::TabPool::new());
+        let mut session = make_session("chat-reload", SessionMode::Chat);
+        store
+            .put("local", "session", &session.id, &session)
+            .unwrap();
+        let reloads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut closed = Vec::new();
+        let mut prepare_calls = 0usize;
+        let _tab = acquire_and_prepare_web_tab(
+            &store,
+            &pool,
+            &account,
+            &mut session,
+            false,
+            &mut |_, _| Ok(()),
+            |_, _| {
+                Ok((
+                    FakeWebTab {
+                        probe: signed_in_probe.clone(),
+                        health: Default::default(),
+                        reload_ok: true,
+                        reloads: reloads.clone(),
+                    },
+                    true,
+                    true,
+                ))
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+            |tid| closed.push(tid.to_owned()),
+            |_, _, _, _, _| {
+                prepare_calls += 1;
+                if prepare_calls == 1 {
+                    Err(ServiceError::backend(
+                        "UI contract changed: empty model menu".into(),
+                        false,
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(reloads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(closed.is_empty());
+        assert_eq!(pool.stats(&store).reloaded_unhealthy_total, 1);
+        assert_eq!(pool.stats(&store).closed_frozen_total, 0);
+
+        // 14b: Page.reload fails (frozen) -> closes old tab, re-acquires fresh tab, re-verifies auth,
+        // and does NOT count a failed reload in reloaded_unhealthy_total.
+        let pool2 = std::sync::Arc::new(crate::tab_pool::TabPool::new());
+        let mut session2 = make_session("chat-frozen", SessionMode::Chat);
+        store
+            .put("local", "session", &session2.id, &session2)
+            .unwrap();
+        let reloads2 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut closed2 = Vec::new();
+        let mut acquire_calls = 0usize;
+        let mut identity_checks = 0usize;
+        let mut prepare_calls2 = 0usize;
+        let _tab2 = acquire_and_prepare_web_tab(
+            &store,
+            &pool2,
+            &account,
+            &mut session2,
+            false,
+            &mut |_, _| Ok(()),
+            |sess, _| {
+                acquire_calls += 1;
+                sess.target_id = Some(format!("tab-{acquire_calls}"));
+                Ok((
+                    FakeWebTab {
+                        probe: signed_in_probe.clone(),
+                        health: Default::default(),
+                        reload_ok: false,
+                        reloads: reloads2.clone(),
+                    },
+                    true,
+                    true,
+                ))
+            },
+            |_| {
+                identity_checks += 1;
+                Ok(())
+            },
+            |_| Ok(()),
+            |tid| closed2.push(tid.to_owned()),
+            |_, _, _, _, _| {
+                prepare_calls2 += 1;
+                if prepare_calls2 == 1 {
+                    Err(ServiceError::backend(
+                        "UI contract changed: empty model menu".into(),
+                        false,
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(closed2, vec!["tab-1".to_string()]);
+        assert_eq!(session2.target_id.as_deref(), Some("tab-2"));
+        assert_eq!(
+            identity_checks, 2,
+            "replacement tab must re-run auth/identity verification"
+        );
+        assert_eq!(pool2.stats(&store).reloaded_unhealthy_total, 0);
+        assert_eq!(pool2.stats(&store).closed_frozen_total, 1);
+
+        // 14c: acquire_tab itself fails on already-frozen Chat tab -> closes dead target & recovers.
+        let pool3 = std::sync::Arc::new(crate::tab_pool::TabPool::new());
+        let mut session3 = make_session("chat-acq-frozen", SessionMode::Chat);
+        store
+            .put("local", "session", &session3.id, &session3)
+            .unwrap();
+        let mut closed3 = Vec::new();
+        let mut acq3 = 0usize;
+        let _tab3 = acquire_and_prepare_web_tab(
+            &store,
+            &pool3,
+            &account,
+            &mut session3,
+            false,
+            &mut |_, _| Ok(()),
+            |sess, _| {
+                acq3 += 1;
+                if acq3 == 1 {
+                    Err(ServiceError::backend(
+                        "CDP connection invalidated".into(),
+                        false,
+                    ))
+                } else {
+                    sess.target_id = Some("tab-fresh".into());
+                    Ok((
+                        FakeWebTab {
+                            probe: signed_in_probe.clone(),
+                            health: Default::default(),
+                            reload_ok: true,
+                            reloads: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        },
+                        true,
+                        false,
+                    ))
+                }
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+            |tid| closed3.push(tid.to_owned()),
+            |_, _, _, _, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(closed3, vec!["tab-1".to_string()]);
+        assert_eq!(session3.target_id.as_deref(), Some("tab-fresh"));
+        assert_eq!(pool3.stats(&store).closed_frozen_total, 1);
+
+        // 15a: SessionMode::Temporary NEVER triggers preventive or recovery Page.reload.
+        let pool4 = std::sync::Arc::new(crate::tab_pool::TabPool::new());
+        let mut temp_sess = make_session("temp-no-reload", SessionMode::Temporary);
+        store
+            .put("local", "session", &temp_sess.id, &temp_sess)
+            .unwrap();
+        let temp_reloads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut temp_closed = Vec::new();
+        let err = acquire_and_prepare_web_tab(
+            &store,
+            &pool4,
+            &account,
+            &mut temp_sess,
+            false,
+            &mut |_, _| Ok(()),
+            |_, _| {
+                Ok((
+                    FakeWebTab {
+                        probe: signed_in_probe.clone(),
+                        health: crate::tab_pool::TabHealthSnapshot {
+                            js_heap_used_bytes: 950 * 1024 * 1024,
+                            js_event_listeners: 6_000,
+                            probe_rtt_ms: 50,
+                            frozen: false,
+                        },
+                        reload_ok: true,
+                        reloads: temp_reloads.clone(),
+                    },
+                    true,
+                    true,
+                ))
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+            |tid| temp_closed.push(tid.to_owned()),
+            |_, _, _, _, _| {
+                Err(ServiceError::backend(
+                    "UI contract changed: empty model menu".into(),
+                    false,
+                ))
+            },
+        )
+        .err()
+        .expect("Temporary tab must propagate error without auto-reload");
+        assert!(err.message.contains("empty model menu"));
+        assert_eq!(temp_reloads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(temp_closed.is_empty());
+
+        // 15b: Frozen preventive health check bypasses 120s reload cooldown and replaces immediately.
+        let pool5 = std::sync::Arc::new(crate::tab_pool::TabPool::new());
+        pool5.record_tab_reload("tab-1", std::time::Instant::now());
+        let mut session5 = make_session("chat-frozen-cooldown", SessionMode::Chat);
+        store
+            .put("local", "session", &session5.id, &session5)
+            .unwrap();
+        let mut closed5 = Vec::new();
+        let mut acq5 = 0usize;
+        let _tab5 = acquire_and_prepare_web_tab(
+            &store,
+            &pool5,
+            &account,
+            &mut session5,
+            false,
+            &mut |_, _| Ok(()),
+            |sess, _| {
+                acq5 += 1;
+                let frozen = acq5 == 1;
+                sess.target_id = Some(format!("tab-{acq5}"));
+                Ok((
+                    FakeWebTab {
+                        probe: signed_in_probe.clone(),
+                        health: crate::tab_pool::TabHealthSnapshot {
+                            frozen,
+                            ..Default::default()
+                        },
+                        reload_ok: false,
+                        reloads: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    },
+                    true,
+                    frozen,
+                ))
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+            |tid| closed5.push(tid.to_owned()),
+            |_, _, _, _, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(closed5, vec!["tab-1".to_string()]);
+        assert_eq!(session5.target_id.as_deref(), Some("tab-2"));
+
+        // Non-recoverable errors (e.g. cancelled reload or AuthRequired on retry prepare) must
+        // propagate immediately without closing the healthy tab or retrying a 3rd time.
+        struct CustomReloadTab {
+            probe: serde_json::Value,
+            health: crate::tab_pool::TabHealthSnapshot,
+            reload_res: std::result::Result<(), String>,
+        }
+        impl RecoverableWebTab for CustomReloadTab {
+            fn initial_probe(&self) -> &serde_json::Value {
+                &self.probe
+            }
+            fn read_tab_health(&mut self) -> crate::tab_pool::TabHealthSnapshot {
+                self.health.clone()
+            }
+            fn reload_and_wait_ready(
+                &mut self,
+                _: crate::gemini::ChatSessionMode,
+                _: &mut dyn FnMut(&str, &str),
+            ) -> std::result::Result<serde_json::Value, String> {
+                self.reload_res.clone().map(|()| self.probe.clone())
+            }
+            fn check_auth_status_expecting(
+                &mut self,
+                _: bool,
+            ) -> std::result::Result<bool, String> {
+                Ok(true)
+            }
+            fn verify_owned_turns(&mut self, _: u64) -> std::result::Result<(), String> {
+                Ok(())
+            }
+        }
+
+        // Case A: Step 2 preventive reload cancelled -> must NOT close tab.
+        let pool6 = std::sync::Arc::new(crate::tab_pool::TabPool::new());
+        let mut session6 = make_session("chat-cancel-reload", SessionMode::Chat);
+        store
+            .put("local", "session", &session6.id, &session6)
+            .unwrap();
+        let mut closed6 = Vec::new();
+        let err6 = acquire_and_prepare_web_tab(
+            &store,
+            &pool6,
+            &account,
+            &mut session6,
+            false,
+            &mut |_, _| Ok(()),
+            |_, _| {
+                Ok((
+                    CustomReloadTab {
+                        probe: signed_in_probe.clone(),
+                        health: crate::tab_pool::TabHealthSnapshot {
+                            js_heap_used_bytes: 900 * 1024 * 1024,
+                            ..Default::default()
+                        },
+                        reload_res: Err("cancelled".into()),
+                    },
+                    true,
+                    true,
+                ))
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+            |tid| closed6.push(tid.to_owned()),
+            |_, _, _, _, _| unreachable!("prepare must not run after cancelled reload"),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err6.code, ErrorCode::Cancelled);
+        assert!(closed6.is_empty());
+        assert_eq!(pool6.stats(&store).closed_frozen_total, 0);
+
+        // Case B: Step 3 retry prepare returns AuthRequired -> must NOT close tab or run 3rd prepare.
+        let pool7 = std::sync::Arc::new(crate::tab_pool::TabPool::new());
+        let mut session7 = make_session("chat-nonrec-retry", SessionMode::Chat);
+        store
+            .put("local", "session", &session7.id, &session7)
+            .unwrap();
+        let mut closed7 = Vec::new();
+        let mut prep7 = 0usize;
+        let err7 = acquire_and_prepare_web_tab(
+            &store,
+            &pool7,
+            &account,
+            &mut session7,
+            false,
+            &mut |_, _| Ok(()),
+            |_, _| {
+                Ok((
+                    CustomReloadTab {
+                        probe: signed_in_probe.clone(),
+                        health: Default::default(),
+                        reload_res: Ok(()),
+                    },
+                    true,
+                    true,
+                ))
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+            |tid| closed7.push(tid.to_owned()),
+            |_, _, _, _, _| {
+                prep7 += 1;
+                if prep7 == 1 {
+                    Err(ServiceError::backend(
+                        "UI contract changed: empty model menu".into(),
+                        false,
+                    ))
+                } else {
+                    Err(ServiceError::new(
+                        ErrorCode::AuthRequired,
+                        "prepare",
+                        "signed out after reload",
+                    ))
+                }
+            },
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err7.code, ErrorCode::AuthRequired);
+        assert_eq!(prep7, 2);
+        assert!(closed7.is_empty());
+        assert_eq!(pool7.stats(&store).closed_frozen_total, 0);
     }
 }
