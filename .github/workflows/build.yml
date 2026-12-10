@@ -66,9 +66,9 @@ jobs:
             target: aarch64-apple-darwin
             cross: false
             package: true
-          - os: macos-15-intel
+          - os: macos-15
             target: x86_64-apple-darwin
-            cross: false
+            cross: true
             package: true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
@@ -90,7 +90,7 @@ jobs:
           version: '29.3'
           repo-token: ${{ github.token }}
       - name: Install Linux ARM64 cross-compiler
-        if: matrix.cross
+        if: ${{ runner.os == 'Linux' && matrix.cross }}
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
