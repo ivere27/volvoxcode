@@ -553,15 +553,21 @@ pub(crate) async fn send_session_input(
     let sid = match opts.session_id {
         Some(id) if !id.trim().is_empty() => {
             if opts.policy_override.is_some() || opts.profile_id.is_some() {
-                let _ = rpc
-                    .session()
+                let is_chat_without_override =
+                    opts.profile_id == Some("chat") && opts.policy_override.is_none();
+                let policy_override = if is_chat_without_override {
+                    Some(crate::agent::sandbox::ExecutionPolicy::chat().to_proto())
+                } else {
+                    opts.policy_override.clone()
+                };
+                rpc.session()
                     .update_session(pb::UpdateSessionRequest {
                         id: id.to_string(),
                         profile_id: opts.profile_id.map(str::to_owned),
-                        policy_override: opts.policy_override.clone(),
+                        policy_override,
                         ..Default::default()
                     })
-                    .await;
+                    .await?;
             }
             id.to_string()
         }

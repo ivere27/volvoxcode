@@ -358,6 +358,10 @@ impl VolvoxCore {
             &new_policy,
         )?;
         let updated = self.store.update_session(req)?;
+        if new_policy != old_policy {
+            self.orchestrator
+                .update_active_policy(&updated.id, &new_policy.to_proto());
+        }
         self.global_bus
             .publish(pb::global_event::Payload::SessionChanged(updated.clone()));
         Ok(updated)

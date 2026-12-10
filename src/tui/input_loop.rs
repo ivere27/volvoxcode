@@ -732,7 +732,7 @@ fn handle_key_event(
     }
     if is_shift_tab(&key) {
         if key.kind == event::KeyEventKind::Press {
-            state.toggle_agent_mode();
+            state.toggle_agent_mode(sink);
         }
         return Ok(false);
     }

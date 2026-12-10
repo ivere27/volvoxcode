@@ -87,6 +87,8 @@ pub struct ToolContext {
     pub proxy_uds_path: Option<PathBuf>,
     /// Optional host network proxy loopback TCP port (macOS Seatbelt / Windows).
     pub proxy_tcp_port: Option<u16>,
+    /// Lazy-startable proxy handle for live `shell_mode` transitions to `Allowlist`/`AllowPublic`.
+    pub live_proxy: Option<crate::agent::sandbox::LiveNetworkProxy>,
     read_cache: ReadCache,
     changed_files: Arc<Mutex<BTreeSet<String>>>,
     run_state: RunState,
@@ -108,6 +110,7 @@ impl ToolContext {
             session_tmp_dir: None,
             proxy_uds_path: None,
             proxy_tcp_port: None,
+            live_proxy: None,
             read_cache: Arc::new(Mutex::new(BTreeMap::new())),
             changed_files: Arc::new(Mutex::new(BTreeSet::new())),
             run_state: RunState::default(),
@@ -131,6 +134,7 @@ impl ToolContext {
             session_tmp_dir: self.session_tmp_dir.clone(),
             proxy_uds_path: self.proxy_uds_path.clone(),
             proxy_tcp_port: self.proxy_tcp_port,
+            live_proxy: self.live_proxy.clone(),
             read_cache: Arc::clone(&self.read_cache),
             changed_files: Arc::clone(&self.changed_files),
             run_state: self.run_state.clone(),
@@ -158,6 +162,27 @@ impl ToolContext {
         if let Some(cb) = &self.on_output {
             cb(stream, text);
         }
+    }
+
+    /// Resolve the host network proxy endpoints for `policy`, lazily starting
+    /// `live_proxy` when a mid-turn policy update enabled `Allowlist` or `AllowPublic`
+    /// for `shell_mode` on a run that started without a proxy.
+    pub fn resolve_proxy(&self, policy: &ExecutionPolicy) -> (Option<PathBuf>, Option<u16>) {
+        if !policy.is_yolo()
+            && matches!(
+                policy.sandbox.network.shell_mode,
+                crate::agent::sandbox::NetworkMode::Allowlist
+                    | crate::agent::sandbox::NetworkMode::AllowPublic
+            )
+        {
+            if self.proxy_uds_path.is_some() || self.proxy_tcp_port.is_some() {
+                return (self.proxy_uds_path.clone(), self.proxy_tcp_port);
+            }
+            if let Some(live) = &self.live_proxy {
+                return live.ensure_started();
+            }
+        }
+        (None, None)
     }
 
     pub fn jail(&self) -> Result<WorkspaceJail, ToolError> {

@@ -1530,6 +1530,16 @@ fn shift_tab_toggles_chat_and_agent_only_and_preserves_draft_and_permissions() {
         state.tool_blocks.active_block().is_some(),
         "Shift+Tab must not prematurely seal an active tool block"
     );
+    // Mid-turn mode toggle emits a live UpdateSession RPC for the active session.
+    let (sync_tag, sync_req) = unwrap_rpc(rx.try_recv().unwrap());
+    assert!(matches!(
+        sync_tag,
+        RpcTag::SyncSessionPolicy { ref session_id, .. } if session_id == "conv-toggle"
+    ));
+    assert!(matches!(
+        sync_req,
+        RpcRequest::UpdateSession(pb::UpdateSessionRequest { ref id, .. }) if id == "conv-toggle"
+    ));
     state.turn.active = None;
     state.activity = Activity::Idle;
 
@@ -2194,4 +2204,219 @@ fn tui_shell_rules_always_key_click_persistence_and_permissions_subcommands() {
         .shell_rules
         .allow
         .contains(&"cargo check".to_owned()));
+}
+
+#[test]
+fn sandbox_net_presets_sync_shell_and_web_fetch_modes() {
+    use crate::agent::sandbox::NetworkMode;
+
+    let (mut tx, _rx) = mpsc::sync_channel(8);
+    let mut state = State::new(PromptOptions {
+        agent: true,
+        ..Default::default()
+    });
+
+    state.composer.editor.set("/sandbox net public".into());
+    state.submit(&mut tx);
+    let public_pol = state.session.options.effective_policy();
+    assert_eq!(
+        public_pol.sandbox.network.shell_mode,
+        NetworkMode::AllowPublic
+    );
+    assert_eq!(
+        public_pol.sandbox.network.web_fetch_mode,
+        NetworkMode::AllowPublic
+    );
+
+    state.composer.editor.set("/sandbox net allowlist".into());
+    state.submit(&mut tx);
+    let allowlist_pol = state.session.options.effective_policy();
+    assert_eq!(
+        allowlist_pol.sandbox.network.shell_mode,
+        NetworkMode::Allowlist
+    );
+    assert_eq!(
+        allowlist_pol.sandbox.network.web_fetch_mode,
+        NetworkMode::Allowlist
+    );
+
+    state.composer.editor.set("/sandbox net off".into());
+    state.submit(&mut tx);
+    let off_pol = state.session.options.effective_policy();
+    assert_eq!(off_pol.sandbox.network.shell_mode, NetworkMode::Off);
+    assert_eq!(
+        off_pol.sandbox.network.web_fetch_mode,
+        NetworkMode::Allowlist
+    );
+
+    // Under `strict` (`web_fetch_mode = Off`), `/sandbox net off` must NOT raise `web_fetch_mode` to Allowlist.
+    state.composer.editor.set("/sandbox strict".into());
+    state.submit(&mut tx);
+    assert_eq!(
+        state
+            .session
+            .options
+            .effective_policy()
+            .sandbox
+            .network
+            .web_fetch_mode,
+        NetworkMode::Off
+    );
+    state.composer.editor.set("/sandbox net off".into());
+    state.submit(&mut tx);
+    assert_eq!(
+        state
+            .session
+            .options
+            .effective_policy()
+            .sandbox
+            .network
+            .web_fetch_mode,
+        NetworkMode::Off
+    );
+}
+
+#[test]
+fn mid_turn_chat_switch_does_not_overwrite_active_agent_run_and_stale_sync_err_does_not_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tx, rx) = mpsc::sync_channel(8);
+    let mut state = State::new(PromptOptions {
+        agent: true,
+        ..Default::default()
+    });
+    state.session.preferences = Some(Preferences::open(dir.path()).unwrap());
+    apply(
+        &mut state,
+        Update::Started {
+            id: "run-seq".into(),
+            conversation_id: "conv-seq".into(),
+        },
+    );
+
+    // 1. Mid-turn `/mode chat` applies on next turn only — must NOT emit UpdateSession mid-run,
+    //    and subsequent `/sandbox` or `/permissions` while chat is queued must not push Chat either.
+    state.composer.editor.set("/mode chat".into());
+    state.submit(&mut tx);
+    assert!(!state.session.options.agent);
+    assert!(rx.try_recv().is_err());
+
+    state.composer.editor.set("/sandbox net public".into());
+    state.submit(&mut tx);
+    assert!(rx.try_recv().is_err());
+
+    // 2. Back to agent + `/permissions deny rm -rf` emits SyncSessionPolicy with ShellRules disk rollback.
+    state.composer.editor.set("/mode agent".into());
+    state.submit(&mut tx);
+    let (tag_agent, _) = unwrap_rpc(rx.try_recv().unwrap());
+
+    state.composer.editor.set("/permissions deny rm -rf".into());
+    state.submit(&mut tx);
+    let (tag_deny, _) = unwrap_rpc(rx.try_recv().unwrap());
+    assert!(state
+        .session
+        .options
+        .policy
+        .approval
+        .shell_rules
+        .deny
+        .contains(&"rm -rf".to_owned()));
+
+    // 3. Stale out-of-order rejection for earlier `tag_agent` must NOT roll back newer `rm -rf` rule.
+    apply(
+        &mut state,
+        Update::Rpc {
+            tag: tag_agent,
+            result: Err("stale error".into()),
+        },
+    );
+    assert!(state
+        .session
+        .options
+        .policy
+        .approval
+        .shell_rules
+        .deny
+        .contains(&"rm -rf".to_owned()));
+
+    // 4. Latest `tag_deny` rejection rolls back both memory AND persisted disk preferences.
+    apply(
+        &mut state,
+        Update::Rpc {
+            tag: tag_deny,
+            result: Err("permission denied".into()),
+        },
+    );
+    assert!(!state
+        .session
+        .options
+        .policy
+        .approval
+        .shell_rules
+        .deny
+        .contains(&"rm -rf".to_owned()));
+    let saved_after_rollback = Preferences::open(dir.path())
+        .unwrap()
+        .execution_policy()
+        .unwrap();
+    assert!(!saved_after_rollback
+        .approval
+        .shell_rules
+        .deny
+        .contains(&"rm -rf".to_owned()));
+}
+
+#[test]
+fn mid_turn_yolo_syncs_session_policy_and_warns_with_rollback_on_daemon_rejection() {
+    let (mut tx, rx) = mpsc::sync_channel(8);
+    let mut state = State::new(PromptOptions {
+        agent: true,
+        ..Default::default()
+    });
+    apply(
+        &mut state,
+        Update::Started {
+            id: "run-live".into(),
+            conversation_id: "conv-live".into(),
+        },
+    );
+
+    state.composer.editor.set("/mode yolo".into());
+    state.submit(&mut tx);
+    assert!(state.session.options.yolo);
+    assert!(state.logs().contains("applied to the active turn"));
+
+    let (tag, req) = unwrap_rpc(rx.try_recv().unwrap());
+    let RpcRequest::UpdateSession(update_req) = req else {
+        panic!("expected UpdateSession RPC");
+    };
+    assert_eq!(update_req.id, "conv-live");
+    assert!(crate::agent::sandbox::ExecutionPolicy::from_proto(
+        update_req.policy_override.as_ref().unwrap()
+    )
+    .is_yolo());
+
+    // Simulate remote daemon rejecting non-LOCAL_OWNER --yolo escalation.
+    apply(
+        &mut state,
+        Update::Rpc {
+            tag,
+            result: Err(
+                "UpdateSession(policy_override) is restricted to local IPC (LOCAL_OWNER)".into(),
+            ),
+        },
+    );
+    assert!(
+        !state.session.options.yolo,
+        "rejected UpdateSession must roll back local yolo state"
+    );
+    assert!(
+        !state.session.yolo_toggle_armed,
+        "rejected UpdateSession must disarm yolo toggle"
+    );
+    assert!(
+        state
+            .logs()
+            .contains("rejected by daemon: UpdateSession(policy_override) is restricted to local IPC (LOCAL_OWNER)"),
+        "TUI must surface warning when daemon rejects policy update"
+    );
 }

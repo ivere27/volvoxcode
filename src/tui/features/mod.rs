@@ -189,9 +189,9 @@ impl State {
         sink: &mut dyn EffectSink,
     ) {
         match action {
-            PickerAction::Mode { agent, yolo } => self.set_agent_mode(agent, yolo),
+            PickerAction::Mode { agent, yolo } => self.set_agent_mode(agent, yolo, sink),
             PickerAction::Temporary(temporary) => self.set_temporary(temporary),
-            PickerAction::SandboxPreset(policy) => self.apply_policy(*policy),
+            PickerAction::SandboxPreset(policy) => self.apply_policy(*policy, sink),
             PickerAction::Pace(pace) => self.apply_pace(pace, sink),
             PickerAction::Debug(level) => self.set_debug_level(level),
             PickerAction::Workspace {

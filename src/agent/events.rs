@@ -368,6 +368,8 @@ pub struct AgentConfig {
     pub proxy_uds_path: Option<std::path::PathBuf>,
     /// Optional host network proxy loopback TCP port (macOS Seatbelt / Windows).
     pub proxy_tcp_port: Option<u16>,
+    /// Lazy-startable proxy handle for runs that switch to `Allowlist`/`AllowPublic` mid-turn.
+    pub live_proxy: Option<super::sandbox::LiveNetworkProxy>,
 }
 
 impl Default for AgentConfig {
@@ -396,6 +398,7 @@ impl Default for AgentConfig {
             session_tmp_dir: None,
             proxy_uds_path: None,
             proxy_tcp_port: None,
+            live_proxy: None,
         }
     }
 }

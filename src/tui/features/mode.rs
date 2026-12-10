@@ -51,7 +51,7 @@ pub(super) const SPEC_DEBUG: CommandSpec = CommandSpec {
     run: run_debug,
 };
 
-fn run_mode(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> bool {
+fn run_mode(state: &mut State, arg: &str, sink: &mut dyn EffectSink) -> bool {
     match arg {
         "" => {
             let current = if !state.session.options.agent {
@@ -97,9 +97,9 @@ fn run_mode(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> bool {
                 selected,
             )));
         }
-        "chat" | "normal" | "off" => state.set_agent_mode(false, false),
-        "agent" | "on" => state.set_agent_mode(true, false),
-        "yolo" => state.set_agent_mode(true, true),
+        "chat" | "normal" | "off" => state.set_agent_mode(false, false, sink),
+        "agent" | "on" => state.set_agent_mode(true, false, sink),
+        "yolo" => state.set_agent_mode(true, true, sink),
         _ => state.log("Usage: /mode [chat|agent|yolo]"),
     }
     false
@@ -363,7 +363,13 @@ impl State {
         }
     }
 
-    pub(in crate::tui) fn set_agent_mode(&mut self, agent: bool, yolo: bool) {
+    pub(in crate::tui) fn set_agent_mode(
+        &mut self,
+        agent: bool,
+        yolo: bool,
+        sink: &mut dyn EffectSink,
+    ) {
+        let previous = self.policy_snapshot();
         let was_yolo = self.session.options.yolo;
         let was_yolo_state = was_yolo || self.session.yolo_toggle_armed;
         self.session.options.overrides.insert("agent".into());
@@ -373,19 +379,43 @@ impl State {
             if was_yolo && !self.session.yolo_toggle_armed {
                 self.restore_standard_agent_permissions(true);
             }
+            // Chat mode applies from the next turn; do not clobber an active agent run.
+            if self.turn.active.is_none() {
+                self.sync_active_session_policy(
+                    previous,
+                    crate::tui::worker::PolicyRollbackDisk::None,
+                    sink,
+                );
+            }
             self.log("Mode set to Chat: direct conversation without tools for the next turn.");
         } else if yolo {
             self.session.yolo_toggle_armed = true;
             self.session.options.overrides.insert("no_shell".into());
             self.session.options.no_shell = false;
-            self.log(
-                "Mode set to Agent (--yolo): UNRESTRICTED sandbox & bypass-all approvals for the next turn.",
+            self.sync_active_session_policy(
+                previous,
+                crate::tui::worker::PolicyRollbackDisk::None,
+                sink,
             );
+            if self.turn.active.is_some() {
+                self.log(
+                    "Mode set to Agent (--yolo): UNRESTRICTED sandbox & bypass-all approvals applied to the active turn.",
+                );
+            } else {
+                self.log(
+                    "Mode set to Agent (--yolo): UNRESTRICTED sandbox & bypass-all approvals for the next turn.",
+                );
+            }
         } else {
             self.session.yolo_toggle_armed = false;
             if was_yolo_state {
                 self.restore_standard_agent_permissions(true);
             }
+            self.sync_active_session_policy(
+                previous,
+                crate::tui::worker::PolicyRollbackDisk::None,
+                sink,
+            );
             self.log(&format!(
                 "Mode set to Agent ({}).",
                 self.session.options.effective_policy().summary()
@@ -393,7 +423,8 @@ impl State {
         }
     }
 
-    pub(in crate::tui) fn toggle_agent_mode(&mut self) {
+    pub(in crate::tui) fn toggle_agent_mode(&mut self, sink: &mut dyn EffectSink) {
+        let previous = self.policy_snapshot();
         self.session.options.overrides.insert("agent".into());
         if self.session.options.agent {
             let was_unarmed_yolo = self.session.options.yolo && !self.session.yolo_toggle_armed;
@@ -409,6 +440,14 @@ impl State {
                 self.session.options.overrides.insert("no_shell".into());
                 self.session.options.no_shell = false;
             }
+        }
+        // Chat mode applies from the next turn; only live-sync when agent mode is active or idle.
+        if self.session.options.agent || self.turn.active.is_none() {
+            self.sync_active_session_policy(
+                previous,
+                crate::tui::worker::PolicyRollbackDisk::None,
+                sink,
+            );
         }
     }
 

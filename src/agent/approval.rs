@@ -167,6 +167,25 @@ impl ToolApprovalPolicy {
         }
 
         let mut rules = Vec::new();
+        // Explicitly deny any built-in tool whose pack is disabled so live policy
+        // updates (e.g. `/permissions -shell` or `ExecutionPolicy::chat()`) block
+        // tools immediately even when the turn's ToolRegistry was built earlier.
+        for spec in crate::tools::catalog::BUILTIN_SPECS {
+            if !policy.has_pack(spec.pack.as_str()) {
+                rules.push(ToolPermissionRule {
+                    tool: spec.name.to_owned(),
+                    matcher: ToolArgMatcher::Any,
+                    decision: PermissionDecision::Deny {
+                        reason: format!(
+                            "tool '{}' is disabled by current policy (pack '{}' disabled)",
+                            spec.name,
+                            spec.pack.as_str()
+                        ),
+                    },
+                });
+            }
+        }
+
         let mut allow_tool = |tool: &str| {
             if !rules.iter().any(|r: &ToolPermissionRule| r.tool == tool) {
                 rules.push(ToolPermissionRule {
@@ -178,6 +197,9 @@ impl ToolApprovalPolicy {
         };
 
         for pack in &policy.approval.auto_approve_packs {
+            if !policy.has_pack(pack) {
+                continue;
+            }
             for tool in crate::tools::catalog::tool_names_for_pack(pack) {
                 allow_tool(tool);
             }
@@ -185,7 +207,11 @@ impl ToolApprovalPolicy {
 
         if policy.approval.mode == ApprovalMode::AutoInSandbox {
             for tool in crate::tools::catalog::auto_in_sandbox_tools() {
-                allow_tool(tool);
+                if crate::tools::catalog::find_spec(tool)
+                    .is_some_and(|spec| policy.has_pack(spec.pack.as_str()))
+                {
+                    allow_tool(tool);
+                }
             }
         }
 
@@ -325,6 +351,14 @@ impl SharedApprovalPolicy {
         state
             .policy
             .evaluate_batch_with_compiled(calls, &state.compiled_shell_rules)
+    }
+
+    /// Replace the active approval policy atomically (e.g. live `/mode yolo` or `/sandbox` change).
+    pub fn replace(&self, policy: ToolApprovalPolicy) {
+        let compiled_shell_rules = CompiledShellRules::new(policy.shell_rules.clone());
+        let mut state = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        state.policy = policy;
+        state.compiled_shell_rules = compiled_shell_rules;
     }
 
     /// Add `remember_shell_allow` prefixes at runtime, ignoring empty entries, duplicates,
@@ -717,5 +751,60 @@ mod tests {
             ci_pol.evaluate_call(&shell_call),
             PermissionDecision::Deny { .. }
         ));
+    }
+
+    #[test]
+    fn disabled_packs_and_chat_policy_deny_builtin_tools_even_under_auto_in_sandbox() {
+        let chat_pol = ToolApprovalPolicy::from_execution_policy(&ExecutionPolicy::chat());
+        for tool in [
+            "run_shell",
+            "edit_file",
+            "write_file",
+            "web_fetch",
+            "spawn_agent",
+        ] {
+            let req = ToolCallRequest {
+                call_id: None,
+                tool: tool.into(),
+                args: json!({"command": "echo hi"}),
+            };
+            assert!(
+                matches!(
+                    chat_pol.evaluate_call(&req),
+                    PermissionDecision::Deny { .. }
+                ),
+                "ExecutionPolicy::chat() must deny {tool}, never auto-approve"
+            );
+        }
+
+        let mut no_shell_auto = ExecutionPolicy::default_coding();
+        no_shell_auto.approval.mode = ApprovalMode::AutoInSandbox;
+        no_shell_auto.set_pack(crate::core::model::PACK_SHELL, false);
+        no_shell_auto.set_pack(crate::core::model::PACK_FS_EDIT, false);
+        let pol = ToolApprovalPolicy::from_execution_policy(&no_shell_auto);
+        assert!(matches!(
+            pol.evaluate_call(&ToolCallRequest {
+                call_id: None,
+                tool: "run_shell".into(),
+                args: json!({"command": "ls"}),
+            }),
+            PermissionDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            pol.evaluate_call(&ToolCallRequest {
+                call_id: None,
+                tool: "edit_file".into(),
+                args: json!({}),
+            }),
+            PermissionDecision::Deny { .. }
+        ));
+        assert_eq!(
+            pol.evaluate_call(&ToolCallRequest {
+                call_id: None,
+                tool: "read_file".into(),
+                args: json!({}),
+            }),
+            PermissionDecision::Allow
+        );
     }
 }

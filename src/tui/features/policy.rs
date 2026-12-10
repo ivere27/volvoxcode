@@ -6,6 +6,7 @@ use crate::{
         PACK_BROWSER, PACK_DELEGATE, PACK_FS_EDIT, PACK_FS_READ, PACK_INTERACT, PACK_KNOWLEDGE,
         PACK_SHELL,
     },
+    rpc::{client::RpcRequest, pb},
     tui::{
         canvas::Canvas,
         hit_map::HitMap,
@@ -19,6 +20,7 @@ use crate::{
                 SimpleMenu, SimpleMenuItem,
             },
         },
+        worker::{Command, PolicyRollbackDisk, RpcTag, SessionPolicySnapshot},
     },
 };
 use crossterm::event::{self, KeyCode};
@@ -220,7 +222,7 @@ fn materialize_auto_in_sandbox_to_ask_all(policy: &mut ExecutionPolicy) {
     policy.approval.mode = ApprovalMode::AskAll;
 }
 
-fn run_sandbox(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> bool {
+fn run_sandbox(state: &mut State, arg: &str, sink: &mut dyn EffectSink) -> bool {
     let (subcmd, rest) = match arg.split_once(char::is_whitespace) {
         Some((s, r)) => (s, r.trim()),
         None => (arg, ""),
@@ -235,9 +237,9 @@ fn run_sandbox(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> bool
             state.log("/sandbox auto            Workspace write, shell net off, auto-approve inside sandbox");
             state.log("/sandbox read-only       No file writes, safe codebase inspection");
             state.log("/sandbox strict          Workspace-only read, no web_fetch, no escalation, Y/N");
-            state.log("/sandbox net off         Block outbound network inside shell commands only (LLM & web_fetch still work)");
-            state.log("/sandbox net allowlist   Allow shell network only to allowlisted domains via host proxy");
-            state.log("/sandbox net public      Allow public internet in shell while blocking private/loopback/metadata IPs");
+            state.log("/sandbox net off         Block shell network (web_fetch uses built-in dev/docs allowlist)");
+            state.log("/sandbox net allowlist   Allow shell & web_fetch only to allowlisted domains");
+            state.log("/sandbox net public      Allow public internet for shell & web_fetch (private/LAN/metadata IPs blocked)");
         }
         "status" => {
             let caps = crate::agent::sandbox::probe_host_sandbox();
@@ -254,6 +256,12 @@ fn run_sandbox(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> bool
                 caps.supports_domain_proxy
             ));
             state.log(&format!("Active policy: {}", pol.summary()));
+            state.log(&format!(
+                "Network modes: shell={:?}, web_fetch={:?}, private={:?}",
+                pol.sandbox.network.shell_mode,
+                pol.sandbox.network.web_fetch_mode,
+                pol.sandbox.network.private_network
+            ));
             if !pol.sandbox.filesystem.extra_write_paths.is_empty() {
                 state.log(&format!(
                     "Extra write dirs: {}",
@@ -276,38 +284,43 @@ fn run_sandbox(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> bool
         "default" => {
             let mut pol = ExecutionPolicy::default_coding();
             pol.approval.shell_rules = state.session.options.policy.approval.shell_rules.clone();
-            state.apply_policy(pol);
+            state.apply_policy(pol, sink);
         }
         "auto" | "auto-in-sandbox" => {
             let mut pol = ExecutionPolicy::default_coding();
             pol.approval.mode = ApprovalMode::AutoInSandbox;
             pol.approval.shell_rules = state.session.options.policy.approval.shell_rules.clone();
-            state.apply_policy(pol);
+            state.apply_policy(pol, sink);
         }
         "read-only" | "readonly" => {
             let mut pol = ExecutionPolicy::read_only();
             pol.approval.shell_rules = state.session.options.policy.approval.shell_rules.clone();
-            state.apply_policy(pol);
+            state.apply_policy(pol, sink);
         }
         "strict" => {
             let mut pol = ExecutionPolicy::strict();
             pol.approval.shell_rules = state.session.options.policy.approval.shell_rules.clone();
-            state.apply_policy(pol);
+            state.apply_policy(pol, sink);
         }
         "net" => {
             let mut pol = state.session.options.effective_policy();
             match rest {
                 "off" => {
                     pol.sandbox.network.shell_mode = NetworkMode::Off;
-                    state.apply_policy(pol);
+                    if pol.sandbox.network.web_fetch_mode != NetworkMode::Off {
+                        pol.sandbox.network.web_fetch_mode = NetworkMode::Allowlist;
+                    }
+                    state.apply_policy(pol, sink);
                 }
                 "allowlist" => {
                     pol.sandbox.network.shell_mode = NetworkMode::Allowlist;
-                    state.apply_policy(pol);
+                    pol.sandbox.network.web_fetch_mode = NetworkMode::Allowlist;
+                    state.apply_policy(pol, sink);
                 }
                 "public" | "allow-public" => {
                     pol.sandbox.network.shell_mode = NetworkMode::AllowPublic;
-                    state.apply_policy(pol);
+                    pol.sandbox.network.web_fetch_mode = NetworkMode::AllowPublic;
+                    state.apply_policy(pol, sink);
                 }
                 _ => state.log("Usage: /sandbox net off|allowlist|public"),
             }
@@ -317,7 +330,7 @@ fn run_sandbox(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> bool
     false
 }
 
-fn run_permissions(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> bool {
+fn run_permissions(state: &mut State, arg: &str, sink: &mut dyn EffectSink) -> bool {
     let (subcmd, rest) = match arg.split_once(char::is_whitespace) {
         Some((s, r)) => (s, r.trim()),
         None => (arg, ""),
@@ -351,6 +364,7 @@ fn run_permissions(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> 
             .iter()
             .any(|p| p == rest)
         {
+            let previous = state.policy_snapshot();
             state
                 .session
                 .options
@@ -366,6 +380,7 @@ fn run_permissions(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> 
                     state.log_error(&format!("Shell allow rule could not be saved: {e}"));
                 }
             }
+            state.sync_active_session_policy(previous, PolicyRollbackDisk::ShellRules, sink);
             state.log(&format!("Added shell allow rule: {rest}"));
         } else {
             state.log(&format!("Shell allow rule already exists: {rest}"));
@@ -383,6 +398,7 @@ fn run_permissions(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> 
             .iter()
             .any(|p| p == rest)
         {
+            let previous = state.policy_snapshot();
             state
                 .session
                 .options
@@ -398,6 +414,7 @@ fn run_permissions(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> 
                     state.log_error(&format!("Shell deny rule could not be saved: {e}"));
                 }
             }
+            state.sync_active_session_policy(previous, PolicyRollbackDisk::ShellRules, sink);
             state.log(&format!("Added shell deny rule: {rest}"));
         } else {
             state.log(&format!("Shell deny rule already exists: {rest}"));
@@ -406,6 +423,7 @@ fn run_permissions(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> 
         if rest.is_empty() {
             state.log("Usage: /permissions rm-allow <pattern>");
         } else {
+            let previous = state.policy_snapshot();
             let before = state
                 .session
                 .options
@@ -439,6 +457,7 @@ fn run_permissions(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> 
                         state.log_error(&format!("Shell allow rule could not be saved: {e}"));
                     }
                 }
+                state.sync_active_session_policy(previous, PolicyRollbackDisk::ShellRules, sink);
                 state.log(&format!("Removed shell allow rule: {rest}"));
             } else {
                 state.log(&format!("Shell allow rule not found: {rest}"));
@@ -448,6 +467,7 @@ fn run_permissions(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> 
         if rest.is_empty() {
             state.log("Usage: /permissions rm-deny <pattern>");
         } else {
+            let previous = state.policy_snapshot();
             let before = state.session.options.policy.approval.shell_rules.deny.len();
             state
                 .session
@@ -465,6 +485,7 @@ fn run_permissions(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> 
                         state.log_error(&format!("Shell deny rule could not be saved: {e}"));
                     }
                 }
+                state.sync_active_session_policy(previous, PolicyRollbackDisk::ShellRules, sink);
                 state.log(&format!("Removed shell deny rule: {rest}"));
             } else {
                 state.log(&format!("Shell deny rule not found: {rest}"));
@@ -476,17 +497,17 @@ fn run_permissions(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> 
             "readonly" | "read-only" | "read" | "safe" => {
                 let mut pol = ExecutionPolicy::read_only();
                 pol.approval.shell_rules = existing_rules;
-                state.apply_policy(pol);
+                state.apply_policy(pol, sink);
             }
             "strict" => {
                 let mut pol = ExecutionPolicy::strict();
                 pol.approval.shell_rules = existing_rules;
-                state.apply_policy(pol);
+                state.apply_policy(pol, sink);
             }
             "default" | "all" | "full" => {
                 let mut pol = ExecutionPolicy::default_coding();
                 pol.approval.shell_rules = existing_rules;
-                state.apply_policy(pol);
+                state.apply_policy(pol, sink);
             }
             _ => {
                 let mut pol = state.session.options.effective_policy();
@@ -529,7 +550,7 @@ fn run_permissions(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> 
                     }
                 }
                 if ok {
-                    state.apply_policy(pol);
+                    state.apply_policy(pol, sink);
                 } else {
                     state.log("Usage: /permissions [readonly|strict|default|all | rules | allow <pat> | deny <pat> | rm-allow <pat> | rm-deny <pat> | +/-read +/-edit +/-shell +/-browser +/-subagent | +/-auto:<cap>]");
                 }
@@ -546,7 +567,11 @@ impl State {
         ))));
     }
 
-    pub(in crate::tui) fn handle_permissions_key(&mut self, key: event::KeyEvent) {
+    pub(in crate::tui) fn handle_permissions_key(
+        &mut self,
+        key: event::KeyEvent,
+        sink: &mut dyn EffectSink,
+    ) {
         if let Some(up) = list_nav_key(&key) {
             if let Some(Overlay::Permissions(p)) = self.overlay.as_mut() {
                 p.move_selection(up);
@@ -576,7 +601,7 @@ impl State {
             }
             KeyCode::Enter => {
                 if let Some(Overlay::Permissions(p)) = self.overlay.take() {
-                    self.apply_policy(p.policy);
+                    self.apply_policy(p.policy, sink);
                 }
             }
             _ => {}
@@ -616,12 +641,17 @@ impl State {
 
         let mut net_off_pol = current.clone();
         net_off_pol.sandbox.network.shell_mode = NetworkMode::Off;
+        if net_off_pol.sandbox.network.web_fetch_mode != NetworkMode::Off {
+            net_off_pol.sandbox.network.web_fetch_mode = NetworkMode::Allowlist;
+        }
 
         let mut net_allowlist_pol = current.clone();
         net_allowlist_pol.sandbox.network.shell_mode = NetworkMode::Allowlist;
+        net_allowlist_pol.sandbox.network.web_fetch_mode = NetworkMode::Allowlist;
 
         let mut net_public_pol = current.clone();
         net_public_pol.sandbox.network.shell_mode = NetworkMode::AllowPublic;
+        net_public_pol.sandbox.network.web_fetch_mode = NetworkMode::AllowPublic;
 
         let is_ro = current.sandbox.mode == SandboxMode::ReadOnly;
         let is_strict = !is_ro
@@ -653,18 +683,21 @@ impl State {
                 strict_pol,
             ),
             (
-                current.sandbox.network.shell_mode == NetworkMode::Off,
-                "shell net: off       Keep preset · block shell outbound network (LLM & web_fetch still work)",
+                current.sandbox.network.shell_mode == NetworkMode::Off
+                    && current.sandbox.network.web_fetch_mode != NetworkMode::Off,
+                "net: off         Keep preset · block shell network (web_fetch uses built-in dev allowlist)",
                 net_off_pol,
             ),
             (
-                current.sandbox.network.shell_mode == NetworkMode::Allowlist,
-                "shell net: allowlist Keep preset · allow shell network only to allowed domains via proxy",
+                current.sandbox.network.shell_mode == NetworkMode::Allowlist
+                    && current.sandbox.network.web_fetch_mode == NetworkMode::Allowlist,
+                "net: allowlist   Keep preset · allow shell & web_fetch only to allowlisted domains",
                 net_allowlist_pol,
             ),
             (
-                current.sandbox.network.shell_mode == NetworkMode::AllowPublic,
-                "shell net: public    Keep preset · allow public internet in shell (private/LAN IPs blocked)",
+                current.sandbox.network.shell_mode == NetworkMode::AllowPublic
+                    && current.sandbox.network.web_fetch_mode == NetworkMode::AllowPublic,
+                "net: public      Keep preset · allow public internet for shell & web_fetch (LAN blocked)",
                 net_public_pol,
             ),
         ];
@@ -692,7 +725,78 @@ impl State {
         )));
     }
 
-    pub(in crate::tui) fn apply_policy(&mut self, policy: ExecutionPolicy) {
+    pub(in crate::tui) fn policy_snapshot(&self) -> SessionPolicySnapshot {
+        SessionPolicySnapshot {
+            agent: self.session.options.agent,
+            yolo: self.session.options.yolo,
+            yolo_toggle_armed: self.session.yolo_toggle_armed,
+            no_shell: self.session.options.no_shell,
+            policy: self.session.options.policy.clone(),
+        }
+    }
+
+    pub(in crate::tui) fn sync_active_session_policy(
+        &mut self,
+        previous: SessionPolicySnapshot,
+        rollback_disk: PolicyRollbackDisk,
+        sink: &mut dyn EffectSink,
+    ) {
+        // Chat mode applies from the next turn; never push a Chat policy into a running agent turn
+        // even if `/sandbox` or `/permissions` is invoked after queuing `/mode chat`.
+        if !self.session.options.agent && self.turn.active.is_some() {
+            return;
+        }
+        let Some(session_id) = self
+            .session
+            .conversation_id
+            .clone()
+            .or_else(|| self.turn.active.clone())
+        else {
+            return;
+        };
+        self.session.policy_sync_seq = self.session.policy_sync_seq.wrapping_add(1);
+        let seq = self.session.policy_sync_seq;
+        let requested_summary = if !self.session.options.agent {
+            "chat".to_owned()
+        } else {
+            self.session.options.effective_policy().summary()
+        };
+        let req = pb::UpdateSessionRequest {
+            id: session_id.clone(),
+            profile_id: Some(if self.session.options.agent {
+                "coding".into()
+            } else {
+                "chat".into()
+            }),
+            policy_override: Some(if self.session.options.agent {
+                self.session.options.effective_policy().to_proto()
+            } else {
+                ExecutionPolicy::chat().to_proto()
+            }),
+            clear_policy_override: false,
+            ..Default::default()
+        };
+        self.send(
+            sink,
+            Command::rpc(
+                RpcTag::SyncSessionPolicy {
+                    session_id,
+                    seq,
+                    requested_summary,
+                    rollback_disk,
+                    previous: Box::new(previous),
+                },
+                RpcRequest::UpdateSession(req),
+            ),
+        );
+    }
+
+    pub(in crate::tui) fn apply_policy(
+        &mut self,
+        policy: ExecutionPolicy,
+        sink: &mut dyn EffectSink,
+    ) {
+        let previous = self.policy_snapshot();
         self.session.options.overrides.insert("policy".into());
         self.session.options.overrides.insert("no_shell".into());
         self.session.options.no_shell = !policy.has_pack(PACK_SHELL);
@@ -707,6 +811,7 @@ impl State {
                 self.log_error(&format!("Policy setting could not be saved: {e}"));
             }
         }
+        self.sync_active_session_policy(previous, PolicyRollbackDisk::ExecutionPolicy, sink);
         self.log(&format!("Execution policy saved: {summary}."));
     }
 }

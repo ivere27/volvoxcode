@@ -33,7 +33,7 @@ pub use policy::{
     ReadBoundary, SandboxFallbackPolicy, SandboxMode, SandboxPolicy, SharedExecutionPolicy,
     ShellCommandRules, ToolchainMountMode,
 };
-pub use proxy::SandboxNetworkProxy;
+pub use proxy::{LiveNetworkProxy, SandboxNetworkProxy};
 pub use shell_parse::{
     extract_rememberable_shell_prefixes, extract_shell_allow_prefixes, parse_shell_command,
     ParsedShellCommand, ShellSegment,

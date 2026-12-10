@@ -52,6 +52,7 @@ Tool permissions are grouped by **`ToolPack`** and enforced across three orthogo
 
 1. **Capability Exposure (`capabilities.enabled_packs`)**:
    - Disabled packs are excluded during `assemble_for_policy()` and never registered in `ToolRegistry` (the model cannot see or invoke them).
+   - `ToolApprovalPolicy::from_execution_policy()` also explicitly denies any built-in tool whose pack is disabled, so live mid-turn `/permissions -<pack>` updates block tools immediately even when `ToolRegistry` was assembled at turn start.
 2. **Call Approval (`approval.mode`, `approval.auto_approve_packs`, `shell_rules`, `ToolPermissionRule`)**:
    - `AskAll` (default in `coding`): only packs listed in `auto_approve_packs` (`fs_read`, `interact`) auto-approve; all other calls prompt for batch `Y/N` confirmation.
    - `AutoInSandbox`: tools marked `SandboxApproval::AutoInSandbox` in [`catalog.rs`](../src/tools/catalog.rs) auto-approve inside sandbox boundaries, while high-impact tools marked `SandboxApproval::RequireApproval` (`start_process`, `browser_control`, `create_trigger`, `list_triggers`, `cancel_trigger`, and external MCP tools) still prompt unless their pack is in `auto_approve_packs`.
@@ -77,7 +78,8 @@ Policies layer `AgentProfile → Workspace override → Session override` and ca
 - Presets: `/permissions readonly | strict | default | all`
 - Toggle packs: `/permissions +/-read +/-edit +/-shell +/-browser +/-subagent` (aliases: `ast`→`fs_read`, `write`→`fs_edit`, `web`→`browser`, `subagents`→`delegate`)
 - Toggle pack auto-approval: `/permissions +auto:edit`, `/permissions -auto:shell`
-- Shell rules: `/permissions allow <prefix>`, `/permissions deny <prefix>`, `/permissions rules`
+- Shell rules: `/permissions allow <prefix>`, `/permissions deny <prefix>`, `/permissions rm-allow <prefix>`, `/permissions rm-deny <prefix>`, `/permissions rules`
+- Live updates: changes via `/permissions` sync immediately to the active session/run (and roll back with a warning if rejected by a remote daemon).
 
 ## ToolPack Overview
 
