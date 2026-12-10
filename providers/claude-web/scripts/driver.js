@@ -25,8 +25,7 @@
     walk(p);
     return out;
   };
-  const editorText = () => {
-    const el = editor();
+  const editorText = (el = editor()) => {
     if (!el) return '';
     const paragraphs = [...el.querySelectorAll('p')];
     if (paragraphs.length && [...el.children].every(c => c.tagName === 'P')) {
@@ -179,16 +178,13 @@
       dismissUpsell();
       const el = editor();
       if (!el || stopBtn()) return { ok: false, reason: 'editor_unavailable' };
-      if (editorText().trim()) return { ok: false, reason: 'composer_not_empty' };
+      if (editorText(el).trim()) return { ok: false, reason: 'composer_not_empty' };
       el.focus();
       return { ok: true };
     }
-    case 'verify_input': {
-      const actual = editorText();
-      return {
-        ok: actual.replace(/\r\n/g, '\n').trim() === String(args.text || '').trim(),
-        actual_length: actual.length
-      };
+    case 'read_input': {
+      const el = editor();
+      return { editor_found: !!el, text: el ? editorText(el) : '' };
     }
     case 'send': {
       const btn = sendBtn();

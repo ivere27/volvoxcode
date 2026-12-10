@@ -1432,6 +1432,40 @@ impl WebChatTab {
         }
     }
 
+    fn verify_inserted_input(&mut self, prompt: &str, timeout: Duration) -> Result<(), String> {
+        let input_ready = (Instant::now() + timeout).min(self.deadline);
+        loop {
+            self.cancel.check()?;
+            let snapshot = self.action("read_input", json!({}))?;
+            let actual = snapshot["text"].as_str().unwrap_or("");
+            let editor_found = snapshot["editor_found"].as_bool().unwrap_or(false);
+            match crate::human_input::verify_inserted_prompt(prompt, actual, editor_found) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    let now = Instant::now();
+                    if now >= input_ready {
+                        return Err(err);
+                    }
+                    let remaining_ms =
+                        input_ready.saturating_duration_since(now).as_millis() as u64;
+                    let sleep_ms = jitter_u64(25, 55).min(remaining_ms);
+                    if sleep_ms == 0 {
+                        return Err(err);
+                    }
+                    if self
+                        .cancel
+                        .sleep_or_cancelled(Duration::from_millis(sleep_ms))
+                    {
+                        return Err("cancelled".into());
+                    }
+                    if Instant::now() >= input_ready {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn ask_with_stream<F: FnMut(StreamUpdate<'_>)>(
         &mut self,
         prompt: &str,
@@ -1452,28 +1486,15 @@ impl WebChatTab {
             self.prepare_composer()?;
             let _ = self.human_click("editor", json!({}))?;
             self.human_pause(30, 75)?;
+            let normalized_prompt = crate::human_input::normalize_prompt_newlines(prompt);
             crate::human_input::insert_prompt_paced(
                 &mut self.cdp,
                 self.pace,
-                prompt,
+                normalized_prompt.as_ref(),
                 &self.cancel,
                 self.deadline,
             )?;
-            let input_ready = Instant::now() + Duration::from_secs(5);
-            loop {
-                let checked = self.action("verify_input", json!({"text": prompt}))?;
-                if checked["ok"] == true {
-                    break;
-                }
-                if Instant::now() >= input_ready {
-                    return Err(format!(
-                        "UI contract changed: inserted prompt differs (expected {} chars, observed {})",
-                        prompt.chars().count(),
-                        checked["actual_length"]
-                    ));
-                }
-                self.pause_jitter(25, 55)?;
-            }
+            self.verify_inserted_input(normalized_prompt.as_ref(), Duration::from_secs(5))?;
             self.cdp.call(
                 "Runtime.addBinding",
                 json!({"name": self.config.observer_binding}),
@@ -2006,5 +2027,154 @@ mod tests {
             .collect();
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("/account view"), "{warnings:?}");
+    }
+
+    #[test]
+    fn verify_inserted_input_surfaces_diagnostic_details_on_mismatch() {
+        let server = MockCdpServer::start_results(1, Duration::from_secs(5), move |request, _| {
+            if request["method"] == "Runtime.evaluate" {
+                let expr = request["params"]["expression"].as_str().unwrap_or("");
+                if expr.contains(r#""op":"probe""#) {
+                    json!({"result":{"type":"object","value":{
+                        "ready":true,"editor":true,"models":true,"signed_in":true,"verification":false,
+                        "url":"https://claude.ai/new","response_count":0
+                    }}})
+                } else if expr.contains(r#""op":"read_input""#) {
+                    json!({"result":{"type":"object","value":{
+                        "editor_found":true,
+                        "text":"CCC"
+                    }}})
+                } else {
+                    json!({"result":{"type":"object","value":{}}})
+                }
+            } else {
+                json!({})
+            }
+        });
+        let target = server.target("claude-tab", "https://claude.ai/new");
+        let mut tab = WebChatTab::attach(
+            server.port,
+            target,
+            ChatSessionMode::Continue,
+            test_web_chat_config(),
+            CancelToken::new(),
+            Instant::now() + Duration::from_secs(10),
+            false,
+        )
+        .unwrap();
+        let err = tab
+            .verify_inserted_input("abc", Duration::ZERO)
+            .unwrap_err();
+        assert!(err.contains("diff at index 0 [normalized]"), "{err}");
+        assert!(err.contains("expected=\"abc\""), "{err}");
+        assert!(err.contains("actual=\"CCC\""), "{err}");
+        assert!(err.contains("U+0061(97)"), "{err}");
+        assert!(err.contains("U+0043(67)"), "{err}");
+
+        // Clamping to a tight turn deadline must still return the prompt-diff diagnostic
+        // instead of masking it behind `"deadline exceeded"`.
+        tab.set_control(
+            CancelToken::new(),
+            Instant::now() + Duration::from_millis(80),
+        );
+        let clamped_err = tab
+            .verify_inserted_input("abc", Duration::from_secs(5))
+            .unwrap_err();
+        assert!(
+            clamped_err.contains("UI contract changed: inserted prompt differs"),
+            "{clamped_err}"
+        );
+        assert!(clamped_err.contains("expected=\"abc\""), "{clamped_err}");
+
+        // Pre-cancelled token exits immediately with `"cancelled"`.
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        tab.set_control(cancelled, Instant::now() + Duration::from_secs(5));
+        assert_eq!(
+            tab.verify_inserted_input("abc", Duration::from_secs(5))
+                .unwrap_err(),
+            "cancelled"
+        );
+        drop(tab);
+        server.join();
+    }
+
+    #[test]
+    fn ask_with_stream_normalizes_crlf_before_insert_and_verifies_via_read_input() {
+        let inserted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let inserted_rec = inserted.clone();
+        let read_counter = read_calls.clone();
+        let mut prompt_verified = false;
+        let server = MockCdpServer::start_results(1, Duration::from_secs(5), move |request, _| {
+            let method = request["method"].as_str().unwrap_or("");
+            if method == "Input.insertText" {
+                if let Some(t) = request["params"]["text"].as_str() {
+                    inserted_rec.lock().unwrap().push(t.to_owned());
+                }
+                return json!({});
+            }
+            if method == "Runtime.evaluate" {
+                let expr = request["params"]["expression"].as_str().unwrap_or("");
+                if expr.contains(r#""op":"probe""#) {
+                    json!({"result":{"type":"object","value":{
+                        "ready":true,"editor":true,"models":true,"signed_in":true,"verification":false,
+                        "url":"https://claude.ai/new","response_count":0
+                    }}})
+                } else if expr.contains(r#""op":"prepare""#) {
+                    json!({"result":{"type":"object","value":{"ok":true}}})
+                } else if expr.contains(r#""op":"read_input""#) {
+                    read_counter.fetch_add(1, Ordering::SeqCst);
+                    prompt_verified = true;
+                    json!({"result":{"type":"object","value":{
+                        "editor_found":true,
+                        "text":"Line\u{00A0}1\u{200B}\nLine 2"
+                    }}})
+                } else if expr.contains(r#""target":"editor""#) {
+                    json!({"result":{"type":"object","value":{"ok":true,"x":10.0,"y":10.0,"width":40.0,"height":20.0}}})
+                } else if expr.contains(r#""target":"send""#) {
+                    json!({"result":{"type":"object","value":{"ok":true,"x":20.0,"y":20.0,"width":40.0,"height":20.0}}})
+                } else if prompt_verified {
+                    json!({"result":{"type":"object","value":{
+                        "url":"https://claude.ai/chat/1",
+                        "respCount":1,
+                        "hasStop":false,
+                        "ariaBusy":"false",
+                        "hasActionBar":true,
+                        "hasMedia":false,
+                        "mediaReady":false,
+                        "thinking":false,
+                        "thinkingText":"",
+                        "thinkingLen":0,
+                        "modePill":"Claude",
+                        "text":"OK"
+                    }}})
+                } else {
+                    json!({"result":{"type":"object","value":{}}})
+                }
+            } else {
+                json!({})
+            }
+        });
+        let target = server.target("claude-tab", "https://claude.ai/new");
+        let mut tab = WebChatTab::attach(
+            server.port,
+            target,
+            ChatSessionMode::Continue,
+            test_web_chat_config(),
+            CancelToken::new(),
+            Instant::now() + Duration::from_secs(10),
+            false,
+        )
+        .unwrap();
+        tab.set_pace(HumanPace::Fast);
+        let res = tab
+            .ask_with_stream("Line 1\r\nLine 2", None::<&mut fn(StreamUpdate<'_>)>)
+            .unwrap();
+        assert_eq!(res.response, "OK");
+        assert_eq!(*inserted.lock().unwrap(), vec!["Line 1\nLine 2".to_owned()]);
+        assert_eq!(read_calls.load(Ordering::SeqCst), 1);
+        drop(tab);
+        server.join();
     }
 }

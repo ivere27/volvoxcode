@@ -936,20 +936,23 @@ fn island_ui_editor_menus_temp_chat_chips_and_response_contract() {
     assert_eq!(action(&mut cdp, "overlay_open"), json!(false));
     assert_eq!(action(&mut cdp, "models"), json!([]));
 
-    // 2. Lexical multi-line paragraph text extraction & verify_input.
+    // 2. Lexical multi-line paragraph text extraction via read_input & Rust verifier.
     eval(
         &mut cdp,
-        r#"document.querySelector('[data-test-id="prompt-input"]').innerHTML='<p><span data-lexical-text="true">Line 1</span></p><p><span data-lexical-text="true">Line 2</span></p>';"#,
+        r#"document.querySelector('[data-test-id="prompt-input"]').innerHTML='<p><span data-lexical-text="true">Line\u00A01\u200B</span></p><p><span data-lexical-text="true">Line 2</span></p>';"#,
     );
-    let verified = eval(
-        &mut cdp,
-        &format!(
-            "({})({})",
-            adapter::script("driver.js").unwrap(),
-            json!({"op":"verify_input","text":"Line 1\nLine 2"})
-        ),
+    let snapshot = action(&mut cdp, "read_input");
+    assert_eq!(snapshot["editor_found"], json!(true));
+    let actual = snapshot["text"].as_str().unwrap();
+    volvoxcode::human_input::verify_inserted_prompt("Line 1\r\nLine 2", actual, true).unwrap();
+    let mismatch = volvoxcode::human_input::verify_inserted_prompt("Line 1\nLine 9", actual, true)
+        .unwrap_err();
+    assert!(
+        mismatch.contains("diff at index 12 [normalized]"),
+        "{mismatch}"
     );
-    assert_eq!(verified["ok"], json!(true));
+    assert!(mismatch.contains("U+0039(57)"), "{mismatch}");
+    assert!(mismatch.contains("U+0032(50)"), "{mismatch}");
     eval(
         &mut cdp,
         r#"document.querySelector('[data-test-id="prompt-input"]').innerHTML='<p><br></p>';"#,
