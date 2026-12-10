@@ -231,8 +231,7 @@
     return out;
   };
 
-  const readEditorText = () => {
-    const el = findEditor();
+  const readEditorText = (el = findEditor()) => {
     if (!el) return '';
     const children = [...el.children];
     if (children.length && children.every(child => child.tagName === 'P')) {
@@ -681,7 +680,7 @@
     case 'prepare': {
       const el = findEditor();
       if (!el || findStopButton()) return { ok: false, reason: 'editor_unavailable' };
-      if (readEditorText().trim()) return { ok: false, reason: 'composer_not_empty' };
+      if (readEditorText(el).trim()) return { ok: false, reason: 'composer_not_empty' };
       el.focus();
       return { ok: true };
     }
@@ -722,12 +721,9 @@
       });
     }
 
-    case 'verify_input': {
-      const actual = readEditorText();
-      return {
-        ok: actual.replace(/\r\n/g, '\n').trim() === String(args.text || '').trim(),
-        actual_length: actual.length,
-      };
+    case 'read_input': {
+      const el = findEditor();
+      return { editor_found: !!el, text: el ? readEditorText(el) : '' };
     }
 
     case 'send': {

@@ -10,6 +10,7 @@
 //!    CDP port during rapid `--yolo` / auto-approval loops (0ms wait when tools or manual approval
 //!    already took longer than the cooldown).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -282,6 +283,328 @@ pub fn try_os_click(
     Ok(true)
 }
 
+/// Normalizes CRLF (`\r\n`) and standalone CR (`\r`) line endings to LF (`\n`).
+///
+/// Rich-text `contenteditable` editors normalize line breaks on insertion, so normalizing before
+/// `Input.insertText` keeps single-shot paste behavior aligned with paced typing (`Shift+Enter`).
+pub fn normalize_prompt_newlines(prompt: &str) -> Cow<'_, str> {
+    if !prompt.contains('\r') {
+        return Cow::Borrowed(prompt);
+    }
+    let mut out = String::with_capacity(prompt.len());
+    let mut chars = prompt.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(ch);
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn is_invisible_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200B}' // ZERO WIDTH SPACE
+        | '\u{200C}' // ZERO WIDTH NON-JOINER
+        | '\u{200D}' // ZERO WIDTH JOINER
+        | '\u{2060}' // WORD JOINER
+        | '\u{FEFF}' // ZERO WIDTH NO-BREAK SPACE / BOM
+        | '\u{00AD}' // SOFT HYPHEN
+    )
+}
+
+fn normalize_for_verification(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if is_invisible_format_char(ch) {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn canonicalize_smart_punctuation(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for ch in line.chars() {
+        match ch {
+            '“' | '”' => out.push('"'),
+            '‘' | '’' => out.push('\''),
+            '—' | '–' => out.push_str("--"),
+            '…' => out.push_str("..."),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn strip_line_markdown_prefix(line: &str) -> &str {
+    let mut s = line.trim_start();
+    loop {
+        let next = if let Some(rest) = s.strip_prefix('>') {
+            Some(rest.trim_start())
+        } else if s.starts_with('#') {
+            let hashes = s.bytes().take_while(|&b| b == b'#').count();
+            let rest = &s[hashes..];
+            if (1..=6).contains(&hashes) && rest.starts_with(char::is_whitespace) {
+                Some(rest.trim_start())
+            } else {
+                None
+            }
+        } else {
+            let mut chars = s.chars();
+            match chars.next() {
+                Some('-' | '*' | '+' | '•') => {
+                    let rest = chars.as_str();
+                    if rest.starts_with(char::is_whitespace) {
+                        Some(rest.trim_start())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        match next {
+            // Never strip a prefix if nothing remains (e.g. standalone `>` or `- `).
+            Some(candidate) if !candidate.is_empty() => s = candidate,
+            _ => break,
+        }
+    }
+    s
+}
+
+fn strip_inline_markdown_slice(chars: &[char], out: &mut String) {
+    let len = chars.len();
+    let mut i = 0usize;
+    while i < len {
+        let ch = chars[i];
+        // Inline code span: `code` (leave fenced runs like ``` untouched).
+        if ch == '`' {
+            if chars.get(i + 1) == Some(&'`') {
+                while i < len && chars[i] == '`' {
+                    out.push('`');
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(rel) = chars[i + 1..].iter().position(|&c| c == '`') {
+                if rel > 0 {
+                    for &inner in &chars[i + 1..i + 1 + rel] {
+                        out.push(inner);
+                    }
+                    i += rel + 2;
+                    continue;
+                }
+            }
+        }
+
+        // Paired double delimiters: **bold** and ~~strike~~.
+        if (ch == '*' || ch == '~')
+            && chars.get(i + 1) == Some(&ch)
+            && i + 2 < len
+            && !chars[i + 2].is_whitespace()
+        {
+            let mut found = None;
+            let mut j = i + 3;
+            while j + 1 < len {
+                if chars[j] == ch
+                    && chars[j + 1] == ch
+                    && !chars[j - 1].is_whitespace()
+                    && chars.get(j + 2) != Some(&ch)
+                    && chars[i + 2..j].iter().any(|&c| c != ch)
+                {
+                    found = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(close) = found {
+                strip_inline_markdown_slice(&chars[i + 2..close], out);
+                i = close + 2;
+                continue;
+            }
+        }
+
+        // Paired single delimiters: *italic* and _italic_.
+        // Underscore requires non-alphanumeric boundaries on both sides (preserves `foo_bar_baz`).
+        // Asterisk skips infix multiplication like `2*3*4` or `a*b*c`.
+        if (ch == '*' || ch == '_')
+            && chars.get(i + 1) != Some(&ch)
+            && i + 1 < len
+            && !chars[i + 1].is_whitespace()
+        {
+            let prev_is_alnum = i > 0 && chars[i - 1].is_alphanumeric();
+            if ch == '_' && prev_is_alnum {
+                out.push(ch);
+                i += 1;
+                continue;
+            }
+            let mut found = None;
+            let mut j = i + 2;
+            while j < len {
+                if chars[j] == ch
+                    && !chars[j - 1].is_whitespace()
+                    && chars.get(j + 1) != Some(&ch)
+                    && chars[i + 1..j].iter().any(|&c| c != ch)
+                {
+                    let next_is_alnum = j + 1 < len && chars[j + 1].is_alphanumeric();
+                    let blocked_by_word_boundary = (ch == '_' && next_is_alnum)
+                        || (ch == '*' && prev_is_alnum && next_is_alnum);
+                    if !blocked_by_word_boundary {
+                        found = Some(j);
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if let Some(close) = found {
+                strip_inline_markdown_slice(&chars[i + 1..close], out);
+                i = close + 1;
+                continue;
+            }
+        }
+
+        out.push(ch);
+        i += 1;
+    }
+}
+
+/// Normalizes only concrete rich-text transformations that `contenteditable` editors
+/// (ProseMirror, Lexical, Quill) apply on insertion, while preserving word boundaries,
+/// operators, identifiers, emojis, and arbitrary symbols:
+/// - Smart typography (`“”` -> `"`, `‘’` -> `'`, `—`/`–` -> `--`, `…` -> `...`)
+/// - Line-start Markdown block prefixes (`# `, `> `, `- `, `* `, `+ `, `• `)
+/// - Paired inline Markdown wrappers (`**...**`, `~~...~~`, `` `...` ``, `*...*`, `_..._`)
+fn normalize_rich_text(text: &str) -> String {
+    let cleaned_lines = normalize_prompt_newlines(text);
+    let mut rich = String::with_capacity(cleaned_lines.len());
+    for (idx, raw_line) in cleaned_lines.split('\n').enumerate() {
+        if idx > 0 {
+            rich.push('\n');
+        }
+        let no_invisible: String = raw_line
+            .chars()
+            .filter(|&ch| !is_invisible_format_char(ch))
+            .collect();
+        let smart = canonicalize_smart_punctuation(&no_invisible);
+        let stripped_prefix = strip_line_markdown_prefix(&smart);
+        let line_chars: Vec<char> = stripped_prefix.chars().collect();
+        strip_inline_markdown_slice(&line_chars, &mut rich);
+    }
+    normalize_for_verification(&rich)
+}
+
+fn first_mismatch_char_index(a: &[char], b: &[char]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+fn snippet_around(chars: &[char], idx: usize, radius: usize) -> String {
+    let start = idx.saturating_sub(radius);
+    let end = (idx + radius).min(chars.len());
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    for &ch in &chars[start..end] {
+        out.push(ch);
+    }
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
+}
+
+fn format_char_codes(chars: &[char], idx: usize, count: usize) -> String {
+    if idx >= chars.len() {
+        return "eof".to_owned();
+    }
+    chars[idx..]
+        .iter()
+        .take(count)
+        .map(|&ch| {
+            let code = ch as u32;
+            format!("U+{code:04X}({code})")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Verifies that the text read back from the browser composer (`actual`) faithfully matches
+/// `expected`, returning a remote-debuggable diagnostic error on mismatch.
+///
+/// Verification uses two strict, content-preserving stages (never a length tolerance):
+/// 1. **Normalized exact match**: strips zero-width/invisible format characters and collapses all
+///    Unicode whitespace and line breaks (`\r\n`, `\r`, `\u{00A0}`, `\t`, etc.) into single spaces.
+/// 2. **Rich-text formatting match**: normalizes only concrete `contenteditable` transforms (smart
+///    punctuation, line-start Markdown block markers, and paired inline Markdown wrappers) while
+///    preserving whitespace boundaries, code operators, identifiers, emojis, and symbols.
+pub fn verify_inserted_prompt(
+    expected: &str,
+    actual: &str,
+    editor_found: bool,
+) -> Result<(), String> {
+    let norm_expected = normalize_for_verification(expected);
+    let norm_actual = normalize_for_verification(actual);
+    if editor_found && norm_expected == norm_actual {
+        return Ok(());
+    }
+
+    let rich_expected = normalize_rich_text(expected);
+    let rich_actual = normalize_rich_text(actual);
+    if editor_found && rich_expected == rich_actual {
+        return Ok(());
+    }
+
+    let exp_chars: Vec<char> = norm_expected.chars().collect();
+    let act_chars: Vec<char> = norm_actual.chars().collect();
+    let norm_diff = first_mismatch_char_index(&exp_chars, &act_chars);
+
+    let rich_exp_chars: Vec<char> = rich_expected.chars().collect();
+    let rich_act_chars: Vec<char> = rich_actual.chars().collect();
+    let rich_diff = first_mismatch_char_index(&rich_exp_chars, &rich_act_chars);
+
+    let (basis, cmp_exp, cmp_act, diff_index) = if !act_chars.is_empty() && rich_diff > norm_diff {
+        ("rich_text", rich_exp_chars, rich_act_chars, rich_diff)
+    } else {
+        ("normalized", exp_chars, act_chars, norm_diff)
+    };
+
+    let editor_note = if editor_found {
+        ""
+    } else {
+        "editor_found=false; "
+    };
+    let exp_snippet = snippet_around(&cmp_exp, diff_index, 16);
+    let act_snippet = snippet_around(&cmp_act, diff_index, 16);
+    let exp_codes = format_char_codes(&cmp_exp, diff_index, 4);
+    let act_codes = format_char_codes(&cmp_act, diff_index, 4);
+
+    Err(format!(
+        "UI contract changed: inserted prompt differs (expected {} chars, observed {}; {editor_note}norm={} vs {}; diff at index {diff_index} [{basis}]: expected={exp_snippet:?} [codes: {exp_codes}], actual={act_snippet:?} [codes: {act_codes}])",
+        expected.chars().count(),
+        actual.chars().count(),
+        norm_expected.chars().count(),
+        norm_actual.chars().count(),
+    ))
+}
+
 /// Inserts `prompt` into the focused composer via CDP `Input.insertText`, emulating
 /// natural typing bursts for short prompts when `pace` is `Low` or `High`.
 pub fn insert_prompt_paced(
@@ -291,6 +614,8 @@ pub fn insert_prompt_paced(
     cancel: &CancelToken,
     deadline: Instant,
 ) -> Result<(), String> {
+    let normalized = normalize_prompt_newlines(prompt);
+    let prompt = normalized.as_ref();
     let remaining = deadline.saturating_duration_since(Instant::now());
     let char_count = prompt.chars().count();
 
@@ -568,5 +893,221 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "Input.insertText");
         assert_eq!(calls[0].1["text"], prompt);
+    }
+
+    #[test]
+    fn normalize_prompt_newlines_handles_crlf_cr_and_borrows_clean_text() {
+        assert!(matches!(
+            normalize_prompt_newlines("plain\nmultiline\ntext"),
+            Cow::Borrowed("plain\nmultiline\ntext")
+        ));
+        assert_eq!(
+            normalize_prompt_newlines("line1\r\nline2\rline3\r\n\r\nend\r"),
+            "line1\nline2\nline3\n\nend\n"
+        );
+    }
+
+    #[test]
+    fn insert_prompt_paced_normalizes_crlf_and_cr_in_single_insert_text_paths() {
+        use std::sync::{Arc, Mutex};
+
+        for (pace, prompt, expected) in [
+            (
+                HumanPace::Fast,
+                "Line 1\r\nLine 2\rLine 3",
+                "Line 1\nLine 2\nLine 3",
+            ),
+            (
+                HumanPace::Os,
+                &format!(
+                    "{}\r\n{}\r{}",
+                    "a".repeat(140),
+                    "b".repeat(140),
+                    "c".repeat(40)
+                ),
+                &format!(
+                    "{}\n{}\n{}",
+                    "a".repeat(140),
+                    "b".repeat(140),
+                    "c".repeat(40)
+                ),
+            ),
+        ] {
+            let calls = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+            let recorded = calls.clone();
+            let server = crate::gemini::mock_cdp::MockCdpServer::start_results(
+                1,
+                Duration::from_secs(5),
+                move |request, _| {
+                    let method = request["method"].as_str().unwrap_or("").to_owned();
+                    let params = request["params"].clone();
+                    recorded.lock().unwrap().push((method, params));
+                    json!({})
+                },
+            );
+            let mut cdp = CdpClient::connect(server.port, "/devtools/page/test").unwrap();
+            let cancel = CancelToken::new();
+            let deadline = Instant::now() + Duration::from_secs(15);
+
+            insert_prompt_paced(&mut cdp, pace, prompt, &cancel, deadline).unwrap();
+            drop(cdp);
+            server.join();
+
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, "Input.insertText");
+            assert_eq!(calls[0].1["text"], expected);
+        }
+    }
+
+    #[test]
+    fn verify_inserted_prompt_accepts_contenteditable_normalizations() {
+        for (name, expected, actual) in [
+            ("exact", "Hello world", "Hello world"),
+            (
+                "crlf_and_cr",
+                "Line 1\r\nLine 2\rLine 3",
+                "Line 1\nLine 2\nLine 3",
+            ),
+            (
+                "unicode_whitespace",
+                "  foo   bar\n\n\tbaz\u{3000}qux  ",
+                "foo\u{00A0}bar\nbaz qux",
+            ),
+            (
+                "zero_width",
+                "Hello\u{200B} world",
+                "\u{200B}Hello\u{FEFF} world\u{2060}\u{00AD}",
+            ),
+            (
+                "markdown_and_smart_punct",
+                "Check **bold**, *italic*, _em_, `code_x`, ~~del~~ -- don't say \"hello\"...\n- item 1\n> quote\n## Title",
+                "Check bold, italic, em, code_x, del — don’t say “hello”…\nitem 1\nquote\nTitle",
+            ),
+            (
+                "identifiers_and_math_preserved_alongside_emphasis",
+                "Use _em_ on foo_bar_baz and 2*3*4",
+                "Use em on foo_bar_baz and 2*3*4",
+            ),
+            ("symbol_only_match", "  ???\r\n---  ", "???\u{00A0}\n---"),
+            ("emoji_only_match", "🚀🔥", "🚀🔥"),
+            ("both_empty", "   \r\n", ""),
+        ] {
+            verify_inserted_prompt(expected, actual, true)
+                .unwrap_or_else(|err| panic!("case {name} should pass: {err}"));
+        }
+    }
+
+    #[test]
+    fn verify_inserted_prompt_rejects_mismatches_with_diagnostics() {
+        // 1. Same-length content substitution (abc vs CCC)
+        let err = verify_inserted_prompt("abc", "CCC", true).unwrap_err();
+        assert!(
+            err.contains("UI contract changed: inserted prompt differs"),
+            "{err}"
+        );
+        assert!(err.contains("expected 3 chars, observed 3"), "{err}");
+        assert!(err.contains("norm=3 vs 3"), "{err}");
+        assert!(err.contains("diff at index 0 [normalized]"), "{err}");
+        assert!(
+            err.contains("expected=\"abc\" [codes: U+0061(97), U+0062(98), U+0063(99)]"),
+            "{err}"
+        );
+        assert!(
+            err.contains("actual=\"CCC\" [codes: U+0043(67), U+0043(67), U+0043(67)]"),
+            "{err}"
+        );
+
+        // 2. Empty actual & missing editor
+        let err = verify_inserted_prompt("Hello world", "", false).unwrap_err();
+        assert!(err.contains("editor_found=false"), "{err}");
+        assert!(err.contains("diff at index 0 [normalized]"), "{err}");
+        assert!(err.contains("actual=\"\" [codes: eof]"), "{err}");
+
+        // 3. Single-char truncation
+        let err = verify_inserted_prompt("Hello world", "Hello worl", true).unwrap_err();
+        assert!(err.contains("diff at index 10 [normalized]"), "{err}");
+        assert!(err.contains("U+0064(100)"), "{err}");
+        assert!(err.contains("[codes: eof]"), "{err}");
+
+        // 4. Large truncation (600 -> 100)
+        let prefix = "x".repeat(100);
+        let expected = format!("{prefix}{}", "y".repeat(500));
+        let err = verify_inserted_prompt(&expected, &prefix, true).unwrap_err();
+        assert!(err.contains("expected 600 chars, observed 100"), "{err}");
+        assert!(err.contains("diff at index 100 [normalized]"), "{err}");
+        assert!(err.contains("expected=\"…"), "{err}");
+
+        // 5. Caret scramble (including punctuation-ended line where alnum order is unchanged)
+        for (expected, actual) in [
+            (
+                "[USER_MESSAGE]\nretry\n\nContinue",
+                "[USER_MESSAGretryContinueE]",
+            ),
+            ("[USER_MESSAGE]\nretry", "[USER_MESSAGEretry]"),
+        ] {
+            let err = verify_inserted_prompt(expected, actual, true).unwrap_err();
+            assert!(err.contains("diff at index"), "{expected:?} -> {err}");
+        }
+
+        // 6. Whitespace/newline boundary loss, code/math/identifier/emoji/symbol corruption
+        for (name, expected, actual) in [
+            ("newline_lost", "foo\nbar", "foobar"),
+            ("space_lost", "a b", "ab"),
+            ("operator_changed", "x != y", "x == y"),
+            ("negative_sign_lost", "return -1", "return 1"),
+            ("decimal_point_lost", "1.0", "10"),
+            ("underscore_lost", "a_b", "ab"),
+            ("snake_case_stripped", "foo_bar_baz", "foobarbaz"),
+            ("infix_multiply_stripped", "2*3*4", "234"),
+            ("preprocessor_hash_stripped", "#define FOO", "define FOO"),
+            ("emoji_dropped", "hello 🚀", "hello"),
+            ("garbage_symbols_injected", "a + b", "a ??? b"),
+            ("unclosed_markdown_dropped", "**bold", "bold"),
+        ] {
+            assert!(
+                verify_inserted_prompt(expected, actual, true).is_err(),
+                "case {name} ({expected:?} vs {actual:?}) must be rejected"
+            );
+        }
+
+        // 7. Korean substitution
+        let err = verify_inserted_prompt("안녕하세요", "안녕하세오", true).unwrap_err();
+        assert!(err.contains("diff at index 4 [normalized]"), "{err}");
+        assert!(err.contains("U+C694(50836)"), "{err}");
+        assert!(err.contains("U+C624(50724)"), "{err}");
+
+        // 8. Markdown prefix followed by real mismatch -> switches to rich_text basis at 'f' vs 'b'
+        let err =
+            verify_inserted_prompt("**Hello** world foo", "Hello world bar", true).unwrap_err();
+        assert!(err.contains("diff at index 12 [rich_text]"), "{err}");
+        assert!(err.contains("expected=\"Hello world foo\""), "{err}");
+        assert!(err.contains("actual=\"Hello world bar\""), "{err}");
+        assert!(err.contains("U+0066(102)"), "{err}");
+        assert!(err.contains("U+0062(98)"), "{err}");
+
+        // 9. Symbol-only empty & mismatch
+        assert!(verify_inserted_prompt("???", "", true).is_err());
+        let err = verify_inserted_prompt("???", "!!!", true).unwrap_err();
+        assert!(err.contains("diff at index 0 [normalized]"), "{err}");
+        assert!(err.contains("U+003F(63)"), "{err}");
+        assert!(err.contains("U+0021(33)"), "{err}");
+
+        // 10. Emoji mismatch reports full Unicode code point at index 0
+        let err = verify_inserted_prompt("🚀", "🔥", true).unwrap_err();
+        assert!(err.contains("diff at index 0 [normalized]"), "{err}");
+        assert!(err.contains("expected=\"🚀\""), "{err}");
+        assert!(err.contains("actual=\"🔥\""), "{err}");
+        assert!(err.contains("U+1F680(128640)"), "{err}");
+        assert!(err.contains("U+1F525(128293)"), "{err}");
+
+        // 11. Whitespace/ZWSP-only actual when expected has content
+        let err = verify_inserted_prompt("abc", "   \u{200B}", true).unwrap_err();
+        assert!(err.contains("norm=3 vs 0"), "{err}");
+        assert!(err.contains("actual=\"\" [codes: eof]"), "{err}");
+
+        // 12. Missing editor fails even if expected is empty
+        let err = verify_inserted_prompt("", "", false).unwrap_err();
+        assert!(err.contains("editor_found=false"), "{err}");
     }
 }
