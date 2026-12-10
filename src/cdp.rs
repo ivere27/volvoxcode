@@ -56,7 +56,7 @@ pub struct CdpClient {
 impl CdpClient {
     pub fn connect(port: u16, path: &str) -> Result<Self, String> {
         let (tx, mut rx) = async_mpsc::channel::<Command>(32);
-        let (events, _) = broadcast::channel(256);
+        let (events, _) = broadcast::channel(4096);
         let dispatch = events.clone();
         let blocked_documents = BlockedDocuments::default();
         let blocks = blocked_documents.clone();
