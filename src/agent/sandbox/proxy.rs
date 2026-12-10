@@ -74,6 +74,79 @@ impl SandboxNetworkProxy {
     }
 }
 
+/// Lazy-startable, cloneable handle to a session's [`SandboxNetworkProxy`].
+/// Allows a run that started with `shell_mode = Off` or `--yolo` to start the
+/// host network proxy on demand when a live policy update switches `shell_mode`
+/// to `Allowlist` or `AllowPublic` mid-turn.
+#[derive(Clone)]
+pub struct LiveNetworkProxy {
+    inner: std::sync::Arc<std::sync::Mutex<Option<SandboxNetworkProxy>>>,
+    runtime: tokio::runtime::Handle,
+    policy: SharedExecutionPolicy,
+    #[cfg(target_os = "linux")]
+    uds_path: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for LiveNetworkProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let started = self.inner.lock().map(|g| g.is_some()).unwrap_or(false);
+        f.debug_struct("LiveNetworkProxy")
+            .field("started", &started)
+            .finish()
+    }
+}
+
+impl LiveNetworkProxy {
+    pub fn new(
+        runtime: tokio::runtime::Handle,
+        policy: SharedExecutionPolicy,
+        #[cfg(target_os = "linux")] uds_path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            inner: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            runtime,
+            policy,
+            #[cfg(target_os = "linux")]
+            uds_path,
+        }
+    }
+
+    pub fn ensure_started(&self) -> (Option<PathBuf>, Option<u16>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(proxy) = guard.as_ref() {
+            return (proxy.uds_path.clone(), proxy.tcp_addr.map(|a| a.port()));
+        }
+        let started = {
+            let pol = self.policy.clone();
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(uds) = &self.uds_path {
+                    self.runtime
+                        .block_on(SandboxNetworkProxy::start_uds(uds, pol))
+                        .ok()
+                } else {
+                    self.runtime
+                        .block_on(SandboxNetworkProxy::start_tcp(pol))
+                        .ok()
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                self.runtime
+                    .block_on(SandboxNetworkProxy::start_tcp(pol))
+                    .ok()
+            }
+        };
+        if let Some(proxy) = started {
+            let res = (proxy.uds_path.clone(), proxy.tcp_addr.map(|a| a.port()));
+            *guard = Some(proxy);
+            res
+        } else {
+            (None, None)
+        }
+    }
+}
+
 impl Drop for SandboxNetworkProxy {
     fn drop(&mut self) {
         self.task.abort();

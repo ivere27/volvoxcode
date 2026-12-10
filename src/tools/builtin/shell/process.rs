@@ -34,6 +34,7 @@ impl TypedTool for StartProcessTool {
         let command_str = non_empty_command(&args.command)?;
         let cwd = resolve_cwd(args.cwd.as_deref(), ctx)?;
         let policy = ctx.execution_policy.snapshot();
+        let (proxy_uds_path, proxy_tcp_port) = ctx.resolve_proxy(&policy);
         let id = ctx
             .background
             .start_sandboxed(
@@ -44,8 +45,8 @@ impl TypedTool for StartProcessTool {
                 ctx.volvoxcode_home.as_deref(),
                 ctx.session_tmp_dir.as_deref(),
                 ctx.environment.as_ref(),
-                ctx.proxy_uds_path.as_deref(),
-                ctx.proxy_tcp_port,
+                proxy_uds_path.as_deref(),
+                proxy_tcp_port,
             )
             .map_err(ToolError::exec)?;
         Ok(ToolResponse::text(format!(

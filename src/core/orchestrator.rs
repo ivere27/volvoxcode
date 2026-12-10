@@ -223,6 +223,9 @@ struct ActiveSessionRun {
     cancel: CancelToken,
     inbox: SteerInbox,
     queued: VecDeque<QueuedInput>,
+    exec_policy: Option<sandbox::SharedExecutionPolicy>,
+    approval_policy: Option<SharedApprovalPolicy>,
+    pending_policy: Option<pb::ExecutionPolicy>,
 }
 
 struct QueuedInput {
@@ -292,6 +295,34 @@ impl SessionOrchestrator {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(session_id)
+    }
+
+    /// Live-update the active run's `SharedExecutionPolicy` and `SharedApprovalPolicy`
+    /// when session policy changes mid-run (e.g. `/mode yolo`, `/sandbox`, `/permissions`).
+    /// If the run is still initializing (`run_blocking` has not yet attached its live handles),
+    /// buffers the policy in `pending_policy` so `run_blocking` applies it atomically on attach.
+    /// Returns `true` if an active run received or queued the live update.
+    pub fn update_active_policy(&self, session_id: &str, policy: &pb::ExecutionPolicy) -> bool {
+        let mut active_map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(active) = active_map.get_mut(session_id) else {
+            return false;
+        };
+        let mut updated = false;
+        if let Some(shared_exec) = &active.exec_policy {
+            shared_exec.replace(sandbox::ExecutionPolicy::from_proto(policy));
+            updated = true;
+        }
+        if let Some(shared_approval) = &active.approval_policy {
+            shared_approval.replace(build_agent_approval_policy(policy));
+            updated = true;
+        }
+        if updated {
+            active.pending_policy = None;
+            true
+        } else {
+            active.pending_policy = Some(policy.clone());
+            true
+        }
     }
 
     /// Unified idempotent input entry point.
@@ -429,6 +460,9 @@ impl SessionOrchestrator {
                 cancel: cancel.clone(),
                 inbox: inbox.clone(),
                 queued: VecDeque::new(),
+                exec_policy: None,
+                approval_policy: None,
+                pending_policy: None,
             },
         );
         let _ = self.store.record_idempotency(
@@ -851,16 +885,11 @@ impl SessionOrchestrator {
         let session = self.store.get_session(session_id)?;
         let workspace = self.store.get_workspace(&session.workspace_id)?;
         let profile = self.store.get_profile(&session.profile_id)?;
-        let policy = effective_policy(
+        let mut policy = effective_policy(
             &profile,
             workspace.policy_override.as_ref(),
             session.policy_override.as_ref(),
         );
-        let enabled_packs: Vec<String> = policy
-            .capabilities
-            .as_ref()
-            .map(|c| c.enabled_packs.clone())
-            .unwrap_or_default();
         let temporary = session.temporary;
         let model_selection = model_override
             .or_else(|| session.model.clone())
@@ -907,48 +936,50 @@ impl SessionOrchestrator {
         let exec_policy = sandbox::ExecutionPolicy::from_proto(&policy);
         let shared_exec_policy = sandbox::SharedExecutionPolicy::new(exec_policy.clone());
 
+        // Attach live policy handles to the active run so mid-turn UpdateSession
+        // changes (e.g. `/mode yolo`, `/sandbox`, `/permissions`) take effect immediately.
+        // Apply any policy update that raced in during backend initialization.
+        {
+            let mut active_map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(active) = active_map.get_mut(session_id) {
+                if active.run_id == run_id {
+                    if let Some(pending) = active.pending_policy.take() {
+                        shared_exec_policy.replace(sandbox::ExecutionPolicy::from_proto(&pending));
+                        shared_policy.replace(build_agent_approval_policy(&pending));
+                        policy = pending;
+                    }
+                    active.exec_policy = Some(shared_exec_policy.clone());
+                    active.approval_policy = Some(shared_policy.clone());
+                }
+            }
+        }
+        let exec_policy = shared_exec_policy.snapshot();
+        let enabled_packs = exec_policy.capabilities.enabled_packs.clone();
+
         let volvoxcode_home = self.store.root().to_path_buf();
         let session_tmp_dir = sandbox::ensure_session_tmp_dir(&volvoxcode_home, session_id).ok();
         #[cfg(target_os = "linux")]
         let session_run_dir = sandbox::ensure_session_run_dir(&volvoxcode_home, session_id).ok();
 
-        // Start host network proxy when shell_mode is Allowlist or AllowPublic (shared with write-enabled subagents).
+        // Lazy-startable host network proxy shared across this run and write-enabled subagents.
+        // Started eagerly when shell_mode is Allowlist/AllowPublic, or lazily on demand if a
+        // mid-turn live policy update switches shell_mode from Off/Unrestricted to Allowlist/AllowPublic.
+        let live_proxy = sandbox::LiveNetworkProxy::new(
+            runtime.clone(),
+            shared_exec_policy.clone(),
+            #[cfg(target_os = "linux")]
+            session_run_dir.as_ref().map(|d| d.join("proxy.sock")),
+        );
         let needs_proxy = !exec_policy.is_yolo()
             && matches!(
                 exec_policy.sandbox.network.shell_mode,
                 sandbox::NetworkMode::Allowlist | sandbox::NetworkMode::AllowPublic
             );
-        let _active_proxy = if needs_proxy {
-            let pol_for_proxy = shared_exec_policy.clone();
-            #[cfg(target_os = "linux")]
-            {
-                if let Some(run_dir) = &session_run_dir {
-                    let uds_path = run_dir.join("proxy.sock");
-                    runtime
-                        .block_on(sandbox::SandboxNetworkProxy::start_uds(
-                            &uds_path,
-                            pol_for_proxy,
-                        ))
-                        .ok()
-                } else {
-                    runtime
-                        .block_on(sandbox::SandboxNetworkProxy::start_tcp(pol_for_proxy))
-                        .ok()
-                }
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                runtime
-                    .block_on(sandbox::SandboxNetworkProxy::start_tcp(pol_for_proxy))
-                    .ok()
-            }
+        let (proxy_uds_path, proxy_tcp_port) = if needs_proxy {
+            live_proxy.ensure_started()
         } else {
-            None
+            (None, None)
         };
-        let proxy_uds_path = _active_proxy.as_ref().and_then(|p| p.uds_path.clone());
-        let proxy_tcp_port = _active_proxy
-            .as_ref()
-            .and_then(|p| p.tcp_addr.map(|a| a.port()));
 
         let subagent_runner: Arc<dyn crate::tools::SubagentRunner> = Arc::new(CoreSubagentRunner {
             store: self.store.clone(),
@@ -961,12 +992,13 @@ impl SessionOrchestrator {
             session: session.clone(),
             profile: profile.clone(),
             parent_model: model_selection.clone(),
-            parent_policy: policy.clone(),
+            parent_policy: shared_exec_policy.clone(),
             workspace_root: effective_root.clone(),
             volvoxcode_home: Some(volvoxcode_home.clone()),
             session_tmp_dir: session_tmp_dir.clone(),
             proxy_uds_path: proxy_uds_path.clone(),
             proxy_tcp_port,
+            live_proxy: Some(live_proxy.clone()),
             environment: None,
             run_id: run_id.to_string(),
         });
@@ -1287,6 +1319,7 @@ impl SessionOrchestrator {
             session_tmp_dir,
             proxy_uds_path,
             proxy_tcp_port,
+            live_proxy: Some(live_proxy),
             ..AgentConfig::default()
         };
         config.allow_shell = enabled_packs.iter().any(|p| p == PACK_SHELL);
@@ -2092,5 +2125,39 @@ mod approval_bridge_tests {
             .shell_rules
             .allow
             .contains(&"docker ps".to_string()));
+    }
+
+    #[test]
+    fn shared_policy_replace_switches_live_run_to_yolo_for_web_and_approvals() {
+        let exec_pol =
+            sandbox::SharedExecutionPolicy::new(sandbox::ExecutionPolicy::default_coding());
+        let appr_pol = SharedApprovalPolicy::new(ToolApprovalPolicy::from_execution_policy(
+            &exec_pol.snapshot(),
+        ));
+
+        let shell_call = crate::agent::ToolCallRequest {
+            call_id: Some("call_shell".into()),
+            tool: "run_shell".into(),
+            args: serde_json::json!({"command": "echo hi"}),
+        };
+        assert!(!appr_pol
+            .evaluate_batch(std::slice::from_ref(&shell_call))
+            .prompt_indices
+            .is_empty());
+        assert!(!exec_pol.snapshot().is_yolo());
+
+        let yolo_pb = sandbox::ExecutionPolicy::yolo().to_proto();
+        exec_pol.replace(sandbox::ExecutionPolicy::from_proto(&yolo_pb));
+        appr_pol.replace(build_agent_approval_policy(&yolo_pb));
+
+        assert!(exec_pol.snapshot().is_yolo());
+        assert_eq!(
+            exec_pol.snapshot().sandbox.network.web_fetch_mode,
+            sandbox::NetworkMode::Unrestricted
+        );
+        assert!(appr_pol
+            .evaluate_batch(&[shell_call])
+            .prompt_indices
+            .is_empty());
     }
 }

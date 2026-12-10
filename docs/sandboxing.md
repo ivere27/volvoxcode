@@ -83,8 +83,9 @@ Default is **`FAIL_CLOSED`**: if OS process sandboxing is required (`READ_ONLY` 
   2. **`deny_domains` & `deny_cidrs`** (checked on hostname and every DNS-resolved IP)
   3. **`private_network` policy** (`ASK` by default, `DENY`, or `ALLOW`; explicit `allow_cidrs` and `allowed_loopback_ports` bypass prompts; public→private HTTP redirects are blocked unless `ALLOW`)
   4. **Channel mode (`shell_mode` / `web_fetch_mode`)**: `OFF` (default for shell), `ALLOWLIST` (default for `web_fetch`), `ALLOW_PUBLIC`, `UNRESTRICTED`
-- **Built-In Preapproved Web Domains (`SEARCH_AND_DEV_DOCS`)**: Auto-allows read-only `GET`/`HEAD` requests in `web_fetch`/`browser_fetch` to search engines (`google.com`, `duckduckgo.com`, `search.brave.com`, `bing.com`) and official dev docs/registries (`github.com`, `docs.rs`, `crates.io`, `developer.mozilla.org`, `docs.python.org`, `pkg.go.dev`, `*.wikipedia.org`, etc.). Never inherited by `run_shell`/`start_process` or `browser_control`, never auto-allows `POST`/`PUT`/`DELETE`, always overridden by `deny_domains`, and disabled under `--strict`.
+- **Built-In Preapproved Web Domains (`SEARCH_AND_DEV_DOCS`)**: Auto-allows read-only `GET`/`HEAD` requests in `web_fetch`/`browser_fetch` to search engines (`google.com`, `duckduckgo.com`, `search.brave.com`, `bing.com`) and a broad developer set of code hosts/APIs (`github.com`, `api.github.com`, `raw.githubusercontent.com`, `gitlab.com`, `bitbucket.org`, `codeberg.org`), language/package docs & registries (`docs.rs`, `crates.io`, `developer.mozilla.org`, `npmjs.com`, `registry.npmjs.org`, `docs.python.org`, `pypi.org`, `pkg.go.dev`, `cppreference.com`, `learn.microsoft.com`, etc.), database/infra/cloud docs (`postgresql.org`, `kubernetes.io`, `docs.docker.com`, `docs.aws.amazon.com`, `cloud.google.com`, `developers.cloudflare.com`), AI API docs (`docs.anthropic.com`, `docs.claude.com`, `ai.google.dev`), and standards/advisories (`w3.org`, `rfc-editor.org`, `protobuf.dev`, `grpc.io`, `osv.dev`, `*.wikipedia.org`). Excludes dashboard/mail consoles, is never inherited by `run_shell`/`start_process` or `browser_control`, never auto-allows `POST`/`PUT`/`DELETE`, is always overridden by `deny_domains`, and is disabled under `--strict`.
 - **DNS Rebinding Protection (IP Pinning)**: Both `web_fetch` and `SandboxNetworkProxy` resolve DNS once, validate every returned IP, and connect upstream strictly via `TcpStream::connect(pinned_addr)`.
+- **Lazy Host Proxy (`LiveNetworkProxy`)**: Runs that start with `shell_mode = OFF` or `--yolo` do not spawn a proxy upfront; if a mid-turn live policy update switches `shell_mode` to `ALLOWLIST` or `ALLOW_PUBLIC`, `LiveNetworkProxy` starts the host UDS/TCP proxy lazily on the next `run_shell`, `start_process`, or write-enabled subagent call.
 
 ---
 
@@ -131,20 +132,25 @@ vxc --agent --private-net ask --add-write-dir /path/to/output "generate report"
 vxc --yolo "unrestricted local run (LOCAL_OWNER only)"
 ```
 
-### TUI `/sandbox` Command
+### TUI `/sandbox` & Live Runtime Policy Updates
 Inside the interactive TUI:
-- `/sandbox` — opens an interactive TUI picker showing the active OS driver, policy summary, presets, and shell network modes.
-- `/sandbox status` — shows active OS driver capabilities, current policy summary, extra write dirs, and allowed domains.
-- `/sandbox help` — prints concise help for presets and shell network modes.
+- `/sandbox` — opens an interactive TUI picker showing the active OS driver, policy summary, presets, and unified network modes.
+- `/sandbox status` — shows active OS driver capabilities, current policy summary, `shell`/`web_fetch`/`private` network modes, extra write dirs, and allowed domains.
+- `/sandbox help` — prints concise help for presets and network modes.
 - `/sandbox default | auto | read-only | strict` — switches presets while preserving saved shell rules (`auto` = `auto-in-sandbox`).
-- `/sandbox net off | allowlist | public` — updates outbound **shell** network mode (`off` isolates shell commands only; LLM provider traffic and `web_fetch` follow their own policies).
+- `/sandbox net off | allowlist | public` — sets a unified network level for both shell and `web_fetch` (while power users can still customize `shell_mode` and `web_fetch_mode` independently in settings JSON):
+  - `off`: `shell_mode = OFF`, `web_fetch_mode = ALLOWLIST` (preserves `web_fetch_mode = OFF` when already under `strict`).
+  - `allowlist`: `shell_mode = ALLOWLIST`, `web_fetch_mode = ALLOWLIST`.
+  - `public`: `shell_mode = ALLOW_PUBLIC`, `web_fetch_mode = ALLOW_PUBLIC` (private/LAN/metadata IPs remain blocked).
+- **Live Mid-Turn Updates**: Changing `/mode yolo`, `/mode agent`, `/sandbox ...`, or `/permissions ...` (including `allow`/`deny`/`rm-allow`/`rm-deny` shell rules) during an active session immediately sends `UpdateSession` to the daemon, which updates the running turn's `SharedExecutionPolicy` and `SharedApprovalPolicy` (and any subsequently spawned subagents) so the very next tool call obeys the new policy—including lazily starting `SandboxNetworkProxy` if `shell_mode` transitions to `ALLOWLIST`/`ALLOW_PUBLIC`. Switching to `/mode chat` (or toggling to Chat via `Shift+Tab`) applies from the **next** turn without altering an active agent run.
+- **Daemon Rejection & Rollback**: If the daemon rejects a policy update (for example, a remote non-`LOCAL_OWNER` principal requesting `--yolo` or sandbox widening), the TUI displays a warning instead of silently ignoring the error and rolls back local mode/policy state (and persisted preferences when applicable) using a monotonic sequence guard so out-of-order responses never clobber newer changes.
 
 ### Opt-In Sandboxed MCP Servers
 Local stdio MCP servers configured on a workspace default to host-trusted (`sandboxed = false`). Setting `McpServerConfig.sandboxed = true` wraps the MCP server child process through the OS sandbox driver and `EnvironmentScrubber` ([mcp_client.rs](../src/mcp_client.rs)).
 
 ### Authorization & Attenuation Invariants
 - **Remote Principals**: Remote paired devices, API clients, and channel adapters may only **tighten** an inherited `ExecutionPolicy`. Any widening change (expanding `SandboxMode`, `ReadBoundary`, `extra_read/write_paths`, removing `deny_*`, enabling `allow_vcs_metadata_write`, widening network/env/fallback, or requesting `--yolo` / `UNRESTRICTED` / `BYPASS_ALL`) requires `CallerIdentity::LocalOwner` and otherwise fails with `PERMISSION_DENIED`.
-- **Subagents (`spawn_agent`)**: Always monotonically attenuated (`child <= parent`) with `delegate` removed to prevent recursive fan-out; `read_only = true` forces `SandboxMode::ReadOnly`, removes `fs_edit`, clears `extra_write_paths`, sets `shell_mode = OFF`, and disables escalation.
+- **Subagents (`spawn_agent`)**: Always monotonically attenuated (`child <= parent`) from the parent run's live `SharedExecutionPolicy` snapshot with `delegate` removed to prevent recursive fan-out; `read_only = true` forces `SandboxMode::ReadOnly`, removes `fs_edit`, clears `extra_write_paths`, sets `shell_mode = OFF`, and disables escalation.
 
 ---
 

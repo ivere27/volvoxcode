@@ -206,6 +206,7 @@ impl<B: AgentBackend> CodingAgent<B> {
         ctx.session_tmp_dir = self.config.session_tmp_dir.clone();
         ctx.proxy_uds_path = self.config.proxy_uds_path.clone();
         ctx.proxy_tcp_port = self.config.proxy_tcp_port;
+        ctx.live_proxy = self.config.live_proxy.clone();
         let scope = RunScope {
             task,
             start,

@@ -604,6 +604,44 @@ impl State {
             (RpcTag::ThoughtsPruned, Ok(RpcResponse::PruneThoughts(res))) => {
                 self.handle_thoughts_pruned(codec::prune_thoughts_result_from(res));
             }
+            (RpcTag::SyncSessionPolicy { .. }, Ok(RpcResponse::UpdateSession(_))) => {
+                return false;
+            }
+            (
+                RpcTag::SyncSessionPolicy {
+                    session_id,
+                    seq,
+                    requested_summary,
+                    rollback_disk,
+                    previous,
+                },
+                Err(error),
+            ) => {
+                if seq == self.session.policy_sync_seq
+                    && (self.session.conversation_id.as_deref() == Some(session_id.as_str())
+                        || self.turn.active.as_deref() == Some(session_id.as_str()))
+                {
+                    self.session.options.agent = previous.agent;
+                    self.session.options.yolo = previous.yolo;
+                    self.session.yolo_toggle_armed = previous.yolo_toggle_armed;
+                    self.session.options.no_shell = previous.no_shell;
+                    self.session.options.policy = previous.policy.clone();
+                    if let Some(data) = &self.session.preferences {
+                        match rollback_disk {
+                            crate::tui::worker::PolicyRollbackDisk::None => {}
+                            crate::tui::worker::PolicyRollbackDisk::ExecutionPolicy => {
+                                let _ = data.set_execution_policy(previous.policy);
+                            }
+                            crate::tui::worker::PolicyRollbackDisk::ShellRules => {
+                                let _ = data.set_shell_rules(previous.policy.approval.shell_rules);
+                            }
+                        }
+                    }
+                }
+                self.log_warning(&format!(
+                    "Policy change ({requested_summary}) rejected by daemon: {error}"
+                ));
+            }
             (_, Err(error)) => self.error(&error),
             (_, Ok(_)) => return false,
         }

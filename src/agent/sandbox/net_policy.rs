@@ -54,32 +54,148 @@ const BUILTIN_WEB_ALLOWLIST_DOMAINS: &[&str] = &[
     "search.brave.com",
     "www.bing.com",
     "bing.com",
-    // Official read-only dev docs & registries
+    // Code hosts, raw content & public read-only APIs
     "github.com",
+    "api.github.com",
     "raw.githubusercontent.com",
+    "gist.github.com",
+    "gist.githubusercontent.com",
     "docs.github.com",
+    "gitlab.com",
+    "docs.gitlab.com",
+    "bitbucket.org",
+    "codeberg.org",
+    "sr.ht",
+    // Rust
     "docs.rs",
     "crates.io",
     "doc.rust-lang.org",
+    "rust-lang.org",
+    "forge.rust-lang.org",
+    "rust-lang.github.io",
+    // JavaScript, TypeScript & Web
     "developer.mozilla.org",
     "nodejs.org",
     "www.npmjs.com",
     "npmjs.com",
+    "registry.npmjs.org",
     "www.typescriptlang.org",
+    "typescriptlang.org",
+    "tc39.es",
+    "web.dev",
+    "caniuse.com",
+    "react.dev",
+    "vuejs.org",
+    "svelte.dev",
+    "nextjs.org",
+    "vitejs.dev",
+    "tailwindcss.com",
+    "deno.land",
+    "docs.deno.com",
+    "bun.sh",
+    // Python & Data/ML
     "docs.python.org",
+    "www.python.org",
+    "python.org",
+    "peps.python.org",
     "pypi.org",
+    "docs.astral.sh",
+    "fastapi.tiangolo.com",
+    "docs.djangoproject.com",
+    "docs.pydantic.dev",
+    "numpy.org",
+    "pandas.pydata.org",
+    "pytorch.org",
+    "scikit-learn.org",
+    "huggingface.co",
+    // Go, JVM, C/C++, .NET, Apple, Zig, Ruby, PHP, Elixir, Dart/Flutter
     "pkg.go.dev",
     "go.dev",
-    "stackoverflow.com",
-    "stackexchange.com",
-    "*.wikipedia.org",
-    "man7.org",
-    "pubs.opengroup.org",
+    "docs.oracle.com",
+    "kotlinlang.org",
+    "docs.spring.io",
+    "central.sonatype.com",
+    "search.maven.org",
+    "en.cppreference.com",
+    "cppreference.com",
+    "isocpp.org",
+    "learn.microsoft.com",
+    "www.nuget.org",
+    "nuget.org",
+    "swift.org",
+    "developer.apple.com",
+    "ziglang.org",
+    "ruby-doc.org",
+    "rubygems.org",
+    "guides.rubyonrails.org",
+    "www.php.net",
+    "php.net",
+    "packagist.org",
+    "hexdocs.pm",
+    "hex.pm",
+    "elixir-lang.org",
+    "dart.dev",
+    "pub.dev",
+    "docs.flutter.dev",
+    // Databases, Systems, Containers & Cloud Docs (docs-only, never consoles)
+    "www.postgresql.org",
+    "postgresql.org",
+    "dev.mysql.com",
+    "www.sqlite.org",
+    "sqlite.org",
+    "redis.io",
+    "www.mongodb.com",
+    "clickhouse.com",
     "kubernetes.io",
     "docs.docker.com",
+    "hub.docker.com",
+    "registry.terraform.io",
+    "developer.hashicorp.com",
+    "docs.aws.amazon.com",
+    "cloud.google.com",
+    "developers.cloudflare.com",
+    "nginx.org",
+    "httpd.apache.org",
+    "www.kernel.org",
+    "kernel.org",
+    "wiki.archlinux.org",
+    "man7.org",
+    "pubs.opengroup.org",
+    "systemd.io",
+    "llvm.org",
+    "gcc.gnu.org",
+    "www.gnu.org",
+    "gnu.org",
+    "cmake.org",
+    "git-scm.com",
+    // AI / Model API Docs (docs-only, never dashboard consoles)
+    "docs.anthropic.com",
+    "docs.claude.com",
+    "ai.google.dev",
     "arxiv.org",
+    // Q&A, Standards, Specs & Security Advisories
+    "stackoverflow.com",
+    "stackexchange.com",
+    "serverfault.com",
+    "superuser.com",
+    "askubuntu.com",
+    "*.wikipedia.org",
     "www.w3.org",
+    "w3.org",
     "datatracker.ietf.org",
+    "www.rfc-editor.org",
+    "rfc-editor.org",
+    "spec.openapis.org",
+    "graphql.org",
+    "protobuf.dev",
+    "grpc.io",
+    "semver.org",
+    "spdx.org",
+    "opensource.org",
+    "owasp.org",
+    "nvd.nist.gov",
+    "cve.mitre.org",
+    "osv.dev",
 ];
 
 /// Lightweight IPv4/IPv6 CIDR representation using only `std::net`.
@@ -574,6 +690,63 @@ mod tests {
             ),
             NetworkVerdict::DeniedHard { .. }
         ));
+    }
+
+    #[test]
+    fn builtin_web_allowlist_includes_api_github_and_broad_dev_domains() {
+        let policy = ExecutionPolicy::default_coding();
+        for host in [
+            "api.github.com",
+            "gitlab.com",
+            "registry.npmjs.org",
+            "docs.aws.amazon.com",
+            "docs.anthropic.com",
+            "docs.claude.com",
+            "protobuf.dev",
+            "osv.dev",
+        ] {
+            assert!(
+                matches!(
+                    authorize_with_resolved_ips(
+                        &policy,
+                        host,
+                        443,
+                        &pub_addr(443),
+                        NetworkChannel::WebFetch,
+                        "GET",
+                        false
+                    ),
+                    NetworkVerdict::Allowed { .. }
+                ),
+                "expected builtin web allowlist to allow GET {host}"
+            );
+        }
+        // Mail/console/arbitrary domains remain blocked by default allowlist
+        for host in [
+            "mail.google.com",
+            "console.cloud.google.com",
+            "platform.openai.com",
+            "evil.example",
+        ] {
+            assert!(
+                matches!(
+                    authorize_with_resolved_ips(
+                        &policy,
+                        host,
+                        443,
+                        &pub_addr(443),
+                        NetworkChannel::WebFetch,
+                        "GET",
+                        false
+                    ),
+                    NetworkVerdict::NeedsEscalation {
+                        kind: EscalationKind::NetworkDomain,
+                        ..
+                    }
+                ),
+                "expected builtin web allowlist to block GET {host}"
+            );
+        }
     }
 
     #[test]

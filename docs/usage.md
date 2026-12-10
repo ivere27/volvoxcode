@@ -32,13 +32,14 @@ Common flags: `--agent`, `--yolo`, `--chat`, `--temp`, `-m/--model`, `--thinking
 
 | Command or key | Action |
 |---|---|
-| `/mode [chat\|agent\|yolo]` | Switch between Chat, Agent (Y/N review), and YOLO (auto-execute) modes |
+| `/mode [chat\|agent\|yolo]` | Switch between Chat (next turn), Agent (Y/N review), and YOLO (unrestricted, live mid-turn) modes |
+| `/sandbox [status\|help\|default\|auto\|read-only\|strict\|net off\|allowlist\|public]` | Open sandbox picker or switch OS sandbox & unified shell/`web_fetch` network presets (live mid-turn) |
 | `/temp [on\|off]` | Toggle ephemeral mode (no provider chat history; stats-only CoT on disk) |
 | `/workspace` (`/ws`) | Switch active workspace (coding repos, notebooks, personal workspace) |
 | `/model` / `/model refresh` | Pick model & thinking level, or refresh models from provider |
 | `/provider` | Add, edit, test, select, or remove API and web providers |
 | `/account [TARGET\|login\|view\|hide\|refresh\|status\|add\|rename\|remove\|clear-history]` | Switch or manage accounts and their web browser sessions (`1 Account = 1 Chrome Profile = 1 Port`) |
-| `/permissions [readonly\|edit\|all]` | Toggle tool packs (`read`, `ast`, `edit`, `shell`, `browser`, `subagent`) and shell allow/deny rules |
+| `/permissions [readonly\|strict\|default\|all\|rules\|allow\|deny\|rm-allow\|rm-deny]` | Toggle tool packs (`read`, `ast`, `edit`, `shell`, `browser`, `subagent`) and shell allow/deny rules (live mid-turn) |
 | `/thoughts [all\|search\|stats\|display\|retention\|prune]` | Browse, search, configure, or prune Chain-of-Thought records |
 | `/browser COMMAND` | Control external web pages interactively (`/browser help` lists commands) |
 | `/usage` | Show token usage and provider rate/quota status |

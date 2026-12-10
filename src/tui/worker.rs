@@ -39,6 +39,25 @@ pub(in crate::tui) struct TurnFinished {
     pub error: Option<String>,
 }
 
+/// What persisted preference (if any) should be rolled back if a live `UpdateSession` fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum PolicyRollbackDisk {
+    None,
+    ExecutionPolicy,
+    ShellRules,
+}
+
+/// Snapshot of TUI mode/policy state used to roll back if the daemon rejects
+/// a live `UpdateSession` policy change (e.g. remote non-`LOCAL_OWNER` requesting `--yolo`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::tui) struct SessionPolicySnapshot {
+    pub agent: bool,
+    pub yolo: bool,
+    pub yolo_toggle_armed: bool,
+    pub no_shell: bool,
+    pub policy: crate::agent::sandbox::ExecutionPolicy,
+}
+
 /// Identifies which feature/action initiated a generic proto unary `RpcRequest`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::tui) enum RpcTag {
@@ -82,6 +101,13 @@ pub(in crate::tui) enum RpcTag {
     ThoughtDetail,
     ThoughtStats,
     ThoughtsPruned,
+    SyncSessionPolicy {
+        session_id: String,
+        seq: u64,
+        requested_summary: String,
+        rollback_disk: PolicyRollbackDisk,
+        previous: Box<SessionPolicySnapshot>,
+    },
     FireAndForget,
 }
 

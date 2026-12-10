@@ -350,7 +350,7 @@ impl State {
             OverlayKind::Models => self.handle_models_key(key),
             OverlayKind::Theme => self.handle_theme_key(key),
             OverlayKind::Inspector => self.handle_inspector_menu_key(key),
-            OverlayKind::Permissions => self.handle_permissions_key(key),
+            OverlayKind::Permissions => self.handle_permissions_key(key, sink),
             OverlayKind::Providers => self.handle_providers_key(key, sink),
             OverlayKind::Accounts => self.handle_accounts_key(key, sink),
             OverlayKind::Resume => self.handle_resume_key(key, sink),

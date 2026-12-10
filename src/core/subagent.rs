@@ -37,12 +37,13 @@ pub struct CoreSubagentRunner {
     pub session: pb::Session,
     pub profile: pb::AgentProfile,
     pub parent_model: Option<pb::ModelSelection>,
-    pub parent_policy: pb::ExecutionPolicy,
+    pub parent_policy: crate::agent::sandbox::SharedExecutionPolicy,
     pub workspace_root: PathBuf,
     pub volvoxcode_home: Option<PathBuf>,
     pub session_tmp_dir: Option<PathBuf>,
     pub proxy_uds_path: Option<PathBuf>,
     pub proxy_tcp_port: Option<u16>,
+    pub live_proxy: Option<crate::agent::sandbox::LiveNetworkProxy>,
     pub environment: Option<BTreeMap<String, String>>,
     pub run_id: String,
 }
@@ -111,10 +112,11 @@ impl SubagentRunner for CoreSubagentRunner {
         let backend =
             (self.backend_factory)(&child_spec).map_err(|e| ToolError::exec(e.message))?;
 
-        // Monotonically attenuate parent ExecutionPolicy for child subagents (`child <= parent`).
-        let child_exec_policy =
-            crate::agent::sandbox::ExecutionPolicy::from_proto(&self.parent_policy)
-                .attenuate_for_subagent(req.read_only);
+        // Monotonically attenuate live parent ExecutionPolicy for child subagents (`child <= parent`).
+        let child_exec_policy = self
+            .parent_policy
+            .snapshot()
+            .attenuate_for_subagent(req.read_only);
         let child_shared_exec_policy =
             crate::agent::sandbox::SharedExecutionPolicy::new(child_exec_policy.clone());
         let child_policy = child_exec_policy.to_proto();
@@ -261,6 +263,7 @@ impl SubagentRunner for CoreSubagentRunner {
                 .then(|| self.proxy_uds_path.clone())
                 .flatten(),
             proxy_tcp_port: (!req.read_only).then_some(self.proxy_tcp_port).flatten(),
+            live_proxy: (!req.read_only).then(|| self.live_proxy.clone()).flatten(),
             ..AgentConfig::default()
         };
         let control = RunControl {
