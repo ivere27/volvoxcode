@@ -21,7 +21,7 @@ pub use delete::{
     clear_web_history, clear_web_history_with_store, delete_web_conversation,
     delete_web_conversation_with_store,
 };
-pub use history::list_web_conversations;
+pub use history::{list_web_conversations, list_web_conversations_with_tab_pool};
 pub use input::AttachmentProgress;
 pub(crate) use input::{
     evaluate_chip_poll, ChipPollState, CHIP_APPEAR_TIMEOUT, CHIP_UPLOAD_TIMEOUT,
@@ -394,6 +394,39 @@ impl GeminiTab {
 
     pub fn initial_probe(&self) -> &Value {
         &self.ready_probe
+    }
+
+    pub fn read_tab_health(&mut self) -> crate::tab_pool::TabHealthSnapshot {
+        let probe_deadline = self
+            .deadline
+            .min(Instant::now() + crate::tab_pool::TabHealthPolicy::PROBE_TIMEOUT);
+        self.cdp.set_control(self.cancel.clone(), probe_deadline);
+        let snap = crate::tab_pool::read_tab_health_cdp(&mut self.cdp);
+        self.sync_deadline();
+        snap
+    }
+
+    pub fn reload_and_wait_ready(
+        &mut self,
+        mode: ChatSessionMode,
+        on_stage: &mut dyn FnMut(&str, &str),
+    ) -> Result<Value, String> {
+        let pending_nav = system_tab::mark_pending_nav(&mut self.cdp);
+        self.cdp.call("Page.reload", json!({}))?;
+        if pending_nav {
+            let nav_deadline = self.deadline.min(Instant::now() + Duration::from_secs(10));
+            while Instant::now() < nav_deadline {
+                self.check()?;
+                if !system_tab::poll_pending_nav(&mut self.cdp)? {
+                    break;
+                }
+                self.pause(40)?;
+            }
+        }
+        let mut stage_cb = Some(on_stage);
+        let probed = self.wait_ready(mode, ReadinessPolicy::default(), &mut stage_cb)?;
+        self.ready_probe = probed.clone();
+        Ok(probed)
     }
 
     pub(super) fn eval(&mut self, expression: &str) -> Result<Value, String> {
@@ -1566,5 +1599,78 @@ mod tests {
             let f = jitter_f64();
             assert!((0.0..1.0).contains(&f), "out of bounds: {f}");
         }
+    }
+
+    #[test]
+    fn read_tab_health_and_reload_and_wait_ready_detects_heap_leak_and_reloads_once() {
+        let reloads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reloads_srv = Arc::clone(&reloads);
+        let server = MockCdpServer::start(1, Duration::from_secs(4), move |request, _| {
+            let method = request["method"].as_str().unwrap_or("");
+            if method == "Performance.getMetrics" {
+                json!({
+                    "id": request["id"],
+                    "result": {
+                        "metrics": [
+                            {"name": "JSHeapUsedSize", "value": 900_000_000.0},
+                            {"name": "JSEventListeners", "value": 5200.0}
+                        ]
+                    }
+                })
+            } else if method == "Page.reload" {
+                reloads_srv.fetch_add(1, Ordering::SeqCst);
+                json!({"id": request["id"], "result": {}})
+            } else if method == "Runtime.evaluate" {
+                let expr = request["params"]["expression"].as_str().unwrap_or("");
+                if expr == "1" {
+                    json!({"id": request["id"], "result": {"result": {"type": "number", "value": 1}}})
+                } else if expr.contains("__volvoxcodePendingNav") {
+                    json!({"id": request["id"], "result": {"result": {"type": "boolean", "value": false}}})
+                } else {
+                    json!({
+                        "id": request["id"],
+                        "result": {"result": {"type": "object", "value": {
+                            "ready": true,
+                            "editor": true,
+                            "models": true,
+                            "signed_in": true,
+                            "verification": false,
+                            "generating": false,
+                            "url": "https://gemini.google.com/app/chat-1"
+                        }}}
+                    })
+                }
+            } else {
+                json!({"id": request["id"], "result": {}})
+            }
+        });
+
+        let mut tab = GeminiTab::attach_with_home_url(
+            server.port,
+            server.gemini_target(),
+            browser_host::GEMINI_APP_URL,
+            ChatSessionMode::Continue,
+            CancelToken::new(),
+            Instant::now() + Duration::from_secs(4),
+            false,
+        )
+        .unwrap();
+
+        let health = tab.read_tab_health();
+        assert_eq!(health.js_heap_used_bytes, 900_000_000);
+        assert_eq!(health.js_event_listeners, 5_200);
+        assert_eq!(
+            crate::tab_pool::TabHealthPolicy::needs_reload(&health),
+            Some(crate::tab_pool::TabHealthReason::Heap)
+        );
+
+        let mut on_stage = |_: &str, _: &str| {};
+        let probed = tab
+            .reload_and_wait_ready(ChatSessionMode::Continue, &mut on_stage)
+            .unwrap();
+        assert_eq!(reloads.load(Ordering::SeqCst), 1);
+        assert_eq!(probed["editor"], true);
+        drop(tab);
+        server.join();
     }
 }

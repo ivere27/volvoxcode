@@ -71,6 +71,31 @@ impl GeminiWebProvider {
     }
 }
 
+impl super::RecoverableWebTab for GeminiTab {
+    fn initial_probe(&self) -> &serde_json::Value {
+        GeminiTab::initial_probe(self)
+    }
+    fn read_tab_health(&mut self) -> crate::tab_pool::TabHealthSnapshot {
+        GeminiTab::read_tab_health(self)
+    }
+    fn reload_and_wait_ready(
+        &mut self,
+        mode: ChatSessionMode,
+        on_stage: &mut dyn FnMut(&str, &str),
+    ) -> std::result::Result<serde_json::Value, String> {
+        GeminiTab::reload_and_wait_ready(self, mode, on_stage)
+    }
+    fn check_auth_status_expecting(
+        &mut self,
+        expect_signed_in: bool,
+    ) -> std::result::Result<bool, String> {
+        GeminiTab::check_auth_status_expecting(self, expect_signed_in).map(|a| a.signed_in)
+    }
+    fn verify_owned_turns(&mut self, expected: u64) -> std::result::Result<(), String> {
+        GeminiTab::verify_owned_turns(self, expected)
+    }
+}
+
 impl Provider for GeminiWebProvider {
     fn info(&self) -> ProviderInfo {
         self.provider_info()
@@ -94,8 +119,9 @@ impl Provider for GeminiWebProvider {
         let route = self.account_route(account);
         let opts = browser::LaunchOptions::headless_browser(browser_profile, &route.entry_url);
         let host = browser::ensure_browser(&opts).map_err(|e| ServiceError::backend(e, false))?;
+        let pool = ctx.tab_pool_or_ephemeral();
         let reused_target = ctx.store.and_then(|s| {
-            crate::tab_pool::find_system_gemini_target_for_route(s, &account.id, host.port, &route)
+            pool.find_system_gemini_target_for_route(s, &account.id, host.port, &route)
         });
         let (target, mode, created_new) = if let Some(target) = reused_target {
             (target, ChatSessionMode::Continue, false)
@@ -107,9 +133,11 @@ impl Provider for GeminiWebProvider {
                 true,
             )
         };
-        let keep_in_pool = ctx.store.is_some_and(|s| {
-            crate::tab_pool::record_system_tab_id(s, &account.id, host.port, &target.id)
-        });
+        let _system_lease =
+            crate::tab_pool::SystemTabLease::acquire(Some(&pool), target.id.clone());
+        let keep_in_pool = ctx
+            .store
+            .is_some_and(|s| pool.record_system_tab_id(s, &account.id, host.port, &target.id));
         let id = target.id.clone();
         // A cold page can expose the editor well before its model controls. Page
         // preparation and the full model scan share this budget without restarting it.
@@ -259,68 +287,49 @@ impl Provider for GeminiWebProvider {
         cancel
             .check()
             .map_err(|e| ServiceError::backend(e, false))?;
-        let (mut tab, is_continue, same_warm_tab) = acquire_tab(
+        let pool = ctx.tab_pool_or_ephemeral();
+        let pace = crate::gemini::load_human_pace(Some(store));
+        let mut tab = super::acquire_and_prepare_web_tab(
             store,
-            browser_profile,
+            &pool,
             account,
-            &route,
-            ctx.input_lock.cloned(),
             session,
-            request,
-            &cancel,
-            deadline,
-            emit,
-        )?;
-        tab.set_pace(crate::gemini::load_human_pace(Some(store)));
-        verify_probe_identity(Some(store), account, tab.initial_probe())?;
-        let initial_probe = tab.initial_probe().clone();
-        let signed_in = super::ensure_web_auth(
-            &initial_probe,
             self.allow_anonymous,
-            account.identity.is_some(),
-            "prepare",
-            || "account is signed out; use /account login or `vxc account login`".into(),
-            || {
-                tab.check_auth_status_expecting(account.identity.is_some())
-                    .map(|a| a.signed_in)
-            },
-        )?;
-        if !signed_in && account.identity.is_some() {
-            emit(
-                "warning",
-                json!({
-                    "message": "Account session is signed out; continuing in anonymous free mode. Use /account login to re-authenticate."
-                }),
-            )?;
-        }
-        if is_continue {
-            let probe_count = tab.initial_probe()["response_count"].as_u64();
-            if let Some((prev, current)) = super::verify_continued_session_turns(
-                store,
-                probe_count,
-                session,
-                |expected| tab.verify_owned_turns(expected),
-                |s| self.close_session(ctx, account, s),
-            )? {
-                emit(
-                    "warning",
-                    json!({
-                        "message": format!(
-                            "Reconciled web session turn count ({prev} -> {current}); an earlier interrupted response may exist in the browser tab."
-                        )
-                    }),
-                )?;
-            }
-        }
-        prepare_tab(
-            store,
-            &mut tab,
-            account,
-            session,
-            request,
-            same_warm_tab,
-            self.allow_anonymous && !signed_in,
             emit,
+            |sess, emit| {
+                let (mut t, is_cont, same_warm) = acquire_tab(
+                    store,
+                    &pool,
+                    browser_profile,
+                    account,
+                    &route,
+                    ctx.input_lock.cloned(),
+                    sess,
+                    request,
+                    &cancel,
+                    deadline,
+                    emit,
+                )?;
+                t.set_pace(pace);
+                Ok((t, is_cont, same_warm))
+            },
+            |probe| verify_probe_identity(Some(store), account, probe),
+            |s| self.close_session(ctx, account, s),
+            |tid| {
+                let _ = browser::close_tab(browser_profile.effective_port(), tid);
+            },
+            |tab, sess, same_warm, signed_in, emit| {
+                prepare_tab(
+                    store,
+                    tab,
+                    account,
+                    sess,
+                    request,
+                    same_warm,
+                    self.allow_anonymous && !signed_in,
+                    emit,
+                )
+            },
         )?;
         let prompt = crate::protocol::prompt(request)?;
         emit(
@@ -378,7 +387,8 @@ impl Provider for GeminiWebProvider {
         let store = require_store(ctx)?;
         let browser_profile = ctx.browser_for_account(account)?;
         let route = self.account_route(account);
-        crate::tab_pool::release_session_tab_for_route(
+        let pool = ctx.tab_pool_or_ephemeral();
+        pool.release_session_tab_for_route(
             store,
             &account.id,
             browser_profile.effective_port(),
@@ -489,8 +499,10 @@ impl WebProvider for GeminiWebProvider {
             .unwrap_or("https://gemini.google.com/usage");
         let opts = browser::LaunchOptions::headless_browser(browser_cfg, &route.entry_url);
         let host = browser::ensure_browser(&opts).map_err(|e| ServiceError::backend(e, false))?;
+        let pool = ctx.tab_pool_or_ephemeral();
         let mut tab = crate::gemini::SystemGeminiTab::acquire_for_route(
             ctx.store,
+            Some(&pool),
             &account.id,
             host.port,
             &route,
@@ -571,6 +583,7 @@ impl WebProvider for GeminiWebProvider {
     ) -> Result<u32> {
         crate::gemini::clear_web_history_with_store(
             ctx.store,
+            ctx.tab_pool,
             browser_cfg,
             account,
             cancel,
@@ -588,6 +601,7 @@ impl WebProvider for GeminiWebProvider {
     ) -> Result<()> {
         crate::gemini::delete_web_conversation_with_store(
             ctx.store,
+            ctx.tab_pool,
             browser_cfg,
             account,
             session,
@@ -751,6 +765,7 @@ pub(crate) fn unique_model_aliases(catalog: Option<&Value>, query: &str) -> Vec<
 #[allow(clippy::too_many_arguments)]
 fn acquire_tab(
     store: &Store,
+    tab_pool: &Arc<crate::tab_pool::TabPool>,
     browser_cfg: &AccountBrowser,
     account: &Account,
     route: &AccountRoute,
@@ -825,7 +840,7 @@ fn acquire_tab(
                     "browser_stage",
                     json!({"stage":"navigating_tab","detail":"acquiring tab & opening saved Gemini chat"}),
                 )?;
-                let (target, _) = crate::tab_pool::acquire_session_tab_for_route(
+                let (target, _) = tab_pool.acquire_session_tab_for_route(
                     store,
                     &account.id,
                     host.port,
@@ -868,7 +883,7 @@ fn acquire_tab(
         } else {
             ChatSessionMode::NewChat
         };
-        let (target, reused) = crate::tab_pool::acquire_session_tab_for_route(
+        let (target, reused) = tab_pool.acquire_session_tab_for_route(
             store,
             &account.id,
             host.port,

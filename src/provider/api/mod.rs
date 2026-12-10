@@ -437,6 +437,7 @@ mod tests {
             secrets: None,
             inline_secret: None,
             input_lock: None,
+            tab_pool: None,
         };
         let resolved = resolve_turn_model(&req, &session, "gpt-4o", &ctx, &account).unwrap();
         assert_eq!(resolved, "gpt-4o");

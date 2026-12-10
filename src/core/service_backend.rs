@@ -71,6 +71,14 @@ pub fn service_backend_factory(
     service: Arc<Service>,
     providers: Arc<ProviderRegistry>,
 ) -> BackendFactory {
+    service_backend_factory_with_lease_notify(service, providers, None)
+}
+
+pub fn service_backend_factory_with_lease_notify(
+    service: Arc<Service>,
+    providers: Arc<ProviderRegistry>,
+    on_provider_session_changed: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> BackendFactory {
     Arc::new(move |spec: &RunBackendSpec| {
         let account_id = spec
             .model_selection
@@ -127,6 +135,7 @@ pub fn service_backend_factory(
             step_artifacts: Vec::new(),
             events: EventSink::default(),
             cancel: CancelToken::new(),
+            on_provider_session_changed: on_provider_session_changed.clone(),
         }))
     })
 }
@@ -147,6 +156,7 @@ struct ServiceAgentBackend {
     step_artifacts: Vec<String>,
     events: EventSink,
     cancel: CancelToken,
+    on_provider_session_changed: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Drop for ServiceAgentBackend {
@@ -372,6 +382,9 @@ impl AgentBackend for ServiceAgentBackend {
                 .service
                 .store
                 .set_session_provider_session_id(&self.session_id, None);
+            if let Some(cb) = &self.on_provider_session_changed {
+                cb();
+            }
         }
         Ok(())
     }
@@ -423,9 +436,10 @@ impl AgentBackend for ServiceAgentBackend {
             session_id: self.provider_session_id.clone(),
             mode: SessionMode::from_temporary(self.temporary),
             retention: SessionRetention::Retain,
-            reuse_scope: (!self.temporary
-                && self.lifecycle == ProviderSessionLifecycle::RetainForSession)
-                .then(|| self.session_id.clone()),
+            // Retained TUI sessions track `provider_session_id` explicitly in Core DB.
+            // Never set `reuse_scope` here so the HTTP `/v1` prefix-cache 2-session cap
+            // in `Service::prepare_run_session` cannot evict live concurrent TUI sessions.
+            reuse_scope: None,
             model: self.model.clone(),
             thinking: self.thinking.clone(),
             messages,
@@ -502,6 +516,9 @@ impl AgentBackend for ServiceAgentBackend {
                                 &self.session_id,
                                 Some(&result.session_id),
                             );
+                            if let Some(cb) = &self.on_provider_session_changed {
+                                cb();
+                            }
                         }
                     }
                     if let Some(model) = &result.model {

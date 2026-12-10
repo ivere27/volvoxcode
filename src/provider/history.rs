@@ -44,21 +44,22 @@ impl Tab {
             &config.entry_url,
         ))
         .map_err(failure)?;
+        let pool = ctx.tab_pool_or_ephemeral();
         let reserved = ctx.store.and_then(|store| {
             web_chat::with_tab_pool_matcher(&config, |matcher| {
-                tab_pool::reserve_system_target_for(store, &account.id, host.port, matcher)
+                pool.reserve_system_target_for(store, &account.id, host.port, matcher)
             })
         });
         let (target, lease, created) = match reserved {
             Some((target, lease)) => (target, lease, false),
             None => {
                 let target = browser::create_tab(host.port, "about:blank").map_err(failure)?;
-                let lease = tab_pool::SystemTabLease::acquire(target.id.clone());
+                let lease = tab_pool::SystemTabLease::acquire(Some(&pool), target.id.clone());
                 (target, lease, true)
             }
         };
         let persistent = ctx.store.is_some_and(|store| {
-            tab_pool::record_system_tab_id(store, &account.id, host.port, &target.id)
+            pool.record_system_tab_id(store, &account.id, host.port, &target.id)
         });
         let tab = Self {
             port: host.port,
@@ -348,7 +349,7 @@ mod tests {
             .unwrap();
         let tab = Tab {
             port,
-            _lease: tab_pool::SystemTabLease::acquire(target.id.clone()),
+            _lease: tab_pool::SystemTabLease::acquire(None, target.id.clone()),
             target,
             close: false,
         };

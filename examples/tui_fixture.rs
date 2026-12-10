@@ -394,6 +394,16 @@ impl ArtifactService for Fixture {
 impl SessionService for Fixture {
     type SubscribeSessionStream = volvoxcode::rpc::server::TypedStream<pb::SessionEvent>;
 
+    async fn hold_sessions(
+        &self,
+        r: Request<tonic::Streaming<pb::SessionLeaseUpdate>>,
+    ) -> Reply<pb::Empty> {
+        self.api.authorize(r.metadata())?;
+        let mut stream = r.into_inner();
+        while let Ok(Some(_)) = stream.message().await {}
+        Ok(Response::new(pb::Empty {}))
+    }
+
     async fn create_session(&self, r: Request<pb::CreateSessionRequest>) -> Reply<pb::Session> {
         self.api.authorize(r.metadata())?;
         let req = r.into_inner();

@@ -133,6 +133,7 @@ impl Monitors {
         browser: AccountBrowser,
         provider: Arc<dyn Provider>,
         browser_manager: Arc<BrowserManager>,
+        tab_pool: Arc<crate::tab_pool::TabPool>,
     ) -> Result<()> {
         let ready_provider = provider.clone();
         let refresh_provider = provider;
@@ -150,7 +151,7 @@ impl Monitors {
             },
             move |_b, acct, cancel| {
                 refresh_provider.discover_models(
-                    &ProviderContext::with_store(&refresh_store),
+                    &ProviderContext::with_store(&refresh_store).with_tab_pool(&tab_pool),
                     acct,
                     cancel,
                 )

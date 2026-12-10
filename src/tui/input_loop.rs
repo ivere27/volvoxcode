@@ -83,6 +83,20 @@ impl Drop for Terminal {
     }
 }
 
+fn sync_active_session_lease(
+    last_leased: &mut Option<String>,
+    current: &Option<String>,
+    commands: &tokio::sync::mpsc::Sender<Command>,
+) {
+    if last_leased != current
+        && commands
+            .try_send(Command::SetActiveSession(current.clone()))
+            .is_ok()
+    {
+        *last_leased = current.clone();
+    }
+}
+
 fn sync_terminal_bg(last_bg: &mut Option<style::Color>, bg: style::Color) -> Result<()> {
     if *last_bg == Some(bg) {
         return Ok(());
@@ -1093,6 +1107,7 @@ pub fn run_with_client(mut options: PromptOptions, client: Client) -> Result<()>
         let mut last_render = Instant::now();
         let mut last_input_at = Instant::now();
         let mut last_osc_bg: Option<style::Color> = None;
+        let mut last_leased_session: Option<String> = None;
         let mut frame_buf = Vec::with_capacity(FRAME_BUF_INIT_CAP);
 
         loop {
@@ -1104,6 +1119,11 @@ pub fn run_with_client(mut options: PromptOptions, client: Client) -> Result<()>
                     dirty = true;
                 }
             }
+            sync_active_session_lease(
+                &mut last_leased_session,
+                &state.session.conversation_id,
+                &commands,
+            );
             if state.session.exit_requested && state.turn.pending.is_none() {
                 break;
             }

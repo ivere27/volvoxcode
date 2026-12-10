@@ -534,6 +534,7 @@ impl ManifestWebProvider {
     fn acquire_tab(
         &self,
         store: &Store,
+        tab_pool: &Arc<tab_pool::TabPool>,
         config: &Arc<WebChatConfig>,
         browser_cfg: &AccountBrowser,
         account: &Account,
@@ -607,7 +608,7 @@ impl ManifestWebProvider {
                         json!({"stage": "navigating_tab", "detail": format!("acquiring tab & opening saved {} chat", self.manifest.name)}),
                     )?;
                     let (target, _) = web_chat::with_tab_pool_matcher(config, |matcher| {
-                        tab_pool::acquire_session_tab_for(
+                        tab_pool.acquire_session_tab_for(
                             store,
                             &account.id,
                             host.port,
@@ -652,7 +653,7 @@ impl ManifestWebProvider {
                 ChatSessionMode::NewChat
             };
             let (target, reused) = web_chat::with_tab_pool_matcher(config, |matcher| {
-                tab_pool::acquire_session_tab_for(
+                tab_pool.acquire_session_tab_for(
                     store,
                     &account.id,
                     host.port,
@@ -931,6 +932,31 @@ impl ManifestWebProvider {
     }
 }
 
+impl super::RecoverableWebTab for WebChatTab {
+    fn initial_probe(&self) -> &serde_json::Value {
+        WebChatTab::initial_probe(self)
+    }
+    fn read_tab_health(&mut self) -> tab_pool::TabHealthSnapshot {
+        WebChatTab::read_tab_health(self)
+    }
+    fn reload_and_wait_ready(
+        &mut self,
+        mode: ChatSessionMode,
+        on_stage: &mut dyn FnMut(&str, &str),
+    ) -> std::result::Result<serde_json::Value, String> {
+        WebChatTab::reload_and_wait_ready(self, mode, on_stage)
+    }
+    fn check_auth_status_expecting(
+        &mut self,
+        expect_signed_in: bool,
+    ) -> std::result::Result<bool, String> {
+        WebChatTab::check_auth_status_expecting(self, expect_signed_in).map(|a| a.signed_in)
+    }
+    fn verify_owned_turns(&mut self, expected: u64) -> std::result::Result<(), String> {
+        WebChatTab::verify_owned_turns(self, expected)
+    }
+}
+
 impl Provider for ManifestWebProvider {
     fn info(&self) -> ProviderInfo {
         self.provider_info()
@@ -959,9 +985,10 @@ impl Provider for ManifestWebProvider {
         let config = self.web_chat_config_for(Some(account))?;
         let opts = browser::LaunchOptions::headless_browser(&browser_cfg, &config.entry_url);
         let host = browser::ensure_browser(&opts).map_err(|e| ServiceError::backend(e, false))?;
+        let pool = ctx.tab_pool_or_ephemeral();
         let reused_target = ctx.store.and_then(|s| {
             web_chat::with_tab_pool_matcher(&config, |matcher| {
-                tab_pool::find_system_target_for(s, &account.id, host.port, matcher)
+                pool.find_system_target_for(s, &account.id, host.port, matcher)
             })
         });
         let (target, mode, created_new) = if let Some(target) = reused_target {
@@ -974,9 +1001,10 @@ impl Provider for ManifestWebProvider {
                 true,
             )
         };
+        let _system_lease = tab_pool::SystemTabLease::acquire(Some(&pool), target.id.clone());
         let keep_in_pool = ctx
             .store
-            .is_some_and(|s| tab_pool::record_system_tab_id(s, &account.id, host.port, &target.id));
+            .is_some_and(|s| pool.record_system_tab_id(s, &account.id, host.port, &target.id));
         let id = target.id.clone();
         let deadline = Instant::now() + MODEL_DISCOVERY_TIMEOUT;
         if !created_new {
@@ -1144,68 +1172,42 @@ impl Provider for ManifestWebProvider {
         cancel
             .check()
             .map_err(|e| ServiceError::backend(e, false))?;
-        let (mut tab, is_continue, same_warm_tab) = self.acquire_tab(
+        let pool = ctx.tab_pool_or_ephemeral();
+        let pace = load_human_pace(Some(store));
+        let mut tab = super::acquire_and_prepare_web_tab(
             store,
-            &config,
-            browser_profile,
+            &pool,
             account,
-            ctx.input_lock.cloned(),
             session,
-            request,
-            &cancel,
-            deadline,
-            emit,
-        )?;
-        tab.set_pace(load_human_pace(Some(store)));
-        verify_probe_identity(Some(store), account, tab.initial_probe())?;
-        let initial_probe = tab.initial_probe().clone();
-        let signed_in = super::ensure_web_auth(
-            &initial_probe,
             self.manifest.allow_anonymous,
-            account.identity.is_some(),
-            "prepare",
-            || "account is signed out; use /account login or `vxc account login`".into(),
-            || {
-                tab.check_auth_status_expecting(account.identity.is_some())
-                    .map(|a| a.signed_in)
-            },
-        )?;
-        if !signed_in && account.identity.is_some() {
-            emit(
-                "warning",
-                json!({
-                    "message": "Account session is signed out; continuing in anonymous free mode. Use /account login to re-authenticate."
-                }),
-            )?;
-        }
-        if is_continue {
-            let probe_count = tab.initial_probe()["response_count"].as_u64();
-            if let Some((prev, current)) = super::verify_continued_session_turns(
-                store,
-                probe_count,
-                session,
-                |expected| tab.verify_owned_turns(expected),
-                |s| self.close_session(ctx, account, s),
-            )? {
-                emit(
-                    "warning",
-                    json!({
-                        "message": format!(
-                            "Reconciled web session turn count ({prev} -> {current}); an earlier interrupted response may exist in the browser tab."
-                        )
-                    }),
-                )?;
-            }
-        }
-        self.prepare_tab(
-            store,
-            &mut tab,
-            account,
-            session,
-            request,
-            same_warm_tab,
-            signed_in,
             emit,
+            |sess, emit| {
+                let (mut t, is_cont, same_warm) = self.acquire_tab(
+                    store,
+                    &pool,
+                    &config,
+                    browser_profile,
+                    account,
+                    ctx.input_lock.cloned(),
+                    sess,
+                    request,
+                    &cancel,
+                    deadline,
+                    emit,
+                )?;
+                t.set_pace(pace);
+                Ok((t, is_cont, same_warm))
+            },
+            |probe| verify_probe_identity(Some(store), account, probe),
+            |s| self.close_session(ctx, account, s),
+            |tid| {
+                let _ = browser::close_tab(browser_profile.effective_port(), tid);
+            },
+            |tab, sess, same_warm, signed_in, emit| {
+                self.prepare_tab(
+                    store, tab, account, sess, request, same_warm, signed_in, emit,
+                )
+            },
         )?;
         let prompt = crate::protocol::prompt(request)?;
         emit(
@@ -1276,8 +1278,9 @@ impl Provider for ManifestWebProvider {
             return Ok(());
         };
         let browser_profile = ctx.browser_for_account(account)?;
+        let pool = ctx.tab_pool_or_ephemeral();
         web_chat::with_tab_pool_matcher(&config, |matcher| {
-            tab_pool::release_session_tab_for(
+            pool.release_session_tab_for(
                 store,
                 &account.id,
                 browser_profile.effective_port(),
@@ -1501,9 +1504,10 @@ impl WebProvider for ManifestWebProvider {
         let config = self.web_chat_config_for(Some(account))?;
         let opts = browser::LaunchOptions::headless_browser(browser_cfg, &config.entry_url);
         let host = browser::ensure_browser(&opts).map_err(|e| ServiceError::backend(e, false))?;
+        let pool = ctx.tab_pool_or_ephemeral();
         let reserved = ctx.store.and_then(|s| {
             web_chat::with_tab_pool_matcher(&config, |matcher| {
-                tab_pool::reserve_system_target_for(s, &account.id, host.port, matcher)
+                pool.reserve_system_target_for(s, &account.id, host.port, matcher)
             })
         });
         let (target, created_new, _lease) = if let Some((t, lease)) = reserved {
@@ -1511,12 +1515,12 @@ impl WebProvider for ManifestWebProvider {
         } else {
             let created = browser::create_tab(host.port, usage_url)
                 .map_err(|e| ServiceError::backend(e, false))?;
-            let lease = tab_pool::SystemTabLease::acquire(created.id.clone());
+            let lease = tab_pool::SystemTabLease::acquire(Some(&pool), created.id.clone());
             (created, true, lease)
         };
         let keep_persistent = ctx
             .store
-            .is_some_and(|s| tab_pool::record_system_tab_id(s, &account.id, host.port, &target.id));
+            .is_some_and(|s| pool.record_system_tab_id(s, &account.id, host.port, &target.id));
         let deadline = Instant::now() + WEB_USAGE_TIMEOUT;
         if !created_new {
             crate::gemini::navigate_tab_commit(host.port, &target, usage_url, &cancel, deadline)

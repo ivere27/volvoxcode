@@ -2,8 +2,9 @@
 use super::{host::Host, pb};
 use crate::{
     core::auth::CallerIdentity,
-    domain::{Result, ServiceError},
+    domain::{ErrorCode, Result, ServiceError},
 };
+use futures_util::{Stream, StreamExt};
 use prost::Message;
 use std::sync::Arc;
 
@@ -14,6 +15,69 @@ fn decode<M: Message + Default>(bytes: &[u8]) -> Result<M> {
 impl Host {
     /// Attempts to handle a Volvox Core Control Plane RPC. Returns `Ok(Some(bytes))` if handled,
     /// or `Ok(None)` if the path belongs to low-level runtime services.
+    pub async fn hold_sessions(
+        self: &Arc<Self>,
+        stream: impl Stream<Item = Result<pb::SessionLeaseUpdate>> + Send,
+    ) -> Result<pb::Empty> {
+        self.hold_sessions_as(&CallerIdentity::LocalOwner, stream)
+            .await
+    }
+
+    pub async fn hold_sessions_as(
+        self: &Arc<Self>,
+        caller: &CallerIdentity,
+        stream: impl Stream<Item = Result<pb::SessionLeaseUpdate>> + Send,
+    ) -> Result<pb::Empty> {
+        struct ClientLeaseGuard {
+            leases: Arc<super::session_leases::WorkspaceLeaseAggregator>,
+            store: crate::store::Store,
+            lease_id: super::session_leases::ClientLeaseId,
+        }
+        impl Drop for ClientLeaseGuard {
+            fn drop(&mut self) {
+                self.leases.unregister(&self.store, self.lease_id);
+            }
+        }
+        let lease_id = self.session_leases.register();
+        let _guard = ClientLeaseGuard {
+            leases: Arc::clone(&self.session_leases),
+            store: self.service.store.clone(),
+            lease_id,
+        };
+        let cancel = self.cache_cancel.clone();
+        tokio::pin!(stream);
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                maybe_item = stream.next() => {
+                    let Some(item) = maybe_item else {
+                        break;
+                    };
+                    let update = item?;
+                    let mut allowed = Vec::with_capacity(update.session_ids.len());
+                    for sid in update.session_ids {
+                        if sid.trim().is_empty() {
+                            continue;
+                        }
+                        match self.core.store.get_session(&sid) {
+                            Ok(session) => {
+                                caller.require_workspace_access(&session.workspace_id)?;
+                                allowed.push(sid);
+                            }
+                            Err(err) if err.code == ErrorCode::NotFound => {
+                                // Session may have been deleted concurrently before the client updated its snapshot.
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    self.session_leases
+                        .update(&self.service.store, lease_id, allowed);
+                }
+            }
+        }
+        Ok(pb::Empty {})
+    }
+
     pub(super) async fn dispatch_core(
         self: &Arc<Self>,
         caller: &CallerIdentity,

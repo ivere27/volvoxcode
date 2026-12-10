@@ -73,10 +73,6 @@ pub trait Backend: Send + Sync + 'static {
     }
 }
 
-pub(crate) use crate::tab_pool::{clear_system_tab_id, record_system_tab_id};
-#[cfg(test)]
-pub(crate) use crate::tab_pool::{find_reusable_gemini_target, find_system_gemini_target};
-
 pub(crate) struct TempDirGuard {
     path: std::path::PathBuf,
     lease: Option<std::fs::File>,
@@ -109,6 +105,7 @@ pub struct ProviderBackend {
     pub store: Store,
     pub providers: Arc<ProviderRegistry>,
     pub secrets: SecretStore,
+    pub tab_pool: Arc<crate::tab_pool::TabPool>,
     input_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
@@ -120,11 +117,24 @@ impl ProviderBackend {
     }
 
     pub fn with_providers(store: Store, providers: Arc<ProviderRegistry>) -> Self {
+        Self::with_providers_and_tab_pool(
+            store,
+            providers,
+            Arc::new(crate::tab_pool::TabPool::new()),
+        )
+    }
+
+    pub fn with_providers_and_tab_pool(
+        store: Store,
+        providers: Arc<ProviderRegistry>,
+        tab_pool: Arc<crate::tab_pool::TabPool>,
+    ) -> Self {
         let secrets = SecretStore::for_home(store.root());
         Self {
             store,
             providers,
             secrets,
+            tab_pool,
             input_locks: Mutex::new(HashMap::new()),
         }
     }
@@ -182,7 +192,8 @@ impl Backend for ProviderBackend {
             ));
         };
         let input_lock = self.input_lock(&account.id);
-        let ctx = ProviderContext::with_store_and_input_lock(&self.store, &input_lock);
+        let ctx = ProviderContext::with_store_and_input_lock(&self.store, &input_lock)
+            .with_tab_pool(&self.tab_pool);
         let browser = ctx.browser_for_account(account)?;
         web.clear_web_history(&ctx, &browser, account, cancel, progress)
     }
@@ -205,7 +216,8 @@ impl Backend for ProviderBackend {
             ));
         };
         let input_lock = self.input_lock(&account.id);
-        let ctx = ProviderContext::with_store_and_input_lock(&self.store, &input_lock);
+        let ctx = ProviderContext::with_store_and_input_lock(&self.store, &input_lock)
+            .with_tab_pool(&self.tab_pool);
         let browser = ctx.browser_for_account(account)?;
         web.delete_conversation(&ctx, &browser, account, session, cancel)
     }
@@ -221,7 +233,8 @@ impl Backend for ProviderBackend {
         let provider = self.providers.resolve(&account.provider)?;
         let input_lock = self.input_lock(&account.id);
         provider.generate(
-            &ProviderContext::with_all(&self.store, &self.secrets, &input_lock),
+            &ProviderContext::with_all(&self.store, &self.secrets, &input_lock)
+                .with_tab_pool(&self.tab_pool),
             account,
             session,
             request,
@@ -242,14 +255,18 @@ impl Backend for ProviderBackend {
                 ),
             ));
         };
-        let ctx = ProviderContext::with_store(&self.store);
+        let ctx = ProviderContext::with_store(&self.store).with_tab_pool(&self.tab_pool);
         let browser = ctx.browser_for_account(account)?;
         web.recover_media(&ctx, &browser, account, session)
     }
 
     fn close(&self, account: &Account, session: &Session) -> Result<()> {
         let provider = self.providers.resolve(&account.provider)?;
-        provider.close_session(&ProviderContext::with_store(&self.store), account, session)
+        provider.close_session(
+            &ProviderContext::with_store(&self.store).with_tab_pool(&self.tab_pool),
+            account,
+            session,
+        )
     }
 }
 
@@ -435,6 +452,7 @@ struct TurnPermits {
 
 pub struct Service {
     pub store: Store,
+    pub tab_pool: Arc<crate::tab_pool::TabPool>,
     pub shutdown: tokio::sync::Notify,
     stopping: std::sync::atomic::AtomicBool,
     backend: Arc<dyn Backend>,
@@ -448,6 +466,7 @@ pub struct Service {
     persistence_failures: Mutex<HashMap<String, Run>>,
     run_bus: Arc<RunEventBus>,
     cleanup_running: std::sync::atomic::AtomicBool,
+    reaper_running: std::sync::atomic::AtomicBool,
     cleanup_notify: Arc<tokio::sync::Notify>,
     cleanup_cancel: CancelToken,
 }
@@ -463,10 +482,19 @@ impl Drop for Service {
 
 impl Service {
     pub fn new(store: Store, backend: Arc<dyn Backend>) -> Result<Arc<Self>> {
+        Self::with_tab_pool(store, backend, Arc::new(crate::tab_pool::TabPool::new()))
+    }
+
+    pub fn with_tab_pool(
+        store: Store,
+        backend: Arc<dyn Backend>,
+        tab_pool: Arc<crate::tab_pool::TabPool>,
+    ) -> Result<Arc<Self>> {
         store.recover()?;
         history::recover(&store)?;
         Ok(Arc::new(Self {
             store,
+            tab_pool,
             shutdown: tokio::sync::Notify::new(),
             stopping: false.into(),
             browser_manager: Arc::new(BrowserManager::default()),
@@ -480,9 +508,41 @@ impl Service {
             persistence_failures: Mutex::new(HashMap::new()),
             run_bus: Arc::new(RunEventBus::default()),
             cleanup_running: false.into(),
+            reaper_running: false.into(),
             cleanup_notify: Arc::new(tokio::sync::Notify::new()),
             cleanup_cancel: CancelToken::new(),
         }))
+    }
+
+    pub(crate) fn start_tab_reaper(self: &Arc<Self>) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self
+            .reaper_running
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let cancel = self.cleanup_cancel.clone();
+        runtime.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(crate::tab_pool::REAPER_INTERVAL) => {}
+                }
+                let Some(service) = weak.upgrade() else {
+                    break;
+                };
+                if service.stopping.load(std::sync::atomic::Ordering::SeqCst)
+                    || cancel.is_cancelled()
+                {
+                    break;
+                }
+                service.tab_pool.reap_idle_tabs(&service).await;
+            }
+        });
     }
     pub(crate) fn subscribe_run(&self, run_id: &str) -> RunSubscription {
         self.run_bus.subscribe(run_id)
@@ -666,7 +726,7 @@ impl Service {
         });
         Ok(run_id)
     }
-    fn session_gate(&self, id: &str) -> Arc<Semaphore> {
+    pub(crate) fn session_gate(&self, id: &str) -> Arc<Semaphore> {
         let mut gates = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         gates.retain(|_, gate| gate.strong_count() > 0);
         if let Some(gate) = gates.get(id).and_then(std::sync::Weak::upgrade) {
@@ -1675,11 +1735,17 @@ mod tests {
 
         // 1. Only a conversation tab (/app/chat_abc) exists (even after session closed):
         // find_system_gemini_target MUST return None instead of hijacking it.
-        assert!(find_system_gemini_target(&store, "default", port).is_none());
+        let pool = crate::tab_pool::TabPool::new();
+        let route = crate::tab_pool::default_gemini_route();
+        assert!(pool
+            .find_system_gemini_target_for_route(&store, "default", port, &route)
+            .is_none());
         assert_eq!(
-            find_reusable_gemini_target(&store, "default", port)
-                .map(|t| t.id)
-                .as_deref(),
+            crate::tab_pool::gemini_matcher_for(&route, |m| {
+                pool.find_reusable_target_for(&store, "default", port, m)
+            })
+            .map(|t| t.id)
+            .as_deref(),
             Some("tab-chat")
         );
 
@@ -1690,17 +1756,19 @@ mod tests {
             {"id":"tab-sys","type":"page","title":"Usage","url":"https://gemini.google.com/usage","webSocketDebuggerUrl":"ws://127.0.0.1:1/devtools/page/tab-sys"}
         ])
         .to_string();
-        record_system_tab_id(&store, "gemini", port, "tab-sys");
+        pool.record_system_tab_id(&store, "gemini", port, "tab-sys");
         assert_eq!(
-            find_system_gemini_target(&store, "gemini", port)
+            pool.find_system_gemini_target_for_route(&store, "gemini", port, &route)
                 .map(|t| t.id)
                 .as_deref(),
             Some("tab-sys")
         );
         assert_eq!(
-            find_reusable_gemini_target(&store, "gemini", port)
-                .map(|t| t.id)
-                .as_deref(),
+            crate::tab_pool::gemini_matcher_for(&route, |m| {
+                pool.find_reusable_target_for(&store, "gemini", port, m)
+            })
+            .map(|t| t.id)
+            .as_deref(),
             Some("tab-chat")
         );
 
@@ -1709,7 +1777,10 @@ mod tests {
             {"id":"tab-sys","type":"page","title":"Gemini","url":"https://gemini.google.com/app","webSocketDebuggerUrl":"ws://127.0.0.1:1/devtools/page/tab-sys"}
         ])
         .to_string();
-        assert!(find_reusable_gemini_target(&store, "gemini", port).is_none());
+        assert!(crate::tab_pool::gemini_matcher_for(&route, |m| {
+            pool.find_reusable_target_for(&store, "gemini", port, m)
+        })
+        .is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2119,5 +2190,81 @@ mod tests {
         let run3 = service.wait(&service.submit(req3).unwrap()).await.unwrap();
         assert_eq!(run3.state, "completed");
         assert_eq!(run3.result.unwrap().session_id, sid);
+    }
+
+    #[tokio::test]
+    async fn retained_sessions_without_reuse_scope_are_never_evicted_at_three_concurrent_tuis() {
+        struct CountingCloseBackend(Arc<AtomicUsize>);
+        impl Backend for CountingCloseBackend {
+            fn generate(
+                &self,
+                _: &Account,
+                session: &mut Session,
+                _: &TurnRequest,
+                _: CancelToken,
+                _: Emit<'_>,
+            ) -> Result<TurnResult> {
+                session.remote_turns += 1;
+                session.remote_url = Some(format!("https://gemini.google.com/app/{}", session.id));
+                Ok(TurnResult {
+                    session_id: session.id.clone(),
+                    text: "ok".into(),
+                    tool_calls: Vec::new(),
+                    artifacts: Vec::new(),
+                    model: None,
+                    usage: None,
+                    finish_reason: None,
+                    thoughts: Vec::new(),
+                    elapsed_ms: 0,
+                    timing: Default::default(),
+                })
+            }
+            fn close(&self, _: &Account, _: &Session) -> Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let account = Account {
+            id: "default".into(),
+            provider: default_provider(),
+            state: "ready".into(),
+            identity: None,
+            label: None,
+            browser: None,
+            api_key_env: None,
+            user_field: None,
+            header_names: vec![],
+            credentials_configured: false,
+        };
+        store.put("local", "account", "default", &account).unwrap();
+        let closes = Arc::new(AtomicUsize::new(0));
+        let service = Service::new(
+            store.clone(),
+            Arc::new(CountingCloseBackend(Arc::clone(&closes))),
+        )
+        .unwrap();
+
+        let mut session_ids = Vec::new();
+        for i in 1..=3 {
+            let mut req = TurnRequest::text(format!("tui {i}"));
+            req.mode = SessionMode::Chat;
+            req.retention = SessionRetention::Retain;
+            req.reuse_scope = None;
+            let run = service.wait(&service.submit(req).unwrap()).await.unwrap();
+            assert_eq!(run.state, "completed");
+            session_ids.push(run.result.unwrap().session_id);
+        }
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            0,
+            "3 retained TUI sessions without reuse_scope must never trigger cache eviction"
+        );
+        for sid in session_ids {
+            let s: Session = store.get("local", "session", &sid).unwrap();
+            assert_eq!(s.state, SessionState::Ready);
+        }
     }
 }
