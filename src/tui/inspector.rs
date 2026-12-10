@@ -1458,6 +1458,7 @@ impl ToolBlockStore {
         self.enforce_payload_budget(None);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn on_tool_finished(
         &mut self,
         step: usize,
