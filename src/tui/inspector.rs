@@ -25,7 +25,7 @@ pub(super) const MAX_LIVE_BYTES: usize = 64 * 1024;
 pub(super) const MAX_SUBAGENT_LOGS: usize = 64;
 pub(super) const MAX_SUBAGENT_LOG_BYTES: usize = 16 * 1024;
 pub(super) const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
-const ITEM_CACHE_CAP: usize = 24;
+const ITEM_CACHE_MIN_CAP: usize = 128;
 const FEED_PRIOR_MAX_LINES: usize = 40;
 const FEED_PRIOR_HEAD: usize = 20;
 const FEED_PRIOR_TAIL: usize = 16;
@@ -67,10 +67,25 @@ impl ToolStatus {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum PayloadState {
+    /// Full output is loaded in memory.
+    Loaded,
+    /// Live ephemeral event exceeded the 64 KiB cap; full output is available in SQLite.
+    Truncated,
+    /// Unloaded locally by the TUI 4 MiB budget; reloadable from SQLite via `timeline_item_id`.
+    Pruned,
+    /// Async `GetTimelineItem` request is in flight.
+    Hydrating,
+    /// Permanently pruned by server retention (or no `timeline_item_id`); cannot be reloaded.
+    PermanentlyPruned,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct ToolItem {
     pub step: usize,
     pub index: usize,
+    pub timeline_item_id: Option<String>,
     pub approval_id: Option<String>,
     pub source: Option<String>,
     pub subagent_id: Option<String>,
@@ -86,7 +101,7 @@ pub(super) struct ToolItem {
     pub subagent_log_bytes: usize,
     pub output: Option<String>,
     pub ok: Option<bool>,
-    pub payload_pruned: bool,
+    pub payload_state: PayloadState,
     pub rev: u64,
 }
 
@@ -325,7 +340,11 @@ impl ToolItem {
         self.subagent_log_bytes = 0;
         self.output = None;
         self.args = compact_args_for_retention(&self.args);
-        self.payload_pruned = true;
+        self.payload_state = if self.timeline_item_id.is_some() {
+            PayloadState::Pruned
+        } else {
+            PayloadState::PermanentlyPruned
+        };
         self.rev = self.rev.wrapping_add(1);
         before.saturating_sub(self.estimated_payload_bytes())
     }
@@ -799,6 +818,9 @@ pub(super) struct ToolBlockStore {
     blocks: HashMap<BlockId, ToolBlock>,
     order: Vec<BlockId>,
     next_id: u64,
+    /// Minimum `BlockId.0` belonging to the current live turn (prevents `attach_timeline_item`
+    /// from mis-matching unattached tools left over from an earlier failed turn).
+    turn_min_block_id: u64,
     active_block: Option<BlockId>,
     focused: Option<BlockId>,
     layout_rev: u64,
@@ -823,6 +845,7 @@ impl Default for ToolBlockStore {
             blocks: HashMap::new(),
             order: Vec::new(),
             next_id: 1,
+            turn_min_block_id: 0,
             active_block: None,
             focused: None,
             layout_rev: 0,
@@ -844,6 +867,12 @@ impl Default for ToolBlockStore {
 impl ToolBlockStore {
     pub(super) fn is_empty(&self) -> bool {
         self.blocks.is_empty()
+    }
+
+    /// Marks the boundary of a newly started live turn so `attach_timeline_item`
+    /// only matches blocks created in this turn.
+    pub(super) fn mark_turn_boundary(&mut self) {
+        self.turn_min_block_id = self.next_id;
     }
 
     pub(super) fn has_any_tools(&self) -> bool {
@@ -975,7 +1004,7 @@ impl ToolBlockStore {
             self.focused = Some(block_id);
         }
         self.content_rev = self.content_rev.wrapping_add(1);
-        self.enforce_payload_budget();
+        self.enforce_payload_budget(None);
         block_id
     }
 
@@ -1126,6 +1155,7 @@ impl ToolBlockStore {
     pub(super) fn clear(&mut self) {
         self.blocks.clear();
         self.order.clear();
+        self.turn_min_block_id = 0;
         self.active_block = None;
         self.focused = None;
         self.payload_bytes = 0;
@@ -1187,6 +1217,7 @@ impl ToolBlockStore {
                 let item = ToolItem {
                     step,
                     index,
+                    timeline_item_id: None,
                     approval_id: Some(approval_id.clone()),
                     source: source.clone(),
                     subagent_id: None,
@@ -1202,7 +1233,7 @@ impl ToolBlockStore {
                     subagent_log_bytes: 0,
                     output: None,
                     ok: None,
-                    payload_pruned: false,
+                    payload_state: PayloadState::Loaded,
                     rev: 1,
                 };
                 added_bytes = added_bytes.saturating_add(item.estimated_payload_bytes());
@@ -1320,6 +1351,7 @@ impl ToolBlockStore {
                 let item = ToolItem {
                     step,
                     index,
+                    timeline_item_id: None,
                     approval_id: None,
                     source: None,
                     subagent_id: None,
@@ -1335,7 +1367,7 @@ impl ToolBlockStore {
                     subagent_log_bytes: 0,
                     output: None,
                     ok: None,
-                    payload_pruned: false,
+                    payload_state: PayloadState::Loaded,
                     rev: 1,
                 };
                 added_bytes = item.estimated_payload_bytes();
@@ -1423,7 +1455,7 @@ impl ToolBlockStore {
             }
         }
         self.payload_bytes = self.payload_bytes.saturating_add(added_bytes);
-        self.enforce_payload_budget();
+        self.enforce_payload_budget(None);
     }
 
     pub(super) fn on_tool_finished(
@@ -1433,6 +1465,7 @@ impl ToolBlockStore {
         tool: &str,
         ok: bool,
         output: String,
+        output_truncated: bool,
         elapsed_ms: u64,
     ) {
         let Some(block_id) = self.active_block.or_else(|| self.order.last().copied()) else {
@@ -1485,6 +1518,11 @@ impl ToolBlockStore {
                 item.ok = Some(ok);
                 item.elapsed_ms = Some(elapsed_ms);
                 item.output = Some(output);
+                item.payload_state = if output_truncated {
+                    PayloadState::Truncated
+                } else {
+                    PayloadState::Loaded
+                };
                 item.rev = item.rev.wrapping_add(1);
                 self.content_rev = self.content_rev.wrapping_add(1);
             }
@@ -1493,7 +1531,222 @@ impl ToolBlockStore {
             .payload_bytes
             .saturating_sub(delta_sub)
             .saturating_add(delta_add);
-        self.enforce_payload_budget();
+        self.enforce_payload_budget(None);
+    }
+
+    /// Attaches a committed `pb::TimelineItem` (`Body::ToolExecution`) to its matching live
+    /// `ToolItem` across active and recently sealed blocks (handles multi-block turns split by
+    /// steered messages or notices, and provider-native `call_id`s via `call_index`).
+    pub(super) fn attach_timeline_item(
+        &mut self,
+        item_id: String,
+        exec: &crate::rpc::pb::ToolExecutionItem,
+    ) -> bool {
+        if item_id.is_empty() {
+            return false;
+        }
+        let step = exec.step as usize;
+        let call_index = exec.call_index as usize;
+        let mut candidate_blocks: Vec<BlockId> = Vec::with_capacity(self.order.len() + 1);
+        if let Some(active) = self.active_block {
+            if active.0 >= self.turn_min_block_id {
+                candidate_blocks.push(active);
+            }
+        }
+        for &id in self.order.iter().rev() {
+            if Some(id) != self.active_block && id.0 >= self.turn_min_block_id {
+                candidate_blocks.push(id);
+            }
+        }
+
+        // First pass: exact (step, call_index, tool_name) match; fallback: (step, tool_name).
+        let mut matched: Option<(BlockId, usize)> = None;
+        for &bid in &candidate_blocks {
+            if let Some(block) = self.blocks.get(&bid) {
+                if let Some(pos) = block.items.iter().position(|entry| {
+                    entry.as_tool().is_some_and(|item| {
+                        item.timeline_item_id.is_none()
+                            && item.source.is_none()
+                            && item.step == step
+                            && item.index == call_index
+                            && item.tool == exec.tool_name
+                    })
+                }) {
+                    matched = Some((bid, pos));
+                    break;
+                }
+            }
+        }
+        if matched.is_none() {
+            for &bid in &candidate_blocks {
+                if let Some(block) = self.blocks.get(&bid) {
+                    if let Some(pos) = block.items.iter().position(|entry| {
+                        entry.as_tool().is_some_and(|item| {
+                            item.timeline_item_id.is_none()
+                                && item.source.is_none()
+                                && item.step == step
+                                && item.tool == exec.tool_name
+                        })
+                    }) {
+                        matched = Some((bid, pos));
+                        break;
+                    }
+                }
+            }
+        }
+
+        let Some((bid, pos)) = matched else {
+            return false;
+        };
+        let (before, after) = {
+            let block = self.blocks.get_mut(&bid).expect("matched block");
+            let item = block.items[pos].as_tool_mut().expect("matched tool");
+            let before = item.estimated_payload_bytes();
+            item.timeline_item_id = Some(item_id);
+            if exec.pruned {
+                item.payload_state = PayloadState::PermanentlyPruned;
+            } else if item.payload_state == PayloadState::Truncated && !exec.output.is_empty() {
+                if !item.live_chunks.is_empty() {
+                    item.live_chunks.clear();
+                    item.live_chunks.shrink_to_fit();
+                    item.live_bytes = 0;
+                    item.live_capped = false;
+                }
+                item.output = Some(exec.output.clone());
+                item.payload_state = PayloadState::Loaded;
+            } else if item.payload_state == PayloadState::PermanentlyPruned {
+                // Mid-turn sealed block was locally pruned before its timeline_item_id arrived;
+                // now that it is durably committed in SQLite, make it reloadable on demand.
+                item.payload_state = PayloadState::Pruned;
+            }
+            let after = item.estimated_payload_bytes();
+            item.rev = item.rev.wrapping_add(1);
+            (before, after)
+        };
+        self.payload_bytes = self
+            .payload_bytes
+            .saturating_sub(before)
+            .saturating_add(after);
+        self.content_rev = self.content_rev.wrapping_add(1);
+        self.enforce_payload_budget(None);
+        true
+    }
+
+    /// If the currently focused single-view tool item is `Pruned` or `Truncated`
+    /// and has a committed `timeline_item_id`, transitions it to `PayloadState::Hydrating`
+    /// and returns the metadata needed to issue `SessionService.GetTimelineItem`.
+    /// `allow_collapsed` should be `true` in Zoom or Side modes where collapsed blocks still
+    /// render their inspector detail pane.
+    pub(super) fn begin_hydration_for_focused(
+        &mut self,
+        allow_collapsed: bool,
+    ) -> Option<(BlockId, usize, String, PayloadState)> {
+        let block_id = self.focused_id()?;
+        let block = self.blocks.get_mut(&block_id)?;
+        if (!allow_collapsed && block.is_collapsed())
+            || (block.follow_tool && block.items.len() > 1)
+        {
+            return None;
+        }
+        let item_idx = block.selected.min(block.items.len().saturating_sub(1));
+        let ActivityItem::Tool(item) = block.items.get_mut(item_idx)? else {
+            return None;
+        };
+        if !matches!(
+            item.payload_state,
+            PayloadState::Pruned | PayloadState::Truncated
+        ) {
+            return None;
+        }
+        let item_id = item
+            .timeline_item_id
+            .as_deref()
+            .filter(|id| !id.is_empty())?
+            .to_owned();
+        let previous_state = item.payload_state;
+        item.payload_state = PayloadState::Hydrating;
+        item.rev = item.rev.wrapping_add(1);
+        self.content_rev = self.content_rev.wrapping_add(1);
+        Some((block_id, item_idx, item_id, previous_state))
+    }
+
+    /// Applies a `GetTimelineItem` response to a `ToolItem`, restoring `args` and `output`,
+    /// settling `payload_bytes`, resetting `block.pruned = false`, and protecting the
+    /// just-hydrated block from immediate re-eviction when it is still focused.
+    pub(super) fn apply_hydrated_timeline_item(
+        &mut self,
+        block_id: BlockId,
+        item_idx: usize,
+        expected_item_id: &str,
+        tl_item: crate::rpc::pb::TimelineItem,
+    ) -> bool {
+        let Some(crate::rpc::pb::timeline_item::Body::ToolExecution(exec)) = tl_item.body else {
+            return false;
+        };
+        let Some(block) = self.blocks.get_mut(&block_id) else {
+            return false;
+        };
+        let Some(ActivityItem::Tool(item)) = block.items.get_mut(item_idx) else {
+            return false;
+        };
+        if item.timeline_item_id.as_deref() != Some(expected_item_id)
+            || item.payload_state != PayloadState::Hydrating
+        {
+            return false;
+        }
+        let before = item.estimated_payload_bytes();
+        if let Ok(parsed_args) = serde_json::from_str::<Value>(&exec.args_json) {
+            item.args = parsed_args;
+        }
+        if !item.live_chunks.is_empty() {
+            item.live_chunks.clear();
+            item.live_chunks.shrink_to_fit();
+            item.live_bytes = 0;
+            item.live_capped = false;
+        }
+        if exec.pruned {
+            item.output = None;
+            item.payload_state = PayloadState::PermanentlyPruned;
+        } else {
+            item.output = Some(exec.output);
+            item.payload_state = PayloadState::Loaded;
+            block.pruned = false;
+        }
+        let after = item.estimated_payload_bytes();
+        item.rev = item.rev.wrapping_add(1);
+        self.payload_bytes = self
+            .payload_bytes
+            .saturating_sub(before)
+            .saturating_add(after);
+        self.content_rev = self.content_rev.wrapping_add(1);
+        let protected = (self.focused_id() == Some(block_id)).then_some(block_id);
+        self.enforce_payload_budget(protected);
+        true
+    }
+
+    /// Rolls back a failed `GetTimelineItem` hydration back to `previous_state`.
+    pub(super) fn rollback_hydration(
+        &mut self,
+        block_id: BlockId,
+        item_idx: usize,
+        expected_item_id: &str,
+        previous_state: PayloadState,
+    ) -> bool {
+        let Some(block) = self.blocks.get_mut(&block_id) else {
+            return false;
+        };
+        let Some(ActivityItem::Tool(item)) = block.items.get_mut(item_idx) else {
+            return false;
+        };
+        if item.timeline_item_id.as_deref() != Some(expected_item_id)
+            || item.payload_state != PayloadState::Hydrating
+        {
+            return false;
+        }
+        item.payload_state = previous_state;
+        item.rev = item.rev.wrapping_add(1);
+        self.content_rev = self.content_rev.wrapping_add(1);
+        true
     }
 
     pub(super) fn on_subagent_started(&mut self, sub_id: &str, label: &str) {
@@ -1667,7 +1920,7 @@ impl ToolBlockStore {
         // Newly sealed blocks are appended incrementally to Transcript::items by the caller,
         // so prior sealed LineCache items stay intact without a full transcript re-wrap.
         self.content_rev = self.content_rev.wrapping_add(1);
-        self.enforce_payload_budget();
+        self.enforce_payload_budget(None);
         Some((id, plain))
     }
 
@@ -1695,6 +1948,7 @@ impl ToolBlockStore {
                     items.push(ActivityItem::Thought(ta));
                 }
                 RestoredActivity::Tool {
+                    timeline_item_id,
                     step,
                     index,
                     tool,
@@ -1717,6 +1971,8 @@ impl ToolBlockStore {
                     let item = ToolItem {
                         step: *step,
                         index: *index,
+                        timeline_item_id: (!timeline_item_id.is_empty())
+                            .then(|| timeline_item_id.clone()),
                         approval_id: None,
                         source: None,
                         subagent_id: None,
@@ -1732,7 +1988,11 @@ impl ToolBlockStore {
                         subagent_log_bytes: 0,
                         output: (!*pruned && !*cancelled).then(|| output.clone()),
                         ok: Some(if *cancelled { false } else { *ok }),
-                        payload_pruned: *pruned,
+                        payload_state: if *pruned {
+                            PayloadState::PermanentlyPruned
+                        } else {
+                            PayloadState::Loaded
+                        },
                         rev: 1,
                     };
                     added_bytes = added_bytes.saturating_add(item.estimated_payload_bytes());
@@ -1767,7 +2027,7 @@ impl ToolBlockStore {
         }
         self.payload_bytes = self.payload_bytes.saturating_add(added_bytes);
         self.content_rev = self.content_rev.wrapping_add(1);
-        self.enforce_payload_budget();
+        self.enforce_payload_budget(None);
         Some((id, plain))
     }
 
@@ -1802,6 +2062,7 @@ impl ToolBlockStore {
                 let item = ToolItem {
                     step: step.step,
                     index: idx,
+                    timeline_item_id: None,
                     approval_id: None,
                     source: None,
                     subagent_id: None,
@@ -1817,7 +2078,11 @@ impl ToolBlockStore {
                     subagent_log_bytes: 0,
                     output,
                     ok,
-                    payload_pruned: inspector_pruned,
+                    payload_state: if inspector_pruned {
+                        PayloadState::PermanentlyPruned
+                    } else {
+                        PayloadState::Loaded
+                    },
                     rev: 1,
                 };
                 added_bytes = added_bytes.saturating_add(item.estimated_payload_bytes());
@@ -1847,7 +2112,7 @@ impl ToolBlockStore {
         self.focused = Some(id);
         self.payload_bytes = self.payload_bytes.saturating_add(added_bytes);
         self.content_rev = self.content_rev.wrapping_add(1);
-        self.enforce_payload_budget();
+        self.enforce_payload_budget(None);
         Some((id, plain))
     }
 
@@ -2010,6 +2275,12 @@ impl ToolBlockStore {
         }
         if let Some(id) = self.focused_id() {
             if let Some(block) = self.blocks.get_mut(&id) {
+                if block.items.len() > 1 {
+                    block.follow_tool = !block.follow_tool;
+                    block.scroll_from_bottom = 0;
+                    self.content_rev = self.content_rev.wrapping_add(1);
+                    return true;
+                }
                 if block.scroll_from_bottom > 0 {
                     block.scroll_from_bottom = 0;
                     self.content_rev = self.content_rev.wrapping_add(1);
@@ -2082,21 +2353,23 @@ impl ToolBlockStore {
         }
     }
 
-    fn enforce_payload_budget(&mut self) {
+    fn enforce_payload_budget(&mut self, protected: Option<BlockId>) {
+        let focused_id = self.focused_id();
         while self.payload_bytes > self.max_payload_bytes {
             let candidate = self
                 .order
                 .iter()
                 .copied()
                 .find(|id| {
-                    Some(*id) != self.focused
+                    Some(*id) != focused_id
+                        && Some(*id) != protected
                         && self.blocks.get(id).is_some_and(|b| !b.active && !b.pruned)
                 })
                 .or_else(|| {
-                    self.order
-                        .iter()
-                        .copied()
-                        .find(|id| self.blocks.get(id).is_some_and(|b| !b.active && !b.pruned))
+                    self.order.iter().copied().find(|id| {
+                        Some(*id) != protected
+                            && self.blocks.get(id).is_some_and(|b| !b.active && !b.pruned)
+                    })
                 });
             let Some(victim_id) = candidate else {
                 break;
@@ -2117,9 +2390,6 @@ impl ToolBlockStore {
             self.item_detail_cache
                 .borrow_mut()
                 .retain(|(bid, _), _| *bid != victim_id);
-            if freed == 0 {
-                break;
-            }
         }
     }
 
@@ -2156,10 +2426,13 @@ impl ToolBlockStore {
             ActivityItem::Tool(t) => render_item_detail_lines(t, inner_width, highlights),
         };
         let rendered = Rc::new(rendered_vec);
+        let cache_cap = self.blocks.get(&block_id).map_or(ITEM_CACHE_MIN_CAP, |b| {
+            b.items.len().max(ITEM_CACHE_MIN_CAP)
+        });
         let mut map = self.item_detail_cache.borrow_mut();
-        if map.len() >= ITEM_CACHE_CAP && !map.contains_key(&(block_id, idx)) {
+        if map.len() >= cache_cap && !map.contains_key(&(block_id, idx)) {
             map.retain(|(bid, _), _| *bid == block_id);
-            if map.len() >= ITEM_CACHE_CAP {
+            if map.len() >= cache_cap {
                 map.clear();
             }
         }
@@ -2180,8 +2453,6 @@ impl ToolBlockStore {
         inner_width: usize,
         highlights: &HighlightCache,
     ) -> Rc<Vec<markdown::Line>> {
-        const MAX_FEED_ITEMS: usize = 8;
-
         let inner_width = inner_width.max(1);
         let hl_rev = highlights.rev();
         let Some(block) = self.blocks.get(&block_id) else {
@@ -2193,9 +2464,8 @@ impl ToolBlockStore {
         let feed_mode = block.follow_tool && block.items.len() > 1;
         let selected_idx = block.selected.min(block.items.len().saturating_sub(1));
         let (selected_key, item_rev) = if feed_mode {
-            let start_idx = block.items.len().saturating_sub(MAX_FEED_ITEMS);
             let mut h = (block.items.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            for it in &block.items[start_idx..] {
+            for it in &block.items {
                 h = h.rotate_left(7) ^ it.rev();
             }
             if block.pruned {
@@ -2223,8 +2493,7 @@ impl ToolBlockStore {
         self.detail_cache_misses
             .set(self.detail_cache_misses.get() + 1);
         let (rendered, had_pending) = if feed_mode {
-            let (lines, pending) =
-                self.render_block_feed_lines(block, inner_width, MAX_FEED_ITEMS, highlights);
+            let (lines, pending) = self.render_block_feed_lines(block, inner_width, highlights);
             (Rc::new(lines), pending)
         } else {
             self.cached_item_lines(block_id, selected_idx, item, inner_width, highlights)
@@ -2241,7 +2510,6 @@ impl ToolBlockStore {
         &self,
         block: &ToolBlock,
         width: usize,
-        max_items: usize,
         highlights: &HighlightCache,
     ) -> (Vec<markdown::Line>, bool) {
         let w = width.max(1);
@@ -2249,18 +2517,9 @@ impl ToolBlockStore {
         if total == 0 {
             return (Vec::new(), false);
         }
-        let start_idx = total.saturating_sub(max_items);
         let mut out = Vec::new();
         let mut any_pending = false;
-        if start_idx > 0 {
-            out.extend(markdown::literal(
-                &format!("… ({start_idx} earlier tool(s) · press ←/→ or click in list to inspect)"),
-                Face::MUTED,
-                w,
-            ));
-            out.push(Vec::new());
-        }
-        for (idx, entry) in block.items.iter().enumerate().skip(start_idx) {
+        for (idx, entry) in block.items.iter().enumerate() {
             if !out.is_empty() {
                 out.push(Vec::new());
             }
@@ -2340,6 +2599,15 @@ impl ToolBlockStore {
                     let refs: Vec<(&str, Face)> =
                         header_parts.iter().map(|(t, f)| (t.as_str(), *f)).collect();
                     out.push(clip_line_spans(&refs, w));
+
+                    if item.payload_state == PayloadState::Pruned {
+                        out.extend(markdown::literal(
+                            "unloaded · select to reload",
+                            Face::MUTED,
+                            w,
+                        ));
+                        continue;
+                    }
 
                     let (item_lines, pending) =
                         self.cached_item_lines(block.id, idx, entry, w, highlights);
@@ -3590,7 +3858,11 @@ fn render_item_detail_lines(
     let w = width.max(1);
     let mut out = Vec::new();
     let mut had_pending = false;
-    if item.payload_pruned {
+    if matches!(
+        item.payload_state,
+        PayloadState::Pruned | PayloadState::PermanentlyPruned
+    ) || (item.payload_state == PayloadState::Hydrating && item.output.is_none())
+    {
         let target = item.target_summary();
         if !target.is_empty() {
             out.extend(markdown::prefixed(
@@ -3613,11 +3885,13 @@ fn render_item_detail_lines(
             w,
         ));
         out.push(Vec::new());
-        out.extend(markdown::literal(
-            "Details pruned after retention",
-            Face::MUTED,
-            w,
-        ));
+        let notice = match item.payload_state {
+            PayloadState::Pruned => "Output unloaded from memory · select to reload from history",
+            PayloadState::Hydrating => "Loading full output from session history…",
+            PayloadState::PermanentlyPruned => "Details pruned after retention",
+            PayloadState::Loaded | PayloadState::Truncated => unreachable!(),
+        };
+        out.extend(markdown::literal(notice, Face::MUTED, w));
         return (out, false);
     }
 
@@ -4070,6 +4344,27 @@ fn render_item_detail_lines(
             }
             append_output_section(&mut out, item, w, "Output");
         }
+    }
+
+    match item.payload_state {
+        PayloadState::Hydrating => {
+            out.push(Vec::new());
+            out.extend(markdown::literal(
+                "Loading full output from session history…",
+                Face::MUTED,
+                w,
+            ));
+        }
+        PayloadState::Truncated => {
+            out.push(Vec::new());
+            let banner = if item.timeline_item_id.is_none() {
+                "… (truncated at 64 KiB during live stream; full output available after turn finishes)"
+            } else {
+                "… (truncated at 64 KiB; re-select tool to load full output from history)"
+            };
+            out.extend(markdown::literal(banner, Face::MUTED, w));
+        }
+        PayloadState::Loaded | PayloadState::Pruned | PayloadState::PermanentlyPruned => {}
     }
 
     if out.is_empty() {
@@ -4857,8 +5152,8 @@ mod tests {
         assert_eq!(block.items[0].status(), ToolStatus::Running);
         assert_eq!(block.items[1].status(), ToolStatus::Running);
 
-        store.on_tool_finished(1, 2, "read_file", true, "b body".into(), 12);
-        store.on_tool_finished(1, 0, "read_file", true, "a body".into(), 8);
+        store.on_tool_finished(1, 2, "read_file", true, "b body".into(), false, 12);
+        store.on_tool_finished(1, 0, "read_file", true, "a body".into(), false, 8);
         let block = store.get(block_id).unwrap();
         assert_eq!(
             block.items[0].as_tool().unwrap().output.as_deref(),
@@ -4966,16 +5261,19 @@ mod tests {
         store.set_max_payload_bytes_for_test(200);
 
         let b1 = store.on_tool_started(1, 0, "run_shell".into(), json!({"command": "cmd1"}), true);
-        store.on_tool_finished(1, 0, "run_shell", true, "x".repeat(150), 10);
+        store.on_tool_finished(1, 0, "run_shell", true, "x".repeat(150), false, 10);
         store.seal_active_block(AfterTurnPolicy::Fit, false);
 
         let b2 = store.on_tool_started(1, 0, "run_shell".into(), json!({"command": "cmd2"}), true);
-        store.on_tool_finished(1, 0, "run_shell", true, "y".repeat(150), 20);
+        store.on_tool_finished(1, 0, "run_shell", true, "y".repeat(150), false, 20);
         store.seal_active_block(AfterTurnPolicy::Fit, false);
 
         assert!(store.get(b1).unwrap().pruned);
         let b1_tool = store.get(b1).unwrap().items[0].as_tool().unwrap();
-        assert!(b1_tool.payload_pruned);
+        assert!(matches!(
+            b1_tool.payload_state,
+            PayloadState::Pruned | PayloadState::PermanentlyPruned
+        ));
         assert!(b1_tool.output.is_none());
         assert_eq!(b1_tool.tool, "run_shell");
         assert_eq!(b1_tool.args["command"], "cmd1");
@@ -5034,7 +5332,7 @@ mod tests {
             .unwrap();
         assert!(store.get(pruned_id).unwrap().pruned);
         let p_tool = store.get(pruned_id).unwrap().items[0].as_tool().unwrap();
-        assert!(p_tool.payload_pruned);
+        assert_eq!(p_tool.payload_state, PayloadState::PermanentlyPruned);
         assert!(p_tool.output.is_none());
     }
 
@@ -5073,6 +5371,7 @@ mod tests {
             "read_file",
             true,
             "File: src/very/deep/module/render.rs (lines 100..=102 of 644)\n 100 | fn alpha() {}\n 101 | fn beta() {}\n 102 | fn gamma() {}\n... [542 more line(s); call read_file with start_line=103]".into(),
+            false,
             6,
         );
         let block = store.get(b).unwrap();
@@ -5125,6 +5424,7 @@ mod tests {
             "read_file",
             true,
             "File: Cargo.toml (lines 1..=42 of 42)\n   1 | [package]".into(),
+            false,
             3,
         );
         let resolved_item = store.get(b2).unwrap().items[1].as_tool().unwrap();
@@ -5164,7 +5464,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let b = store.on_tool_started(1, 0, "read_file".into(), json!({"path": "a.rs"}), true);
-        store.on_tool_finished(1, 0, "read_file", true, big_read, 5);
+        store.on_tool_finished(1, 0, "read_file", true, big_read, false, 5);
         store.on_tool_started(
             2,
             0,
@@ -5242,7 +5542,7 @@ mod tests {
         let bytes_while_live = store.payload_bytes();
         assert!(bytes_while_live >= 2048);
 
-        store.on_tool_finished(1, 0, "run_shell", true, "done".into(), 12);
+        store.on_tool_finished(1, 0, "run_shell", true, "done".into(), false, 12);
         let item = store.get(b).unwrap().items[0].as_tool().unwrap();
         assert!(
             item.live_chunks.is_empty() && item.live_bytes == 0,
@@ -5282,6 +5582,7 @@ mod tests {
             "find_symbol",
             true,
             "Found 1 definition(s) of 'Grep::execute':\nsrc/lib.rs:40-42  Grep::execute  // Runs grep\n  40 | fn execute() {\n  41 |     run()\n  42 | }\n... [10 more line(s); call read_file with start_line=43]".into(),
+            false,
             8,
         );
         let hl = HighlightCache::default();
@@ -5320,6 +5621,7 @@ mod tests {
             "code_outline",
             true,
             "src/lib.rs (rust, 120 lines, 2 definitions)\n10-30  pub struct App  // Main app\n  12-20  pub fn run(&self)".into(),
+            false,
             5,
         );
         store.select_item(b, 1);
@@ -5353,6 +5655,7 @@ mod tests {
             "find_references",
             true,
             "Found 1 reference(s) to 'Grep::execute' in 1 file(s):\nsrc/main.rs\n  18 [fn main]  grep.execute()".into(),
+            false,
             7,
         );
         store.select_item(b, 2);
@@ -5406,6 +5709,7 @@ mod tests {
             "read_file",
             true,
             "File: src/demo.rs (lines 10..=12 of 50)\n  10 | pub fn greet(name: &str) -> String {\n  11 |     // greeting\n  12 |     format!(\"hi {name}\")\n... [38 more line(s)]".into(),
+            false,
             4,
         );
         // 1: edit_file (Rust diff with old_text + new_text)
@@ -5445,6 +5749,7 @@ mod tests {
             "run_shell",
             true,
             "diff --git a/src/demo.rs b/src/demo.rs\n--- a/src/demo.rs\n+++ b/src/demo.rs\n@@ -1,2 +1,2 @@\n-let a = 1;\n+let a = \"hi\";".into(),
+            false,
             9,
         );
 
@@ -5552,6 +5857,7 @@ mod tests {
                 "[stopped at head_limit=50; more results may exist - narrow pattern/path/glob]"
             )
             .into(),
+            false,
             6,
         );
 
@@ -5641,6 +5947,7 @@ mod tests {
             "grep_search",
             true,
             "Found 1 match(es) in 1 file(s):\nnotes.txt\n3:value = Foo[0] and foo[0]".into(),
+            false,
             2,
         );
         store.select_item(b, 1);
@@ -5851,5 +6158,396 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn attach_timeline_item_matches_provider_call_id_across_multi_block_turn_and_upgrades_truncated(
+    ) {
+        let mut store = ToolBlockStore::default();
+        // Block 1 (sealed mid-turn by steer/notice)
+        let b1 = store.on_tool_started(1, 0, "read_file".into(), json!({"path": "first.rs"}), true);
+        store.on_tool_finished(1, 0, "read_file", true, "truncated_head".into(), true, 10);
+        store.seal_active_block(AfterTurnPolicy::Fit, false);
+
+        // Block 2 (active)
+        let b2 =
+            store.on_tool_started(1, 1, "read_file".into(), json!({"path": "second.rs"}), true);
+        store.on_tool_finished(1, 1, "read_file", true, "second_body".into(), false, 12);
+
+        // Attach committed items using provider-native call_ids ("toolu_*") + call_index
+        let exec1 = crate::rpc::pb::ToolExecutionItem {
+            step: 1,
+            call_id: "toolu_provider_0".into(),
+            tool_name: "read_file".into(),
+            args_json: json!({"path": "first.rs"}).to_string(),
+            ok: true,
+            output: "full_untruncated_body_from_db".into(),
+            artifacts: vec![],
+            elapsed_ms: 10,
+            pruned: false,
+            cancelled: false,
+            call_index: 0,
+        };
+        let exec2 = crate::rpc::pb::ToolExecutionItem {
+            step: 1,
+            call_id: "toolu_provider_1".into(),
+            tool_name: "read_file".into(),
+            args_json: json!({"path": "second.rs"}).to_string(),
+            ok: true,
+            output: "second_body".into(),
+            artifacts: vec![],
+            elapsed_ms: 12,
+            pruned: false,
+            cancelled: false,
+            call_index: 1,
+        };
+        assert!(store.attach_timeline_item("ti_1".into(), &exec1));
+        assert!(store.attach_timeline_item("ti_2".into(), &exec2));
+
+        let item1 = store.get(b1).unwrap().items[0].as_tool().unwrap();
+        assert_eq!(item1.timeline_item_id.as_deref(), Some("ti_1"));
+        assert_eq!(item1.payload_state, PayloadState::Loaded);
+        assert_eq!(
+            item1.output.as_deref(),
+            Some("full_untruncated_body_from_db")
+        );
+
+        let item2 = store.get(b2).unwrap().items[0].as_tool().unwrap();
+        assert_eq!(item2.timeline_item_id.as_deref(), Some("ti_2"));
+        assert_eq!(item2.payload_state, PayloadState::Loaded);
+    }
+
+    #[test]
+    fn hydrated_block_is_protected_from_immediate_re_prune_and_becomes_evictable_later() {
+        let mut store = ToolBlockStore::default();
+        store.set_max_payload_bytes_for_test(200);
+
+        let b1 = store.on_tool_started(1, 0, "read_file".into(), json!({"path": "a.rs"}), true);
+        store.on_tool_finished(1, 0, "read_file", true, "a".repeat(180), false, 5);
+        store.attach_timeline_item(
+            "ti_b1".into(),
+            &crate::rpc::pb::ToolExecutionItem {
+                step: 1,
+                call_id: "s1_c0".into(),
+                tool_name: "read_file".into(),
+                args_json: json!({"path": "a.rs"}).to_string(),
+                ok: true,
+                output: "a".repeat(180),
+                artifacts: vec![],
+                elapsed_ms: 5,
+                pruned: false,
+                cancelled: false,
+                call_index: 0,
+            },
+        );
+        store.seal_active_block(AfterTurnPolicy::Fit, false);
+
+        // Second block forces b1 to prune locally -> PayloadState::Pruned (reloadable)
+        let _b2 = store.on_tool_started(1, 0, "read_file".into(), json!({"path": "b.rs"}), true);
+        store.on_tool_finished(1, 0, "read_file", true, "b".repeat(180), false, 5);
+        store.seal_active_block(AfterTurnPolicy::Fit, false);
+
+        assert!(store.get(b1).unwrap().pruned);
+        assert_eq!(
+            store.get(b1).unwrap().items[0]
+                .as_tool()
+                .unwrap()
+                .payload_state,
+            PayloadState::Pruned
+        );
+
+        // Hydrate b1 with a 250-byte payload (> 200-byte budget!)
+        store.set_focused(b1);
+        let req = store
+            .begin_hydration_for_focused(false)
+            .expect("must start hydration");
+        assert_eq!(req, (b1, 0, "ti_b1".to_string(), PayloadState::Pruned));
+        assert_eq!(
+            store.get(b1).unwrap().items[0]
+                .as_tool()
+                .unwrap()
+                .payload_state,
+            PayloadState::Hydrating
+        );
+
+        let hydrated_item = crate::rpc::pb::TimelineItem {
+            id: "ti_b1".into(),
+            session_id: "ses_1".into(),
+            seq: 1,
+            run_id: Some("r1".into()),
+            created_at_ms: 1,
+            body: Some(crate::rpc::pb::timeline_item::Body::ToolExecution(
+                crate::rpc::pb::ToolExecutionItem {
+                    step: 1,
+                    call_id: "s1_c0".into(),
+                    tool_name: "read_file".into(),
+                    args_json: json!({"path": "a.rs", "extra": "restored_arg"}).to_string(),
+                    ok: true,
+                    output: "A".repeat(250),
+                    artifacts: vec![],
+                    elapsed_ms: 5,
+                    pruned: false,
+                    cancelled: false,
+                    call_index: 0,
+                },
+            )),
+        };
+        assert!(store.apply_hydrated_timeline_item(b1, 0, "ti_b1", hydrated_item));
+
+        // b1 must NOT be immediately re-pruned even though 250 > 200, and block.pruned must be false.
+        assert!(!store.get(b1).unwrap().pruned);
+        let b1_tool = store.get(b1).unwrap().items[0].as_tool().unwrap();
+        assert_eq!(b1_tool.payload_state, PayloadState::Loaded);
+        assert_eq!(b1_tool.output.as_deref(), Some("A".repeat(250).as_str()));
+        assert_eq!(b1_tool.args["extra"], "restored_arg");
+
+        // Moving to a new block b3 must allow b1 to be pruned again (block.pruned invariant).
+        let _b3 = store.on_tool_started(1, 0, "read_file".into(), json!({"path": "c.rs"}), true);
+        store.on_tool_finished(1, 0, "read_file", true, "c".repeat(180), false, 5);
+        store.seal_active_block(AfterTurnPolicy::Fit, false);
+        assert!(store.get(b1).unwrap().pruned);
+        assert_eq!(
+            store.get(b1).unwrap().items[0]
+                .as_tool()
+                .unwrap()
+                .payload_state,
+            PayloadState::Pruned
+        );
+    }
+
+    #[test]
+    fn follow_feed_renders_all_tools_in_long_turn_without_cache_thrashing() {
+        let mut store = ToolBlockStore::default();
+        let mut bid = BlockId(1);
+        for i in 0..135 {
+            bid = store.on_tool_started(
+                1,
+                i,
+                "read_file".into(),
+                json!({"path": format!("file_{i:03}.rs")}),
+                true,
+            );
+            store.on_tool_finished(1, i, "read_file", true, format!("content_{i:03}"), false, 1);
+        }
+        let hl = HighlightCache::default();
+        let lines = store.detail_lines(bid, 90, &hl);
+        let text: String = lines
+            .iter()
+            .map(|l| l.iter().map(|s| s.text.as_str()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("earlier tool(s)"),
+            "Follow feed must not truncate earlier tools: {text}"
+        );
+        assert!(text.contains("[1/135]") && text.contains("file_000.rs"));
+        assert!(text.contains("[135/135]") && text.contains("file_134.rs"));
+
+        let wraps_after_first = store.item_wrap_count();
+        assert_eq!(wraps_after_first, 135);
+
+        // Appending one more tool must only wrap the 1 new tool (no O(N^2) cache thrashing!).
+        store.on_tool_started(
+            1,
+            135,
+            "read_file".into(),
+            json!({"path": "file_135.rs"}),
+            true,
+        );
+        store.on_tool_finished(1, 135, "read_file", true, "content_135".into(), false, 1);
+        let _ = store.detail_lines(bid, 90, &hl);
+        assert_eq!(
+            store.item_wrap_count(),
+            wraps_after_first + 1,
+            "dynamic cache cap must prevent re-wrapping prior 135 items"
+        );
+    }
+
+    #[test]
+    fn mid_turn_sealed_pruned_block_recovers_to_reloadable_pruned_when_timeline_item_attaches() {
+        let mut store = ToolBlockStore::default();
+        store.set_max_payload_bytes_for_test(200);
+
+        // Block 1 sealed mid-turn before timeline_item_id exists
+        let b1 = store.on_tool_started(1, 0, "read_file".into(), json!({"path": "a.rs"}), true);
+        store.on_tool_finished(1, 0, "read_file", true, "a".repeat(180), false, 5);
+        store.seal_active_block(AfterTurnPolicy::Fit, false);
+
+        // Block 2 exceeds budget -> Block 1 is pruned while timeline_item_id is None
+        let _b2 = store.on_tool_started(1, 1, "read_file".into(), json!({"path": "b.rs"}), true);
+        store.on_tool_finished(1, 1, "read_file", true, "b".repeat(180), false, 5);
+        assert_eq!(
+            store.get(b1).unwrap().items[0]
+                .as_tool()
+                .unwrap()
+                .payload_state,
+            PayloadState::PermanentlyPruned
+        );
+
+        // Turn finishes: ItemAdded(ToolExecution { pruned: false }) arrives -> must recover to Pruned!
+        let exec1 = crate::rpc::pb::ToolExecutionItem {
+            step: 1,
+            call_id: "toolu_1".into(),
+            tool_name: "read_file".into(),
+            args_json: json!({"path": "a.rs"}).to_string(),
+            ok: true,
+            output: "a".repeat(180),
+            artifacts: vec![],
+            elapsed_ms: 5,
+            pruned: false,
+            cancelled: false,
+            call_index: 0,
+        };
+        assert!(store.attach_timeline_item("ti_b1".into(), &exec1));
+        let item1 = store.get(b1).unwrap().items[0].as_tool().unwrap();
+        assert_eq!(item1.timeline_item_id.as_deref(), Some("ti_b1"));
+        assert_eq!(item1.payload_state, PayloadState::Pruned);
+    }
+
+    #[test]
+    fn late_hydration_response_does_not_evict_currently_focused_block_and_zero_byte_block_does_not_halt_eviction(
+    ) {
+        let mut store = ToolBlockStore::default();
+        store.set_max_payload_bytes_for_test(260);
+
+        // b0: zero-byte cancelled block (freed == 0 when pruned)
+        let (b0, _) = store
+            .build_from_activities(
+                &[crate::session_restore::RestoredActivity::Tool {
+                    timeline_item_id: "ti_b0".into(),
+                    step: 1,
+                    index: 0,
+                    tool: "run_shell".into(),
+                    args: json!({}),
+                    ok: false,
+                    cancelled: true,
+                    output: String::new(),
+                    elapsed_ms: 0,
+                    pruned: false,
+                }],
+                AfterTurnPolicy::Fit,
+                false,
+                false,
+            )
+            .unwrap();
+
+        // b1: large block
+        let (b1, _) = store
+            .build_from_activities(
+                &[crate::session_restore::RestoredActivity::Tool {
+                    timeline_item_id: "ti_b1".into(),
+                    step: 1,
+                    index: 0,
+                    tool: "read_file".into(),
+                    args: json!({"path": "a.rs"}),
+                    ok: true,
+                    cancelled: false,
+                    output: "a".repeat(200),
+                    elapsed_ms: 5,
+                    pruned: false,
+                }],
+                AfterTurnPolicy::Fit,
+                false,
+                false,
+            )
+            .unwrap();
+
+        // b2: large block -> forces budget eviction past zero-byte b0 to also prune b1!
+        let (b2, _) = store
+            .build_from_activities(
+                &[crate::session_restore::RestoredActivity::Tool {
+                    timeline_item_id: "ti_b2".into(),
+                    step: 1,
+                    index: 0,
+                    tool: "read_file".into(),
+                    args: json!({"path": "b.rs"}),
+                    ok: true,
+                    cancelled: false,
+                    output: "b".repeat(200),
+                    elapsed_ms: 5,
+                    pruned: false,
+                }],
+                AfterTurnPolicy::Fit,
+                false,
+                false,
+            )
+            .unwrap();
+
+        assert!(store.get(b0).unwrap().pruned);
+        assert!(
+            store.get(b1).unwrap().pruned,
+            "zero-byte b0 must not halt eviction of b1"
+        );
+        assert!(!store.get(b2).unwrap().pruned);
+
+        // Start hydrating b1, then move focus to b2 before b1's response arrives.
+        store.set_focused(b1);
+        assert!(store.begin_hydration_for_focused(false).is_some());
+        store.set_focused(b2);
+
+        let hydrated_b1 = crate::rpc::pb::TimelineItem {
+            id: "ti_b1".into(),
+            session_id: "ses_1".into(),
+            seq: 2,
+            run_id: None,
+            created_at_ms: 2,
+            body: Some(crate::rpc::pb::timeline_item::Body::ToolExecution(
+                crate::rpc::pb::ToolExecutionItem {
+                    step: 1,
+                    call_id: "s1_c0".into(),
+                    tool_name: "read_file".into(),
+                    args_json: json!({"path": "a.rs"}).to_string(),
+                    ok: true,
+                    output: "A".repeat(200),
+                    artifacts: vec![],
+                    elapsed_ms: 5,
+                    pruned: false,
+                    cancelled: false,
+                    call_index: 0,
+                },
+            )),
+        };
+        assert!(store.apply_hydrated_timeline_item(b1, 0, "ti_b1", hydrated_b1.clone()));
+        // Currently focused b2 must stay intact!
+        assert!(
+            !store.get(b2).unwrap().pruned,
+            "late hydration of unfocused b1 must not evict focused b2"
+        );
+        // Calling apply_hydrated_timeline_item again when not Hydrating must return false.
+        assert!(!store.apply_hydrated_timeline_item(b1, 0, "ti_b1", hydrated_b1));
+    }
+
+    #[test]
+    fn turn_boundary_prevents_attach_timeline_item_from_matching_prior_failed_turn() {
+        let mut store = ToolBlockStore::default();
+        // Prior turn failed without committing ToolExecution -> timeline_item_id stays None
+        let b_old =
+            store.on_tool_started(1, 0, "read_file".into(), json!({"path": "old.rs"}), true);
+        store.on_tool_finished(1, 0, "read_file", true, "old".into(), false, 5);
+        store.seal_active_block(AfterTurnPolicy::Fit, false);
+
+        // New turn starts
+        store.mark_turn_boundary();
+        let exec = crate::rpc::pb::ToolExecutionItem {
+            step: 1,
+            call_id: "toolu_new".into(),
+            tool_name: "read_file".into(),
+            args_json: json!({"path": "new.rs"}).to_string(),
+            ok: true,
+            output: "new".into(),
+            artifacts: vec![],
+            elapsed_ms: 5,
+            pruned: false,
+            cancelled: false,
+            call_index: 0,
+        };
+        assert!(!store.attach_timeline_item("ti_new".into(), &exec));
+        assert_eq!(
+            store.get(b_old).unwrap().items[0]
+                .as_tool()
+                .unwrap()
+                .timeline_item_id,
+            None
+        );
     }
 }

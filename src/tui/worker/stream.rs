@@ -20,13 +20,15 @@ pub(super) fn next_reconnect_delay(current: Duration) -> Duration {
 }
 
 #[derive(Default)]
-pub(super) struct RunTracker {
+pub(in crate::tui) struct RunTracker {
     pub run_id: Option<String>,
     pub start_seq: i64,
     pub last_run: Option<pb::RunStatusChanged>,
     pub final_response: String,
     pub files_changed: Vec<String>,
     pub last_usage: Option<pb::TokenUsage>,
+    pub tool_finished_count: usize,
+    pub seen_tool_item_ids: std::collections::HashSet<String>,
 }
 
 impl RunTracker {
@@ -39,7 +41,7 @@ impl RunTracker {
 
     /// Inspects a typed `pb::SessionEvent` from `SubscribeSession`, updates
     /// terminal-turn tracking, and returns `(should_forward_to_tui, is_terminal_run)`.
-    pub(super) fn observe(&mut self, ev: &pb::SessionEvent) -> (bool, bool) {
+    pub(in crate::tui) fn observe(&mut self, ev: &pb::SessionEvent) -> (bool, bool) {
         let Some(payload) = ev.payload.as_ref() else {
             return (false, false);
         };
@@ -50,7 +52,13 @@ impl RunTracker {
             pb::session_event::Payload::StageUpdate(s) => (self.matches_run(&s.run_id), false),
             pb::session_event::Payload::ToolStarted(t) => (self.matches_run(&t.run_id), false),
             pb::session_event::Payload::ToolOutputDelta(d) => (self.matches_run(&d.run_id), false),
-            pb::session_event::Payload::ToolFinished(t) => (self.matches_run(&t.run_id), false),
+            pb::session_event::Payload::ToolFinished(t) => {
+                let matched = self.matches_run(&t.run_id);
+                if matched {
+                    self.tool_finished_count = self.tool_finished_count.saturating_add(1);
+                }
+                (matched, false)
+            }
             pb::session_event::Payload::SubagentProgress(p) => (self.matches_run(&p.run_id), false),
             pb::session_event::Payload::InteractionRequested(_)
             | pb::session_event::Payload::InteractionResolved(_) => (true, false),
@@ -81,6 +89,12 @@ impl RunTracker {
                     }
                     Some(pb::timeline_item::Body::UserMessage(_))
                     | Some(pb::timeline_item::Body::SystemNotice(_)) => (true, false),
+                    Some(pb::timeline_item::Body::ToolExecution(_)) => {
+                        if !item.id.is_empty() {
+                            self.seen_tool_item_ids.insert(item.id.clone());
+                        }
+                        (true, false)
+                    }
                     _ => (false, false),
                 }
             }
@@ -169,19 +183,27 @@ pub(super) async fn finish_if_terminal(
         || (session.status != pb::SessionStatus::Running as i32
             && session.status != pb::SessionStatus::WaitingInteraction as i32)
     {
-        if tracker.final_response.is_empty() {
-            if let Ok(page) = client
-                .rpc
-                .session()
-                .get_timeline(pb::GetTimelineRequest {
-                    session_id: id.to_owned(),
-                    before_seq: None,
-                    after_seq: (tracker.start_seq > 0).then_some(tracker.start_seq),
-                    limit: 20,
-                })
-                .await
-            {
-                for item in page.items.into_iter().rev() {
+        let needs_backfill = tracker.final_response.is_empty()
+            || tracker.seen_tool_item_ids.len() < tracker.tool_finished_count;
+        if needs_backfill {
+            let mut after_seq = Some(tracker.start_seq.max(0));
+            let mut last_assistant: Option<pb::AssistantMessageItem> = None;
+            loop {
+                let Ok(page) = client
+                    .rpc
+                    .session()
+                    .get_timeline(pb::GetTimelineRequest {
+                        session_id: id.to_owned(),
+                        before_seq: None,
+                        after_seq,
+                        limit: crate::session_restore::TIMELINE_PAGE_LIMIT,
+                    })
+                    .await
+                else {
+                    break;
+                };
+                let last_page_seq = page.items.last().map(|i| i.seq);
+                for item in page.items {
                     if item.seq > 0 && item.seq <= tracker.start_seq {
                         continue;
                     }
@@ -192,15 +214,46 @@ pub(super) async fn finish_if_terminal(
                     {
                         continue;
                     }
-                    if let Some(pb::timeline_item::Body::AssistantMessage(a)) = item.body {
-                        tracker.final_response = join_part_texts(&a.parts);
-                        if tracker.files_changed.is_empty() {
-                            tracker.files_changed = a.files_changed;
+                    match &item.body {
+                        Some(pb::timeline_item::Body::ToolExecution(_)) => {
+                            let unseen = item.id.is_empty()
+                                || tracker.seen_tool_item_ids.insert(item.id.clone());
+                            if unseen {
+                                let seq = item.seq;
+                                let at_ms = item.created_at_ms;
+                                let _ = tx
+                                    .send(Update::SessionEvent(pb::SessionEvent {
+                                        session_id: id.to_owned(),
+                                        seq,
+                                        at_ms,
+                                        ephemeral: false,
+                                        payload: Some(pb::session_event::Payload::ItemAdded(item)),
+                                    }))
+                                    .await;
+                            }
                         }
-                        if tracker.last_usage.is_none() {
-                            tracker.last_usage = a.usage;
+                        Some(pb::timeline_item::Body::AssistantMessage(a)) => {
+                            last_assistant = Some(a.clone());
                         }
-                        break;
+                        _ => {}
+                    }
+                }
+                if !page.has_more {
+                    break;
+                }
+                match last_page_seq {
+                    Some(seq) if after_seq.is_none_or(|prev| seq > prev) => after_seq = Some(seq),
+                    _ => break,
+                }
+            }
+            if tracker.final_response.is_empty() {
+                if let Some(a) = last_assistant {
+                    tracker.final_response = join_part_texts(&a.parts);
+                    if tracker.files_changed.is_empty() {
+                        tracker.files_changed = a.files_changed;
+                    }
+                    if tracker.last_usage.is_none() {
+                        tracker.last_usage = a.usage;
                     }
                 }
             }

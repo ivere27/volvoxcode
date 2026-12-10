@@ -511,7 +511,11 @@ impl State {
         })
     }
 
-    pub(in crate::tui) fn transcript_mouse(&mut self, mouse: event::MouseEvent) -> Option<String> {
+    pub(in crate::tui) fn transcript_mouse(
+        &mut self,
+        mouse: event::MouseEvent,
+        sink: &mut dyn EffectSink,
+    ) -> Option<String> {
         if self
             .overlay
             .as_ref()
@@ -524,7 +528,7 @@ impl State {
         }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                self.on_mouse_down(mouse);
+                self.on_mouse_down(mouse, sink);
                 None
             }
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -536,7 +540,7 @@ impl State {
         }
     }
 
-    fn on_mouse_down(&mut self, mouse: event::MouseEvent) {
+    fn on_mouse_down(&mut self, mouse: event::MouseEvent, sink: &mut dyn EffectSink) {
         self.frame.clipboard_notice = None;
         let hit = self.frame.hit_map().hit_click(mouse.column, mouse.row);
         match hit {
@@ -554,6 +558,10 @@ impl State {
                     .and_then(|l| l.tab_bar(tab_group_id))
                     .map(|tb| tb.tabs.clone());
                 if self.layout.select_tab(tab_group_id, idx) {
+                    let selected_pane = tab_group_panes
+                        .as_ref()
+                        .filter(|tabs| !tabs.is_empty())
+                        .map(|tabs| tabs[idx.min(tabs.len() - 1)]);
                     if let (FocusTarget::Pane(focused), Some(tabs)) = (self.focus, tab_group_panes)
                     {
                         if tabs.contains(&focused) && !tabs.is_empty() {
@@ -564,6 +572,9 @@ impl State {
                                 self.focus_composer();
                             }
                         }
+                    }
+                    if selected_pane == Some(PaneId::Inspector) {
+                        self.maybe_hydrate_selected_tool(sink);
                     }
                     self.clear_selection();
                     self.frame.last_click = None;
@@ -594,7 +605,7 @@ impl State {
                 self.focus_composer();
                 match action {
                     InspectorBadgeAction::ToggleFollow => {
-                        self.toggle_inspector_follow();
+                        self.toggle_inspector_follow(sink);
                     }
                     InspectorBadgeAction::JumpToBottom => {
                         if self.is_inspector_zoom() {
@@ -612,6 +623,7 @@ impl State {
             Some(HitAction::ToggleBlockCollapse(block_id)) => {
                 self.focus_composer();
                 self.tool_blocks.toggle_collapse(block_id);
+                self.maybe_hydrate_selected_tool(sink);
                 self.clear_selection();
                 self.frame.last_click = None;
                 self.dirty |= DirtyFlags::WORKSPACE;
@@ -620,6 +632,7 @@ impl State {
             Some(HitAction::SelectToolItem(block_id, idx)) => {
                 self.focus_composer();
                 self.tool_blocks.select_item(block_id, idx);
+                self.maybe_hydrate_selected_tool(sink);
                 self.clear_selection();
                 self.frame.last_click = None;
                 self.dirty |= DirtyFlags::WORKSPACE;
@@ -631,6 +644,7 @@ impl State {
                     if !self.is_inspector_zoom() {
                         self.tool_blocks.set_focused(meta.block_id);
                     }
+                    self.maybe_hydrate_selected_tool(sink);
                     self.start_inspector_selection(mouse, meta, None);
                 } else {
                     self.clear_selection();
@@ -647,6 +661,7 @@ impl State {
                         .map(|m| (pb.block_id, m))
                 }) {
                     self.tool_blocks.set_focused(block_id);
+                    self.maybe_hydrate_selected_tool(sink);
                     self.start_inspector_selection(mouse, meta, Some(block_id));
                     return;
                 }

@@ -322,8 +322,9 @@ pub(super) fn ev_tool_finished(
             run_id: run_id.into(),
             call_id: format!("s{step}_c{index}"),
             ok,
-            output_preview: output.into(),
+            output: output.into(),
             elapsed_ms,
+            output_truncated: false,
         }),
     )
 }

@@ -362,12 +362,15 @@ fn tool_approval_batch_review_hint_input_scroll_and_repeat_guard() {
         .hit_map()
         .rect_for_action(crate::tui::hit_map::HitAction::ScrollToBottom)
         .expect("clickable bottom button must remain active while approval pending");
-    state.transcript_mouse(event::MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: btn_rect.x,
-        row: btn_rect.y,
-        modifiers: KeyModifiers::NONE,
-    });
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: btn_rect.x,
+            row: btn_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut NoopSink,
+    );
     assert_eq!(state.scroll.offset, 0);
 
     let esc = event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
@@ -596,12 +599,15 @@ fn inspector_mouse_wheel_click_follow_separation_and_divider_drag_resize() {
         .rect_for_action(crate::tui::hit_map::HitAction::SelectToolItem(block_id, 0))
         .expect("item 0 hitbox")
         .y;
-    state.transcript_mouse(event::MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: 2,
-        row: item0_row,
-        modifiers: KeyModifiers::NONE,
-    });
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 2,
+            row: item0_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut NoopSink,
+    );
     assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 0);
     assert!(!state.tool_blocks.get(block_id).unwrap().follow_tool);
 
@@ -652,12 +658,15 @@ fn inspector_mouse_wheel_click_follow_separation_and_divider_drag_resize() {
             crate::tui::inspector::InspectorBadgeAction::ToggleFollow,
         ))
         .expect("clickable Follow badge");
-    state.transcript_mouse(event::MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: badge_rect.x,
-        row: badge_rect.y,
-        modifiers: KeyModifiers::NONE,
-    });
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: badge_rect.x,
+            row: badge_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut NoopSink,
+    );
     assert!(state.tool_blocks.get(block_id).unwrap().follow_tool);
     assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 2);
     assert_eq!(
@@ -676,27 +685,36 @@ fn inspector_mouse_wheel_click_follow_separation_and_divider_drag_resize() {
     state.render_frame(&mut out, 120, 24).unwrap();
 
     // 5. Divider drag resizes width_pct clamped 35..=70 and persists to Preferences on Up.
-    state.transcript_mouse(event::MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: div_x,
-        row: insp_rect.y + 1,
-        modifiers: KeyModifiers::NONE,
-    });
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: div_x,
+            row: insp_rect.y + 1,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut NoopSink,
+    );
     assert!(state.frame.active_drag.is_some());
-    state.transcript_mouse(event::MouseEvent {
-        kind: MouseEventKind::Drag(MouseButton::Left),
-        column: 40, // right side ~ 80/120 = 66%
-        row: insp_rect.y + 1,
-        modifiers: KeyModifiers::NONE,
-    });
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 40, // right side ~ 80/120 = 66%
+            row: insp_rect.y + 1,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut NoopSink,
+    );
     assert!(state.layout.inspector.width_pct >= 60 && state.layout.inspector.width_pct <= 70);
     let dragged_pct = state.layout.inspector.width_pct;
-    state.transcript_mouse(event::MouseEvent {
-        kind: MouseEventKind::Up(MouseButton::Left),
-        column: 40,
-        row: insp_rect.y + 1,
-        modifiers: KeyModifiers::NONE,
-    });
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 40,
+            row: insp_rect.y + 1,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut NoopSink,
+    );
     assert!(state.frame.active_drag.is_none());
     assert_eq!(prefs.inspector_config().width_pct, dragged_pct);
 }
@@ -1017,19 +1035,25 @@ fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
     let meta = painted.inspector.unwrap();
     let rect = meta.rect;
     let body_row = rect.y + meta.header_rows;
-    state.transcript_mouse(event::MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: rect.x + 1,
-        row: body_row,
-        modifiers: KeyModifiers::NONE,
-    });
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x + 1,
+            row: body_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut NoopSink,
+    );
     assert_eq!(state.frame.selection_target, SelectionTarget::Inspector);
-    state.transcript_mouse(event::MouseEvent {
-        kind: MouseEventKind::Drag(MouseButton::Left),
-        column: rect.x + 26,
-        row: body_row,
-        modifiers: KeyModifiers::NONE,
-    });
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: rect.x + 26,
+            row: body_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut NoopSink,
+    );
     let selected_text = state
         .frame
         .selection
@@ -1062,19 +1086,25 @@ fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
                 .contains("selectable transcript text")
         })
         .expect("selectable transcript row");
-    state.transcript_mouse(event::MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: 0,
-        row: text_row,
-        modifiers: KeyModifiers::NONE,
-    });
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: text_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut NoopSink,
+    );
     assert_eq!(state.frame.selection_target, SelectionTarget::Transcript);
-    state.transcript_mouse(event::MouseEvent {
-        kind: MouseEventKind::Drag(MouseButton::Left),
-        column: 22,
-        row: text_row,
-        modifiers: KeyModifiers::NONE,
-    });
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 22,
+            row: text_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut NoopSink,
+    );
     assert!(state
         .frame
         .selection
@@ -1352,4 +1382,541 @@ fn alt_shift_t_toggles_global_thoughts_display_and_persists() {
             .display,
         ThoughtsDisplayMode::Minimal
     );
+}
+
+#[test]
+fn run_tracker_forwards_tool_execution_items_and_run_shell_preserves_full_output_with_bounded_vv_log(
+) {
+    use crate::tui::worker::stream::RunTracker;
+
+    let mut tracker = RunTracker {
+        run_id: Some("run-1".into()),
+        start_seq: 1,
+        ..Default::default()
+    };
+    let tool_ev = pb::SessionEvent {
+        session_id: "ses-1".into(),
+        seq: 2,
+        at_ms: 10,
+        ephemeral: false,
+        payload: Some(pb::session_event::Payload::ItemAdded(pb::TimelineItem {
+            id: "ti-tool-1".into(),
+            session_id: "ses-1".into(),
+            seq: 2,
+            run_id: Some("run-1".into()),
+            created_at_ms: 10,
+            body: Some(pb::timeline_item::Body::ToolExecution(
+                pb::ToolExecutionItem {
+                    step: 1,
+                    call_id: "toolu_1".into(),
+                    tool_name: "run_shell".into(),
+                    args_json: r#"{"command":"seq 1 500"}"#.into(),
+                    ok: true,
+                    output: "full".into(),
+                    artifacts: vec![],
+                    elapsed_ms: 5,
+                    pruned: false,
+                    cancelled: false,
+                    call_index: 0,
+                },
+            )),
+        })),
+    };
+    assert_eq!(tracker.observe(&tool_ev), (true, false));
+
+    // Verify full 12,000-char output is preserved after live_chunks release AND -vv log is truncated
+    let mut state = State::new(PromptOptions::default());
+    state.debug.level = 2;
+    apply(
+        &mut state,
+        Update::Started {
+            id: "ses-1".into(),
+            conversation_id: "ses-1".into(),
+        },
+    );
+    apply(
+        &mut state,
+        ev_tool_started(
+            1,
+            "run-1",
+            1,
+            0,
+            "run_shell",
+            json!({"command": "seq 1 500"}),
+        ),
+    );
+    apply(
+        &mut state,
+        ev(
+            2,
+            pb::session_event::Payload::ToolOutputDelta(pb::ToolOutputDelta {
+                run_id: "run-1".into(),
+                call_id: "s1_c0".into(),
+                stream: "stdout".into(),
+                text: "streaming chunk\n".into(),
+            }),
+        ),
+    );
+    let full_output = format!("HEAD_MARKER\n{}TAIL_MARKER", "x".repeat(12_000));
+    apply(
+        &mut state,
+        ev_tool_finished(3, "run-1", 1, 0, true, &full_output, 55),
+    );
+
+    let block = state.tool_blocks.focused_block().unwrap();
+    let item = block.items[0].as_tool().unwrap();
+    assert!(item.live_chunks.is_empty());
+    assert_eq!(item.output.as_deref(), Some(full_output.as_str()));
+    assert_eq!(
+        item.payload_state,
+        crate::tui::inspector::PayloadState::Loaded
+    );
+
+    // -vv transcript debug block must be truncated (not dumping all 12,000 chars)
+    let transcript_plain = state.transcript.plain_text();
+    assert!(transcript_plain.contains("HEAD_MARKER"));
+    assert!(transcript_plain.contains("truncated in -vv log"));
+    assert!(!transcript_plain.contains("TAIL_MARKER"));
+}
+
+#[test]
+fn lazy_hydration_emits_concurrent_rpc_handles_stale_session_rollback_and_skips_permanent_prune() {
+    use crate::rpc::client::{RpcRequest, RpcResponse};
+    use crate::session_restore::RestoredActivity;
+    use crate::tui::inspector::PayloadState;
+    use crate::tui::layout::AfterTurnPolicy;
+    use crate::tui::worker::{Command, RpcMode, RpcTag};
+
+    let mut state = State::new(PromptOptions::default());
+    state.session.conversation_id = Some("ses-hyd".into());
+    state.tool_blocks.set_max_payload_bytes_for_test(200);
+
+    // Restored turn 1: two tools so block starts in Follow mode; will be locally pruned by turn 2.
+    let (b1, _) = state
+        .tool_blocks
+        .build_from_activities(
+            &[
+                RestoredActivity::Tool {
+                    timeline_item_id: "ti-1".into(),
+                    step: 1,
+                    index: 0,
+                    tool: "read_file".into(),
+                    args: json!({"path": "a.rs"}),
+                    ok: true,
+                    cancelled: false,
+                    output: "a".repeat(160),
+                    elapsed_ms: 5,
+                    pruned: false,
+                },
+                RestoredActivity::Tool {
+                    timeline_item_id: "ti-2".into(),
+                    step: 1,
+                    index: 1,
+                    tool: "read_file".into(),
+                    args: json!({"path": "b.rs"}),
+                    ok: true,
+                    cancelled: false,
+                    output: "b".repeat(160),
+                    elapsed_ms: 6,
+                    pruned: false,
+                },
+            ],
+            AfterTurnPolicy::Fit,
+            true,
+            false,
+        )
+        .unwrap();
+
+    // Restored turn 2: permanently pruned by server retention -> must NEVER trigger RPC.
+    let (b_perm, _) = state
+        .tool_blocks
+        .build_from_activities(
+            &[RestoredActivity::Tool {
+                timeline_item_id: "ti-perm".into(),
+                step: 1,
+                index: 0,
+                tool: "edit_file".into(),
+                args: json!({"path": "old.rs"}),
+                ok: true,
+                cancelled: false,
+                output: String::new(),
+                elapsed_ms: 4,
+                pruned: true,
+            }],
+            AfterTurnPolicy::Fit,
+            false,
+            false,
+        )
+        .unwrap();
+
+    // Turn 3 forces b1 to prune locally.
+    let (_b3, _) = state
+        .tool_blocks
+        .build_from_activities(
+            &[RestoredActivity::Tool {
+                timeline_item_id: "ti-3".into(),
+                step: 1,
+                index: 0,
+                tool: "read_file".into(),
+                args: json!({"path": "c.rs"}),
+                ok: true,
+                cancelled: false,
+                output: "c".repeat(180),
+                elapsed_ms: 7,
+                pruned: false,
+            }],
+            AfterTurnPolicy::Fit,
+            false,
+            false,
+        )
+        .unwrap();
+
+    assert_eq!(
+        state.tool_blocks.get(b1).unwrap().items[0]
+            .as_tool()
+            .unwrap()
+            .payload_state,
+        PayloadState::Pruned
+    );
+
+    // 1. PermanentlyPruned block emits NO RPC on focus/zoom.
+    let (mut tx, rx) = mpsc::sync_channel(8);
+    state.tool_blocks.set_focused(b_perm);
+    state.maybe_hydrate_selected_tool(&mut tx);
+    assert!(rx.try_recv().is_err());
+
+    // 2. Focus b1 (in Follow mode with 2 items) -> toggle Follow off triggers Concurrent GetTimelineItem
+    state.tool_blocks.set_focused(b1);
+    state.toggle_inspector_follow(&mut tx);
+    let cmd = rx.try_recv().expect("must emit GetTimelineItem RPC");
+    let (tag_session, tag_block, tag_idx, tag_item, tag_prev) = match cmd {
+        Command::Rpc {
+            tag:
+                RpcTag::TimelineItemDetail {
+                    session_id,
+                    block_id,
+                    item_idx,
+                    item_id,
+                    previous_state,
+                },
+            req,
+            mode,
+        } => {
+            assert_eq!(mode, RpcMode::Concurrent);
+            match *req {
+                RpcRequest::GetTimelineItem(r) => {
+                    assert_eq!(r.session_id, "ses-hyd");
+                    assert_eq!(r.item_id, "ti-2");
+                }
+                other => panic!("unexpected req: {other:?}"),
+            }
+            (session_id, block_id, item_idx, item_id, previous_state)
+        }
+        _ => panic!("unexpected command (expected Command::Rpc(GetTimelineItem))"),
+    };
+    assert_eq!(tag_prev, PayloadState::Pruned);
+    assert_eq!(
+        state.tool_blocks.get(b1).unwrap().items[1]
+            .as_tool()
+            .unwrap()
+            .payload_state,
+        PayloadState::Hydrating
+    );
+
+    // 3. Stale session response is ignored!
+    apply(
+        &mut state,
+        Update::Rpc {
+            tag: RpcTag::TimelineItemDetail {
+                session_id: "ses-OTHER".into(),
+                block_id: tag_block,
+                item_idx: tag_idx,
+                item_id: tag_item.clone(),
+                previous_state: tag_prev,
+            },
+            result: Ok(Box::new(RpcResponse::GetTimelineItem(pb::TimelineItem {
+                id: tag_item.clone(),
+                session_id: "ses-OTHER".into(),
+                seq: 1,
+                run_id: None,
+                created_at_ms: 1,
+                body: Some(pb::timeline_item::Body::ToolExecution(
+                    pb::ToolExecutionItem {
+                        step: 1,
+                        call_id: "s1_c1".into(),
+                        tool_name: "read_file".into(),
+                        args_json: r#"{"path":"wrong.rs"}"#.into(),
+                        ok: true,
+                        output: "WRONG".into(),
+                        artifacts: vec![],
+                        elapsed_ms: 1,
+                        pruned: false,
+                        cancelled: false,
+                        call_index: 1,
+                    },
+                )),
+            }))),
+        },
+    );
+    assert_eq!(
+        state.tool_blocks.get(b1).unwrap().items[1]
+            .as_tool()
+            .unwrap()
+            .payload_state,
+        PayloadState::Hydrating
+    );
+
+    // 4. RPC failure rolls back cleanly to previous_state (Pruned)
+    apply(
+        &mut state,
+        Update::Rpc {
+            tag: RpcTag::TimelineItemDetail {
+                session_id: tag_session.clone(),
+                block_id: tag_block,
+                item_idx: tag_idx,
+                item_id: tag_item.clone(),
+                previous_state: PayloadState::Pruned,
+            },
+            result: Err("transient network error".into()),
+        },
+    );
+    assert_eq!(
+        state.tool_blocks.get(b1).unwrap().items[1]
+            .as_tool()
+            .unwrap()
+            .payload_state,
+        PayloadState::Pruned
+    );
+
+    // 5. Re-select triggers hydration again; success restores output + args
+    state.maybe_hydrate_selected_tool(&mut tx);
+    let _ = rx.try_recv().expect("re-hydration RPC");
+    apply(
+        &mut state,
+        Update::Rpc {
+            tag: RpcTag::TimelineItemDetail {
+                session_id: tag_session,
+                block_id: tag_block,
+                item_idx: tag_idx,
+                item_id: tag_item.clone(),
+                previous_state: PayloadState::Pruned,
+            },
+            result: Ok(Box::new(RpcResponse::GetTimelineItem(pb::TimelineItem {
+                id: tag_item,
+                session_id: "ses-hyd".into(),
+                seq: 2,
+                run_id: None,
+                created_at_ms: 2,
+                body: Some(pb::timeline_item::Body::ToolExecution(
+                    pb::ToolExecutionItem {
+                        step: 1,
+                        call_id: "s1_c1".into(),
+                        tool_name: "read_file".into(),
+                        args_json: r#"{"path":"b.rs","start_line":10}"#.into(),
+                        ok: true,
+                        output: "HYDRATED_FULL_OUTPUT".into(),
+                        artifacts: vec![],
+                        elapsed_ms: 6,
+                        pruned: false,
+                        cancelled: false,
+                        call_index: 1,
+                    },
+                )),
+            }))),
+        },
+    );
+    let hydrated = state.tool_blocks.get(b1).unwrap().items[1]
+        .as_tool()
+        .unwrap();
+    assert_eq!(hydrated.payload_state, PayloadState::Loaded);
+    assert_eq!(hydrated.output.as_deref(), Some("HYDRATED_FULL_OUTPUT"));
+    assert_eq!(hydrated.args["start_line"], 10);
+}
+
+#[test]
+fn collapsed_pruned_block_hydrates_in_zoom_and_side_modes_and_truncated_rolls_back_and_retries_on_arrow(
+) {
+    use crate::session_restore::RestoredActivity;
+    use crate::tui::inspector::PayloadState;
+    use crate::tui::layout::{AfterTurnPolicy, InspectorMode};
+    use crate::tui::worker::{Command, RpcMode, RpcTag};
+
+    // 1. Collapsed Pruned block: blocked in Inline, hydrates in Zoom (Ctrl+O) and Side mode.
+    let mut state = State::new(PromptOptions::default());
+    state.session.conversation_id = Some("ses-col".into());
+    state.tool_blocks.set_max_payload_bytes_for_test(200);
+    let (b_col, _) = state
+        .tool_blocks
+        .build_from_activities(
+            &[RestoredActivity::Tool {
+                timeline_item_id: "ti-col".into(),
+                step: 1,
+                index: 0,
+                tool: "read_file".into(),
+                args: json!({"path": "col.rs"}),
+                ok: true,
+                cancelled: false,
+                output: "x".repeat(180),
+                elapsed_ms: 5,
+                pruned: false,
+            }],
+            AfterTurnPolicy::Collapse,
+            false,
+            false,
+        )
+        .unwrap();
+    let (_b_evict, _) = state
+        .tool_blocks
+        .build_from_activities(
+            &[RestoredActivity::Tool {
+                timeline_item_id: "ti-evict".into(),
+                step: 1,
+                index: 0,
+                tool: "read_file".into(),
+                args: json!({"path": "evict.rs"}),
+                ok: true,
+                cancelled: false,
+                output: "y".repeat(180),
+                elapsed_ms: 5,
+                pruned: false,
+            }],
+            AfterTurnPolicy::Fit,
+            false,
+            false,
+        )
+        .unwrap();
+    assert!(state.tool_blocks.get(b_col).unwrap().is_collapsed());
+    assert_eq!(
+        state.tool_blocks.get(b_col).unwrap().items[0]
+            .as_tool()
+            .unwrap()
+            .payload_state,
+        PayloadState::Pruned
+    );
+
+    let (mut tx, rx) = mpsc::sync_channel(8);
+    state.tool_blocks.set_focused(b_col);
+    // In Inline mode, collapsed block does not hydrate.
+    state.maybe_hydrate_selected_tool(&mut tx);
+    assert!(rx.try_recv().is_err());
+
+    // Ctrl+O Zoom on collapsed Pruned block MUST emit GetTimelineItem.
+    state.toggle_inspector_zoom(&mut tx);
+    assert!(matches!(
+        rx.try_recv().expect("zoom must hydrate collapsed pruned block"),
+        Command::Rpc {
+            tag: RpcTag::TimelineItemDetail {
+                ref item_id,
+                previous_state: PayloadState::Pruned,
+                ..
+            },
+            mode: RpcMode::Concurrent,
+            ..
+        } if item_id == "ti-col"
+    ));
+
+    // Roll back to Pruned, exit zoom, switch to Side mode -> hydrates collapsed block.
+    apply(
+        &mut state,
+        Update::Rpc {
+            tag: RpcTag::TimelineItemDetail {
+                session_id: "ses-col".into(),
+                block_id: b_col,
+                item_idx: 0,
+                item_id: "ti-col".into(),
+                previous_state: PayloadState::Pruned,
+            },
+            result: Err("retry later".into()),
+        },
+    );
+    state.exit_zoom();
+    let mut side_cfg = state.layout.inspector;
+    side_cfg.mode = InspectorMode::Side;
+    state.apply_inspector_config(side_cfg, false);
+    state.maybe_hydrate_selected_tool(&mut tx);
+    assert!(matches!(
+        rx.try_recv().expect("Side mode must hydrate collapsed pruned block"),
+        Command::Rpc {
+            tag: RpcTag::TimelineItemDetail { ref item_id, .. },
+            ..
+        } if item_id == "ti-col"
+    ));
+
+    // 2. Truncated rollback & retry via ←/→ on a 1-tool block (changed == false)
+    let mut state2 = State::new(PromptOptions::default());
+    state2.session.conversation_id = Some("ses-trunc".into());
+    let b_trunc = state2.tool_blocks.on_tool_started(
+        1,
+        0,
+        "read_file".into(),
+        json!({"path": "big.rs"}),
+        false,
+    );
+    state2
+        .tool_blocks
+        .on_tool_finished(1, 0, "read_file", true, "partial".into(), true, 10);
+    state2.tool_blocks.attach_timeline_item(
+        "ti-trunc".into(),
+        &pb::ToolExecutionItem {
+            step: 1,
+            call_id: "s1_c0".into(),
+            tool_name: "read_file".into(),
+            args_json: r#"{"path":"big.rs"}"#.into(),
+            ok: true,
+            output: String::new(),
+            artifacts: vec![],
+            elapsed_ms: 10,
+            pruned: false,
+            cancelled: false,
+            call_index: 0,
+        },
+    );
+    assert_eq!(
+        state2.tool_blocks.get(b_trunc).unwrap().items[0]
+            .as_tool()
+            .unwrap()
+            .payload_state,
+        PayloadState::Truncated
+    );
+
+    let (mut tx2, rx2) = mpsc::sync_channel(8);
+    // Pressing ← on a 1-tool block (changed == false) still triggers hydration!
+    assert!(!state2.select_prev_next_tool(false, &mut tx2));
+    assert!(matches!(
+        rx2.try_recv()
+            .expect("arrow on 1-tool truncated block must hydrate"),
+        Command::Rpc {
+            tag: RpcTag::TimelineItemDetail {
+                previous_state: PayloadState::Truncated,
+                ..
+            },
+            ..
+        }
+    ));
+
+    // Failure rolls back specifically to PayloadState::Truncated (not Pruned!)
+    apply(
+        &mut state2,
+        Update::Rpc {
+            tag: RpcTag::TimelineItemDetail {
+                session_id: "ses-trunc".into(),
+                block_id: b_trunc,
+                item_idx: 0,
+                item_id: "ti-trunc".into(),
+                previous_state: PayloadState::Truncated,
+            },
+            result: Err("rpc failed".into()),
+        },
+    );
+    assert_eq!(
+        state2.tool_blocks.get(b_trunc).unwrap().items[0]
+            .as_tool()
+            .unwrap()
+            .payload_state,
+        PayloadState::Truncated
+    );
+
+    // Pressing ← again at boundary 0 retries hydration even though changed == false!
+    assert!(!state2.select_prev_next_tool(false, &mut tx2));
+    assert!(rx2.try_recv().is_ok());
 }

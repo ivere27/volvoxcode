@@ -673,7 +673,7 @@ impl State {
                     true
                 }
                 event::KeyCode::Char('o' | 'O') if ctrl && !alt => {
-                    self.toggle_inspector_zoom();
+                    self.toggle_inspector_zoom(sink);
                     true
                 }
                 _ => false,
@@ -1434,12 +1434,15 @@ mod tests {
             .hit_map()
             .rect_for_action(HitAction::SelectTab(preset::TAB_GROUP_SIDE, 1))
             .expect("second tab hitbox");
-        state.transcript_mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: tab1_rect.x + 1,
-            row: tab1_rect.y,
-            modifiers: KeyModifiers::NONE,
-        });
+        state.transcript_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: tab1_rect.x + 1,
+                row: tab1_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut NoopSink,
+        );
         out.clear();
         state.render_frame(&mut out, 120, 26).unwrap();
         let solved2 = state.frame.layout().unwrap().clone();
@@ -1538,25 +1541,34 @@ mod tests {
         }
 
         // Grab vertical divider at `y - 1` (tolerance hit) and drag up by 4 rows -> drawer grows to 12.
-        state.transcript_mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: 10,
-            row: drawer_div.rect.y - 1,
-            modifiers: KeyModifiers::NONE,
-        });
+        state.transcript_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 10,
+                row: drawer_div.rect.y - 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut NoopSink,
+        );
         assert!(state.frame.active_drag.is_some());
-        state.transcript_mouse(MouseEvent {
-            kind: MouseEventKind::Drag(MouseButton::Left),
-            column: 10,
-            row: drawer_div.rect.y.saturating_sub(4),
-            modifiers: KeyModifiers::NONE,
-        });
-        state.transcript_mouse(MouseEvent {
-            kind: MouseEventKind::Up(MouseButton::Left),
-            column: 10,
-            row: drawer_div.rect.y.saturating_sub(4),
-            modifiers: KeyModifiers::NONE,
-        });
+        state.transcript_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 10,
+                row: drawer_div.rect.y.saturating_sub(4),
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut NoopSink,
+        );
+        state.transcript_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 10,
+                row: drawer_div.rect.y.saturating_sub(4),
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut NoopSink,
+        );
         assert!(state.frame.active_drag.is_none());
 
         out.clear();
@@ -1592,64 +1604,85 @@ mod tests {
         let footer_rect = solved.pane(PaneId::Footer).unwrap();
 
         // 1. Click SideTab(0) -> FocusTarget::Pane(SideTab(0)).
-        state.transcript_mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: side_rect.x + 1,
-            row: side_rect.y + 1,
-            modifiers: KeyModifiers::NONE,
-        });
+        state.transcript_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: side_rect.x + 1,
+                row: side_rect.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut NoopSink,
+        );
         assert_eq!(state.focus, FocusTarget::Pane(PaneId::SideTab(0)));
 
         // 2. Click empty Composer -> must return FocusTarget::Composer even when draft is empty.
         assert!(state.composer.editor.text.is_empty());
-        state.transcript_mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: composer_rect.x + 2,
-            row: composer_rect.y,
-            modifiers: KeyModifiers::NONE,
-        });
+        state.transcript_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: composer_rect.x + 2,
+                row: composer_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut NoopSink,
+        );
         assert_eq!(state.focus, FocusTarget::Composer);
 
         // 3. Click SideTab(0), then click Transcript -> returns FocusTarget::Composer.
-        state.transcript_mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: side_rect.x + 1,
-            row: side_rect.y + 1,
-            modifiers: KeyModifiers::NONE,
-        });
+        state.transcript_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: side_rect.x + 1,
+                row: side_rect.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut NoopSink,
+        );
         assert_eq!(state.focus, FocusTarget::Pane(PaneId::SideTab(0)));
-        state.transcript_mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: transcript_rect.x + 1,
-            row: transcript_rect.y,
-            modifiers: KeyModifiers::NONE,
-        });
+        state.transcript_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: transcript_rect.x + 1,
+                row: transcript_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut NoopSink,
+        );
         assert_eq!(state.focus, FocusTarget::Composer);
         state.clear_selection();
 
         // 4. Selecting & releasing on Composer / Footer must mark COMPOSER / FOOTER dirty.
         state.composer.editor.set("selectable draft".into());
         state.render_frame(&mut out, 120, 26).unwrap();
-        state.transcript_mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: composer_rect.x + 2,
-            row: composer_rect.y,
-            modifiers: KeyModifiers::NONE,
-        });
-        state.transcript_mouse(MouseEvent {
-            kind: MouseEventKind::Drag(MouseButton::Left),
-            column: composer_rect.x + 10,
-            row: composer_rect.y,
-            modifiers: KeyModifiers::NONE,
-        });
+        state.transcript_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: composer_rect.x + 2,
+                row: composer_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut NoopSink,
+        );
+        state.transcript_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: composer_rect.x + 10,
+                row: composer_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut NoopSink,
+        );
         state.render_frame(&mut out, 120, 26).unwrap();
         assert!(state.dirty.is_empty());
-        let copied = state.transcript_mouse(MouseEvent {
-            kind: MouseEventKind::Up(MouseButton::Left),
-            column: composer_rect.x + 10,
-            row: composer_rect.y,
-            modifiers: KeyModifiers::NONE,
-        });
+        let copied = state.transcript_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: composer_rect.x + 10,
+                row: composer_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut NoopSink,
+        );
         assert!(copied.is_some());
         assert!(state
             .dirty
@@ -1657,18 +1690,24 @@ mod tests {
 
         // 5. clear_selection() on Footer must mark FOOTER dirty explicitly.
         state.render_frame(&mut out, 120, 26).unwrap();
-        state.transcript_mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: footer_rect.x,
-            row: footer_rect.y,
-            modifiers: KeyModifiers::NONE,
-        });
-        state.transcript_mouse(MouseEvent {
-            kind: MouseEventKind::Drag(MouseButton::Left),
-            column: footer_rect.x + 8,
-            row: footer_rect.y,
-            modifiers: KeyModifiers::NONE,
-        });
+        state.transcript_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: footer_rect.x,
+                row: footer_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut NoopSink,
+        );
+        state.transcript_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: footer_rect.x + 8,
+                row: footer_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut NoopSink,
+        );
         state.render_frame(&mut out, 120, 26).unwrap();
         assert!(state.dirty.is_empty());
         state.clear_selection();
@@ -1720,12 +1759,15 @@ mod tests {
         let side0_rect = solved.pane(PaneId::SideTab(0)).unwrap();
 
         // 1. Focus SideTab(0), then click SideTab(1) tab -> focus moves to SideTab(1).
-        state.transcript_mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: side0_rect.x + 1,
-            row: side0_rect.y + 1,
-            modifiers: KeyModifiers::NONE,
-        });
+        state.transcript_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: side0_rect.x + 1,
+                row: side0_rect.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut NoopSink,
+        );
         assert_eq!(state.focus, FocusTarget::Pane(PaneId::SideTab(0)));
 
         let tab1_rect = state
@@ -1733,12 +1775,15 @@ mod tests {
             .hit_map()
             .rect_for_action(HitAction::SelectTab(preset::TAB_GROUP_SIDE, 1))
             .expect("SideTab(1) tab hitbox");
-        state.transcript_mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: tab1_rect.x + 1,
-            row: tab1_rect.y,
-            modifiers: KeyModifiers::NONE,
-        });
+        state.transcript_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: tab1_rect.x + 1,
+                row: tab1_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut NoopSink,
+        );
         assert_eq!(state.focus, FocusTarget::Pane(PaneId::SideTab(1)));
 
         // 2. While focused on SideTab(1), click Inspector tab -> focus resets to Composer.
@@ -1748,12 +1793,15 @@ mod tests {
             .hit_map()
             .rect_for_action(HitAction::SelectTab(preset::TAB_GROUP_SIDE, 2))
             .expect("Inspector tab hitbox");
-        state.transcript_mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: tab2_rect.x + 1,
-            row: tab2_rect.y,
-            modifiers: KeyModifiers::NONE,
-        });
+        state.transcript_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: tab2_rect.x + 1,
+                row: tab2_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut NoopSink,
+        );
         assert_eq!(state.focus, FocusTarget::Composer);
 
         // 3. Focus Drawer, then click non-zoom Side Inspector pane -> returns to Composer.
@@ -1762,29 +1810,38 @@ mod tests {
         let drawer_rect = solved2.pane(PaneId::Drawer).unwrap();
         let insp_rect = solved2.pane(PaneId::Inspector).unwrap();
 
-        state.transcript_mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: drawer_rect.x + 1,
-            row: drawer_rect.y + 1,
-            modifiers: KeyModifiers::NONE,
-        });
+        state.transcript_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: drawer_rect.x + 1,
+                row: drawer_rect.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut NoopSink,
+        );
         assert_eq!(state.focus, FocusTarget::Pane(PaneId::Drawer));
 
-        state.transcript_mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: insp_rect.x + 1,
-            row: insp_rect.y + 1,
-            modifiers: KeyModifiers::NONE,
-        });
+        state.transcript_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: insp_rect.x + 1,
+                row: insp_rect.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut NoopSink,
+        );
         assert_eq!(state.focus, FocusTarget::Composer);
 
         // 4. Focus Drawer, then click InspectorBadge -> returns to Composer.
-        state.transcript_mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: drawer_rect.x + 1,
-            row: drawer_rect.y + 1,
-            modifiers: KeyModifiers::NONE,
-        });
+        state.transcript_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: drawer_rect.x + 1,
+                row: drawer_rect.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut NoopSink,
+        );
         assert_eq!(state.focus, FocusTarget::Pane(PaneId::Drawer));
 
         let badge_rect = state
@@ -1795,12 +1852,15 @@ mod tests {
                 crate::tui::inspector::InspectorBadgeAction::ToggleFollow,
             ))
             .expect("Inspector follow badge hitbox");
-        state.transcript_mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: badge_rect.x,
-            row: badge_rect.y,
-            modifiers: KeyModifiers::NONE,
-        });
+        state.transcript_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: badge_rect.x,
+                row: badge_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut NoopSink,
+        );
         assert_eq!(state.focus, FocusTarget::Composer);
     }
 

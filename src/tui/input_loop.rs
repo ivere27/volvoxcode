@@ -593,7 +593,7 @@ pub(super) fn handle_input(
                     height.into(),
                 );
             } else if !state.completion_mouse(mouse, sink) && !state.approval_mouse(mouse, sink) {
-                if let Some(text) = state.transcript_mouse(mouse) {
+                if let Some(text) = state.transcript_mouse(mouse, sink) {
                     state.copy_text(&text, true, sink);
                 }
             }
@@ -627,7 +627,7 @@ fn handle_key_event(
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     // Ctrl+O opens fullscreen Inspector overlay (works even with draft text in composer).
     if ctrl && !alt && matches!(key.code, KeyCode::Char('o' | 'O')) {
-        state.toggle_inspector_zoom();
+        state.toggle_inspector_zoom(sink);
         return Ok(false);
     }
     if !ctrl
@@ -692,11 +692,11 @@ fn handle_key_event(
                 return Ok(false);
             }
             KeyCode::Char('i' | 'I') => {
-                state.toggle_inspector_mode();
+                state.toggle_inspector_mode(sink);
                 return Ok(false);
             }
             KeyCode::Char('l' | 'L') => {
-                state.toggle_inspector_follow();
+                state.toggle_inspector_follow(sink);
                 return Ok(false);
             }
             KeyCode::Char('T') => {
@@ -870,7 +870,7 @@ fn handle_key_event(
                 && state.composer.completion.is_none()
                 && !state.tool_blocks.is_empty()
             {
-                state.select_prev_next_tool(false);
+                state.select_prev_next_tool(false, sink);
             } else {
                 state.composer.editor.left();
             }
@@ -882,7 +882,7 @@ fn handle_key_event(
                 && state.composer.completion.is_none()
                 && !state.tool_blocks.is_empty()
             {
-                state.select_prev_next_tool(true);
+                state.select_prev_next_tool(true, sink);
             } else {
                 state.composer.editor.right();
             }
