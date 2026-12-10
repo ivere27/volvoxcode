@@ -306,6 +306,89 @@ impl HistoryRequest {
     }
 }
 
+fn build_wiz_history_request(
+    base: &crate::url_lite::Url,
+    scope: &str,
+    at: &str,
+    bl: Option<&str>,
+    fsid: Option<&str>,
+) -> Result<HistoryRequest> {
+    if !is_gemini_origin(base) || account_scope(base).as_deref() != Some(scope) {
+        return Err(failure("history page switched origin or Google accounts"));
+    }
+    if at.trim().is_empty() {
+        return Err(failure("history request token is missing"));
+    }
+    let prefix = base.path().split("/app").next().unwrap_or("");
+    let mut url = base.clone();
+    url.set_path(&format!("{prefix}/_/BardChatUi/data/batchexecute"));
+    url.set_fragment(None);
+    let authuser = base
+        .query_pairs()
+        .find(|(key, _)| key == "authuser")
+        .map(|(_, value)| value.into_owned());
+    url.set_query(None);
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("rpcids", "MaZiqc");
+        qp.append_pair("source-path", base.path());
+        if let Some(bl) = bl.filter(|s| !s.is_empty()) {
+            qp.append_pair("bl", bl);
+        }
+        if let Some(fsid) = fsid.filter(|s| !s.is_empty()) {
+            qp.append_pair("f.sid", fsid);
+        }
+        if let Some(authuser) = authuser {
+            qp.append_pair("authuser", &authuser);
+        }
+        qp.append_pair("rt", "c");
+    }
+    let args = json!([
+        13,
+        null,
+        [null, null, 1, null, null, null, null, null, null, 1]
+    ]);
+    let f_req = json!([[["MaZiqc", args.to_string(), null, "generic"]]]).to_string();
+    let post = form_urlencoded::Serializer::new(String::new())
+        .append_pair("f.req", &f_req)
+        .append_pair("at", at)
+        .finish();
+    HistoryRequest {
+        url: url.to_string(),
+        post,
+    }
+    .page(None, scope)
+}
+
+fn wiz_history_request(
+    cdp: &mut CdpClient,
+    base: &crate::url_lite::Url,
+    scope: &str,
+) -> Result<Option<HistoryRequest>> {
+    let result = cdp
+        .call(
+            "Runtime.evaluate",
+            json!({
+                "expression": "({ready: document.readyState === 'complete', at: window.WIZ_global_data?.SNlM0e || null, bl: window.WIZ_global_data?.cfb2h || null, fsid: window.WIZ_global_data?.FdrFJe || null})",
+                "returnByValue": true
+            }),
+        )
+        .map_err(cdp_failure)?;
+    if result.get("exceptionDetails").is_some() {
+        return Ok(None);
+    }
+    let value = &result["result"]["value"];
+    if value["ready"] != true {
+        return Ok(None);
+    }
+    let Some(at) = value["at"].as_str().filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let bl = value["bl"].as_str();
+    let fsid = value["fsid"].as_str();
+    build_wiz_history_request(base, scope, at, bl, fsid).map(Some)
+}
+
 fn cached_request(cdp: &mut CdpClient, scope: &str) -> Result<Option<HistoryRequest>> {
     let result = cdp.call("Runtime.evaluate", json!({
         "expression": "({url: location.href, request: window.__volvoxcodeHistoryRequest || null})",
@@ -898,6 +981,33 @@ fn list_web_conversations_once_in_target(
                 return Ok(urls);
             }
         }
+        // Gemini's React/GraphQL UI hydrates initial conversations in SSR HTML
+        // instead of emitting a MaZiqc batchexecute call on page load. Once the
+        // sidebar is ready with no in-flight MaZiqc request, bootstrap the
+        // read-only MaZiqc request from WIZ_global_data and paginate via
+        // list_from_current_page.
+        if !waiting_for_nav
+            && !pagination.started
+            && pending.is_empty()
+            && value["state"] == "ready"
+        {
+            if let Some(base) = page_url.as_ref() {
+                if let Some(request) = wiz_history_request(&mut cdp, base, &initial_scope)? {
+                    let urls = list_from_current_page(
+                        &mut cdp,
+                        request.clone(),
+                        &initial_scope,
+                        &cancel,
+                        deadline,
+                    )?;
+                    cdp.call("Runtime.evaluate", json!({
+                        "expression":format!("window.__volvoxcodeHistoryRequest = {}; true", serde_json::to_string(&request).map_err(ServiceError::storage)?),
+                        "returnByValue":true
+                    })).map_err(cdp_failure)?;
+                    return Ok(urls);
+                }
+            }
+        }
         cancel.sleep_or_cancelled(Duration::from_millis(super::jitter_u64(90, 140)));
     }
 }
@@ -1310,6 +1420,39 @@ mod tests {
             ),
             Some("1".into())
         );
+    }
+
+    #[test]
+    fn wiz_history_request_preserves_account_scope_and_passes_validation() {
+        let base = crate::url_lite::Url::parse("https://gemini.google.com/app").unwrap();
+        let req = build_wiz_history_request(
+            &base,
+            "0",
+            "token123",
+            Some("boq_assistant-bard-web-server_1"),
+            Some("999"),
+        )
+        .unwrap();
+        let parsed = crate::url_lite::Url::parse(&req.url).unwrap();
+        assert_eq!(parsed.path(), "/_/BardChatUi/data/batchexecute");
+        assert_eq!(rpc_account_scope(&parsed).as_deref(), Some("0"));
+        assert_eq!(request_cursor(&req.post).unwrap(), None);
+
+        let u1 = crate::url_lite::Url::parse("https://gemini.google.com/u/1/app").unwrap();
+        let req_u1 = build_wiz_history_request(&u1, "1", "token123", None, None).unwrap();
+        let parsed_u1 = crate::url_lite::Url::parse(&req_u1.url).unwrap();
+        assert_eq!(parsed_u1.path(), "/u/1/_/BardChatUi/data/batchexecute");
+        assert_eq!(rpc_account_scope(&parsed_u1).as_deref(), Some("1"));
+
+        let auth2 =
+            crate::url_lite::Url::parse("https://gemini.google.com/app?authuser=2").unwrap();
+        let req_auth2 = build_wiz_history_request(&auth2, "2", "token123", None, None).unwrap();
+        let parsed_auth2 = crate::url_lite::Url::parse(&req_auth2.url).unwrap();
+        assert_eq!(parsed_auth2.path(), "/_/BardChatUi/data/batchexecute");
+        assert_eq!(rpc_account_scope(&parsed_auth2).as_deref(), Some("2"));
+
+        assert!(build_wiz_history_request(&u1, "0", "token123", None, None).is_err());
+        assert!(build_wiz_history_request(&base, "0", "   ", None, None).is_err());
     }
 
     #[test]
