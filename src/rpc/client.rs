@@ -1418,21 +1418,29 @@ mod tests {
 
     #[tokio::test]
     async fn refused_endpoint_includes_the_underlying_connection_error() {
-        // Bind a TCP socket without calling listen() and keep it alive for the
-        // duration of the connect attempt. Keeping the port reserved prevents
-        // parallel tests from claiming it and prevents Linux TCP self-connect
-        // (simultaneous open) from picking the same ephemeral port, while still
-        // rejecting incoming SYN packets with ConnectionRefused.
+        // On Linux/Windows, bind a TCP socket without calling listen() and keep
+        // it alive for the duration of the connect attempt: this prevents
+        // parallel tests from claiming the port and prevents Linux TCP
+        // self-connect (simultaneous open), while still rejecting incoming SYN
+        // packets with ConnectionRefused. On macOS (XNU), a bound-but-unlistening
+        // TCP socket silently drops incoming SYNs until connect_timeout instead
+        // of sending RST, so release it before connecting.
         let reserved = tokio::net::TcpSocket::new_v4().unwrap();
         reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let address = reserved.local_addr().unwrap();
+        let guard = if cfg!(target_os = "macos") {
+            drop(reserved);
+            None
+        } else {
+            Some(reserved)
+        };
         let origin = format!("http://{address}");
         let endpoint = format!("{origin}/private-path?token=private-query");
         let error = RpcClient::network(&endpoint, "private-token", None, None)
             .await
             .err()
             .unwrap();
-        drop(reserved);
+        drop(guard);
         assert_eq!(error.code, ErrorCode::TransportDisconnected);
         assert_eq!(error.stage, "connect");
         assert!(error.message.contains(&origin));
