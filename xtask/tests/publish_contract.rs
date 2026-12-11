@@ -1419,6 +1419,15 @@ fn release_ci_nightly_creates_initial_prerelease_and_rolls_existing_release() {
         handler: |args, _| {
             let strs: Vec<&str> = args.iter().map(String::as_str).collect();
             match strs.as_slice() {
+                ["gh", "api", "--hostname", "github.com", p]
+                    if p.ends_with("/git/ref/heads/master") =>
+                {
+                    Ok(ProcessOutput {
+                        status: 0,
+                        stdout: json!({"object": {"sha": sha}}).to_string(),
+                        stderr: String::new(),
+                    })
+                }
                 ["gh", "api", "--hostname", "github.com", p, "--paginate", "--slurp"]
                     if p.contains("/releases") =>
                 {
@@ -1508,6 +1517,15 @@ fn release_ci_nightly_creates_initial_prerelease_and_rolls_existing_release() {
         handler: |args, _| {
             let strs: Vec<&str> = args.iter().map(String::as_str).collect();
             match strs.as_slice() {
+                ["gh", "api", "--hostname", "github.com", p]
+                    if p.ends_with("/git/ref/heads/master") =>
+                {
+                    Ok(ProcessOutput {
+                        status: 0,
+                        stdout: json!({"object": {"sha": sha}}).to_string(),
+                        stderr: String::new(),
+                    })
+                }
                 ["gh", "api", "--hostname", "github.com", p, "--paginate", "--slurp"]
                     if p.contains("/releases") =>
                 {
@@ -1636,6 +1654,15 @@ fn release_ci_nightly_creates_initial_prerelease_and_rolls_existing_release() {
         handler: |args, _| {
             let strs: Vec<&str> = args.iter().map(String::as_str).collect();
             match strs.as_slice() {
+                ["gh", "api", "--hostname", "github.com", p]
+                    if p.ends_with("/git/ref/heads/master") =>
+                {
+                    Ok(ProcessOutput {
+                        status: 0,
+                        stdout: json!({"object": {"sha": sha}}).to_string(),
+                        stderr: String::new(),
+                    })
+                }
                 ["gh", "api", "--hostname", "github.com", p, "--paginate", "--slurp"]
                     if p.contains("/releases") =>
                 {
@@ -1673,5 +1700,75 @@ fn release_ci_nightly_creates_initial_prerelease_and_rolls_existing_release() {
     assert!(
         state_err.to_string().contains("nightly prerelease"),
         "{state_err}"
+    );
+
+    // Case 4: stale commit skips nightly update cleanly without overwriting newer master
+    let newer_head = "9999999888888877777776666666555555544444";
+    let stale_runner = MockRunner {
+        handler: |args, _| {
+            let strs: Vec<&str> = args.iter().map(String::as_str).collect();
+            match strs.as_slice() {
+                ["gh", "api", "--hostname", "github.com", p]
+                    if p.ends_with("/git/ref/heads/master") =>
+                {
+                    Ok(ProcessOutput {
+                        status: 0,
+                        stdout: json!({"object": {"sha": newer_head}}).to_string(),
+                        stderr: String::new(),
+                    })
+                }
+                _ => panic!("stale nightly run should not invoke further commands: {args:?}"),
+            }
+        },
+    };
+    out.clear();
+    err.clear();
+    assert_eq!(
+        run_ci_with_runner(&stale_runner, &f.root, &args, &mut out, &mut err),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
+    let skip_out = String::from_utf8(out).unwrap();
+    assert!(
+        skip_out.contains(
+            "Skipping nightly update: master has moved past abcdef1 (current HEAD: 9999999)."
+        ),
+        "unexpected stdout: {skip_out}"
+    );
+
+    // Case 5: invalid/short remote branch HEAD SHA fails cleanly
+    let bad_head_runner = MockRunner {
+        handler: |args, _| {
+            let strs: Vec<&str> = args.iter().map(String::as_str).collect();
+            match strs.as_slice() {
+                ["gh", "api", "--hostname", "github.com", p]
+                    if p.ends_with("/git/ref/heads/master") =>
+                {
+                    Ok(ProcessOutput {
+                        status: 0,
+                        stdout: json!({"object": {"sha": "abcdef1"}}).to_string(),
+                        stderr: String::new(),
+                    })
+                }
+                _ => panic!("invalid remote HEAD should not invoke further commands: {args:?}"),
+            }
+        },
+    };
+    let bad_head_err = publish_ci(
+        &bad_head_runner,
+        &f.root,
+        CiChannel::Nightly,
+        &plan,
+        &uploads,
+        sha,
+        &mut dummy_out,
+    )
+    .unwrap_err();
+    assert!(
+        bad_head_err
+            .to_string()
+            .contains("invalid master branch commit SHA"),
+        "{bad_head_err}"
     );
 }

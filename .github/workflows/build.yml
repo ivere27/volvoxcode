@@ -16,6 +16,10 @@ on:
 permissions:
   contents: read
 
+env:
+  VOLVOXCODE_GIT_HEAD: ${{ github.sha }}
+  VOLVOXCODE_BUILD_CHANNEL: ${{ startsWith(github.ref, 'refs/tags/v') && 'stable' || (github.ref == 'refs/heads/master' && 'nightly' || 'dev') }}
+
 jobs:
   preflight:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -36,11 +40,11 @@ jobs:
             exit 1
           fi
 
-  native:
+  test:
     needs: [preflight]
     if: ${{ !cancelled() && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped') }}
     concurrency:
-      group: ${{ github.workflow }}-native-${{ github.ref }}-${{ matrix.os }}-${{ matrix.target }}
+      group: ${{ github.workflow }}-test-${{ github.ref }}-${{ matrix.os }}-${{ matrix.target }}
       cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
     strategy:
       fail-fast: false
@@ -48,30 +52,21 @@ jobs:
         include:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            cross: false
-            package: true
-          - os: ubuntu-22.04
-            target: aarch64-unknown-linux-gnu
-            cross: true
-            package: true
+            package_inline: false
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            cross: false
-            package: false
+            package_inline: false
           - os: windows-2022
             target: x86_64-pc-windows-msvc
-            cross: false
-            package: true
+            package_inline: false
+          # Keep macOS on a single runner to avoid duplicate macos-15 runner issues;
+          # release packaging runs inline only on release events (master/tags/nightly dispatch).
           - os: macos-15
             target: aarch64-apple-darwin
             extra_target: x86_64-apple-darwin
-            cross: false
-            package: true
+            package_inline: true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
-    env:
-      VOLVOXCODE_GIT_HEAD: ${{ github.sha }}
-      VOLVOXCODE_BUILD_CHANNEL: ${{ startsWith(github.ref, 'refs/tags/v') && 'stable' || (github.ref == 'refs/heads/master' && 'nightly' || 'dev') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -81,7 +76,85 @@ jobs:
           targets: ${{ matrix.extra_target && format('{0},{1}', matrix.target, matrix.extra_target) || matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.extra_target && format('{0}-{1}-{2}', matrix.os, matrix.target, matrix.extra_target) || format('{0}-{1}', matrix.os, matrix.target) }}
+          key: ${{ matrix.extra_target && format('test-{0}-{1}-{2}', matrix.os, matrix.target, matrix.extra_target) || format('test-{0}-{1}', matrix.os, matrix.target) }}
+      - uses: arduino/setup-protoc@v3
+        with:
+          version: '29.3'
+          repo-token: ${{ github.token }}
+      - name: Install Linux sandbox test dependencies
+        if: ${{ runner.os == 'Linux' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+      - run: cargo run --locked -q -p xtask -- check
+      - run: cargo run --locked -q -p xtask -- test
+      - name: Enable inline release packaging
+        id: inline_package
+        if: >-
+          matrix.package_inline && (
+            (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))) ||
+            (github.event_name == 'workflow_dispatch' && inputs.release_nightly == true && github.ref == 'refs/heads/master')
+          )
+        shell: bash
+        run: echo "enabled=true" >> "${GITHUB_OUTPUT}"
+      - name: Package release archive
+        if: steps.inline_package.outputs.enabled == 'true'
+        run: cargo run --locked -q -p xtask -- package --target ${{ matrix.target }}
+      - name: Package extra cross-compiled release archive
+        if: steps.inline_package.outputs.enabled == 'true' && matrix.extra_target
+        run: cargo run --locked -q -p xtask -- package --target ${{ matrix.extra_target }}
+      - uses: actions/upload-artifact@v4
+        if: steps.inline_package.outputs.enabled == 'true'
+        with:
+          name: volvoxcode-${{ matrix.target }}
+          if-no-files-found: error
+          path: |
+            dist/volvoxcode-${{ matrix.target }}.zip
+            dist/volvoxcode-${{ matrix.target }}.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: steps.inline_package.outputs.enabled == 'true' && matrix.extra_target
+        with:
+          name: volvoxcode-${{ matrix.extra_target }}
+          if-no-files-found: error
+          path: |
+            dist/volvoxcode-${{ matrix.extra_target }}.zip
+            dist/volvoxcode-${{ matrix.extra_target }}.tar.gz
+
+  package:
+    needs: [preflight]
+    if: >-
+      !cancelled() &&
+      (needs.preflight.result == 'success' || needs.preflight.result == 'skipped') && (
+        (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))) ||
+        (github.event_name == 'workflow_dispatch' && inputs.release_nightly == true && github.ref == 'refs/heads/master')
+      )
+    concurrency:
+      group: ${{ github.workflow }}-package-${{ github.ref }}-${{ matrix.os }}-${{ matrix.target }}
+      cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            cross: false
+          - os: ubuntu-22.04
+            target: aarch64-unknown-linux-gnu
+            cross: true
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            cross: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.97.0'
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: package-${{ matrix.os }}-${{ matrix.target }}
       - uses: arduino/setup-protoc@v3
         with:
           version: '29.3'
@@ -91,45 +164,23 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
-      - name: Install Linux sandbox test dependencies
-        if: ${{ runner.os == 'Linux' && !matrix.cross }}
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap
-      - if: ${{ !matrix.cross }}
-        run: cargo run --locked -q -p xtask -- check
-      - if: ${{ !matrix.cross }}
-        run: cargo run --locked -q -p xtask -- test
       - name: Package release archive
-        if: matrix.package
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
         run: cargo run --locked -q -p xtask -- package --target ${{ matrix.target }}
-      - name: Package extra cross-compiled release archive
-        if: ${{ matrix.package && matrix.extra_target }}
-        run: cargo run --locked -q -p xtask -- package --target ${{ matrix.extra_target }}
       - uses: actions/upload-artifact@v4
-        if: matrix.package
         with:
           name: volvoxcode-${{ matrix.target }}
           if-no-files-found: error
           path: |
             dist/volvoxcode-${{ matrix.target }}.zip
             dist/volvoxcode-${{ matrix.target }}.tar.gz
-      - uses: actions/upload-artifact@v4
-        if: ${{ matrix.package && matrix.extra_target }}
-        with:
-          name: volvoxcode-${{ matrix.extra_target }}
-          if-no-files-found: error
-          path: |
-            dist/volvoxcode-${{ matrix.extra_target }}.zip
-            dist/volvoxcode-${{ matrix.extra_target }}.tar.gz
 
   release:
-    needs: [native, preflight]
+    needs: [test, package, preflight]
     concurrency:
       group: ${{ github.workflow }}-release-${{ startsWith(github.ref, 'refs/tags/') && github.ref || 'nightly' }}
       cancel-in-progress: false
@@ -138,7 +189,8 @@ jobs:
     # Explicitly assert the required status of every job listed in `needs`.
     if: >-
       !cancelled() &&
-      needs.native.result == 'success' &&
+      needs.test.result == 'success' &&
+      needs.package.result == 'success' &&
       (needs.preflight.result == 'success' || needs.preflight.result == 'skipped') && (
         (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))) ||
         (github.event_name == 'workflow_dispatch' && inputs.release_nightly == true && github.ref == 'refs/heads/master')
@@ -146,6 +198,8 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -162,9 +216,11 @@ jobs:
           path: release-dist
           merge-multiple: false
       - name: Publish rolling nightly pre-release
+        id: publish_nightly
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         run: |
-          cargo run --locked -q -p xtask -- release-ci \
+          set +e
+          output="$(cargo run --locked -q -p xtask -- release-ci \
             --channel nightly \
             --dist release-dist \
             --sha "${GITHUB_SHA}" \
@@ -172,7 +228,41 @@ jobs:
             --require-target aarch64-unknown-linux-gnu \
             --require-target x86_64-pc-windows-msvc \
             --require-target aarch64-apple-darwin \
-            --require-target x86_64-apple-darwin
+            --require-target x86_64-apple-darwin)"
+          status=$?
+          set -e
+          if [ -n "$output" ]; then
+            printf '%s\n' "$output"
+          fi
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+          if printf '%s\n' "$output" | grep -q '^Skipping nightly update:'; then
+            echo "skipped=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "skipped=false" >> "${GITHUB_OUTPUT}"
+          fi
+      - name: Validate versioned stable release
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          cargo run --locked -q -p xtask -- release-ci \
+            --channel stable \
+            --tag "${GITHUB_REF_NAME}" \
+            --dist release-dist \
+            --sha "${GITHUB_SHA}" \
+            --require-target x86_64-unknown-linux-gnu \
+            --require-target aarch64-unknown-linux-gnu \
+            --require-target x86_64-pc-windows-msvc \
+            --require-target aarch64-apple-darwin \
+            --require-target x86_64-apple-darwin \
+            --dry-run
+      - name: Attest release build provenance
+        if: ${{ startsWith(github.ref, 'refs/tags/v') || steps.publish_nightly.outputs.skipped == 'false' }}
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-dist/**/*.tar.gz
+            release-dist/**/*.zip
       - name: Publish versioned stable release
         if: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: |
