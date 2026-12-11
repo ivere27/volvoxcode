@@ -1169,6 +1169,7 @@ mod tests {
                         elapsed_ms: 350,
                         pruned: false,
                         cancelled: false,
+                        call_index: 0,
                     },
                 )),
             };

@@ -607,6 +607,14 @@ pub trait SessionServiceService: synurang_call::Service + 'static {
     ) -> impl synurang_call::ServiceFuture<Result<TimelinePage>>;
 
 
+    fn get_timeline_item(&self, context: Context,
+
+        request: TimelineItemRef,
+
+
+    ) -> impl synurang_call::ServiceFuture<Result<TimelineItem>>;
+
+
     fn subscribe_session(&self, context: Context,
 
         request: SubscribeSessionRequest,
@@ -928,6 +936,28 @@ pub fn register_session_service<S: SessionServiceService>(instance: &mut Instanc
 
 
                     let response = service.get_timeline(context,
+                        request).await?;
+                    responses.send(response).await
+
+                })
+            })?;
+    }
+
+    {
+        let service = service.clone();
+        instance.register("/volvox.v1.SessionService/GetTimelineItem",
+            false,
+            false,
+            move |context, requests, responses| {
+                let service = service.clone();
+                Box::pin(async move {
+                    let mut requests = requests.typed::<TimelineItemRef>();
+                    let responses = responses.typed::<TimelineItem>();
+
+                    let request = requests.one().await?;
+
+
+                    let response = service.get_timeline_item(context,
                         request).await?;
                     responses.send(response).await
 

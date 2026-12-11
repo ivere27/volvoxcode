@@ -781,6 +781,22 @@ impl SessionService for Fixture {
         Ok(Response::new(pb::TimelinePage { items, has_more }))
     }
 
+    async fn get_timeline_item(&self, r: Request<pb::TimelineItemRef>) -> Reply<pb::TimelineItem> {
+        self.api.authorize(r.metadata())?;
+        let req = r.into_inner();
+        let state = self.state.lock().unwrap();
+        let Some(entry) = state.sessions.get(&req.session_id) else {
+            return Err(Status::not_found("no session"));
+        };
+        entry
+            .items
+            .iter()
+            .find(|item| item.id == req.item_id)
+            .cloned()
+            .map(Response::new)
+            .ok_or_else(|| Status::not_found("no timeline item"))
+    }
+
     async fn subscribe_session(
         &self,
         r: Request<pb::SubscribeSessionRequest>,

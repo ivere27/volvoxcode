@@ -598,6 +598,60 @@ impl State {
                     Err(err) => self.error(&err.to_string()),
                 }
             }
+            (
+                RpcTag::TimelineItemDetail {
+                    session_id,
+                    block_id,
+                    item_idx,
+                    item_id,
+                    ..
+                },
+                Ok(RpcResponse::GetTimelineItem(tl_item)),
+            ) => {
+                let current_session = self
+                    .turn
+                    .active
+                    .as_deref()
+                    .or(self.session.conversation_id.as_deref());
+                if current_session != Some(session_id.as_str()) {
+                    return false;
+                }
+                if !self
+                    .tool_blocks
+                    .apply_hydrated_timeline_item(block_id, item_idx, &item_id, tl_item)
+                {
+                    return false;
+                }
+                self.dirty |= crate::tui::dirty::DirtyFlags::WORKSPACE;
+            }
+            (
+                RpcTag::TimelineItemDetail {
+                    session_id,
+                    block_id,
+                    item_idx,
+                    item_id,
+                    previous_state,
+                },
+                Err(_),
+            ) => {
+                let current_session = self
+                    .turn
+                    .active
+                    .as_deref()
+                    .or(self.session.conversation_id.as_deref());
+                if current_session != Some(session_id.as_str()) {
+                    return false;
+                }
+                if !self.tool_blocks.rollback_hydration(
+                    block_id,
+                    item_idx,
+                    &item_id,
+                    previous_state,
+                ) {
+                    return false;
+                }
+                self.dirty |= crate::tui::dirty::DirtyFlags::WORKSPACE;
+            }
             (RpcTag::ThoughtStats, Ok(RpcResponse::GetThoughtStats(stats))) => {
                 self.handle_thought_stats(codec::thought_stats_from(stats));
             }
@@ -718,6 +772,7 @@ impl State {
         self.reset_turn_metrics();
         self.turn.last_response.clear();
         self.clear_in_flight_turn();
+        self.tool_blocks.mark_turn_boundary();
         self.turn.started = Instant::now();
     }
 }

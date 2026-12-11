@@ -890,12 +890,15 @@ fn switch_provider_resets_scroll_anchor_and_selection() {
         .unwrap()
         .pane(crate::tui::layout::PaneId::Transcript)
         .unwrap();
-    state.transcript_mouse(event::MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: 0,
-        row: transcript_rect.y,
-        modifiers: KeyModifiers::NONE,
-    });
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: transcript_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut NoopSink,
+    );
     assert!(state.frame.selection.is_some());
     assert_eq!(state.scroll.offset, 8);
 

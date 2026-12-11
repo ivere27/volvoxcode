@@ -1035,12 +1035,15 @@ fn inspector_live_feed_and_bottom_space_expansion_fill_viewport() {
             crate::tui::inspector::InspectorBadgeAction::ToggleFollow,
         ))
         .expect("clickable Follow toggle");
-    state.transcript_mouse(event::MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: badge_rect.x,
-        row: badge_rect.y,
-        modifiers: KeyModifiers::NONE,
-    });
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: badge_rect.x,
+            row: badge_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut NoopSink,
+    );
     let block_id = painted.block_id;
     assert!(!state.tool_blocks.get(block_id).unwrap().follow_tool);
     let mut pinned_out = Vec::new();
@@ -1149,6 +1152,7 @@ fn inspector_resume_cjk_divider_alignment_and_menu_preview_revert() {
                     elapsed_ms: 12,
                     pruned: false,
                     cancelled: false,
+                    call_index: 0,
                 },
             )),
         },
@@ -1199,6 +1203,7 @@ fn inspector_resume_cjk_divider_alignment_and_menu_preview_revert() {
                     elapsed_ms: 0,
                     pruned: false,
                     cancelled: true,
+                    call_index: 0,
                 },
             )),
         },
@@ -1249,6 +1254,7 @@ fn inspector_resume_cjk_divider_alignment_and_menu_preview_revert() {
                     elapsed_ms: 25,
                     pruned: true,
                     cancelled: false,
+                    call_index: 0,
                 },
             )),
         },

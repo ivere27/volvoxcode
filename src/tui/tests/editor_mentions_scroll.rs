@@ -22,30 +22,47 @@ fn mouse_selection_uses_painted_scrolled_rows_and_excludes_composer_and_menus() 
         row,
         modifiers: KeyModifiers::NONE,
     };
-    state.transcript_mouse(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        0,
-        composer.y,
-    ));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), 0, composer.y),
+        &mut NoopSink,
+    );
     assert!(
         state.frame.selection.is_none(),
         "composer does not start a selection"
     );
-    state.transcript_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 2, top));
-    state.transcript_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 3, top + 1));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), 2, top),
+        &mut NoopSink,
+    );
+    state.transcript_mouse(
+        mouse(MouseEventKind::Drag(MouseButton::Left), 3, top + 1),
+        &mut NoopSink,
+    );
     state.log("new output while dragging");
     state.turn.stream = "new streamed text".into();
     assert_eq!(
-        state.transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 3, top + 1)),
+        state.transcript_mouse(
+            mouse(MouseEventKind::Up(MouseButton::Left), 3, top + 1),
+            &mut NoopSink
+        ),
         Some("sible first\nseco".into())
     );
     assert!(state.frame.selection.is_none());
-    state.transcript_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 2, top));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), 2, top),
+        &mut NoopSink,
+    );
     assert!(state
-        .transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 2, top))
+        .transcript_mouse(
+            mouse(MouseEventKind::Up(MouseButton::Left), 2, top),
+            &mut NoopSink
+        )
         .is_none());
     state.overlay = Some(Overlay::Picker(SimpleMenu::new("Menu", Vec::new(), 0)));
-    state.transcript_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 2, top));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), 2, top),
+        &mut NoopSink,
+    );
     assert!(state.frame.selection.is_none());
 }
 
@@ -71,15 +88,24 @@ fn double_click_selects_text_block_and_drag_extends_by_blocks() {
 
     // First click + release copies nothing, arms double-click.
     assert!(state
-        .transcript_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 8, top))
+        .transcript_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), 8, top),
+            &mut NoopSink
+        )
         .is_none());
     assert!(state
-        .transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 8, top))
+        .transcript_mouse(
+            mouse(MouseEventKind::Up(MouseButton::Left), 8, top),
+            &mut NoopSink
+        )
         .is_none());
 
     // Second click on `world_one` immediately selects the entire `world_one` block.
     assert!(state
-        .transcript_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 8, top))
+        .transcript_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), 8, top),
+            &mut NoopSink
+        )
         .is_none());
     assert_eq!(
         state.frame.selection.as_ref().and_then(|s| s.text()),
@@ -87,14 +113,20 @@ fn double_click_selects_text_block_and_drag_extends_by_blocks() {
     );
 
     // Dragging onto `two` extends the selection through the whole `two` block.
-    state.transcript_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 17, top));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Drag(MouseButton::Left), 17, top),
+        &mut NoopSink,
+    );
     assert_eq!(
         state.frame.selection.as_ref().and_then(|s| s.text()),
         Some("world_one two".into())
     );
 
     // Dragging backward onto `hello` extends to the start of `hello`.
-    state.transcript_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 2, top));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Drag(MouseButton::Left), 2, top),
+        &mut NoopSink,
+    );
     assert_eq!(
         state.frame.selection.as_ref().and_then(|s| s.text()),
         Some("hello world_one".into())
@@ -102,31 +134,64 @@ fn double_click_selects_text_block_and_drag_extends_by_blocks() {
 
     // Releasing copies the block-aligned selection.
     assert_eq!(
-        state.transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 2, top)),
+        state.transcript_mouse(
+            mouse(MouseEventKind::Up(MouseButton::Left), 2, top),
+            &mut NoopSink
+        ),
         Some("hello world_one".into())
     );
 
     // Double-click followed immediately by release (no drag) also copies that block.
-    state.transcript_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 2, top));
-    state.transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 2, top));
-    state.transcript_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 2, top));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), 2, top),
+        &mut NoopSink,
+    );
+    state.transcript_mouse(
+        mouse(MouseEventKind::Up(MouseButton::Left), 2, top),
+        &mut NoopSink,
+    );
+    state.transcript_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), 2, top),
+        &mut NoopSink,
+    );
     assert_eq!(
-        state.transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 2, top)),
+        state.transcript_mouse(
+            mouse(MouseEventKind::Up(MouseButton::Left), 2, top),
+            &mut NoopSink
+        ),
         Some("hello".into())
     );
 
     // Micro-drag/jitter during first click must not disarm double-click.
-    state.transcript_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 8, top));
-    state.transcript_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 9, top));
-    state.transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 9, top));
-    state.transcript_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 10, top));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), 8, top),
+        &mut NoopSink,
+    );
+    state.transcript_mouse(
+        mouse(MouseEventKind::Drag(MouseButton::Left), 9, top),
+        &mut NoopSink,
+    );
+    state.transcript_mouse(
+        mouse(MouseEventKind::Up(MouseButton::Left), 9, top),
+        &mut NoopSink,
+    );
+    state.transcript_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), 10, top),
+        &mut NoopSink,
+    );
     assert_eq!(
         state.frame.selection.as_ref().and_then(|s| s.text()),
         Some("world_one".into())
     );
-    state.transcript_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 17, top));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Drag(MouseButton::Left), 17, top),
+        &mut NoopSink,
+    );
     assert_eq!(
-        state.transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 17, top)),
+        state.transcript_mouse(
+            mouse(MouseEventKind::Up(MouseButton::Left), 17, top),
+            &mut NoopSink
+        ),
         Some("world_one two".into())
     );
 }
@@ -312,18 +377,24 @@ fn selection_render_uses_in_place_updates_without_full_screen_clear() {
     assert!(normal_str.contains("\x1b[1;1H\x1b[J"));
     assert!(!normal_str.contains("\x1b[2J"));
 
-    state.transcript_mouse(event::MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: 0,
-        row: 1,
-        modifiers: KeyModifiers::NONE,
-    });
-    state.transcript_mouse(event::MouseEvent {
-        kind: MouseEventKind::Drag(MouseButton::Left),
-        column: 4,
-        row: 1,
-        modifiers: KeyModifiers::NONE,
-    });
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut NoopSink,
+    );
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 4,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut NoopSink,
+    );
     assert!(state.frame.selection.is_some());
 
     let mut selection_frame = Vec::new();
@@ -569,16 +640,18 @@ fn drag_selection_autoscrolls_transcript_past_edges_and_survives_live_output() {
 
     // Anchor on the first visible line and drag below the transcript (into footer row).
     let first_visible = state.frame.transcript_start;
-    state.transcript_mouse(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        0,
-        transcript.y,
-    ));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), 0, transcript.y),
+        &mut NoopSink,
+    );
     assert_eq!(state.frame.selection_target, SelectionTarget::Transcript);
 
     // Dragging >= 2 rows past transcript end scrolls down by 2 lines immediately.
     let scroll_before = state.scroll.offset;
-    state.transcript_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 10, footer.y));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Drag(MouseButton::Left), 10, footer.y),
+        &mut NoopSink,
+    );
     assert_eq!(state.scroll.offset, scroll_before - 2);
 
     // Live output/streaming arriving mid-drag does not alter the snapshotted selection.
@@ -597,7 +670,10 @@ fn drag_selection_autoscrolls_transcript_past_edges_and_survives_live_output() {
     assert_eq!(state.scroll.offset, scroll_before - 7);
 
     let copied = state
-        .transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 10, footer.y))
+        .transcript_mouse(
+            mouse(MouseEventKind::Up(MouseButton::Left), 10, footer.y),
+            &mut NoopSink,
+        )
         .expect("copied multi-scroll selection");
     let copied_lines: Vec<&str> = copied.lines().collect();
     assert_eq!(
@@ -623,19 +699,31 @@ fn drag_selection_autoscrolls_transcript_past_edges_and_survives_live_output() {
         .pane(crate::tui::layout::PaneId::Transcript)
         .unwrap();
     assert_eq!(transcript.y, 0);
-    state.transcript_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 3));
-    state.transcript_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 5, 0));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), 0, 3),
+        &mut NoopSink,
+    );
+    state.transcript_mouse(
+        mouse(MouseEventKind::Drag(MouseButton::Left), 5, 0),
+        &mut NoopSink,
+    );
     assert_eq!(
         state.scroll.offset, 4,
         "arriving on row 0 must not jump scroll"
     );
-    state.transcript_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 8, 0));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Drag(MouseButton::Left), 8, 0),
+        &mut NoopSink,
+    );
     assert_eq!(
         state.scroll.offset, 4,
         "horizontal drag across row 0 must not scroll"
     );
     // Repeating the exact same top-edge cell scrolls up 1 line immediately.
-    state.transcript_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 8, 0));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Drag(MouseButton::Left), 8, 0),
+        &mut NoopSink,
+    );
     assert_eq!(state.scroll.offset, 5);
     // Dwell at row 0 also triggers upward autoscroll on timer tick.
     if let Some(drag) = state.frame.selection_drag.as_mut() {
@@ -645,7 +733,10 @@ fn drag_selection_autoscrolls_transcript_past_edges_and_survives_live_output() {
     assert!(state.tick_selection_autoscroll());
     assert_eq!(state.scroll.offset, 6);
     let top_copied = state
-        .transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 0, 0))
+        .transcript_mouse(
+            mouse(MouseEventKind::Up(MouseButton::Left), 0, 0),
+            &mut NoopSink,
+        )
         .expect("upward scrolled selection");
     assert_eq!(top_copied.lines().count(), 4 + (6 - 4));
 
@@ -660,14 +751,23 @@ fn drag_selection_autoscrolls_transcript_past_edges_and_survives_live_output() {
         .pane(crate::tui::layout::PaneId::Transcript)
         .unwrap();
     assert_eq!(transcript.y, 1);
-    state.transcript_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 2, 3));
-    state.transcript_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 0, 0));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), 2, 3),
+        &mut NoopSink,
+    );
+    state.transcript_mouse(
+        mouse(MouseEventKind::Drag(MouseButton::Left), 0, 0),
+        &mut NoopSink,
+    );
     assert_eq!(state.scroll.offset, 5);
     state.frame.selection_drag.as_mut().unwrap().last_autoscroll =
         Instant::now() - Duration::from_millis(80);
     assert!(state.tick_selection_autoscroll());
     assert_eq!(state.scroll.offset, 6);
-    state.transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 0, 0));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Up(MouseButton::Left), 0, 0),
+        &mut NoopSink,
+    );
 }
 
 #[test]
@@ -704,14 +804,16 @@ fn lower_ui_regions_are_independently_selectable_without_prompt_prefix() {
     assert_eq!(footer.h, 1);
 
     // 1. Composer multi-line selection strips "> " / "  " gutter and clamps on vertical drift.
-    state.transcript_mouse(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        0,
-        composer.y,
-    ));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), 0, composer.y),
+        &mut NoopSink,
+    );
     assert_eq!(state.frame.selection_target, SelectionTarget::Composer);
     // Drag down past composer into footer: clamps strictly inside composer band.
-    state.transcript_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 50, footer.y));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Drag(MouseButton::Left), 50, footer.y),
+        &mut NoopSink,
+    );
     let mut sel_frame = Vec::new();
     state
         .render_frame(&mut sel_frame, 100, 20)
@@ -739,37 +841,53 @@ fn lower_ui_regions_are_independently_selectable_without_prompt_prefix() {
         sel_bg
     );
     let copied_composer = state
-        .transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 50, footer.y))
+        .transcript_mouse(
+            mouse(MouseEventKind::Up(MouseButton::Left), 50, footer.y),
+            &mut NoopSink,
+        )
         .expect("copied composer text");
     assert_eq!(copied_composer, "prompt alpha\nprompt beta");
 
     // Double-click inside composer selects the word under the cursor without gutter offset bugs.
     // Column 2 is 'p' of "prompt", column 9 is 'a' of "alpha".
-    state.transcript_mouse(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        9,
-        composer.y,
-    ));
-    state.transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 9, composer.y));
-    state.transcript_mouse(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        9,
-        composer.y,
-    ));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), 9, composer.y),
+        &mut NoopSink,
+    );
+    state.transcript_mouse(
+        mouse(MouseEventKind::Up(MouseButton::Left), 9, composer.y),
+        &mut NoopSink,
+    );
+    state.transcript_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), 9, composer.y),
+        &mut NoopSink,
+    );
     assert_eq!(
         state
-            .transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 9, composer.y))
+            .transcript_mouse(
+                mouse(MouseEventKind::Up(MouseButton::Left), 9, composer.y),
+                &mut NoopSink
+            )
             .as_deref(),
         Some("alpha")
     );
 
     // 2. Footer (status bar) selection copies status text and clamps if dragged upward.
     let expected_footer = state.frame.renderer.grid_row_text(footer.y);
-    state.transcript_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, footer.y));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), 0, footer.y),
+        &mut NoopSink,
+    );
     assert_eq!(state.frame.selection_target, SelectionTarget::Footer);
-    state.transcript_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 12, footer.y));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Drag(MouseButton::Left), 12, footer.y),
+        &mut NoopSink,
+    );
     let copied_footer = state
-        .transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 12, footer.y))
+        .transcript_mouse(
+            mouse(MouseEventKind::Up(MouseButton::Left), 12, footer.y),
+            &mut NoopSink,
+        )
         .expect("copied footer slice");
     let expected_slice: String = expected_footer.chars().take(13).collect();
     assert_eq!(copied_footer, expected_slice);
@@ -778,9 +896,15 @@ fn lower_ui_regions_are_independently_selectable_without_prompt_prefix() {
     state.frame.clipboard_notice = None;
     state.render_frame(&mut out, 100, 20).expect("render_frame");
     let expected_hint = state.frame.renderer.grid_row_text(hint.y);
-    state.transcript_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 1, hint.y));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), 1, hint.y),
+        &mut NoopSink,
+    );
     assert_eq!(state.frame.selection_target, SelectionTarget::Hint);
-    state.transcript_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 9, hint.y));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Drag(MouseButton::Left), 9, hint.y),
+        &mut NoopSink,
+    );
     let mut hint_frame = Vec::new();
     state
         .render_frame(&mut hint_frame, 100, 20)
@@ -792,29 +916,29 @@ fn lower_ui_regions_are_independently_selectable_without_prompt_prefix() {
         .contains("Drag to select"));
     assert!(!String::from_utf8_lossy(&hint_frame).contains("Drag to select"));
     let copied_hint = state
-        .transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 9, hint.y))
+        .transcript_mouse(
+            mouse(MouseEventKind::Up(MouseButton::Left), 9, hint.y),
+            &mut NoopSink,
+        )
         .expect("copied hint text");
     let expected_hint_slice: String = expected_hint.chars().skip(1).take(9).collect();
     assert_eq!(copied_hint, expected_hint_slice);
 
     // 4. Subagents banner is also independently selectable.
-    state.transcript_mouse(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        0,
-        subagents.y,
-    ));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), 0, subagents.y),
+        &mut NoopSink,
+    );
     assert_eq!(state.frame.selection_target, SelectionTarget::Subagents);
-    state.transcript_mouse(mouse(
-        MouseEventKind::Drag(MouseButton::Left),
-        40,
-        subagents.y,
-    ));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Drag(MouseButton::Left), 40, subagents.y),
+        &mut NoopSink,
+    );
     let copied_subagent = state
-        .transcript_mouse(mouse(
-            MouseEventKind::Up(MouseButton::Left),
-            40,
-            subagents.y,
-        ))
+        .transcript_mouse(
+            mouse(MouseEventKind::Up(MouseButton::Left), 40, subagents.y),
+            &mut NoopSink,
+        )
         .expect("copied subagent row");
     assert!(copied_subagent.contains("worker"));
 
@@ -827,11 +951,10 @@ fn lower_ui_regions_are_independently_selectable_without_prompt_prefix() {
         .unwrap()
         .pane(crate::tui::layout::PaneId::Composer)
         .unwrap();
-    state.transcript_mouse(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        0,
-        composer.y,
-    ));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), 0, composer.y),
+        &mut NoopSink,
+    );
     assert!(state.frame.selection.is_none());
 
     // 6. Live transcript updates while a non-transcript region is selected still sync painted_all_transcript.
@@ -840,11 +963,10 @@ fn lower_ui_regions_are_independently_selectable_without_prompt_prefix() {
     let layout = state.frame.layout().unwrap().clone();
     let composer = layout.pane(crate::tui::layout::PaneId::Composer).unwrap();
     let transcript = layout.pane(crate::tui::layout::PaneId::Transcript).unwrap();
-    state.transcript_mouse(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        2,
-        composer.y,
-    ));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), 2, composer.y),
+        &mut NoopSink,
+    );
     assert_eq!(state.frame.selection_target, SelectionTarget::Composer);
     for i in 1..=30 {
         state.log(&format!("live-after-composer-{i:02}"));
@@ -857,13 +979,25 @@ fn lower_ui_regions_are_independently_selectable_without_prompt_prefix() {
         state.frame.transcript_start + usize::from(transcript.h)
     );
     // Release composer selection and immediately click last transcript row without an intervening render.
-    state.transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 2, composer.y));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Up(MouseButton::Left), 2, composer.y),
+        &mut NoopSink,
+    );
     let last_row = transcript.bottom() - 1;
-    state.transcript_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, last_row));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), 0, last_row),
+        &mut NoopSink,
+    );
     assert_eq!(state.frame.selection_target, SelectionTarget::Transcript);
-    state.transcript_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 30, last_row));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Drag(MouseButton::Left), 30, last_row),
+        &mut NoopSink,
+    );
     let copied_live = state
-        .transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 30, last_row))
+        .transcript_mouse(
+            mouse(MouseEventKind::Up(MouseButton::Left), 30, last_row),
+            &mut NoopSink,
+        )
         .expect("copied newly arrived transcript row");
     assert!(copied_live.contains("live-after-composer-30"));
 }
@@ -920,24 +1054,36 @@ fn scroll_bottom_button_appears_centered_when_scrolled_and_jumps_to_bottom_on_cl
     assert!(hint_text.contains("Copied 12 characters to clipboard."));
 
     // Clicking outside the button does not reset scroll.
-    state.transcript_mouse(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        btn_start - 1,
-        btn_row,
-    ));
-    state.transcript_mouse(mouse(
-        MouseEventKind::Up(MouseButton::Left),
-        btn_start - 1,
-        btn_row,
-    ));
+    state.transcript_mouse(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            btn_start - 1,
+            btn_row,
+        ),
+        &mut NoopSink,
+    );
+    state.transcript_mouse(
+        mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            btn_start - 1,
+            btn_row,
+        ),
+        &mut NoopSink,
+    );
     assert_eq!(state.scroll.offset, 8);
 
     // Clicking inside the button jumps immediately to bottom (`scroll = 0`) without selecting.
-    state.transcript_mouse(mouse(MouseEventKind::Down(MouseButton::Left), mid, btn_row));
+    state.transcript_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), mid, btn_row),
+        &mut NoopSink,
+    );
     assert_eq!(state.scroll.offset, 0);
     assert!(state.frame.selection.is_none());
     assert!(state
-        .transcript_mouse(mouse(MouseEventKind::Up(MouseButton::Left), mid, btn_row))
+        .transcript_mouse(
+            mouse(MouseEventKind::Up(MouseButton::Left), mid, btn_row),
+            &mut NoopSink
+        )
         .is_none());
 
     out.clear();
@@ -1905,12 +2051,15 @@ fn scrolled_viewport_selection_height_increase_syncs_scroll_and_anchor() {
         .unwrap()
         .pane(crate::tui::layout::PaneId::Transcript)
         .unwrap();
-    state.transcript_mouse(crossterm::event::MouseEvent {
-        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        column: 0,
-        row: transcript16.y,
-        modifiers: crossterm::event::KeyModifiers::empty(),
-    });
+    state.transcript_mouse(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 0,
+            row: transcript16.y,
+            modifiers: crossterm::event::KeyModifiers::empty(),
+        },
+        &mut NoopSink,
+    );
     assert!(state.frame.selection.is_some());
     assert_eq!(state.frame.selection_target, SelectionTarget::Transcript);
 
@@ -1952,12 +2101,15 @@ fn scrolled_viewport_selection_height_increase_syncs_scroll_and_anchor() {
 
     // 2. Full clamp to bottom scenario:
     // Start selection again and increase height to 46 (viewport >= total lines, max_scroll = 0).
-    state.transcript_mouse(crossterm::event::MouseEvent {
-        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        column: 0,
-        row: transcript35.y,
-        modifiers: crossterm::event::KeyModifiers::empty(),
-    });
+    state.transcript_mouse(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 0,
+            row: transcript35.y,
+            modifiers: crossterm::event::KeyModifiers::empty(),
+        },
+        &mut NoopSink,
+    );
     assert!(state.frame.selection.is_some());
     state
         .render_frame(&mut out, 80, 46)
@@ -2002,12 +2154,15 @@ fn submit_clears_active_selection() {
     assert_eq!(state.scroll.offset, 5);
     assert!(state.scroll.relative);
 
-    state.transcript_mouse(crossterm::event::MouseEvent {
-        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        column: 0,
-        row: transcript.y,
-        modifiers: crossterm::event::KeyModifiers::empty(),
-    });
+    state.transcript_mouse(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 0,
+            row: transcript.y,
+            modifiers: crossterm::event::KeyModifiers::empty(),
+        },
+        &mut NoopSink,
+    );
     assert!(state.frame.selection.is_some());
 
     state.turn.active = Some("active-run".into());
@@ -2034,12 +2189,15 @@ fn submit_clears_active_selection() {
     assert_eq!(state.scroll.offset, 4);
     assert!(state.scroll.relative);
 
-    state.transcript_mouse(crossterm::event::MouseEvent {
-        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        column: 0,
-        row: transcript.y,
-        modifiers: crossterm::event::KeyModifiers::empty(),
-    });
+    state.transcript_mouse(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 0,
+            row: transcript.y,
+            modifiers: crossterm::event::KeyModifiers::empty(),
+        },
+        &mut NoopSink,
+    );
     assert!(state.frame.selection.is_some());
 
     state.composer.editor.set("hello initial".into());
@@ -2214,12 +2372,15 @@ fn collapsed_height_clears_scroll_bottom_button() {
         .grid_row_text(hint.y)
         .contains("Jump to bottom"));
 
-    state.transcript_mouse(crossterm::event::MouseEvent {
-        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        column: btn_start,
-        row: btn_row,
-        modifiers: crossterm::event::KeyModifiers::empty(),
-    });
+    state.transcript_mouse(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: btn_start,
+            row: btn_row,
+            modifiers: crossterm::event::KeyModifiers::empty(),
+        },
+        &mut NoopSink,
+    );
     assert_eq!(state.scroll.offset, 10);
 }
 
@@ -2563,12 +2724,15 @@ fn mouse_drag_autoscroll_from_bottom_preserves_scroll_anchor_and_unread_badge() 
         .unwrap();
     let viewport = usize::from(transcript.h);
     // Click transcript while at bottom (`scroll == 0`) — anchor baseline must stay intact.
-    state.transcript_mouse(event::MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: 2,
-        row: transcript.y,
-        modifiers: KeyModifiers::NONE,
-    });
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 2,
+            row: transcript.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut NoopSink,
+    );
     assert!(state.frame.selection.is_some());
     assert_eq!(state.scroll.anchor_width, 80);
     assert_eq!(state.scroll.anchor_total_lines, 40);
@@ -2582,12 +2746,15 @@ fn mouse_drag_autoscroll_from_bottom_preserves_scroll_anchor_and_unread_badge() 
     for i in 41..=45 {
         state.log(&format!("entry-{i:02}-live"));
     }
-    state.transcript_mouse(event::MouseEvent {
-        kind: MouseEventKind::Up(MouseButton::Left),
-        column: 2,
-        row: transcript.y,
-        modifiers: KeyModifiers::NONE,
-    });
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 2,
+            row: transcript.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut NoopSink,
+    );
     assert!(state.frame.selection.is_none());
 
     // Rendering must apply the +5 delta to the dragged scroll offset and mark unread output.
@@ -2965,12 +3132,15 @@ fn question_mark_toggles_shortcuts_panel_supports_wide_narrow_layout_scroll_and_
     assert_eq!(state.shortcuts_scroll(), 0);
 
     // 6. Mouse clicks while shortcuts overlay is open do not select transcript underneath.
-    state.transcript_mouse(event::MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: 2,
-        row: 2,
-        modifiers: KeyModifiers::NONE,
-    });
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 2,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut NoopSink,
+    );
     assert!(state.frame.selection.is_none());
 
     // 7. `?`, `Esc`, and `q` all close the panel cleanly and reset scroll.

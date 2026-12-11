@@ -1,12 +1,16 @@
-use super::{FocusTarget, State};
-use crate::tui::{
-    dirty::DirtyFlags,
-    layout::{preset, InspectorMode, PaneId, Rect},
-    ui::overlay::Overlay,
+use super::{EffectSink, FocusTarget, State};
+use crate::{
+    rpc::{client::RpcRequest, pb},
+    tui::{
+        dirty::DirtyFlags,
+        layout::{preset, InspectorMode, PaneId, Rect},
+        ui::overlay::Overlay,
+        worker::{Command, RpcMode, RpcTag},
+    },
 };
 
 impl State {
-    pub(in crate::tui) fn toggle_inspector_mode(&mut self) {
+    pub(in crate::tui) fn toggle_inspector_mode(&mut self, sink: &mut dyn EffectSink) {
         let mut cfg = self.layout.inspector;
         if cfg.mode == InspectorMode::Off {
             cfg.mode = if self.inspector_last_active_mode == InspectorMode::Off {
@@ -19,9 +23,51 @@ impl State {
             cfg.mode = InspectorMode::Off;
         }
         self.apply_inspector_config(cfg, false);
+        if cfg.mode != InspectorMode::Off {
+            self.maybe_hydrate_selected_tool(sink);
+        }
     }
 
-    pub(in crate::tui) fn toggle_inspector_zoom(&mut self) {
+    pub(in crate::tui) fn maybe_hydrate_selected_tool(&mut self, sink: &mut dyn EffectSink) {
+        let Some(session_id) = self
+            .turn
+            .active
+            .as_deref()
+            .or(self.session.conversation_id.as_deref())
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let allow_collapsed =
+            self.is_inspector_zoom() || self.layout.inspector.mode == InspectorMode::Side;
+        let Some((block_id, item_idx, item_id, previous_state)) = self
+            .tool_blocks
+            .begin_hydration_for_focused(allow_collapsed)
+        else {
+            return;
+        };
+        self.dirty |= DirtyFlags::WORKSPACE;
+        self.send(
+            sink,
+            Command::Rpc {
+                tag: RpcTag::TimelineItemDetail {
+                    session_id: session_id.clone(),
+                    block_id,
+                    item_idx,
+                    item_id: item_id.clone(),
+                    previous_state,
+                },
+                req: Box::new(RpcRequest::GetTimelineItem(pb::TimelineItemRef {
+                    session_id,
+                    item_id,
+                })),
+                mode: RpcMode::Concurrent,
+            },
+        );
+    }
+
+    pub(in crate::tui) fn toggle_inspector_zoom(&mut self, sink: &mut dyn EffectSink) {
         if self.layout.zoomed_pane.is_some() {
             self.exit_zoom();
             self.dirty |= DirtyFlags::LAYOUT | DirtyFlags::WORKSPACE | DirtyFlags::HINT;
@@ -31,6 +77,9 @@ impl State {
                 self.layout.bump_rev();
                 self.clear_selection();
                 self.dirty |= DirtyFlags::LAYOUT | DirtyFlags::WORKSPACE | DirtyFlags::HINT;
+                if pane == PaneId::Inspector {
+                    self.maybe_hydrate_selected_tool(sink);
+                }
             }
         } else if self.tool_blocks.focused_block().is_some() {
             self.close_shortcuts();
@@ -40,6 +89,7 @@ impl State {
             self.inspector_zoom_scroll = 0;
             self.clear_selection();
             self.dirty |= DirtyFlags::LAYOUT | DirtyFlags::WORKSPACE | DirtyFlags::HINT;
+            self.maybe_hydrate_selected_tool(sink);
         } else {
             self.close_shortcuts();
         }
@@ -133,20 +183,28 @@ impl State {
         }
     }
 
-    pub(in crate::tui) fn select_prev_next_tool(&mut self, next: bool) -> bool {
+    pub(in crate::tui) fn select_prev_next_tool(
+        &mut self,
+        next: bool,
+        sink: &mut dyn EffectSink,
+    ) -> bool {
         let changed = self.tool_blocks.select_prev_next(next);
         if changed {
             self.set_inspector_zoom_scroll(0);
             self.dirty |= DirtyFlags::WORKSPACE;
         }
+        // Always attempt hydration even at boundaries / 1-tool blocks so a user pressing
+        // ←/→ after a failed RPC rollback can retry reloading the focused tool.
+        self.maybe_hydrate_selected_tool(sink);
         changed
     }
 
-    pub(in crate::tui) fn toggle_inspector_follow(&mut self) -> bool {
+    pub(in crate::tui) fn toggle_inspector_follow(&mut self, sink: &mut dyn EffectSink) -> bool {
         let changed = self.tool_blocks.toggle_follow();
         if changed {
             self.set_inspector_zoom_scroll(0);
             self.dirty |= DirtyFlags::WORKSPACE;
+            self.maybe_hydrate_selected_tool(sink);
         }
         changed
     }

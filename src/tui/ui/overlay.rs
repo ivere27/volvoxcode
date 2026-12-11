@@ -395,10 +395,10 @@ impl State {
             KeyCode::Esc => self.exit_zoom(),
             KeyCode::Char('o' | 'O') if ctrl && !alt => self.exit_zoom(),
             KeyCode::Left if !ctrl && !alt => {
-                self.select_prev_next_tool(false);
+                self.select_prev_next_tool(false, sink);
             }
             KeyCode::Right if !ctrl && !alt => {
-                self.select_prev_next_tool(true);
+                self.select_prev_next_tool(true, sink);
             }
             KeyCode::Up => self.scroll_zoom_overlay(true, 1, None),
             KeyCode::Down => self.scroll_zoom_overlay(false, 1, None),
@@ -407,10 +407,10 @@ impl State {
             KeyCode::Home => self.scroll_zoom_overlay(true, 0, Some(true)),
             KeyCode::End => self.scroll_zoom_overlay(false, 0, Some(false)),
             KeyCode::Char('f' | 'F' | 'l' | 'L') if !ctrl && !alt => {
-                self.toggle_inspector_follow();
+                self.toggle_inspector_follow(sink);
             }
             KeyCode::Char('l' | 'L') if alt && !ctrl => {
-                self.toggle_inspector_follow();
+                self.toggle_inspector_follow(sink);
             }
             KeyCode::Char(ch @ ('y' | 'Y' | 'n' | 'N' | 'a' | 'A'))
                 if !ctrl
@@ -497,7 +497,7 @@ impl State {
             }
             KeyCode::Char('c' | 'C') if ctrl => self.close_shortcuts(),
             KeyCode::Char('o' | 'O') if ctrl && !alt => {
-                self.toggle_inspector_zoom();
+                self.toggle_inspector_zoom(sink);
             }
             KeyCode::Up => self.scroll_shortcuts(true, 1, None),
             KeyCode::Down => self.scroll_shortcuts(false, 1, None),
@@ -682,12 +682,15 @@ mod tests {
         assert!(state.composer.editor.text.is_empty());
 
         // Mouse click does not select background transcript.
-        let sel = state.transcript_mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: 2,
-            row: 2,
-            modifiers: KeyModifiers::NONE,
-        });
+        let sel = state.transcript_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 2,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut tx,
+        );
         assert!(sel.is_none());
         assert!(state.frame.selection.is_none());
     }

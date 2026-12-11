@@ -35,6 +35,22 @@ use std::{
     time::Instant,
 };
 
+/// Maximum byte length carried inline by ephemeral `pb::ToolFinished` events.
+/// Outputs larger than this are truncated at a UTF-8 char boundary with `output_truncated = true`;
+/// the full output remains durably stored in the committed `TimelineItem::ToolExecution`.
+pub(crate) const TOOL_FINISHED_MAX_BYTES: usize = 64 * 1024;
+
+pub(crate) fn truncate_tool_finished_output(output: &str) -> (String, bool) {
+    if output.len() <= TOOL_FINISHED_MAX_BYTES {
+        return (output.to_string(), false);
+    }
+    let mut end = TOOL_FINISHED_MAX_BYTES;
+    while end > 0 && !output.is_char_boundary(end) {
+        end -= 1;
+    }
+    (output[..end].to_string(), true)
+}
+
 /// Controls how the provider backend manages its underlying remote session/tab lifecycle
 /// (strictly orthogonal to `Session.temporary` remote chat privacy).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1179,6 +1195,7 @@ impl SessionOrchestrator {
                 elapsed_ms,
                 ..
             } => {
+                let (output, output_truncated) = truncate_tool_finished_output(&output);
                 bus.publish(pb::SessionEvent {
                     session_id: ses_id.clone(),
                     seq: 0,
@@ -1188,8 +1205,9 @@ impl SessionOrchestrator {
                         run_id: r_id.clone(),
                         call_id: format!("s{step}_c{index}"),
                         ok,
-                        output_preview: output.chars().take(500).collect(),
+                        output,
                         elapsed_ms,
+                        output_truncated,
                     })),
                 });
             }
@@ -1489,6 +1507,7 @@ impl SessionOrchestrator {
                             elapsed_ms,
                             pruned: false,
                             cancelled,
+                            call_index: idx as u32,
                         },
                     )),
                 })?;
@@ -2159,5 +2178,22 @@ mod approval_bridge_tests {
             .evaluate_batch(&[shell_call])
             .prompt_indices
             .is_empty());
+    }
+
+    #[test]
+    fn tool_finished_output_delivers_full_up_to_64kib_and_truncates_on_utf8_boundary() {
+        let twelve_k = "line\n".repeat(2_400); // 12,000 bytes
+        let (out, trunc) = truncate_tool_finished_output(&twelve_k);
+        assert!(!trunc);
+        assert_eq!(out, twelve_k);
+
+        // Multi-byte UTF-8 (3 bytes per Korean char) exceeding 64 KiB
+        let big_korean = "가".repeat(30_000); // 90,000 bytes > 65,536
+        let (out, trunc) = truncate_tool_finished_output(&big_korean);
+        assert!(trunc);
+        assert!(out.len() <= TOOL_FINISHED_MAX_BYTES);
+        assert!(out.len() >= TOOL_FINISHED_MAX_BYTES - 3);
+        assert!(out.is_char_boundary(out.len()));
+        assert!(big_korean.starts_with(&out));
     }
 }

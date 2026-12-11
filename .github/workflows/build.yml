@@ -64,11 +64,8 @@ jobs:
             package: true
           - os: macos-15
             target: aarch64-apple-darwin
+            extra_target: x86_64-apple-darwin
             cross: false
-            package: true
-          - os: macos-15
-            target: x86_64-apple-darwin
-            cross: true
             package: true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
@@ -81,10 +78,10 @@ jobs:
         with:
           toolchain: '1.97.0'
           components: rustfmt, clippy
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.extra_target && format('{0},{1}', matrix.target, matrix.extra_target) || matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.os }}-${{ matrix.target }}
+          key: ${{ matrix.extra_target && format('{0}-{1}-{2}', matrix.os, matrix.target, matrix.extra_target) || format('{0}-{1}', matrix.os, matrix.target) }}
       - uses: arduino/setup-protoc@v3
         with:
           version: '29.3'
@@ -111,14 +108,25 @@ jobs:
           CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
         run: cargo run --locked -q -p xtask -- package --target ${{ matrix.target }}
+      - name: Package extra cross-compiled release archive
+        if: ${{ matrix.package && matrix.extra_target }}
+        run: cargo run --locked -q -p xtask -- package --target ${{ matrix.extra_target }}
       - uses: actions/upload-artifact@v4
         if: matrix.package
         with:
           name: volvoxcode-${{ matrix.target }}
           if-no-files-found: error
           path: |
-            dist/*.zip
-            dist/*.tar.gz
+            dist/volvoxcode-${{ matrix.target }}.zip
+            dist/volvoxcode-${{ matrix.target }}.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: ${{ matrix.package && matrix.extra_target }}
+        with:
+          name: volvoxcode-${{ matrix.extra_target }}
+          if-no-files-found: error
+          path: |
+            dist/volvoxcode-${{ matrix.extra_target }}.zip
+            dist/volvoxcode-${{ matrix.extra_target }}.tar.gz
 
   release:
     needs: [native, preflight]

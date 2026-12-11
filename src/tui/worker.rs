@@ -99,6 +99,13 @@ pub(in crate::tui) enum RpcTag {
     },
     BrowserControl,
     ThoughtDetail,
+    TimelineItemDetail {
+        session_id: String,
+        block_id: crate::tui::inspector::BlockId,
+        item_idx: usize,
+        item_id: String,
+        previous_state: crate::tui::inspector::PayloadState,
+    },
     ThoughtStats,
     ThoughtsPruned,
     SyncSessionPolicy {

@@ -155,6 +155,7 @@ pub enum RestoredActivity {
         thinking_ms: u64,
     },
     Tool {
+        timeline_item_id: String,
         step: usize,
         index: usize,
         tool: String,
@@ -351,6 +352,7 @@ pub fn reconstruct_session(
                 let args =
                     serde_json::from_str::<Value>(&tool.args_json).unwrap_or_else(|_| json!({}));
                 turns[idx].activities.push(RestoredActivity::Tool {
+                    timeline_item_id: item.id,
                     step,
                     index: tool_index,
                     tool: tool.tool_name,
@@ -580,6 +582,7 @@ mod tests {
                         elapsed_ms: 12,
                         pruned: false,
                         cancelled: false,
+                        call_index: 0,
                     },
                 )),
             },
@@ -601,6 +604,7 @@ mod tests {
                         elapsed_ms: 30,
                         pruned: true,
                         cancelled: false,
+                        call_index: 1,
                     },
                 )),
             },
@@ -688,6 +692,7 @@ mod tests {
                         elapsed_ms: 0,
                         pruned: false,
                         cancelled: true,
+                        call_index: 0,
                     },
                 )),
             },
@@ -978,6 +983,7 @@ mod tests {
                         elapsed_ms: 5,
                         pruned: false,
                         cancelled: false,
+                        call_index: 0,
                     },
                 )),
             },
@@ -999,6 +1005,7 @@ mod tests {
                         elapsed_ms: 6,
                         pruned: false,
                         cancelled: false,
+                        call_index: 0,
                     },
                 )),
             },

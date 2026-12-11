@@ -1471,9 +1471,21 @@ impl WebChatTab {
 
     fn verify_inserted_input(&mut self, prompt: &str, timeout: Duration) -> Result<(), String> {
         let input_ready = (Instant::now() + timeout).min(self.deadline);
+        let mut last_err: Option<String> = None;
         loop {
             self.cancel.check()?;
-            let snapshot = self.action("read_input", json!({}))?;
+            let snapshot = match self.action("read_input", json!({})) {
+                Ok(snapshot) => snapshot,
+                Err(action_err) => {
+                    self.cancel.check()?;
+                    if let Some(mismatch) = last_err {
+                        if Instant::now() >= input_ready {
+                            return Err(mismatch);
+                        }
+                    }
+                    return Err(action_err);
+                }
+            };
             let actual = snapshot["text"].as_str().unwrap_or("");
             let editor_found = snapshot["editor_found"].as_bool().unwrap_or(false);
             match crate::human_input::verify_inserted_prompt(prompt, actual, editor_found) {
@@ -1498,6 +1510,7 @@ impl WebChatTab {
                     if Instant::now() >= input_ready {
                         return Err(err);
                     }
+                    last_err = Some(err);
                 }
             }
         }

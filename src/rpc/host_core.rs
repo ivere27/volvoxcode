@@ -364,6 +364,15 @@ impl Host {
                 caller.require_workspace_access(&session.workspace_id)?;
                 self.core.store.get_timeline(&req)?.encode_to_vec()
             }
+            "/volvox.v1.SessionService/GetTimelineItem" => {
+                let req: pb::TimelineItemRef = decode(bytes)?;
+                let session = self.core.store.get_session(&req.session_id)?;
+                caller.require_workspace_access(&session.workspace_id)?;
+                self.core
+                    .store
+                    .get_timeline_item(&req.session_id, &req.item_id)?
+                    .encode_to_vec()
+            }
 
             // =================================================================
             // InteractionService

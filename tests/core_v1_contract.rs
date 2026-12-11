@@ -2535,3 +2535,155 @@ async fn web_session_omits_system_prompt_when_digest_matches_and_resends_on_chan
         assert!(body.contains("Fourth turn after session reset"));
     }
 }
+
+#[tokio::test]
+async fn session_service_get_timeline_item_lookup_not_found_and_permission_denied() {
+    use prost::Message;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let svc = Service::new(store.clone(), Arc::new(WebBackend::new(store.clone()))).unwrap();
+    let host = Host::with_service(svc, None, "test-hydrate", None).unwrap();
+
+    let ws_a = host
+        .core
+        .create_workspace(
+            &CallerIdentity::LocalOwner,
+            pb::CreateWorkspaceRequest {
+                name: "WS-A".into(),
+                kind: pb::WorkspaceKind::Coding as i32,
+                description: String::new(),
+                root_path: None,
+                default_profile_id: "coding".into(),
+                default_model: None,
+                policy_override: None,
+                instructions: String::new(),
+            },
+        )
+        .unwrap();
+    let ws_b = host
+        .core
+        .create_workspace(
+            &CallerIdentity::LocalOwner,
+            pb::CreateWorkspaceRequest {
+                name: "WS-B".into(),
+                kind: pb::WorkspaceKind::Coding as i32,
+                description: String::new(),
+                root_path: None,
+                default_profile_id: "coding".into(),
+                default_model: None,
+                policy_override: None,
+                instructions: String::new(),
+            },
+        )
+        .unwrap();
+    let session = host
+        .core
+        .create_session(
+            &CallerIdentity::LocalOwner,
+            pb::CreateSessionRequest {
+                workspace_id: ws_a.id.clone(),
+                title: Some("Hydration test".into()),
+                profile_id: Some("coding".into()),
+                model: None,
+                isolation: pb::SessionIsolation::SharedDir as i32,
+                policy_override: None,
+                temporary: false,
+            },
+        )
+        .unwrap();
+
+    let full_output = "full_tool_output_".repeat(1_000);
+    let stored = store
+        .append_timeline_item(pb::TimelineItem {
+            id: String::new(),
+            session_id: session.id.clone(),
+            seq: 0,
+            run_id: None,
+            created_at_ms: 100,
+            body: Some(pb::timeline_item::Body::ToolExecution(
+                pb::ToolExecutionItem {
+                    step: 1,
+                    call_id: "toolu_abc".into(),
+                    tool_name: "read_file".into(),
+                    args_json: r#"{"path":"src/main.rs"}"#.into(),
+                    ok: true,
+                    output: full_output.clone(),
+                    artifacts: vec![],
+                    elapsed_ms: 42,
+                    pruned: false,
+                    cancelled: false,
+                    call_index: 2,
+                },
+            )),
+        })
+        .unwrap();
+
+    // 1. Happy path via Host GetTimelineItem
+    let req_bytes = pb::TimelineItemRef {
+        session_id: session.id.clone(),
+        item_id: stored.id.clone(),
+    }
+    .encode_to_vec();
+    let resp_bytes = host
+        .dispatch_as(
+            &CallerIdentity::LocalOwner,
+            "/volvox.v1.SessionService/GetTimelineItem",
+            req_bytes.clone(),
+        )
+        .await
+        .unwrap();
+    let fetched = pb::TimelineItem::decode(resp_bytes.as_slice()).unwrap();
+    assert_eq!(fetched.id, stored.id);
+    match fetched.body {
+        Some(pb::timeline_item::Body::ToolExecution(exec)) => {
+            assert_eq!(exec.output, full_output);
+            assert_eq!(exec.call_index, 2);
+            assert_eq!(exec.call_id, "toolu_abc");
+        }
+        other => panic!("expected ToolExecution, got {other:?}"),
+    }
+
+    // 2. Missing item_id -> NotFound
+    let missing_bytes = pb::TimelineItemRef {
+        session_id: session.id.clone(),
+        item_id: "nonexistent_item".into(),
+    }
+    .encode_to_vec();
+    let err = host
+        .dispatch_as(
+            &CallerIdentity::LocalOwner,
+            "/volvox.v1.SessionService/GetTimelineItem",
+            missing_bytes,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, volvoxcode::domain::ErrorCode::NotFound);
+
+    // 3. Principal scoped only to WS-B -> PermissionDenied on WS-A session
+    let created = store
+        .create_principal(pb::CreatePrincipalRequest {
+            kind: pb::PrincipalKind::PairedDevice as i32,
+            label: "WS-B only".into(),
+            scopes: Some(pb::PrincipalScopes {
+                workspace_ids: vec![ws_b.id.clone()],
+                allow_all_workspaces: false,
+                allow_approvals: false,
+                allow_admin: false,
+            }),
+        })
+        .unwrap();
+    let verified = store
+        .verify_principal_token(&created.bearer_token)
+        .unwrap()
+        .unwrap();
+    let err = host
+        .dispatch_as(
+            &CallerIdentity::Principal(verified),
+            "/volvox.v1.SessionService/GetTimelineItem",
+            req_bytes,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, volvoxcode::domain::ErrorCode::PermissionDenied);
+}

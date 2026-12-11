@@ -1284,6 +1284,26 @@ impl Store {
         Ok(pb::TimelinePage { items, has_more })
     }
 
+    pub fn get_timeline_item(&self, session_id: &str, item_id: &str) -> Result<pb::TimelineItem> {
+        let conn = self.lock_conn();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM timeline_items
+                 WHERE session_id = ?1 AND id = ?2
+                 LIMIT 1",
+                params![session_id, item_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(ServiceError::storage)?;
+        let raw = raw.ok_or_else(|| {
+            ServiceError::not_found(format!(
+                "timeline item not found: session={session_id} item={item_id}"
+            ))
+        })?;
+        serde_json::from_str(&raw).map_err(ServiceError::storage)
+    }
+
     // =========================================================================
     // Runs
     // =========================================================================

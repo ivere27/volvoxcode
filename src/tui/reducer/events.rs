@@ -344,6 +344,11 @@ impl State {
                     }
                 }
             }
+            Some(pb::timeline_item::Body::ToolExecution(exec)) => {
+                if self.tool_blocks.attach_timeline_item(item.id, &exec) {
+                    self.dirty |= crate::tui::dirty::DirtyFlags::WORKSPACE;
+                }
+            }
             Some(pb::timeline_item::Body::SystemNotice(n)) if !n.message.is_empty() => {
                 self.log_warning(&n.message);
             }
@@ -633,7 +638,8 @@ impl State {
             index,
             &tool,
             t.ok,
-            t.output_preview.clone(),
+            t.output.clone(),
+            t.output_truncated,
             t.elapsed_ms,
         );
         if self.debug.level >= 2 {
@@ -642,10 +648,19 @@ impl State {
                 if t.ok { "ok" } else { "err" },
                 t.elapsed_ms
             );
-            if t.output_preview.is_empty() {
+            if t.output.is_empty() {
                 self.log_debug("tool_done", &header);
             } else {
-                self.log_debug_block("tool_done", &header, &t.output_preview);
+                const DEBUG_TOOL_OUTPUT_MAX_CHARS: usize = 1_000;
+                let preview = match t.output.char_indices().nth(DEBUG_TOOL_OUTPUT_MAX_CHARS) {
+                    Some((cut, _)) => format!(
+                        "{}\n… (truncated in -vv log; {} bytes total)",
+                        &t.output[..cut],
+                        t.output.len()
+                    ),
+                    None => t.output.clone(),
+                };
+                self.log_debug_block("tool_done", &header, &preview);
             }
         } else if self.debug.level == 1 {
             self.log_debug(
