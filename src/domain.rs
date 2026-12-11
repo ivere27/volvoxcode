@@ -1684,8 +1684,8 @@ mod path_tests {
     #[test]
     fn strip_windows_verbatim_prefix_handles_drive_unc_and_edge_cases() {
         assert_eq!(
-            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\egnes\.volvoxcode")),
-            PathBuf::from(r"C:\Users\egnes\.volvoxcode")
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\user\.volvoxcode")),
+            PathBuf::from(r"C:\Users\user\.volvoxcode")
         );
         assert_eq!(
             strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:")),
@@ -1708,12 +1708,12 @@ mod path_tests {
             PathBuf::from(r"\\?\Volume{1234-5678}\data")
         );
         assert_eq!(
-            strip_windows_verbatim_prefix(PathBuf::from(r"C:\Users\egnes")),
-            PathBuf::from(r"C:\Users\egnes")
+            strip_windows_verbatim_prefix(PathBuf::from(r"C:\Users\user")),
+            PathBuf::from(r"C:\Users\user")
         );
         assert_eq!(
-            strip_windows_verbatim_prefix(PathBuf::from("/home/egnes/.volvoxcode")),
-            PathBuf::from("/home/egnes/.volvoxcode")
+            strip_windows_verbatim_prefix(PathBuf::from("/home/user/.volvoxcode")),
+            PathBuf::from("/home/user/.volvoxcode")
         );
     }
 }

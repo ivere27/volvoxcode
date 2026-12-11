@@ -1409,20 +1409,20 @@ fn clip_path_left_preserves_trailing_components_and_handles_unicode() {
 
     // Fits without truncation.
     assert_eq!(
-        clip_path_left("~/hynix/open/volvoxcode", 32),
-        "~/hynix/open/volvoxcode"
+        clip_path_left("~/repos/open/volvoxcode", 32),
+        "~/repos/open/volvoxcode"
     );
     // Aligns to path separator boundary so directory names stay intact.
     assert_eq!(
-        clip_path_left("~/hynix/open/volvoxcode", 18),
+        clip_path_left("~/repos/open/volvoxcode", 18),
         "…/open/volvoxcode"
     );
     assert_eq!(
-        clip_path_left("~/hynix/open/volvoxcode", 14),
+        clip_path_left("~/repos/open/volvoxcode", 14),
         "…/volvoxcode"
     );
     // When even the final component doesn't fit with `…/`, keep the trailing chars.
-    assert_eq!(clip_path_left("~/hynix/open/volvoxcode", 8), "…voxcode");
+    assert_eq!(clip_path_left("~/repos/open/volvoxcode", 8), "…voxcode");
     // Handles Windows backslashes and wide CJK characters without exceeding budget.
     assert_eq!(
         clip_path_left(r"C:\Users\dev\projects\volvoxcode", 18),
