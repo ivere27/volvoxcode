@@ -1001,6 +1001,27 @@ fn nightly_release_commands(
     }
 }
 
+fn remote_branch_head(runner: &dyn Runner, root: &Path) -> Result<String, PublishError> {
+    let remote = api(
+        runner,
+        &format!("repos/{REPOSITORY}/git/ref/heads/{BRANCH}"),
+        root,
+        false,
+    )?;
+    let sha = remote
+        .get("object")
+        .and_then(|o| o.get("sha"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if sha.len() != 40 || !is_valid_commit_sha(&sha) {
+        return Err(PublishError::new(format!(
+            "GitHub returned an invalid {BRANCH} branch commit SHA"
+        )));
+    }
+    Ok(sha)
+}
+
 fn update_nightly_git_ref(runner: &dyn Runner, root: &Path, sha: &str) -> Result<(), PublishError> {
     let refs = api(
         runner,
@@ -1067,6 +1088,19 @@ pub fn publish_ci(
         ));
     }
     let sha_lower = sha.to_ascii_lowercase();
+    if matches!(channel, CiChannel::Nightly) {
+        let remote_head = remote_branch_head(runner, root)?;
+        if !remote_head.starts_with(&sha_lower) {
+            let short_sha = sha_lower.get(..7).unwrap_or(&sha_lower);
+            let short_head = remote_head.get(..7).unwrap_or(&remote_head);
+            // NOTE: `.github/workflows/build.yml` matches this exact prefix to skip provenance attestation.
+            let _ = writeln!(
+                out,
+                "Skipping nightly update: {BRANCH} has moved past {short_sha} (current HEAD: {short_head})."
+            );
+            return Ok(());
+        }
+    }
     let (_temp, staged) = stage_uploads(uploads, &plan.assets)?;
     match channel {
         CiChannel::Stable => {

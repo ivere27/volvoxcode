@@ -4,8 +4,8 @@
 
 [Build, test, and release](../.github/workflows/build.yml) builds, tests, and packages Linux (`x86_64`, `aarch64` on Ubuntu 22.04 for glibc 2.35+ compatibility, plus native `ubuntu-24.04-arm` verification), Windows (`x86_64` MSVC), and macOS (`aarch64`, `x86_64`):
 
-- **Pull requests & non-master branches**: built as `X.Y.Z-dev` (`VOLVOXCODE_BUILD_CHANNEL=dev`); run checks, tests, and package validation only.
-- **`master` push**: built as `X.Y.Z-nightly` (`VOLVOXCODE_BUILD_CHANNEL=nightly`) and updates the rolling `nightly` pre-release (`tag: nightly`, `prerelease: true`), replacing platform archives with the latest verified build without changing `latest`. Right after cutting a stable tag, bump `[package].version` in `Cargo.toml` and `xtask/Cargo.toml` to the next target version so `master` nightlies sort as pre-releases ahead of the last stable (`X.Y.Z-nightly < X.Y.Z`).
+- **Pull requests & non-master branches**: built as `X.Y.Z-dev` (`VOLVOXCODE_BUILD_CHANNEL=dev`); run checks and tests only (release packaging is skipped).
+- **`master` push**: built as `X.Y.Z-nightly` (`VOLVOXCODE_BUILD_CHANNEL=nightly`) and updates the rolling `nightly` pre-release (`tag: nightly`, `prerelease: true`), replacing platform archives with the latest verified build without changing `latest`. If `master` has moved to a newer commit before the release job publishes, the stale run skips updating `nightly` cleanly instead of overwriting it. Right after cutting a stable tag, bump `[package].version` in `Cargo.toml` and `xtask/Cargo.toml` to the next target version so `master` nightlies sort as pre-releases ahead of the last stable (`X.Y.Z-nightly < X.Y.Z`).
 - **Version tag push (`vX.Y.Z`)**: verify `[package].version` in `Cargo.toml` (and `xtask/Cargo.toml`) matches `X.Y.Z` on `master`, then push only that tag (built as clean `X.Y.Z` with `VOLVOXCODE_BUILD_CHANNEL=stable`):
 
 ```sh
@@ -14,7 +14,7 @@ git tag v1.0.0 && git push origin v1.0.0
 
 Push the specific tag rather than `git push --tags` so local copies of the moving `nightly` tag never conflict or get pushed.
 
-The tag workflow verifies that `vX.Y.Z` matches `Cargo.toml`, validates all platform archives, creates a draft release, verifies uploaded sizes and GitHub SHA-256 digests, and publishes it as the latest stable release. Because GitHub Actions injects `VOLVOXCODE_BUILD_CHANNEL`, public `stable` (`X.Y.Z`) and `nightly` (`X.Y.Z-nightly`) binaries come transparently from clean CI runs while local/source builds default to `X.Y.Z-dev`.
+The release workflow verifies that `vX.Y.Z` matches `Cargo.toml` (for tags), validates all platform archives, verifies uploaded sizes and GitHub SHA-256 digests, publishes the release, and generates GitHub SLSA build provenance attestations (`actions/attest-build-provenance`) for the published archives. Because GitHub Actions injects `VOLVOXCODE_BUILD_CHANNEL`, public `stable` (`X.Y.Z`) and `nightly` (`X.Y.Z-nightly`) binaries come transparently from clean CI runs while local/source builds default to `X.Y.Z-dev`.
 
 Users update to stable releases by default with `vxc update`; developers/testers who want the rolling `master` pre-release opt in explicitly with `vxc update --nightly` (add `--check` to inspect or `--force` to reinstall).
 
