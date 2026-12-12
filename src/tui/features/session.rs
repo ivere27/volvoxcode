@@ -50,6 +50,7 @@ pub(in crate::tui) const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
             ("Ctrl+C", "Interrupt, clear draft, or 2× exit"),
             ("Ctrl+D", "Exit when empty / delete forward"),
             ("?", "Toggle shortcuts panel (empty input)"),
+            ("!", "Toggle alerts panel (empty input)"),
         ],
     },
     ShortcutSection {

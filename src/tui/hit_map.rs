@@ -10,7 +10,6 @@ use super::{
 };
 
 pub(in crate::tui) const LAYER_BASE: u8 = 0;
-#[allow(dead_code)]
 pub(in crate::tui) const LAYER_POPUP: u8 = 1;
 pub(in crate::tui) const LAYER_OVERLAY: u8 = 2;
 
@@ -19,7 +18,6 @@ pub(in crate::tui) enum HitOwner {
     Pane(PaneId),
     TabBar(TabGroupId),
     Divider(DividerId),
-    #[allow(dead_code)]
     Popup,
     Overlay,
 }
@@ -38,6 +36,8 @@ pub(in crate::tui) enum HitAction {
     ToggleBlockCollapse(BlockId),
     SelectToolItem(BlockId, usize),
     InspectorBadge(BlockId, InspectorBadgeAction),
+    OpenAlerts,
+    DismissToasts,
 }
 
 impl HitAction {
@@ -54,7 +54,9 @@ impl HitAction {
             | Self::ScrollToBottom
             | Self::MentionItem(_)
             | Self::SelectTab(_, _)
-            | Self::InspectorBadge(_, _) => 3,
+            | Self::InspectorBadge(_, _)
+            | Self::OpenAlerts
+            | Self::DismissToasts => 3,
             Self::ResizeSplitDivider(_) | Self::ResizeInlineInspector => 2,
             Self::ToggleBlockCollapse(_) | Self::SelectToolItem(_, _) => 1,
             Self::FocusPane(_) => 0,

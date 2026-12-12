@@ -2,6 +2,7 @@ use super::{EffectSink, FocusTarget, State};
 use crate::{
     rpc::{client::RpcRequest, pb},
     tui::{
+        alerts::AlertsOverlay,
         dirty::DirtyFlags,
         layout::{preset, InspectorMode, PaneId, Rect},
         ui::overlay::Overlay,
@@ -69,10 +70,14 @@ impl State {
 
     pub(in crate::tui) fn toggle_inspector_zoom(&mut self, sink: &mut dyn EffectSink) {
         if self.layout.zoomed_pane.is_some() {
+            self.close_shortcuts();
+            self.close_alerts();
             self.exit_zoom();
             self.dirty |= DirtyFlags::LAYOUT | DirtyFlags::WORKSPACE | DirtyFlags::HINT;
         } else if let FocusTarget::Pane(pane) = self.focus {
             if pane.is_workspace() {
+                self.close_shortcuts();
+                self.close_alerts();
                 self.layout.zoomed_pane = Some(pane);
                 self.layout.bump_rev();
                 self.clear_selection();
@@ -83,6 +88,7 @@ impl State {
             }
         } else if self.tool_blocks.focused_block().is_some() {
             self.close_shortcuts();
+            self.close_alerts();
             self.layout.zoomed_pane = Some(PaneId::Inspector);
             self.layout.bump_rev();
             self.focus = FocusTarget::Pane(PaneId::Inspector);
@@ -92,6 +98,7 @@ impl State {
             self.maybe_hydrate_selected_tool(sink);
         } else {
             self.close_shortcuts();
+            self.close_alerts();
         }
     }
 
@@ -142,6 +149,94 @@ impl State {
             self.overlay = None;
             self.dirty |= DirtyFlags::OVERLAY | DirtyFlags::FOOTER;
         }
+    }
+
+    pub(in crate::tui) fn can_open_alerts(&self) -> bool {
+        self.composer.editor.text.is_empty()
+            && !self.has_overlay()
+            && !self.is_inspector_zoom()
+            && self.composer.completion.is_none()
+            && self.composer.mention.is_none()
+    }
+
+    pub(in crate::tui) fn open_alerts(&mut self) {
+        self.alerts.mark_all_read();
+        self.overlay = Some(Overlay::Alerts(AlertsOverlay::new()));
+        self.clear_selection();
+        self.dirty |= DirtyFlags::OVERLAY | DirtyFlags::POPUP | DirtyFlags::FOOTER;
+    }
+
+    pub(in crate::tui) fn close_alerts(&mut self) {
+        if self.is_alerts_open() {
+            self.alerts.mark_all_read();
+            self.overlay = None;
+            self.dirty |= DirtyFlags::OVERLAY | DirtyFlags::POPUP | DirtyFlags::FOOTER;
+        }
+    }
+
+    pub(in crate::tui) fn alerts_overlay_rect(&self) -> Rect {
+        if let Some(rect) = self.frame.renderer.last_overlay_rect() {
+            return rect;
+        }
+        if let Some(layout) = self.frame.layout() {
+            if let Some(Overlay::Alerts(panel)) = self.overlay.as_ref() {
+                return crate::tui::layout::place(
+                    layout.screen,
+                    layout.workspace,
+                    panel.placement(layout.workspace),
+                );
+            }
+        }
+        let w = self.frame.size.0.max(80);
+        let h = self.frame.size.1.max(24);
+        Rect::new(
+            0,
+            0,
+            w,
+            ((h as usize * 3) / 4).max(12).min(h as usize) as u16,
+        )
+    }
+
+    pub(in crate::tui) fn scroll_alerts_detail(&mut self, up: bool, lines: usize) {
+        let rect = self.alerts_overlay_rect();
+        if let Some(Overlay::Alerts(panel)) = self.overlay.as_mut() {
+            let max_scroll = panel.detail_max_scroll(&self.alerts, rect);
+            let prev = panel.detail_scroll;
+            panel.scroll_detail(up, lines, max_scroll);
+            if panel.detail_scroll != prev {
+                self.dirty |= DirtyFlags::OVERLAY;
+            }
+        }
+    }
+
+    pub(in crate::tui) fn dismiss_toasts(&mut self) {
+        if self.alerts.dismiss_toasts() {
+            self.dirty |= DirtyFlags::POPUP;
+        }
+    }
+
+    pub(in crate::tui) fn clear_alerts(&mut self) {
+        if self.alerts.clear() {
+            if let Some(Overlay::Alerts(panel)) = self.overlay.as_mut() {
+                panel.selected = 0;
+                panel.detail_scroll = 0;
+            }
+            self.dirty |= DirtyFlags::OVERLAY | DirtyFlags::POPUP | DirtyFlags::FOOTER;
+        }
+    }
+
+    pub(in crate::tui) fn copy_selected_alert(&mut self, sink: &mut dyn EffectSink) {
+        let Some(selected) = self.overlay.as_ref().and_then(|o| match o {
+            Overlay::Alerts(panel) => Some(panel.selected),
+            _ => None,
+        }) else {
+            return;
+        };
+        let Some(entry) = self.alerts.get(selected) else {
+            return;
+        };
+        let payload = format!("[{}] {}", entry.source, entry.message);
+        self.copy_text(&payload, true, sink);
     }
 
     pub(in crate::tui) fn scroll_shortcuts(

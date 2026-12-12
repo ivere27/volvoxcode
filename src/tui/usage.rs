@@ -1,3 +1,4 @@
+use super::alerts::AlertLevel;
 use crate::rpc::pb;
 
 fn format_usage_metrics(u: &pb::Usage) -> String {
@@ -144,6 +145,40 @@ fn compact_reset(reset: &str) -> String {
         .replace(" PM", "pm")
 }
 
+fn strip_md_bold(raw: &str) -> String {
+    raw.replace("**", "")
+}
+
+/// Compact status-bar view of an `ApiQuota` response (balance / credits / spend).
+pub(super) fn api_footer(quota: &pb::ApiQuota) -> Option<String> {
+    let first = quota.lines.first()?;
+    let label = clean_str(&first.label)?;
+    let raw_value = strip_md_bold(&first.value);
+    let value = clean_str(&raw_value)?;
+    // Take only the primary figure before any parenthetical breakdown.
+    let compact_value = value
+        .split(" (")
+        .next()
+        .unwrap_or(&value)
+        .split(" · ")
+        .next()
+        .unwrap_or(&value)
+        .trim();
+    let short_label = match label.as_str() {
+        "Balance" => "Bal",
+        "Credits" => "Cred",
+        "30d Spend" => "30d",
+        other => other,
+    };
+    let short_label = super::clip(short_label, 8).trim_end().to_owned();
+    let short_val = super::clip(compact_value, 22).trim_end().to_owned();
+    if short_val.is_empty() {
+        None
+    } else {
+        Some(format!("{short_label}:{short_val}"))
+    }
+}
+
 /// A compact view of the same observation printed by /usage. Keep unfamiliar
 /// labels instead of guessing their quota windows from their position.
 pub(super) fn footer(usage: &pb::WebUsage) -> String {
@@ -236,6 +271,114 @@ pub(super) fn report_with_label(usage: &pb::WebUsage, account_label: Option<&str
         lines.push(notice);
     }
     lines.join("\n")
+}
+
+/// Classifies a `WebUsage` snapshot into `(AlertLevel, toast_summary, full_detail)`
+/// for non-intrusive default `/usage` notifications.
+pub(super) fn web_alert(
+    usage: &pb::WebUsage,
+    account_label: Option<&str>,
+) -> (AlertLevel, String, String) {
+    let exhausted = usage
+        .limits
+        .iter()
+        .any(|l| l.status == "exhausted" || used_percent(l).is_some_and(|p| p >= 100.0));
+    let near_limit = usage.limits.is_empty()
+        || usage
+            .limits
+            .iter()
+            .any(|l| used_percent(l).is_some_and(|p| p >= 90.0));
+    let level = if exhausted {
+        AlertLevel::Critical
+    } else if near_limit {
+        AlertLevel::Warning
+    } else {
+        AlertLevel::Info
+    };
+    let summary = if usage.limits.is_empty() {
+        "Usage limits unavailable on web page".to_owned()
+    } else {
+        let compact = footer(usage);
+        if exhausted {
+            format!("Limit reached · {compact}")
+        } else if let Some(plan) = clean_opt(usage.plan.as_deref()) {
+            format!("{plan} · {compact}")
+        } else {
+            compact
+        }
+    };
+    let detail = strip_md_bold(&report_with_label(usage, account_label));
+    (level, summary, detail)
+}
+
+/// Classifies an API `AccountUsage` snapshot into `(AlertLevel, toast_summary, full_detail)`
+/// for non-intrusive default `/usage` notifications.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn api_alert(
+    usage: &pb::AccountUsage,
+    provider_id: &str,
+    provider_name: &str,
+    account_label: &str,
+    turn_in_tokens: u64,
+    turn_out_tokens: u64,
+    turn_in_chars: usize,
+    turn_out_chars: usize,
+) -> (AlertLevel, String, String) {
+    let api_quota = match usage.quota.as_ref() {
+        Some(pb::account_usage::Quota::Api(api)) => Some(api),
+        _ => None,
+    };
+    let footer_text = api_quota.and_then(api_footer);
+    let note_text = api_quota
+        .and_then(|api| api.note.as_deref())
+        .and_then(clean_str);
+    let level = if footer_text.is_none() {
+        if let Some(note) = note_text.as_deref() {
+            let lower = note.to_ascii_lowercase();
+            if lower.contains("failed")
+                || lower.contains("unavailable")
+                || lower.contains("not configured")
+                || lower.contains("requires")
+                || lower.contains("permission")
+                || lower.contains("unauthorized")
+                || lower.contains("forbidden")
+                || lower.contains("denied")
+                || lower.contains("admin")
+            {
+                AlertLevel::Warning
+            } else {
+                AlertLevel::Info
+            }
+        } else {
+            AlertLevel::Info
+        }
+    } else {
+        AlertLevel::Info
+    };
+    let summary = if let Some(compact) = footer_text {
+        format!("{provider_name} · {compact}")
+    } else if let Some(note) = note_text {
+        note
+    } else {
+        let metrics = usage
+            .by_provider
+            .iter()
+            .find(|s| s.provider == provider_id)
+            .and_then(|s| s.usage.as_ref())
+            .map(format_usage_metrics)
+            .unwrap_or_else(|| "0 turns recorded".into());
+        format!("{provider_name} · {metrics}")
+    };
+    let detail = strip_md_bold(&api_report(
+        usage,
+        provider_name,
+        account_label,
+        turn_in_tokens,
+        turn_out_tokens,
+        turn_in_chars,
+        turn_out_chars,
+    ));
+    (level, summary, detail)
 }
 
 #[cfg(test)]

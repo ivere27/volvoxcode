@@ -316,6 +316,17 @@ impl SplitNode {
     }
 }
 
+/// Anchor corner for Layer 1 floating toasts inside the workspace bounds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
+pub(in crate::tui) enum Corner {
+    #[default]
+    TopRight,
+    BottomRight,
+    TopLeft,
+    BottomLeft,
+}
+
 /// Declarative Layer 1/2 popup and modal placement rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -336,6 +347,7 @@ pub(in crate::tui) enum Placement {
         h: u16,
     },
     CornerToast {
+        corner: Corner,
         w: u16,
         h: u16,
     },
@@ -992,7 +1004,7 @@ pub(in crate::tui) fn place(screen: Rect, workspace: Rect, placement: Placement)
             };
             Rect::new(x, y, w, h).intersect(screen)
         }
-        Placement::CornerToast { w, h } => {
+        Placement::CornerToast { corner, w, h } => {
             let bounds = if ws.is_empty() { screen } else { ws };
             let w = w.min(bounds.w);
             let h = h.min(bounds.h);
@@ -1000,12 +1012,24 @@ pub(in crate::tui) fn place(screen: Rect, workspace: Rect, placement: Placement)
                 return Rect::default();
             }
             let margin_x = u16::from(bounds.w > w);
-            let x = bounds
-                .right()
-                .saturating_sub(w)
-                .saturating_sub(margin_x)
-                .max(bounds.x);
-            Rect::new(x, bounds.y, w, h).intersect(screen)
+            let x = match corner {
+                Corner::TopRight | Corner::BottomRight => bounds
+                    .right()
+                    .saturating_sub(w)
+                    .saturating_sub(margin_x)
+                    .max(bounds.x),
+                Corner::TopLeft | Corner::BottomLeft => bounds
+                    .x
+                    .saturating_add(margin_x)
+                    .min(bounds.right().saturating_sub(w)),
+            };
+            let y = match corner {
+                Corner::TopRight | Corner::TopLeft => bounds.y,
+                Corner::BottomRight | Corner::BottomLeft => {
+                    bounds.bottom().saturating_sub(h).max(bounds.y)
+                }
+            };
+            Rect::new(x, y, w, h).intersect(screen)
         }
         Placement::WorkspaceFull => ws,
     }
@@ -1297,7 +1321,26 @@ mod tests {
                     w: 40,
                     h: 8,
                 },
-                Placement::CornerToast { w: 36, h: 4 },
+                Placement::CornerToast {
+                    corner: Corner::TopRight,
+                    w: 36,
+                    h: 4,
+                },
+                Placement::CornerToast {
+                    corner: Corner::BottomRight,
+                    w: 36,
+                    h: 4,
+                },
+                Placement::CornerToast {
+                    corner: Corner::TopLeft,
+                    w: 36,
+                    h: 4,
+                },
+                Placement::CornerToast {
+                    corner: Corner::BottomLeft,
+                    w: 36,
+                    h: 4,
+                },
                 Placement::WorkspaceFull,
             ];
             for placement in cases {

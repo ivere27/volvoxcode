@@ -3131,7 +3131,7 @@ fn question_mark_toggles_shortcuts_panel_supports_wide_narrow_layout_scroll_and_
     .unwrap();
     assert_eq!(state.shortcuts_scroll(), 0);
 
-    // 6. Mouse clicks while shortcuts overlay is open do not select transcript underneath.
+    // 6. Mouse clicks while shortcuts overlay is open select inside the overlay (not transcript underneath).
     state.transcript_mouse(
         event::MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -3141,7 +3141,8 @@ fn question_mark_toggles_shortcuts_panel_supports_wide_narrow_layout_scroll_and_
         },
         &mut NoopSink,
     );
-    assert!(state.frame.selection.is_none());
+    assert_eq!(state.frame.selection_target, SelectionTarget::Overlay);
+    state.clear_selection();
 
     // 7. `?`, `Esc`, and `q` all close the panel cleanly and reset scroll.
     state.set_shortcuts_scroll(3);

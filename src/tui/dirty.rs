@@ -29,7 +29,6 @@ impl DirtyFlags {
     /// All panes inside the Workspace split/tab tree (per-pane skipping via `PaintKey`).
     pub const WORKSPACE: Self = Self(1 << 7);
     /// Layer 1 anchored popups / corner toasts.
-    #[allow(dead_code)]
     pub const POPUP: Self = Self(1 << 8);
     /// Layer 2 modal overlays.
     pub const OVERLAY: Self = Self(1 << 9);

@@ -195,10 +195,21 @@ pub(super) fn pb_web_usage_update(
     server_id: &str,
     limits: &[(&str, f64, &str)],
 ) -> Update {
+    pb_web_usage_update_mode(account_id, seq, false, server_id, limits)
+}
+
+pub(super) fn pb_web_usage_update_mode(
+    account_id: &str,
+    seq: u64,
+    full_transcript: bool,
+    server_id: &str,
+    limits: &[(&str, f64, &str)],
+) -> Update {
     Update::rpc(
         RpcTag::Usage {
             account_id: account_id.into(),
             seq,
+            full_transcript,
         },
         Ok(RpcResponse::GetAccountUsage(pb::AccountUsage {
             account_id: account_id.into(),

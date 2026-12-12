@@ -228,6 +228,24 @@ impl State {
                         Face::HIGHLIGHT
                     };
                 (text, qface)
+            })
+            .or_else(|| {
+                self.daemon
+                    .api_usage
+                    .as_ref()
+                    .filter(|quota| quota.account_id == self.session.options.account)
+                    .and_then(|quota| {
+                        let mut text = usage::api_footer(quota)?;
+                        if self.daemon.api_usage_stale {
+                            text.push_str(" (stale)");
+                        }
+                        let qface = if self.daemon.api_usage_stale {
+                            Face::DANGER_BOLD
+                        } else {
+                            Face::HIGHLIGHT
+                        };
+                        Some((text, qface))
+                    })
             });
 
         let mut parts: Vec<(String, Face)> = Vec::new();
@@ -236,8 +254,13 @@ impl State {
                 parts.push((" · ".into(), Face::MUTED));
             }
         };
-        if let Some((q, qface)) = quota {
+        if let Some((mut q, qface)) = quota {
+            if self.active_usage_seq.is_some() && !self.active_usage_full {
+                q.push('…');
+            }
             parts.push((q, qface));
+        } else if self.active_usage_seq.is_some() && !self.active_usage_full {
+            parts.push(("Usage:…".into(), Face::ACCENT));
         }
 
         if let Some(cleanup) = self
@@ -429,8 +452,21 @@ impl State {
         let peer_alerts = self.peer_workspace_alert_spans();
         let right_text = clip(&daemon_text, width);
         let mut right_parts: Vec<(String, Face)> = Vec::new();
+        let unread_alerts = self.alerts.unread_badge_count();
+        if unread_alerts > 0 {
+            let badge = format!("!{unread_alerts}");
+            let badge_face = self
+                .alerts
+                .highest_unread_level()
+                .map_or(Face::DANGER_BOLD, |level| level.badge_face());
+            if width >= right_text.width() + badge.width() + 2 {
+                right_parts.push((badge, badge_face));
+                right_parts.push(("  ".into(), Face::MUTED));
+            }
+        }
         if !peer_alerts.is_empty() {
-            let alert_budget = width.saturating_sub(right_text.width() + 2);
+            let used_right = spans_width(&right_parts) + right_text.width();
+            let alert_budget = width.saturating_sub(used_right + 2);
             if alert_budget >= 3 {
                 let clipped_alerts = clip_spans(peer_alerts, alert_budget);
                 if !clipped_alerts.is_empty() {
@@ -1514,7 +1550,6 @@ impl State {
             return;
         }
         hit_map.push_click(rect, HitAction::FocusPane(PaneId::Footer));
-        hit_map.end_owner();
 
         canvas.clear(self.theme.text.into(), self.theme.background.into());
         let safe_w = safe_row_width(rect.y, screen.w, screen.h).min(usize::from(rect.w));
@@ -1530,6 +1565,26 @@ impl State {
         } else {
             self.build_footer_line(rect, screen)
         };
+        let unread_alerts = self.alerts.unread_badge_count();
+        if unread_alerts > 0 && !footer_selected {
+            let badge = format!("!{unread_alerts}");
+            let mut x_acc = 0usize;
+            for span in &status_line {
+                let sw = span.text.width();
+                if span.text == badge && x_acc < safe_w {
+                    let bw = sw.min(safe_w.saturating_sub(x_acc)) as u16;
+                    if bw > 0 {
+                        hit_map.push_click(
+                            Rect::new(rect.x + x_acc as u16, rect.y, bw, 1),
+                            HitAction::OpenAlerts,
+                        );
+                    }
+                    break;
+                }
+                x_acc += sw;
+            }
+        }
+        hit_map.end_owner();
         canvas.draw_line(0, 0, &status_line, &self.theme, false);
         if footer_selected {
             if let Some((column, selected)) = self

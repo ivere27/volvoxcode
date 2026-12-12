@@ -1,4 +1,5 @@
 //! Keyboard-first terminal client with an application-owned service runtime.
+mod alerts;
 mod cache;
 mod canvas;
 mod clipboard;

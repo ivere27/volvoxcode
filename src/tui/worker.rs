@@ -88,6 +88,7 @@ pub(in crate::tui) enum RpcTag {
     Usage {
         account_id: String,
         seq: u64,
+        full_transcript: bool,
     },
     ClearWebHistory {
         account_id: String,

@@ -17,6 +17,7 @@ pub(in crate::tui) use super::state::{
     SessionState, SubagentView, TurnState, WorkspaceAlertKind,
 };
 use super::{
+    alerts::{AlertLevel, AlertStore},
     clipboard,
     debug_log::DebugLogger,
     dirty::DirtyFlags,
@@ -77,6 +78,8 @@ pub(in crate::tui) struct State {
     pub refresh_seq: u64,
     pub active_refresh: Option<(u64, super::worker::RefreshKind)>,
     pub active_usage_seq: Option<u64>,
+    pub active_usage_full: bool,
+    pub alerts: AlertStore,
 }
 
 impl State {
@@ -111,6 +114,8 @@ impl State {
             refresh_seq: 0,
             active_refresh: None,
             active_usage_seq: None,
+            active_usage_full: false,
+            alerts: AlertStore::default(),
         }
     }
 
@@ -260,10 +265,69 @@ impl State {
         self.refresh_seq
     }
 
+    #[cfg(test)]
     pub(in crate::tui) fn next_usage_seq(&mut self) -> u64 {
+        self.next_usage_seq_with_mode(false)
+    }
+
+    pub(in crate::tui) fn next_usage_seq_with_mode(&mut self, full_transcript: bool) -> u64 {
         self.refresh_seq = self.refresh_seq.wrapping_add(1).max(1);
         self.active_usage_seq = Some(self.refresh_seq);
+        self.active_usage_full = full_transcript;
         self.refresh_seq
+    }
+
+    pub(in crate::tui) fn push_alert(&mut self, level: AlertLevel, source: &str, message: &str) {
+        self.push_alert_inner(level, source, None, message, false);
+    }
+
+    pub(in crate::tui) fn push_alert_replacing_info(
+        &mut self,
+        level: AlertLevel,
+        source: &str,
+        summary: Option<&str>,
+        message: &str,
+    ) {
+        self.push_alert_inner(level, source, summary, message, true);
+    }
+
+    fn push_alert_inner(
+        &mut self,
+        level: AlertLevel,
+        source: &str,
+        summary: Option<&str>,
+        message: &str,
+        replace_same_source: bool,
+    ) {
+        if self.debug.level > 0 {
+            self.write_debug_log(source, message);
+        }
+        let alerts_open = self.is_alerts_open();
+        let had_entries = !self.alerts.is_empty();
+        self.alerts.push_with_state(
+            level,
+            source,
+            summary,
+            message,
+            replace_same_source,
+            alerts_open,
+        );
+        if alerts_open {
+            if let Some(Overlay::Alerts(panel)) = self.overlay.as_mut() {
+                if had_entries {
+                    let max_idx = self.alerts.len().saturating_sub(1);
+                    if panel.selected >= max_idx {
+                        panel.selected = max_idx;
+                        panel.detail_scroll = 0;
+                    } else {
+                        panel.selected += 1;
+                    }
+                }
+            }
+            self.dirty |= DirtyFlags::OVERLAY;
+        } else {
+            self.dirty |= DirtyFlags::POPUP | DirtyFlags::FOOTER;
+        }
     }
 
     pub(super) fn cancel_loading(&mut self, sink: &mut dyn EffectSink) -> bool {
@@ -285,11 +349,15 @@ impl State {
             return true;
         }
         if self.active_usage_seq.take().is_some() {
+            let full_transcript = std::mem::take(&mut self.active_usage_full);
             self.send(sink, Command::CancelUsage);
             if self.active_refresh.is_none() {
                 self.activity = Activity::Idle;
             }
-            self.log("Usage check cancelled.");
+            self.dirty |= DirtyFlags::FOOTER;
+            if full_transcript {
+                self.log("Usage check cancelled.");
+            }
             return true;
         }
         false
@@ -329,7 +397,10 @@ impl State {
         self.session.pending_temporary = None;
         self.clear_mention();
         self.turn.reset_for_conversation();
-        if matches!(self.overlay, Some(Overlay::Shortcuts { .. })) {
+        if matches!(
+            self.overlay,
+            Some(Overlay::Shortcuts { .. } | Overlay::Alerts(_))
+        ) {
             self.overlay = None;
         }
         if self.layout.zoomed_pane.take().is_some() {

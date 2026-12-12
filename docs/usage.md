@@ -42,7 +42,7 @@ Common flags: `--agent`, `--yolo`, `--chat`, `--temp`, `-m/--model`, `--thinking
 | `/permissions [readonly\|strict\|default\|all\|rules\|allow\|deny\|rm-allow\|rm-deny]` | Toggle tool packs (`read`, `ast`, `edit`, `shell`, `browser`, `subagent`) and shell allow/deny rules (live mid-turn) |
 | `/thoughts [all\|search\|stats\|display\|retention\|prune]` | Browse, search, configure, or prune Chain-of-Thought records |
 | `/browser COMMAND` | Control external web pages interactively (`/browser help` lists commands) |
-| `/usage` | Show token usage and provider rate/quota status |
+| `/usage [full]` | Show token usage and provider rate/quota status (default updates status bar & toast; `full` prints to transcript) |
 | `/cache [prune [DAYS] [--dry-run]]` | Inspect or clean local cache and artifact blobs (default: 7 days) |
 | `/status` | Refresh daemon, workspace, and provider health |
 | `/resume [ID]` | Browse or resume saved sessions in the current workspace |
@@ -54,6 +54,7 @@ Common flags: `--agent`, `--yolo`, `--chat`, `--temp`, `-m/--model`, `--thinking
 | Tab / Shift-Tab | Complete `/command` or `@[path]` mention / toggle Chat & Agent mode |
 | Alt-Enter / Shift-Enter / Ctrl-J | Insert a newline |
 | Alt-T / Alt-Shift-T / Ctrl-O | Toggle latest thought / toggle global thought display / fullscreen inspector zoom |
+| `?` / `!` | Toggle shortcuts panel / alerts panel (when input is empty) |
 
 ## Native Attachments, Hybrid AST Diffs, and Accounts
 

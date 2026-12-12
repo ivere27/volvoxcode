@@ -17,7 +17,9 @@ use crate::{
             flush_diff_dirty, Canvas, Cell, GraphemePool, Grid, PackedColor, StyleBits, TermState,
         },
         dirty::DirtyFlags,
-        hit_map::{HitAction, HitMap, HitOwner, WheelTarget, LAYER_BASE, LAYER_OVERLAY},
+        hit_map::{
+            HitAction, HitMap, HitOwner, WheelTarget, LAYER_BASE, LAYER_OVERLAY, LAYER_POPUP,
+        },
         layout::{self, Axis, PaneId, Rect, SolvedLayout},
         markdown,
         reducer::{EffectSink, FocusTarget, ScrollBottomBadge, SelectionTarget, State},
@@ -30,6 +32,7 @@ use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
     io::Write,
+    time::Instant,
 };
 
 /// Fast deterministic 64-bit FNV-1a hasher (zero external dependencies).
@@ -78,6 +81,7 @@ struct RenderFingerprint {
     subagents: u64,
     footer: u64,
     workspace: u64,
+    popup: u64,
     overlay: u64,
 }
 
@@ -128,6 +132,27 @@ impl FrameRenderer {
         self.last_overlay_rect = None;
         self.last_fingerprint = None;
         self.term_state.invalidate();
+    }
+
+    #[cfg(test)]
+    pub(in crate::tui) fn last_popup_rect(&self) -> Option<Rect> {
+        self.last_popup_rect
+    }
+
+    pub(in crate::tui) fn last_overlay_rect(&self) -> Option<Rect> {
+        self.last_overlay_rect
+    }
+
+    pub(in crate::tui) fn rect_selection_snapshot(&self, rect: Rect) -> Vec<markdown::Line> {
+        let mut lines = Vec::with_capacity(usize::from(rect.h));
+        for row in rect.y..rect.bottom() {
+            let text = self.curr.rect_row_text(row, rect.x, rect.w, &self.pool);
+            lines.push(vec![markdown::Span {
+                text,
+                face: markdown::Face::TEXT,
+            }]);
+        }
+        lines
     }
 
     #[cfg(test)]
@@ -397,6 +422,14 @@ impl State {
             self.daemon.web_usage_stale.hash(&mut h);
             usage::footer(wu).hash(&mut h);
         }
+        if let Some(au) = &self.daemon.api_usage {
+            au.account_id.hash(&mut h);
+            self.daemon.api_usage_stale.hash(&mut h);
+            usage::api_footer(au).hash(&mut h);
+        }
+        (self.active_usage_seq.is_some() && !self.active_usage_full).hash(&mut h);
+        self.alerts.unread_badge_count().hash(&mut h);
+        self.alerts.highest_unread_level().hash(&mut h);
         if let Some(wh) = &self.daemon.web_history_status {
             wh.state.hash(&mut h);
             wh.deleted.hash(&mut h);
@@ -579,7 +612,33 @@ impl State {
                 ((self.turn.started.elapsed().as_millis() / 120) as u64).hash(&mut h);
                 self.daemon.status_disconnected.hash(&mut h);
                 self.daemon_label().hash(&mut h);
+                if self.frame.selection_target == SelectionTarget::Overlay {
+                    self.frame.selection_rev.hash(&mut h);
+                    self.frame.selection.is_some().hash(&mut h);
+                }
             }
+            Some(Overlay::Alerts(panel)) => {
+                15u8.hash(&mut h);
+                panel.selected.hash(&mut h);
+                panel.detail_scroll.hash(&mut h);
+                self.alerts.rev().hash(&mut h);
+                if self.frame.selection_target == SelectionTarget::Overlay {
+                    self.frame.selection_rev.hash(&mut h);
+                    self.frame.selection.is_some().hash(&mut h);
+                }
+            }
+        }
+        h.finish()
+    }
+
+    fn compute_popup_key(&self, now: Instant) -> u64 {
+        let mut h = FnvHasher::new();
+        self.has_overlay().hash(&mut h);
+        self.alerts.rev().hash(&mut h);
+        let active = self.alerts.active_toasts(now);
+        active.len().hash(&mut h);
+        for entry in active {
+            entry.id.hash(&mut h);
         }
         h.finish()
     }
@@ -745,6 +804,10 @@ impl State {
             return Ok(());
         }
 
+        let now = Instant::now();
+        if self.alerts.expire_toasts(now) {
+            self.dirty |= DirtyFlags::POPUP;
+        }
         let prev_fp = self.frame.renderer.last_fingerprint;
         let theme_key = self.compute_theme_key();
         let composer_key = self.compute_composer_key();
@@ -780,6 +843,7 @@ impl State {
             subagents: self.compute_subagents_key(),
             footer: self.compute_footer_key(),
             workspace: self.compute_workspace_key(),
+            popup: self.compute_popup_key(now),
             overlay: self.compute_overlay_key(),
         };
 
@@ -813,6 +877,9 @@ impl State {
                     }
                     if prev.workspace != curr_fp.workspace {
                         dirty |= DirtyFlags::WORKSPACE;
+                    }
+                    if prev.popup != curr_fp.popup {
+                        dirty |= DirtyFlags::POPUP;
                     }
                     if prev.overlay != curr_fp.overlay {
                         dirty |= DirtyFlags::OVERLAY;
@@ -950,9 +1017,9 @@ impl State {
             self.frame.renderer.overlay_cursor = None;
         }
 
-        // Layer 1 Popup close/shrink restoration (for future anchored popups/toasts).
+        // Layer 1 Popup (floating corner toasts) placement & close/shrink restoration.
         let prev_popup_rect = self.frame.renderer.last_popup_rect;
-        let curr_popup_rect: Option<Rect> = None;
+        let curr_popup_rect = self.resolve_popup_rect(solved.screen, solved.workspace, now);
         if let Some(prev_pr) = prev_popup_rect {
             let needs_restore = match curr_popup_rect {
                 None => true,
@@ -974,6 +1041,9 @@ impl State {
                     dividers_need_paint = true;
                 }
             }
+        }
+        if curr_popup_rect.is_none() {
+            self.frame.renderer.hit_map.clear_owner(HitOwner::Popup);
         }
 
         // Pull `curr`, `pool`, and `hit_map` out temporarily via `std::mem::take` so
@@ -1138,9 +1208,29 @@ impl State {
             }
         }
 
-        // Step 4: Z-Order Layer Damage Propagation (Layer 0 -> Layer 2 Overlay).
+        // Step 4: Z-Order Layer Damage Propagation (Layer 0 -> Layer 1 Popup -> Layer 2 Overlay).
+        let mut layer1_damage: Option<Rect> = None;
+        if let Some(popup_rect) = curr_popup_rect {
+            let lower_damaged_popup = layer0_damage.iter().any(|r| r.intersects(popup_rect));
+            let need_popup_paint = full_clear
+                || dirty.contains(DirtyFlags::POPUP)
+                || lower_damaged_popup
+                || prev_popup_rect != curr_popup_rect;
+            if need_popup_paint {
+                hit_map.begin_owner(HitOwner::Popup, LAYER_POPUP);
+                {
+                    let mut root = curr.canvas(&mut pool);
+                    let mut sub = root.sub_abs(popup_rect);
+                    self.paint_active_popup(now, &mut sub, popup_rect, &mut hit_map);
+                }
+                hit_map.end_owner();
+                layer1_damage = Some(popup_rect);
+                mark_rows(&mut damage_rows, popup_rect);
+            }
+        }
         if let Some(overlay_rect) = curr_overlay_rect {
-            let lower_damaged_overlay = layer0_damage.iter().any(|r| r.intersects(overlay_rect));
+            let lower_damaged_overlay = layer0_damage.iter().any(|r| r.intersects(overlay_rect))
+                || layer1_damage.is_some_and(|r| r.intersects(overlay_rect));
             let need_overlay_paint = full_clear
                 || dirty.contains(DirtyFlags::OVERLAY)
                 || lower_damaged_overlay

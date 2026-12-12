@@ -3,6 +3,7 @@
 use crate::{
     rpc::{client::RpcRequest, pb},
     tui::{
+        alerts::AlertsOverlay,
         features::{
             account::{
                 AccountAddPrompt, AccountMenuOverlay, AccountRenamePrompt, HistoryClearOverlay,
@@ -42,6 +43,7 @@ pub(in crate::tui) enum Overlay {
     ProviderForm(Box<ProviderFormState>),
     Thoughts(Box<ThoughtsViewState>),
     Shortcuts { scroll: usize },
+    Alerts(AlertsOverlay),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +62,7 @@ enum OverlayKind {
     ProviderForm,
     Thoughts,
     Shortcuts,
+    Alerts,
 }
 
 impl Overlay {
@@ -79,6 +82,7 @@ impl Overlay {
             Self::ProviderForm(_) => OverlayKind::ProviderForm,
             Self::Thoughts(_) => OverlayKind::Thoughts,
             Self::Shortcuts { .. } => OverlayKind::Shortcuts,
+            Self::Alerts(_) => OverlayKind::Alerts,
         }
     }
 
@@ -110,6 +114,7 @@ impl Overlay {
                     }
                 }
             }
+            Self::Alerts(panel) => panel.placement(workspace),
         }
     }
 
@@ -132,7 +137,7 @@ impl Overlay {
     /// `[Y]/[A]/[N]` buttons, and `Y/N/A` approval hotkeys are active while this
     /// overlay is open.
     pub(in crate::tui) fn allows_tool_approval(&self) -> bool {
-        matches!(self, Self::Shortcuts { .. })
+        matches!(self, Self::Shortcuts { .. } | Self::Alerts(_))
     }
 
     pub(in crate::tui) fn needs_animation(&self) -> bool {
@@ -162,7 +167,8 @@ impl Overlay {
             | Self::Providers(_)
             | Self::Accounts(_)
             | Self::Resume(_)
-            | Self::Shortcuts { .. } => None,
+            | Self::Shortcuts { .. }
+            | Self::Alerts(_) => None,
         }
     }
 }
@@ -202,6 +208,18 @@ impl State {
 
     pub(in crate::tui) fn is_shortcuts_open(&self) -> bool {
         matches!(self.overlay, Some(Overlay::Shortcuts { .. }))
+    }
+
+    pub(in crate::tui) fn is_alerts_open(&self) -> bool {
+        matches!(self.overlay, Some(Overlay::Alerts(_)))
+    }
+
+    #[cfg(test)]
+    pub(in crate::tui) fn alerts_overlay(&self) -> Option<&AlertsOverlay> {
+        match self.overlay.as_ref() {
+            Some(Overlay::Alerts(panel)) => Some(panel),
+            _ => None,
+        }
     }
 
     pub(in crate::tui) fn provider_form(&self) -> Option<&ProviderFormState> {
@@ -360,6 +378,7 @@ impl State {
             OverlayKind::ProviderForm => self.provider_form_key(key, sink),
             OverlayKind::Thoughts => self.handle_thoughts_key(key, sink),
             OverlayKind::Shortcuts => self.handle_shortcuts_key(key, ctrl, alt, sink),
+            OverlayKind::Alerts => self.handle_alerts_key(key, ctrl, alt, sink),
         }
         true
     }
@@ -518,7 +537,114 @@ impl State {
                     && key.kind == event::KeyEventKind::Press =>
             {
                 if matches!(ch, 'a' | 'A') {
-                    self.respond_tool_approval_always(sink);
+                    if self
+                        .turn
+                        .tool_approvals
+                        .front()
+                        .is_some_and(|a| !a.shell_allow_prefixes.is_empty())
+                    {
+                        self.respond_tool_approval_always(sink);
+                    }
+                } else {
+                    self.respond_tool_approval(matches!(ch, 'y' | 'Y'), sink);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_alerts_key(
+        &mut self,
+        key: event::KeyEvent,
+        ctrl: bool,
+        alt: bool,
+        sink: &mut dyn EffectSink,
+    ) {
+        let len = self.alerts.len();
+        match key.code {
+            KeyCode::Esc => self.close_alerts(),
+            KeyCode::Char('!' | 'q' | 'Q')
+                if !ctrl && !alt && key.kind == event::KeyEventKind::Press =>
+            {
+                self.close_alerts();
+            }
+            KeyCode::Char('c' | 'C') if ctrl => self.close_alerts(),
+            KeyCode::Char('o' | 'O') if ctrl && !alt => {
+                self.toggle_inspector_zoom(sink);
+            }
+            KeyCode::Up if alt && !ctrl => {
+                self.scroll_alerts_detail(true, 3);
+            }
+            KeyCode::Down if alt && !ctrl => {
+                self.scroll_alerts_detail(false, 3);
+            }
+            KeyCode::Up => {
+                if let Some(Overlay::Alerts(panel)) = self.overlay.as_mut() {
+                    panel.move_selection(true, len);
+                }
+            }
+            KeyCode::Down => {
+                if let Some(Overlay::Alerts(panel)) = self.overlay.as_mut() {
+                    panel.move_selection(false, len);
+                }
+            }
+            KeyCode::Char('k' | 'K') if !ctrl && !alt => {
+                if let Some(Overlay::Alerts(panel)) = self.overlay.as_mut() {
+                    panel.move_selection(true, len);
+                }
+            }
+            KeyCode::Char('j' | 'J') if !ctrl && !alt => {
+                if let Some(Overlay::Alerts(panel)) = self.overlay.as_mut() {
+                    panel.move_selection(false, len);
+                }
+            }
+            KeyCode::PageUp => {
+                if let Some(Overlay::Alerts(panel)) = self.overlay.as_mut() {
+                    panel.page_selection(true, 5, len);
+                }
+            }
+            KeyCode::PageDown => {
+                if let Some(Overlay::Alerts(panel)) = self.overlay.as_mut() {
+                    panel.page_selection(false, 5, len);
+                }
+            }
+            KeyCode::Home => {
+                if let Some(Overlay::Alerts(panel)) = self.overlay.as_mut() {
+                    panel.jump_edge(true, len);
+                }
+            }
+            KeyCode::End => {
+                if let Some(Overlay::Alerts(panel)) = self.overlay.as_mut() {
+                    panel.jump_edge(false, len);
+                }
+            }
+            KeyCode::Char('[') if !ctrl && !alt => {
+                self.scroll_alerts_detail(true, 3);
+            }
+            KeyCode::Char(']') if !ctrl && !alt => {
+                self.scroll_alerts_detail(false, 3);
+            }
+            KeyCode::Char('c' | 'C') if !ctrl && !alt && key.kind == event::KeyEventKind::Press => {
+                self.copy_selected_alert(sink);
+            }
+            KeyCode::Char('x' | 'X') if !ctrl && !alt && key.kind == event::KeyEventKind::Press => {
+                self.clear_alerts();
+            }
+            KeyCode::Char(ch @ ('y' | 'Y' | 'n' | 'N' | 'a' | 'A'))
+                if !ctrl
+                    && !alt
+                    && !self.turn.tool_approvals.is_empty()
+                    && key.kind == event::KeyEventKind::Press =>
+            {
+                if matches!(ch, 'a' | 'A') {
+                    if self
+                        .turn
+                        .tool_approvals
+                        .front()
+                        .is_some_and(|a| !a.shell_allow_prefixes.is_empty())
+                    {
+                        self.respond_tool_approval_always(sink);
+                    }
                 } else {
                     self.respond_tool_approval(matches!(ch, 'y' | 'Y'), sink);
                 }
@@ -576,7 +702,28 @@ impl State {
                 self.close_shortcuts();
                 false
             }
+            Some(Overlay::Alerts(_)) => {
+                self.close_alerts();
+                false
+            }
         }
+    }
+
+    /// Position-aware mouse wheel routing for overlays (e.g. Alerts detail pane vs list pane).
+    pub(in crate::tui) fn handle_overlay_wheel_at(
+        &mut self,
+        up: bool,
+        column: u16,
+        row: u16,
+    ) -> bool {
+        if let Some(Overlay::Alerts(panel)) = self.overlay.as_ref() {
+            let rect = self.alerts_overlay_rect();
+            if panel.is_in_detail_pane(self.alerts.len(), rect, column, row) {
+                self.scroll_alerts_detail(up, 3);
+                return true;
+            }
+        }
+        self.handle_overlay_wheel(up)
     }
 
     /// Routes mouse wheel scrolling to the active overlay. Returns `true` if consumed.
@@ -619,6 +766,11 @@ impl State {
             }
             Some(Overlay::Shortcuts { .. }) => {
                 self.scroll_shortcuts(up, 3, None);
+                true
+            }
+            Some(Overlay::Alerts(panel)) => {
+                let len = self.alerts.len();
+                panel.move_selection(up, len);
                 true
             }
             Some(Overlay::Thoughts(view)) => {

@@ -33,6 +33,8 @@ pub(in crate::tui) struct DaemonState {
     pub last_chat_cleanup: Option<pb::ChatCleanupStatus>,
     pub web_usage: Option<pb::WebUsage>,
     pub web_usage_stale: bool,
+    pub api_usage: Option<pb::ApiQuota>,
+    pub api_usage_stale: bool,
     pub web_history_status: Option<pb::WebHistoryCleanupStatus>,
 }
 
