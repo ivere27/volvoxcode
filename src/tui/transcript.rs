@@ -1274,7 +1274,7 @@ mod tests {
         );
         let entry = Entry::Prompt {
             text: format!("\n{body}"),
-            literal_ranges: vec![0..pasted.len()],
+            literal_ranges: std::iter::once(0..pasted.len()).collect(),
         };
         let lines = entry.render(120);
         let mention_texts: Vec<String> = lines
