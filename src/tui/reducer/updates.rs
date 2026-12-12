@@ -107,11 +107,11 @@ impl State {
             if !turn.prompt.is_empty() {
                 self.push_entry(
                     &format!("› {}", turn.prompt),
-                    Entry::Prompt(turn.prompt.clone()),
+                    Entry::prompt(turn.prompt.clone()),
                 );
             }
             for steered in &turn.steered_prompts {
-                self.push_entry(&format!("› {steered}"), Entry::Prompt(steered.clone()));
+                self.push_entry(&format!("› {steered}"), Entry::prompt(steered.clone()));
             }
             if !turn.activities.is_empty() {
                 let keep_active = is_last_turn && is_active && turn.is_active();

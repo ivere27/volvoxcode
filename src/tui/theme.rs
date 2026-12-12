@@ -41,6 +41,7 @@ pub struct Theme {
     pub muted: Color,
     pub subtle: Color,
     pub accent: Color,
+    pub prompt: Color,
     pub heading: Color,
     pub code: Color,
     pub highlight: Color,
@@ -119,6 +120,7 @@ fn fallback_base_theme() -> Theme {
         muted: rgb(0x9ca3af),
         subtle: rgb(0x52525b),
         accent: rgb(0x60a5fa),
+        prompt: rgb(0x8ab4f8),
         heading: rgb(0x60a5fa),
         code: rgb(0x67e8f9),
         highlight: rgb(0x4ade80),
@@ -212,6 +214,7 @@ struct ThemeSpec {
     muted: Option<String>,
     subtle: Option<String>,
     accent: Option<String>,
+    prompt: Option<String>,
     heading: Option<String>,
     code: Option<String>,
     highlight: Option<String>,
@@ -309,6 +312,12 @@ fn theme_from_spec(spec: ThemeSpec) -> Result<Theme, String> {
     let muted = color_opt("muted", spec.muted.as_deref(), base.muted)?;
     let subtle = color_opt("subtle", spec.subtle.as_deref(), base.subtle)?;
     let accent = color_opt("accent", spec.accent.as_deref(), base.accent)?;
+    let default_prompt = if spec.accent.is_some() {
+        accent
+    } else {
+        base.prompt
+    };
+    let prompt = color_opt("prompt", spec.prompt.as_deref(), default_prompt)?;
     let heading = color_opt("heading", spec.heading.as_deref(), accent)?;
     let code = color_opt("code", spec.code.as_deref(), base.code)?;
     let highlight = color_opt("highlight", spec.highlight.as_deref(), base.highlight)?;
@@ -390,6 +399,7 @@ fn theme_from_spec(spec: ThemeSpec) -> Result<Theme, String> {
         muted,
         subtle,
         accent,
+        prompt,
         heading,
         code,
         highlight,
@@ -410,6 +420,7 @@ fn spec_from_theme(t: &Theme) -> ThemeSpec {
         muted: Some(format_color(t.muted)),
         subtle: Some(format_color(t.subtle)),
         accent: Some(format_color(t.accent)),
+        prompt: Some(format_color(t.prompt)),
         heading: Some(format_color(t.heading)),
         code: Some(format_color(t.code)),
         highlight: Some(format_color(t.highlight)),
@@ -489,18 +500,29 @@ mod tests {
             ids,
             ["terminal", "volvox", "monokai", "nord", "catppuccin-latte"]
         );
+        let terminal = find("terminal").unwrap();
+        assert_eq!(terminal.prompt, rgb(0x8ab4f8));
+
         let volvox = find("volvox").unwrap();
         assert_eq!(volvox.name, "Volvox");
         assert_eq!(volvox.background, rgb(0x232825));
         assert_eq!(volvox.accent, rgb(0x58d9a8));
+        assert_eq!(volvox.prompt, rgb(0x8ce3c3));
         assert_eq!(volvox.code, rgb(0x72d6e1));
 
         let monokai = find("monokai").unwrap();
         assert_eq!(monokai.name, "Monokai Pro");
         assert_eq!(monokai.background, rgb(0x2d2a2e));
         assert_eq!(monokai.text, rgb(0xfcfcfa));
+        assert_eq!(monokai.prompt, rgb(0xab9df2));
         assert_eq!(monokai.highlight, rgb(0xa9dc76));
         assert_eq!(monokai.danger, rgb(0xff6188));
+
+        let nord = find("nord").unwrap();
+        assert_eq!(nord.prompt, rgb(0x81a1c1));
+
+        let latte = find("catppuccin-latte").unwrap();
+        assert_eq!(latte.prompt, rgb(0x1e66f5));
     }
 
     #[test]
@@ -516,7 +538,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let json = r##"[
   {"id": "monokai", "name": "Monokai Custom", "background": "#101010", "accent": "#00ff00"},
-  {"id": "pond", "name": "Volvox Pond", "background": "#111a16", "accent": "#3bb873"}
+  {"id": "pond", "name": "Volvox Pond", "background": "#111a16", "accent": "#3bb873"},
+  {"id": "minimal", "name": "Minimal Custom", "background": "#181818"}
 ]"##;
         fs::write(dir.path().join("themes.json"), json).unwrap();
 
@@ -526,8 +549,12 @@ mod tests {
         let monokai = catalog.find("monokai").unwrap();
         assert_eq!(monokai.name, "Monokai Custom");
         assert_eq!(monokai.background, rgb(0x101010));
+        assert_eq!(monokai.prompt, rgb(0x00ff00));
         let pond = catalog.find("pond").unwrap();
         assert_eq!(pond.accent, rgb(0x3bb873));
+        assert_eq!(pond.prompt, rgb(0x3bb873));
+        let minimal = catalog.find("minimal").unwrap();
+        assert_eq!(minimal.prompt, rgb(0x8ab4f8));
         assert!(catalog.find("nord").is_some());
     }
 }

@@ -1654,10 +1654,16 @@ mod unix_pty {
         let help = pty.wait_for("exact Gemini token usage");
         // Scroll up first so there is off-screen content below the viewport too.
         pty.send("\x1b[<64;10;5M\x1b[<64;10;5M\x1b[<64;10;5M");
-        let scrolled = pty.wait_for("project");
-        let top_row_text = screen_row(&scrolled, 1).trim_end().to_string();
-        let last_help_line = screen_row(&help, 22).trim_end().to_string();
-        assert!(!top_row_text.is_empty());
+        let scrolled = pty.wait_for("[ ↓ Jump to bottom ]");
+        let top_row_text = (1..=5)
+            .map(|r| screen_row(&scrolled, r).trim_end().to_string())
+            .find(|s| !s.is_empty())
+            .expect("expected a non-empty transcript row near top of scrolled viewport");
+        let last_help_line = (1..=23)
+            .rev()
+            .map(|r| screen_row(&help, r).trim_end().to_string())
+            .find(|s| !s.is_empty())
+            .expect("expected a non-empty transcript row near bottom of help viewport");
         assert!(
             !frame(&scrolled).contains(&last_help_line),
             "expected bottom help text to be scrolled off-screen before drag"

@@ -257,15 +257,15 @@ fn debug_command_toggles_levels_persists_and_logs_live_activity() {
 #[test]
 fn prompt_entry_highlights_bracketed_mentions_with_spaces_and_nested_brackets() {
     let entry =
-        Entry::Prompt("inspect @[bare.rs] and @[double spaced.rs] and @[app/[id]/page.tsx]".into());
+        Entry::prompt("inspect @[bare.rs] and @[double spaced.rs] and @[app/[id]/page.tsx]");
     let lines = entry.render(120);
     let spans: Vec<_> = lines.into_iter().flatten().collect();
     for expected in ["@[bare.rs]", "@[double spaced.rs]", "@[app/[id]/page.tsx]"] {
         assert!(
             spans
                 .iter()
-                .any(|span| span.text == expected && span.face.accent),
-            "expected accent span for {expected}, got {:?}",
+                .any(|span| span.text == expected && span.face.code && span.face.bold),
+            "expected code-bold mention span for {expected}, got {:?}",
             spans
         );
     }
@@ -987,7 +987,7 @@ fn inspector_live_feed_and_bottom_space_expansion_fill_viewport() {
             conversation_id: "conv-tall".into(),
         },
     );
-    state.push_entry("› Run checks", Entry::Prompt("Run checks".into()));
+    state.push_entry("› Run checks", Entry::prompt("Run checks"));
     apply(
         &mut state,
         ev_tool_started(1, "run-tall", 1, 0, "read_file", json!({"path": "a.rs"})),

@@ -293,8 +293,8 @@ fn paste_submission_history_and_failed_submission_keep_literal_full_payload() {
     };
     assert_eq!(request.task, payload);
     assert!(files.is_empty());
-    assert!(state.logs().contains("[Pasted Content"));
-    assert!(!state.logs().contains("@missing"));
+    assert!(!state.logs().contains("[Pasted Content"));
+    assert!(state.logs().contains(&payload));
     state.error("fixture error");
     assert_eq!(state.composer.editor.draft(), expected);
     assert!(state
@@ -458,8 +458,8 @@ fn multiline_prompt_renders_every_line_verbatim_and_survives_subsequent_output()
     assert!(
         transcript_lines[5]
             .iter()
-            .any(|span| span.text == "@[src/tui.rs]" && span.face.accent),
-        "mention on later prompt line must stay accented"
+            .any(|span| span.text == "@[src/tui.rs]" && span.face.code && span.face.bold),
+        "mention on later prompt line must stay highlighted"
     );
     assert!(transcript_lines
         .iter()

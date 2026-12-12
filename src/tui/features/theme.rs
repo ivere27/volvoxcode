@@ -40,7 +40,7 @@ impl ThemePickerOverlay {
 
     pub(in crate::tui) fn placement(&self, workspace: Rect) -> Placement {
         if workspace.w >= 68 {
-            const PREVIEW_ROWS: usize = 6;
+            const PREVIEW_ROWS: usize = 7;
             let max = usize::from(workspace.h).min(8);
             if max == 0 {
                 return Placement::BottomAnchored { max_h: 0 };
@@ -178,6 +178,11 @@ fn render_theme_preview_row(
     } else {
         match row {
             0 => vec![
+                (" > ", Face::PROMPT_BOLD),
+                ("Summarize active users in ", Face::PROMPT_BOLD),
+                ("@[src/users.rs]", Face::CODE_BOLD),
+            ],
+            1 => vec![
                 (" 31   ", Face::MUTED),
                 ("fn", Face::syntax(markdown::SyntaxRole::Keyword)),
                 (" ", Face::TEXT),
@@ -188,7 +193,7 @@ fn render_theme_preview_row(
                 ("String", Face::syntax(markdown::SyntaxRole::Type)),
                 (" {", Face::TEXT),
             ],
-            1 => {
+            2 => {
                 let bg = markdown::DiffBg::Removed;
                 vec![
                     (" 32 ", Face::MUTED),
@@ -239,7 +244,7 @@ fn render_theme_preview_row(
                     ),
                 ]
             }
-            2 => {
+            3 => {
                 let bg = markdown::DiffBg::Added;
                 vec![
                     (" 32 ", Face::MUTED),
@@ -290,7 +295,7 @@ fn render_theme_preview_row(
                     ),
                 ]
             }
-            3 => vec![
+            4 => vec![
                 (" 33     ", Face::MUTED),
                 ("let", Face::syntax(markdown::SyntaxRole::Keyword)),
                 (" label = ", Face::TEXT),
@@ -298,7 +303,7 @@ fn render_theme_preview_row(
                 ("; ", Face::TEXT),
                 ("// badge", Face::syntax(markdown::SyntaxRole::Comment)),
             ],
-            4 => {
+            5 => {
                 let bg = markdown::DiffBg::Added;
                 vec![
                     (" 34 ", Face::MUTED),
@@ -341,7 +346,7 @@ fn render_theme_preview_row(
                     ),
                 ]
             }
-            5 => vec![(" 35   }", Face::MUTED)],
+            6 => vec![(" 35   }", Face::MUTED)],
             _ => Vec::new(),
         }
     };
