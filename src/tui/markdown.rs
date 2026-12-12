@@ -49,6 +49,7 @@ pub(super) struct Face {
     pub muted: bool,
     pub subtle: bool,
     pub accent: bool,
+    pub prompt: bool,
     pub highlight: bool,
     pub danger: bool,
     pub search_match: bool,
@@ -68,6 +69,7 @@ impl Face {
         muted: false,
         subtle: false,
         accent: false,
+        prompt: false,
         highlight: false,
         danger: false,
         search_match: false,
@@ -142,6 +144,11 @@ impl Face {
     pub const ACCENT_BOLD: Self = Self {
         bold: true,
         accent: true,
+        ..Self::TEXT
+    };
+    pub const PROMPT_BOLD: Self = Self {
+        bold: true,
+        prompt: true,
         ..Self::TEXT
     };
     pub const HIGHLIGHT: Self = Self {
@@ -657,6 +664,8 @@ pub(super) fn span_colors(
             theme.heading
         } else if face.code {
             theme.code
+        } else if face.prompt {
+            theme.prompt
         } else if face.accent {
             theme.accent
         } else {
@@ -685,13 +694,15 @@ pub(super) fn span_colors(
         Some(theme.heading)
     } else if face.code {
         Some(theme.code)
+    } else if face.prompt {
+        Some(theme.prompt)
     } else if face.accent {
         Some(theme.accent)
     } else {
         None
     };
     match semantic {
-        Some(bg) => {
+        Some(bg) if bg != style::Color::Reset => {
             let fg = if is_dark_color(bg) {
                 style::Color::White
             } else {
@@ -699,7 +710,7 @@ pub(super) fn span_colors(
             };
             (fg, bg)
         }
-        None => (style::Color::Black, style::Color::White),
+        _ => (style::Color::Black, style::Color::White),
     }
 }
 

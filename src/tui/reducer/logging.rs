@@ -217,11 +217,21 @@ impl State {
         self.log_spans(&plain, parts);
     }
 
-    pub(in crate::tui) fn log_prompt(&mut self, text: &str) {
+    pub(in crate::tui) fn log_prompt_with_literals(
+        &mut self,
+        text: &str,
+        literal_ranges: Vec<std::ops::Range<usize>>,
+    ) {
         if self.debug.level > 0 {
             self.write_debug_log("user_prompt", text);
         }
-        self.push_entry(&format!("\n› {text}"), Entry::Prompt(format!("\n{text}")));
+        self.push_entry(
+            &format!("\n› {text}"),
+            Entry::Prompt {
+                text: format!("\n{text}"),
+                literal_ranges,
+            },
+        );
     }
 
     pub(in crate::tui) fn log_error(&mut self, text: &str) {

@@ -6,7 +6,7 @@ use super::{
     markdown::{self, Face},
     reducer::PendingToolApproval,
 };
-use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
 use unicode_width::UnicodeWidthChar;
 
 pub(super) fn clip(text: &str, width: usize) -> String {
@@ -147,7 +147,12 @@ pub(super) fn inline_notice_parts(text: &str, base: Face) -> Vec<(String, Face)>
 
 pub(super) enum Entry {
     Markdown(String),
-    Prompt(String),
+    Prompt {
+        text: String,
+        /// Byte ranges relative to the prompt body (after any optional leading `'\n'`)
+        /// that came from literal pastes and must not be highlighted as `@[...]` mentions.
+        literal_ranges: Vec<Range<usize>>,
+    },
     Heading(String),
     Command {
         key: String,
@@ -165,14 +170,25 @@ pub(super) enum Entry {
 }
 
 impl Entry {
+    /// Cap per-prompt budget accounting so large literal pastes cannot prematurely
+    /// evict prior conversation history from the 128 KiB transcript buffer.
+    const MAX_PROMPT_ACCOUNTED_BYTES: usize = 4 * 1024;
+
+    pub(super) fn prompt(text: impl Into<String>) -> Self {
+        Self::Prompt {
+            text: text.into(),
+            literal_ranges: Vec::new(),
+        }
+    }
+
     pub(super) fn byte_len(&self) -> usize {
         match self {
             Entry::Markdown(s)
-            | Entry::Prompt(s)
             | Entry::Heading(s)
             | Entry::Notice(s)
             | Entry::Error(s)
             | Entry::StatusRow { text: s, .. } => s.len(),
+            Entry::Prompt { text, .. } => text.len().min(Self::MAX_PROMPT_ACCOUNTED_BYTES),
             Entry::Spans(parts) => parts.iter().map(|(s, _)| s.len()).sum(),
             Entry::Command {
                 key, description, ..
@@ -199,7 +215,10 @@ impl Entry {
     pub(super) fn render(&self, width: usize) -> Vec<markdown::Line> {
         match self {
             Entry::Markdown(text) => markdown::lines(text, width),
-            Entry::Prompt(text) => {
+            Entry::Prompt {
+                text,
+                literal_ranges,
+            } => {
                 let mut lines = Vec::new();
                 let body = if let Some(rest) = text.strip_prefix('\n') {
                     lines.push(Vec::new());
@@ -210,7 +229,8 @@ impl Entry {
                 if width > 0 {
                     lines.extend(markdown::literal(&"─".repeat(width), Face::SUBTLE, width));
                 }
-                let spans = crate::input::find_bracketed_mention_spans(body);
+                let spans =
+                    crate::input::find_bracketed_mention_spans_with_literals(body, literal_ranges);
                 let mut is_first_visual_row = true;
                 let mut line_offset = 0usize;
                 for raw_piece in body.split_inclusive('\n') {
@@ -230,17 +250,17 @@ impl Entry {
                         let s = span.start.max(line_start);
                         let e = span.end.min(line_end);
                         if s > plain_start {
-                            parts.push((&body[plain_start..s], Face::BOLD));
+                            parts.push((&body[plain_start..s], Face::PROMPT_BOLD));
                         }
-                        parts.push((&body[s..e], Face::ACCENT));
+                        parts.push((&body[s..e], Face::CODE_BOLD));
                         plain_start = e;
                     }
                     if plain_start < line_end {
-                        parts.push((&body[plain_start..line_end], Face::BOLD));
+                        parts.push((&body[plain_start..line_end], Face::PROMPT_BOLD));
                     }
                     if width <= 2 {
                         if is_first_visual_row {
-                            parts.insert(0, ("> ", Face::ACCENT_BOLD));
+                            parts.insert(0, ("> ", Face::PROMPT_BOLD));
                         }
                         lines.extend(markdown::spans(&parts, width));
                         is_first_visual_row = false;
@@ -253,7 +273,7 @@ impl Entry {
                                 0,
                                 markdown::Span {
                                     text: "> ".into(),
-                                    face: Face::ACCENT_BOLD,
+                                    face: Face::PROMPT_BOLD,
                                 },
                             );
                             is_first_visual_row = false;
@@ -270,7 +290,7 @@ impl Entry {
                     }
                 }
                 if body.is_empty() {
-                    lines.extend(markdown::spans(&[("> ", Face::ACCENT_BOLD)], width));
+                    lines.extend(markdown::spans(&[("> ", Face::PROMPT_BOLD)], width));
                 } else if body.ends_with('\n') {
                     lines.push(Vec::new());
                 }
@@ -521,7 +541,7 @@ impl Transcript {
         let keep_bytes = (max_bytes * 3) / 4;
         self.revision = self.revision.wrapping_add(1);
         let accounted_len = match &entry {
-            Entry::ToolBlock(_) => entry.byte_len(),
+            Entry::ToolBlock(_) | Entry::Prompt { .. } => entry.byte_len(),
             _ => entry.byte_len().max(plain.len()),
         };
         self.bytes += accounted_len + 1;
@@ -535,7 +555,7 @@ impl Transcript {
             while drained < self.items.len() && self.bytes > keep_bytes {
                 let item = &self.items[drained];
                 let item_len = match &item.entry {
-                    Entry::ToolBlock(_) => item.entry.byte_len(),
+                    Entry::ToolBlock(_) | Entry::Prompt { .. } => item.entry.byte_len(),
                     _ => item.entry.byte_len().max(item.plain.len()),
                 };
                 self.bytes = self.bytes.saturating_sub(item_len + 1);
@@ -1247,17 +1267,48 @@ mod tests {
     }
 
     #[test]
-    fn prompt_entry_highlights_only_valid_bracketed_mentions_outside_code() {
-        let entry = Entry::Prompt(
-            "Check @[real.txt] and @@[lit.txt] and `@[code.txt]`\n```\n@[fenced.txt]\n```".into(),
+    fn prompt_entry_highlights_only_valid_bracketed_mentions_outside_code_and_literals() {
+        let pasted = "```\n@[fenced_paste.txt]\n";
+        let body = format!(
+            "{pasted}Check @[real.txt] and @@[lit.txt] and `@[code.txt]`\n```\n@[fenced.txt]\n```"
         );
-        let lines = entry.render(80);
-        let accent_texts: Vec<String> = lines
+        let entry = Entry::Prompt {
+            text: format!("\n{body}"),
+            literal_ranges: vec![0..pasted.len()],
+        };
+        let lines = entry.render(120);
+        let mention_texts: Vec<String> = lines
             .iter()
             .flatten()
-            .filter(|s| s.face == Face::ACCENT)
+            .filter(|s| s.face == Face::CODE_BOLD)
             .map(|s| s.text.clone())
             .collect();
-        assert_eq!(accent_texts, vec!["@[real.txt]"]);
+        assert_eq!(mention_texts, vec!["@[real.txt]"]);
+        assert!(lines[2][0].text == "> " && lines[2][0].face == Face::PROMPT_BOLD);
+        assert!(lines
+            .iter()
+            .flatten()
+            .any(|s| s.text.contains("@[fenced_paste.txt]") && s.face == Face::PROMPT_BOLD));
+
+        let default_theme = super::super::theme::default_theme();
+        let (fg, _) = markdown::span_colors(Face::PROMPT_BOLD, &default_theme, false);
+        assert_eq!(
+            fg,
+            crossterm::style::Color::Rgb {
+                r: 0x8a,
+                g: 0xb4,
+                b: 0xf8,
+            }
+        );
+
+        let mut reset_prompt_theme = default_theme;
+        reset_prompt_theme.prompt = crossterm::style::Color::Reset;
+        assert_eq!(
+            markdown::span_colors(Face::PROMPT_BOLD, &reset_prompt_theme, true),
+            (
+                crossterm::style::Color::Black,
+                crossterm::style::Color::White
+            )
+        );
     }
 }

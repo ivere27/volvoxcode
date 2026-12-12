@@ -313,7 +313,7 @@ impl State {
         };
         let mut history_draft = draft.clone();
         history_draft.apply_promotions(&prepared.promotions);
-        self.log_prompt(&history_draft.display_text());
+        self.log_prompt_with_literals(&history_draft.text, history_draft.literal_ranges());
         for warning in &prepared.warnings {
             self.log_warning(warning);
         }

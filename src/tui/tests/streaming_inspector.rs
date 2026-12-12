@@ -451,7 +451,7 @@ fn inspector_block_sealing_preserves_multistep_prose_and_merges_consecutive_tool
             conversation_id: "conv-order".into(),
         },
     );
-    state.push_entry("› Inspect files", Entry::Prompt("Inspect files".into()));
+    state.push_entry("› Inspect files", Entry::prompt("Inspect files"));
 
     // Consecutive tool steps without prose stay merged into ONE ToolBlock.
     apply(

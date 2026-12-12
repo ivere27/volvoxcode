@@ -84,20 +84,6 @@ impl Draft {
     pub fn clear(&mut self) {
         *self = Self::default();
     }
-    pub fn display_text(&self) -> String {
-        let mut result = String::new();
-        let mut at = 0;
-        for paste in self.pastes.iter().filter(|p| p.folded) {
-            if paste.start < at {
-                continue;
-            }
-            result.push_str(&self.text[at..paste.start]);
-            result.push_str(&format_paste_label(&self.text[paste.start..paste.end]));
-            at = paste.end;
-        }
-        result.push_str(&self.text[at..]);
-        result
-    }
     /// Promote directly typed bare `@target` byte ranges to `@[target]` while keeping
     /// `Paste` byte offsets aligned and leaving `@@[...]` escapes untouched.
     pub fn apply_promotions(&mut self, promotions: &[Range<usize>]) {
