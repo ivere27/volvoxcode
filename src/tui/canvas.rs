@@ -636,6 +636,31 @@ impl Grid {
         }
         out
     }
+
+    /// Plain-text extraction of columns `[x, x + w)` on row `y` (trailing spaces trimmed).
+    pub fn rect_row_text(&self, y: u16, x: u16, w: u16, pool: &GraphemePool) -> String {
+        if y >= self.height || x >= self.width || w == 0 {
+            return String::new();
+        }
+        let x0 = usize::from(x);
+        let x1 = x0
+            .saturating_add(usize::from(w))
+            .min(usize::from(self.width));
+        let row_start = usize::from(y) * usize::from(self.width);
+        let slice = &self.cells[row_start + x0..row_start + x1];
+        let mut out = String::with_capacity(x1 - x0);
+        for cell in slice {
+            if cell.width == 0 {
+                continue;
+            }
+            if cell.is_uninit() {
+                out.push(' ');
+            } else {
+                out.push_str(cell.grapheme.as_str(pool));
+            }
+        }
+        out.trim_end().to_owned()
+    }
 }
 
 /// Clipped mutable drawing view into a `Grid` + shared `GraphemePool`.

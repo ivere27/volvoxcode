@@ -268,6 +268,7 @@ impl State {
         self.session.options.provider_name = Some(provider_name.to_owned());
         let had_refresh = self.active_refresh.take().is_some();
         let had_usage = self.active_usage_seq.take().is_some();
+        self.active_usage_full = false;
         self.session.options.overrides.insert("account".into());
         self.session.options.overrides.insert("provider".into());
         self.session.options.overrides.remove("model");
@@ -283,6 +284,8 @@ impl State {
         self.seal_active_tool_block(true);
         self.daemon.web_usage = None;
         self.daemon.web_usage_stale = false;
+        self.daemon.api_usage = None;
+        self.daemon.api_usage_stale = false;
         self.daemon.web_history_status = None;
         self.daemon.last_login_status = None;
         self.activity = Activity::Idle;

@@ -4,7 +4,9 @@ use super::CommandSpec;
 use crate::{
     rpc::{client::RpcRequest, pb},
     tui::{
+        alerts::AlertLevel,
         debug_log::DebugLogger,
+        dirty::DirtyFlags,
         markdown::Face,
         reducer::{Activity, EffectSink, State},
         worker::{Command, RpcTag},
@@ -22,8 +24,8 @@ pub(super) const SPEC_STATUS: CommandSpec = CommandSpec {
 pub(super) const SPEC_USAGE: CommandSpec = CommandSpec {
     name: "/usage",
     aliases: &[],
-    summary: "Check provider token usage, balances, and web account quota limits",
-    subcommands: &[],
+    summary: "Check provider usage (/usage [full]); default updates status bar & toast",
+    subcommands: &["full"],
     run: run_usage,
 };
 
@@ -71,16 +73,35 @@ fn run_status(state: &mut State, _arg: &str, sink: &mut dyn EffectSink) -> bool 
 }
 
 fn run_usage(state: &mut State, arg: &str, sink: &mut dyn EffectSink) -> bool {
-    if !arg.is_empty() {
-        state.log("Usage: /usage");
-    } else if !state.has_provider() {
-        state.log_no_provider_guide(false);
+    let full_transcript = match arg.trim().to_ascii_lowercase().as_str() {
+        "" => false,
+        "full" => true,
+        _ => {
+            state.log("Usage: /usage [full]");
+            return false;
+        }
+    };
+
+    if !state.has_provider() {
+        if full_transcript {
+            state.log_no_provider_guide(false);
+        } else {
+            state.push_alert(
+                AlertLevel::Warning,
+                "usage",
+                "No provider configured. Run /provider to configure.",
+            );
+        }
     } else if state.is_api_provider(state.provider_id()) {
-        let seq = state.next_usage_seq();
+        let seq = state.next_usage_seq_with_mode(full_transcript);
         if state.turn.active.is_none() && state.turn.pending.is_none() {
             state.activity = Activity::Loading;
         }
-        state.log("Checking provider usage…");
+        if full_transcript {
+            state.log("Checking provider usage…");
+        } else {
+            state.dirty |= DirtyFlags::FOOTER;
+        }
         let account_id = state.session.options.account.clone();
         state.send(
             sink,
@@ -88,6 +109,7 @@ fn run_usage(state: &mut State, arg: &str, sink: &mut dyn EffectSink) -> bool {
                 RpcTag::Usage {
                     account_id: account_id.clone(),
                     seq,
+                    full_transcript,
                 },
                 RpcRequest::GetAccountUsage(pb::AccountRef { account_id }),
             ),
@@ -96,13 +118,25 @@ fn run_usage(state: &mut State, arg: &str, sink: &mut dyn EffectSink) -> bool {
         || state.turn.deleting_conversation.is_some()
         || state.login_in_progress()
     {
-        state.log("Finish sign-in or cleanup before checking web account usage.");
+        if full_transcript {
+            state.log("Finish sign-in or cleanup before checking web account usage.");
+        } else {
+            state.push_alert(
+                AlertLevel::Warning,
+                "usage",
+                "Finish sign-in or cleanup before checking web account usage.",
+            );
+        }
     } else {
-        let seq = state.next_usage_seq();
+        let seq = state.next_usage_seq_with_mode(full_transcript);
         if state.turn.active.is_none() && state.turn.pending.is_none() {
             state.activity = Activity::Loading;
         }
-        state.log("Checking web account usage limits…");
+        if full_transcript {
+            state.log("Checking web account usage limits…");
+        } else {
+            state.dirty |= DirtyFlags::FOOTER;
+        }
         let account_id = state.session.options.account.clone();
         state.send(
             sink,
@@ -110,6 +144,7 @@ fn run_usage(state: &mut State, arg: &str, sink: &mut dyn EffectSink) -> bool {
                 RpcTag::Usage {
                     account_id: account_id.clone(),
                     seq,
+                    full_transcript,
                 },
                 RpcRequest::GetAccountUsage(pb::AccountRef { account_id }),
             ),

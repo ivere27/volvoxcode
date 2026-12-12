@@ -188,13 +188,14 @@ fn web_usage_footer_updates_survives_polling_and_stays_visible_in_small_terminal
     assert!(state.status_text(120).contains("Left:≈75% Wk:≈100%"));
     apply(&mut state, Update::Status(status));
     assert!(clip(&state.status_text(48), 48).contains("Left:≈75% Wk:≈100%"));
-    let err_seq = state.next_usage_seq();
+    let err_seq = state.next_usage_seq_with_mode(true);
     apply(
         &mut state,
         Update::Rpc {
             tag: RpcTag::Usage {
                 account_id: "default".into(),
                 seq: err_seq,
+                full_transcript: true,
             },
             result: Err("usage page unavailable".into()),
         },
@@ -690,21 +691,27 @@ fn usage_command_runs_during_active_turn_without_clearing_phase_or_pending() {
     assert!(!state.submit(&mut tx));
     let seq1 = match unwrap_rpc(rx.try_recv().unwrap()) {
         (
-            RpcTag::Usage { account_id, seq },
+            RpcTag::Usage {
+                account_id,
+                seq,
+                full_transcript: false,
+            },
             RpcRequest::GetAccountUsage(pb::AccountRef { account_id: req_id }),
         ) if account_id == "claude" && req_id == "claude" => seq,
         _ => panic!("expected GetAccountUsage RPC"),
     };
     assert_eq!(state.activity, Activity::Answering);
-    assert!(state.logs().contains("Checking web account usage limits"));
+    assert!(!state.logs().contains("Checking web account usage limits"));
 
-    // Usage failure during an active turn must keep active phase & pending draft intact.
+    // Usage failure during an active turn must keep active phase & pending draft intact
+    // and route to Alerts without writing to transcript.
     apply(
         &mut state,
         Update::Rpc {
             tag: RpcTag::Usage {
                 account_id: "claude".into(),
                 seq: seq1,
+                full_transcript: false,
             },
             result: Err("temporary scrape error".into()),
         },
@@ -712,14 +719,28 @@ fn usage_command_runs_during_active_turn_without_clearing_phase_or_pending() {
     assert_eq!(state.activity, Activity::Answering);
     assert!(state.turn.pending.is_some());
     assert!(state.daemon.web_usage_stale);
-    assert!(state.logs().contains("! temporary scrape error"));
+    assert!(!state.logs().contains("temporary scrape error"));
+    assert_eq!(
+        state.alerts.get(0).unwrap().level,
+        crate::tui::alerts::AlertLevel::Error
+    );
+    assert!(state
+        .alerts
+        .get(0)
+        .unwrap()
+        .message
+        .contains("temporary scrape error"));
 
     // Successful usage update during an active turn keeps active phase & pending draft intact.
     state.composer.editor.set("/usage".into());
     assert!(!state.submit(&mut tx));
     let seq2 = match unwrap_rpc(rx.try_recv().unwrap()) {
         (
-            RpcTag::Usage { account_id, seq },
+            RpcTag::Usage {
+                account_id,
+                seq,
+                full_transcript: false,
+            },
             RpcRequest::GetAccountUsage(pb::AccountRef { account_id: req_id }),
         ) if account_id == "claude" && req_id == "claude" => seq,
         _ => panic!("expected GetAccountUsage RPC"),
@@ -740,7 +761,11 @@ fn usage_command_runs_during_active_turn_without_clearing_phase_or_pending() {
     assert!(!state.submit(&mut tx));
     let _seq3 = match unwrap_rpc(rx.try_recv().unwrap()) {
         (
-            RpcTag::Usage { account_id, seq },
+            RpcTag::Usage {
+                account_id,
+                seq,
+                full_transcript: false,
+            },
             RpcRequest::GetAccountUsage(pb::AccountRef { account_id: req_id }),
         ) if account_id == "claude" && req_id == "claude" => seq,
         _ => panic!("expected GetAccountUsage RPC"),
@@ -757,9 +782,24 @@ fn usage_command_runs_during_active_turn_without_clearing_phase_or_pending() {
     assert!(rx.try_recv().is_err());
     assert_eq!(state.activity, Activity::Idle);
 
-    // Still blocks during bulk history cleanup or active sign-in.
+    // Still blocks during bulk history cleanup or active sign-in (Warning alert on default `/usage`).
     state.turn.clearing_web_history = true;
     state.composer.editor.set("/usage".into());
+    assert!(!state.submit(&mut tx));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(
+        state.alerts.get(0).unwrap().level,
+        crate::tui::alerts::AlertLevel::Warning
+    );
+    assert!(state
+        .alerts
+        .get(0)
+        .unwrap()
+        .message
+        .contains("Finish sign-in or cleanup before checking web account usage."));
+
+    // `/usage full` logs the guard message to the transcript.
+    state.composer.editor.set("/usage full".into());
     assert!(!state.submit(&mut tx));
     assert!(rx.try_recv().is_err());
     assert!(state
@@ -1587,7 +1627,11 @@ fn usage_loading_can_be_cancelled_with_esc_and_ignores_stale_results() {
     assert_eq!(state.activity, Activity::Loading);
     let seq1 = match unwrap_rpc(rx.try_recv().unwrap()) {
         (
-            RpcTag::Usage { account_id, seq },
+            RpcTag::Usage {
+                account_id,
+                seq,
+                full_transcript: false,
+            },
             RpcRequest::GetAccountUsage(pb::AccountRef { account_id: req_id }),
         ) => {
             assert_eq!(account_id, "acct-1");
@@ -1623,6 +1667,32 @@ fn usage_loading_can_be_cancelled_with_esc_and_ignores_stale_results() {
     assert_eq!(state.activity, Activity::Idle);
     assert!(state.active_usage_seq.is_none());
     assert!(matches!(rx.try_recv().unwrap(), Command::CancelUsage));
+    assert!(
+        !state.logs().contains("Usage check cancelled."),
+        "default /usage cancel must not write to transcript"
+    );
+
+    // `/usage full` + Esc writes cancellation notice to transcript.
+    state.composer.editor.set("/usage full".into());
+    assert!(!state.submit(&mut tx));
+    let _seq_full_cancel = match unwrap_rpc(rx.try_recv().unwrap()) {
+        (
+            RpcTag::Usage {
+                seq,
+                full_transcript: true,
+                ..
+            },
+            RpcRequest::GetAccountUsage(_),
+        ) => seq,
+        _ => panic!("expected full GetAccountUsage RPC"),
+    };
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert!(matches!(rx.try_recv().unwrap(), Command::CancelUsage));
     assert!(state.logs().contains("Usage check cancelled."));
 
     // Stale Usage results (Error, Web, Api) from cancelled request must be ignored.
@@ -1632,6 +1702,7 @@ fn usage_loading_can_be_cancelled_with_esc_and_ignores_stale_results() {
             tag: RpcTag::Usage {
                 account_id: "acct-1".into(),
                 seq: seq1,
+                full_transcript: false,
             },
             result: Err("stale usage timeout".into()),
         },
@@ -1646,6 +1717,7 @@ fn usage_loading_can_be_cancelled_with_esc_and_ignores_stale_results() {
             RpcTag::Usage {
                 account_id: "acct-1".into(),
                 seq: seq1,
+                full_transcript: false,
             },
             Ok(RpcResponse::GetAccountUsage(pb::AccountUsage {
                 provider_id: "openai".into(),
@@ -1686,6 +1758,7 @@ fn usage_loading_can_be_cancelled_with_esc_and_ignores_stale_results() {
             tag: RpcTag::Usage {
                 account_id: "acct-1".into(),
                 seq: seq2,
+                full_transcript: false,
             },
             result: Err("superseded seq2".into()),
         },
@@ -1696,6 +1769,7 @@ fn usage_loading_can_be_cancelled_with_esc_and_ignores_stale_results() {
             tag: RpcTag::Usage {
                 account_id: "other-acct".into(),
                 seq: seq3,
+                full_transcript: false,
             },
             result: Err("wrong account result".into()),
         },
@@ -1734,6 +1808,7 @@ fn usage_loading_can_be_cancelled_with_esc_and_ignores_stale_results() {
             tag: RpcTag::Usage {
                 account_id: "acct-1".into(),
                 seq: usage_seq,
+                full_transcript: false,
             },
             result: Err("usage failed".into()),
         },
@@ -2017,4 +2092,805 @@ fn remove_account_fallback_skips_duplicate_refresh_only_when_switch_emits_set_ac
         cmds2.iter().any(|t| matches!(t, RpcTag::RefreshStatus)),
         "must still emit RefreshStatus when fallback switch aborted: {cmds2:?}"
     );
+}
+
+#[test]
+fn usage_bar_and_full_persist_and_avoid_splitting_tool_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tx, rx) = mpsc::sync_channel(16);
+    let mut state = State::new(PromptOptions {
+        workspace: dir.path().into(),
+        account: "claude".into(),
+        provider: Some("claude-web".into()),
+        ..Default::default()
+    });
+    state.daemon.status = Some(pb::HostStatus {
+        active_account_id: Some("claude".into()),
+        providers: vec![pb_provider(
+            "claude-web",
+            "Claude Web",
+            pb::ProviderTransport::Web,
+        )],
+        accounts: vec![pb_account("claude", "claude-web", "ready")],
+        ..Default::default()
+    });
+    state.session.preferences = Some(Preferences::open(dir.path()).unwrap());
+
+    // Invalid subcommand prints usage help and does not send an RPC.
+    state.composer.editor.set("/usage quiet".into());
+    assert!(!state.submit(&mut tx));
+    assert!(rx.try_recv().is_err());
+    assert!(state.logs().contains("Usage: /usage [full]"));
+
+    // Simulate an active turn with a live ToolBlock in the transcript.
+    state.turn.active = Some("turn-1".into());
+    state.activity = Activity::Answering;
+    apply(
+        &mut state,
+        ev_tool_started(
+            1,
+            "turn-1",
+            1,
+            0,
+            "read_file",
+            serde_json::json!({"path": "src/lib.rs"}),
+        ),
+    );
+    let rev_before = state.transcript.revision();
+    let active_block_id = state
+        .tool_blocks
+        .active_block()
+        .expect("active ToolBlock")
+        .id;
+    assert_eq!(state.tool_blocks.active_block().unwrap().items.len(), 1);
+
+    // Default `/usage` writes NOTHING to transcript, shows loading indicator in footer,
+    // and keeps the ToolBlock unsplit.
+    state.composer.editor.set("/usage".into());
+    assert!(!state.submit(&mut tx));
+    let seq_info = match unwrap_rpc(rx.try_recv().unwrap()) {
+        (
+            RpcTag::Usage {
+                account_id,
+                seq,
+                full_transcript: false,
+            },
+            RpcRequest::GetAccountUsage(pb::AccountRef { account_id: req_id }),
+        ) if account_id == "claude" && req_id == "claude" => seq,
+        other => panic!("expected default non-full GetAccountUsage RPC, got {other:?}"),
+    };
+    assert_eq!(state.transcript.revision(), rev_before);
+    assert!(state.status_text(120).contains("Usage:…"));
+
+    // Normal web usage (20% used): updates status bar + Info toast, does not bump `!N` badge.
+    apply(
+        &mut state,
+        pb_web_usage_update_mode(
+            "claude",
+            seq_info,
+            false,
+            "",
+            &[("Current usage", 20.0, "15:00")],
+        ),
+    );
+    assert_eq!(state.transcript.revision(), rev_before);
+    assert_eq!(
+        state.tool_blocks.active_block().unwrap().id,
+        active_block_id
+    );
+    assert!(state.status_text(120).contains("Left:≈80%"));
+    assert_eq!(state.alerts.len(), 1);
+    assert_eq!(
+        state.alerts.get(0).unwrap().level,
+        crate::tui::alerts::AlertLevel::Info
+    );
+    assert_eq!(state.alerts.unread_badge_count(), 0);
+    assert!(!state.status_text(120).contains("!1"));
+
+    // Near-limit web usage (92% used): Warning alert + `!1` badge.
+    state.composer.editor.set("/usage".into());
+    assert!(!state.submit(&mut tx));
+    let seq_warn = match unwrap_rpc(rx.try_recv().unwrap()) {
+        (
+            RpcTag::Usage {
+                seq,
+                full_transcript: false,
+                ..
+            },
+            RpcRequest::GetAccountUsage(_),
+        ) => seq,
+        other => panic!("expected non-full RPC, got {other:?}"),
+    };
+    apply(
+        &mut state,
+        pb_web_usage_update_mode(
+            "claude",
+            seq_warn,
+            false,
+            "",
+            &[("Current usage", 92.0, "15:00")],
+        ),
+    );
+    assert_eq!(state.transcript.revision(), rev_before);
+    assert_eq!(
+        state.alerts.get(0).unwrap().level,
+        crate::tui::alerts::AlertLevel::Warning
+    );
+    assert_eq!(state.alerts.unread_badge_count(), 1);
+    assert_eq!(
+        state.alerts.highest_unread_level(),
+        Some(crate::tui::alerts::AlertLevel::Warning)
+    );
+    assert!(state.status_text(120).contains("!1"));
+
+    // Exhausted web usage (100% used): Critical sticky alert.
+    state.composer.editor.set("/usage".into());
+    assert!(!state.submit(&mut tx));
+    let seq_crit = match unwrap_rpc(rx.try_recv().unwrap()) {
+        (
+            RpcTag::Usage {
+                seq,
+                full_transcript: false,
+                ..
+            },
+            RpcRequest::GetAccountUsage(_),
+        ) => seq,
+        other => panic!("expected non-full RPC, got {other:?}"),
+    };
+    apply(
+        &mut state,
+        pb_web_usage_update_mode(
+            "claude",
+            seq_crit,
+            false,
+            "",
+            &[("Current usage", 100.0, "15:00")],
+        ),
+    );
+    assert_eq!(state.transcript.revision(), rev_before);
+    assert_eq!(
+        state.alerts.get(0).unwrap().level,
+        crate::tui::alerts::AlertLevel::Critical
+    );
+    assert_eq!(state.alerts.unread_badge_count(), 2);
+    assert_eq!(
+        state.alerts.highest_unread_level(),
+        Some(crate::tui::alerts::AlertLevel::Critical)
+    );
+    assert!(state.status_text(120).contains("!2"));
+
+    // Error in default `/usage` pushes Error alert, NOT a transcript entry.
+    state.composer.editor.set("/usage".into());
+    assert!(!state.submit(&mut tx));
+    let seq_err = match unwrap_rpc(rx.try_recv().unwrap()) {
+        (
+            RpcTag::Usage {
+                seq,
+                full_transcript: false,
+                ..
+            },
+            RpcRequest::GetAccountUsage(_),
+        ) => seq,
+        other => panic!("expected non-full RPC, got {other:?}"),
+    };
+    apply(
+        &mut state,
+        Update::Rpc {
+            tag: RpcTag::Usage {
+                account_id: "claude".into(),
+                seq: seq_err,
+                full_transcript: false,
+            },
+            result: Err("usage scrape timed out".into()),
+        },
+    );
+    assert_eq!(state.transcript.revision(), rev_before);
+    assert!(state.daemon.web_usage_stale);
+    assert_eq!(
+        state.alerts.get(0).unwrap().level,
+        crate::tui::alerts::AlertLevel::Error
+    );
+    assert_eq!(state.alerts.unread_badge_count(), 3);
+    assert!(state.status_text(120).contains("!3"));
+
+    // Subsequent tool activity stays in the exact same ToolBlock (no split).
+    apply(
+        &mut state,
+        ev_tool_started(
+            2,
+            "turn-1",
+            2,
+            0,
+            "grep_search",
+            serde_json::json!({"pattern": "usage"}),
+        ),
+    );
+    let active_after = state
+        .tool_blocks
+        .active_block()
+        .expect("ToolBlock must remain active");
+    assert_eq!(active_after.id, active_block_id);
+    assert_eq!(active_after.items.len(), 2);
+
+    // `/usage full` logs progress and full report to transcript without persisting any mode.
+    state.composer.editor.set("/usage full".into());
+    assert!(!state.submit(&mut tx));
+    let seq_full = match unwrap_rpc(rx.try_recv().unwrap()) {
+        (
+            RpcTag::Usage {
+                account_id,
+                seq,
+                full_transcript: true,
+            },
+            RpcRequest::GetAccountUsage(_),
+        ) if account_id == "claude" => seq,
+        other => panic!("expected full RPC, got {other:?}"),
+    };
+    assert!(state.transcript.revision() > rev_before);
+    apply(
+        &mut state,
+        pb_web_usage_update_mode("claude", seq_full, true, "", &[("Current usage", 35.0, "")]),
+    );
+    assert!(state.logs().contains("Current usage"));
+    assert!(state.status_text(120).contains("Left:≈65%"));
+}
+
+#[test]
+fn usage_api_provider_updates_footer_and_routes_summary_and_notes_to_alerts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tx, rx) = mpsc::sync_channel(8);
+    let mut state = State::new(PromptOptions {
+        workspace: dir.path().into(),
+        account: "ds-acct".into(),
+        provider: Some("deepseek".into()),
+        ..Default::default()
+    });
+    state.daemon.status = Some(pb::HostStatus {
+        active_account_id: Some("ds-acct".into()),
+        providers: vec![pb_provider(
+            "deepseek",
+            "DeepSeek",
+            pb::ProviderTransport::Api,
+        )],
+        accounts: vec![pb_account("ds-acct", "deepseek", "ready")],
+        ..Default::default()
+    });
+    let rev_before = state.transcript.revision();
+
+    state.composer.editor.set("/usage".into());
+    assert!(!state.submit(&mut tx));
+    let seq1 = match unwrap_rpc(rx.try_recv().unwrap()) {
+        (
+            RpcTag::Usage {
+                account_id,
+                seq,
+                full_transcript: false,
+            },
+            RpcRequest::GetAccountUsage(_),
+        ) if account_id == "ds-acct" => seq,
+        other => panic!("expected API non-full RPC, got {other:?}"),
+    };
+    apply(
+        &mut state,
+        Update::rpc(
+            RpcTag::Usage {
+                account_id: "ds-acct".into(),
+                seq: seq1,
+                full_transcript: false,
+            },
+            Ok(RpcResponse::GetAccountUsage(pb::AccountUsage {
+                provider_id: "deepseek".into(),
+                account_id: "ds-acct".into(),
+                quota: Some(pb::account_usage::Quota::Api(pb::ApiQuota {
+                    provider_id: "deepseek".into(),
+                    account_id: "ds-acct".into(),
+                    lines: vec![pb::QuotaLine {
+                        label: "Balance".into(),
+                        value: "**4.82 USD** (topped up: 4.82, granted: 0.00)".into(),
+                    }],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })),
+        ),
+    );
+    assert_eq!(state.transcript.revision(), rev_before);
+    assert!(state.status_text(120).contains("Bal:4.82 USD"));
+    assert_eq!(state.alerts.len(), 1);
+    assert_eq!(
+        state.alerts.get(0).unwrap().level,
+        crate::tui::alerts::AlertLevel::Info
+    );
+    assert_eq!(state.alerts.unread_badge_count(), 0);
+    assert!(state
+        .alerts
+        .get(0)
+        .unwrap()
+        .toast_text()
+        .contains("Bal:4.82 USD"));
+
+    // When API quota returns only a note (e.g., Admin key required), default `/usage` surfaces Warning.
+    state.composer.editor.set("/usage".into());
+    assert!(!state.submit(&mut tx));
+    let seq2 = match unwrap_rpc(rx.try_recv().unwrap()) {
+        (
+            RpcTag::Usage {
+                seq,
+                full_transcript: false,
+                ..
+            },
+            RpcRequest::GetAccountUsage(_),
+        ) => seq,
+        other => panic!("expected API non-full RPC, got {other:?}"),
+    };
+    apply(
+        &mut state,
+        Update::rpc(
+            RpcTag::Usage {
+                account_id: "ds-acct".into(),
+                seq: seq2,
+                full_transcript: false,
+            },
+            Ok(RpcResponse::GetAccountUsage(pb::AccountUsage {
+                provider_id: "deepseek".into(),
+                account_id: "ds-acct".into(),
+                quota: Some(pb::account_usage::Quota::Api(pb::ApiQuota {
+                    provider_id: "deepseek".into(),
+                    account_id: "ds-acct".into(),
+                    lines: vec![],
+                    note: Some("Billing API requires an Admin key".into()),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })),
+        ),
+    );
+    assert_eq!(state.transcript.revision(), rev_before);
+    assert_eq!(state.alerts.len(), 2);
+    assert_eq!(
+        state.alerts.get(0).unwrap().level,
+        crate::tui::alerts::AlertLevel::Warning
+    );
+    assert_eq!(state.alerts.unread_badge_count(), 1);
+    assert!(state.alerts.get(0).unwrap().message.contains("Admin key"));
+}
+
+#[test]
+fn alerts_toast_and_bang_overlay_lifecycle_and_mouse_hits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tx, _rx) = mpsc::sync_channel(8);
+    let mut state = State::new(PromptOptions {
+        workspace: dir.path().into(),
+        account: "claude".into(),
+        ..Default::default()
+    });
+
+    // Typing `!` when composer is non-empty inserts `!` into the composer.
+    state.composer.editor.set("hello".into());
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert!(!state.is_alerts_open());
+    assert_eq!(state.composer.editor.text, "hello!");
+    state.composer.editor.set(String::new());
+
+    // Push two alerts and render: Layer 1 floating toast paints and registers hitboxes.
+    state.push_alert(
+        crate::tui::alerts::AlertLevel::Error,
+        "usage",
+        "first error",
+    );
+    state.push_alert(
+        crate::tui::alerts::AlertLevel::Warning,
+        "usage",
+        "second warning",
+    );
+    assert_eq!(state.alerts.unread_badge_count(), 2);
+
+    let mut buf = Vec::new();
+    state.render_frame(&mut buf, 100, 30).unwrap();
+    let popup_rect = state
+        .frame
+        .renderer
+        .last_popup_rect()
+        .expect("corner toast should be placed");
+    // Clicking the toast body opens the Alerts overlay and marks alerts read.
+    let click_hit = state
+        .frame
+        .renderer
+        .hit_map()
+        .hit_click(popup_rect.x + 2, popup_rect.y + 1);
+    assert_eq!(click_hit, Some(crate::tui::hit_map::HitAction::OpenAlerts));
+    // Clicking top-right `×` dismisses toasts.
+    let close_hit = state
+        .frame
+        .renderer
+        .hit_map()
+        .hit_click(popup_rect.right().saturating_sub(2), popup_rect.y);
+    assert_eq!(
+        close_hit,
+        Some(crate::tui::hit_map::HitAction::DismissToasts)
+    );
+
+    // Empty composer + `!` opens Alerts overlay, clears unread badge, and hides toast.
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert!(state.is_alerts_open());
+    assert_eq!(state.alerts.unread_badge_count(), 0);
+    assert_eq!(state.alerts_overlay().unwrap().selected, 0);
+
+    buf.clear();
+    state.render_frame(&mut buf, 100, 30).unwrap();
+    assert!(state.frame.renderer.last_popup_rect().is_none());
+    assert!(state.frame.renderer.last_overlay_rect().is_some());
+
+    // Down arrow moves selection to older alert.
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert_eq!(state.alerts_overlay().unwrap().selected, 1);
+
+    // `x` clears all alerts.
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert!(state.alerts.is_empty());
+    assert_eq!(state.alerts_overlay().unwrap().selected, 0);
+
+    // `!` closes the Alerts overlay.
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
+    assert!(!state.is_alerts_open());
+}
+
+#[test]
+fn shortcuts_and_alerts_overlays_support_mouse_drag_clipboard_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tx, _rx) = mpsc::sync_channel(8);
+    let mut state = State::new(PromptOptions {
+        workspace: dir.path().into(),
+        account: "claude".into(),
+        ..Default::default()
+    });
+    state.log("background transcript line");
+
+    // 1. Shortcuts panel (`?`) drag-to-copy + outside-click background protection.
+    state.open_shortcuts();
+    let mut buf = Vec::new();
+    state.render_frame(&mut buf, 100, 30).unwrap();
+    let shortcuts_rect = state
+        .frame
+        .renderer
+        .last_overlay_rect()
+        .expect("shortcuts overlay should be placed");
+    assert!(shortcuts_rect.h >= 3);
+
+    // Clicking above the Shortcuts overlay must NOT select background transcript.
+    if shortcuts_rect.y > 0 {
+        let outside = state.transcript_mouse(
+            event::MouseEvent {
+                kind: event::MouseEventKind::Down(event::MouseButton::Left),
+                column: 2,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut tx,
+        );
+        assert!(outside.is_none());
+        assert!(state.frame.selection.is_none());
+    }
+
+    // Drag across the first body row inside Shortcuts overlay.
+    let body_row = shortcuts_rect.y + 1;
+    let row_text = state.frame.renderer.grid_row_text(body_row);
+    assert!(!row_text.trim().is_empty());
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: event::MouseEventKind::Down(event::MouseButton::Left),
+            column: shortcuts_rect.x,
+            row: body_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut tx,
+    );
+    assert_eq!(state.frame.selection_target, SelectionTarget::Overlay);
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: event::MouseEventKind::Drag(event::MouseButton::Left),
+            column: shortcuts_rect.x + 25,
+            row: body_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut tx,
+    );
+    // Live selection highlight repaints cleanly.
+    buf.clear();
+    state.render_frame(&mut buf, 100, 30).unwrap();
+    let copied_shortcuts = state
+        .transcript_mouse(
+            event::MouseEvent {
+                kind: event::MouseEventKind::Up(event::MouseButton::Left),
+                column: shortcuts_rect.x + 25,
+                row: body_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut tx,
+        )
+        .expect("dragging inside Shortcuts overlay should return copied text");
+    assert!(!copied_shortcuts.trim().is_empty());
+    assert!(row_text.contains(copied_shortcuts.trim()));
+
+    // 2. Alerts panel (`!`) split view: dragging right detail pane copies ONLY detail text.
+    state.overlay = None;
+    state.push_alert(
+        crate::tui::alerts::AlertLevel::Error,
+        "usage",
+        "DETAIL_ALPHA_123\nDETAIL_BETA_456",
+    );
+    state.open_alerts();
+    buf.clear();
+    state.render_frame(&mut buf, 100, 30).unwrap();
+    let alerts_rect = state
+        .frame
+        .renderer
+        .last_overlay_rect()
+        .expect("alerts overlay should be placed");
+    // In 100-col split mode, left_w = 38, divider at x = 38, detail pane starts at x = 39.
+    let detail_x = alerts_rect.x + 40;
+    let detail_row_1 = alerts_rect.y + 3; // header(0), meta(1), rule(2), body line 1(3)
+    let detail_row_2 = alerts_rect.y + 4;
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: event::MouseEventKind::Down(event::MouseButton::Left),
+            column: detail_x,
+            row: detail_row_1,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut tx,
+    );
+    assert_eq!(state.frame.selection_target, SelectionTarget::Overlay);
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: event::MouseEventKind::Drag(event::MouseButton::Left),
+            column: alerts_rect.right().saturating_sub(2),
+            row: detail_row_2,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut tx,
+    );
+    let copied_detail = state
+        .transcript_mouse(
+            event::MouseEvent {
+                kind: event::MouseEventKind::Up(event::MouseButton::Left),
+                column: alerts_rect.right().saturating_sub(2),
+                row: detail_row_2,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut tx,
+        )
+        .expect("dragging in Alerts detail pane should copy detail lines");
+    assert!(
+        copied_detail.contains("DETAIL_ALPHA_123") && copied_detail.contains("DETAIL_BETA_456"),
+        "expected both detail lines, got: {copied_detail:?}"
+    );
+    assert!(
+        !copied_detail.contains('│'),
+        "detail pane selection must not include split divider: {copied_detail:?}"
+    );
+
+    // Dragging in the left list pane copies list text without pulling in the right pane.
+    let list_row = alerts_rect.y + 1;
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: event::MouseEventKind::Down(event::MouseButton::Left),
+            column: alerts_rect.x + 1,
+            row: list_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut tx,
+    );
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: event::MouseEventKind::Drag(event::MouseButton::Left),
+            column: alerts_rect.x + 30,
+            row: list_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut tx,
+    );
+    let copied_list = state
+        .transcript_mouse(
+            event::MouseEvent {
+                kind: event::MouseEventKind::Up(event::MouseButton::Left),
+                column: alerts_rect.x + 30,
+                row: list_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut tx,
+        )
+        .expect("dragging in Alerts list pane should copy list text");
+    assert!(
+        copied_list.contains("[usage]"),
+        "expected list entry tag, got: {copied_list:?}"
+    );
+    assert!(!copied_list.contains('│'));
+}
+
+#[test]
+fn alerts_overlay_ctrl_o_live_push_clamped_scroll_mouse_and_footer_badge_hitbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tx, rx) = mpsc::sync_channel(8);
+    let mut state = State::new(PromptOptions {
+        workspace: dir.path().into(),
+        account: "claude".into(),
+        ..Default::default()
+    });
+    state.daemon.status = Some(pb::HostStatus {
+        active_account_id: Some("claude".into()),
+        providers: vec![pb_provider(
+            "claude-web",
+            "Claude Web",
+            pb::ProviderTransport::Web,
+        )],
+        accounts: vec![pb_account("claude", "claude-web", "ready")],
+        ..Default::default()
+    });
+
+    // 1. Existing quota + repeat `/usage` appends `…` to the footer quota.
+    apply_web_usage(&mut state, "claude", "", &[("Current usage", 20.0, "")]);
+    assert!(state.status_text(120).contains("Left:≈80%"));
+    state.composer.editor.set("/usage".into());
+    assert!(!state.submit(&mut tx));
+    let _ = rx.try_recv().unwrap();
+    assert!(state.status_text(120).contains("Left:≈80%…"));
+    state.active_usage_seq = None;
+
+    // 2. Footer `!N` badge registers clickable OpenAlerts hitbox, and Shortcuts overlay hides toast.
+    state.push_alert(
+        crate::tui::alerts::AlertLevel::Error,
+        "usage",
+        "older failure",
+    );
+    let mut buf = Vec::new();
+    state.render_frame(&mut buf, 100, 30).unwrap();
+    assert!(state.frame.renderer.last_popup_rect().is_some());
+    let footer_rect = state
+        .frame
+        .layout()
+        .unwrap()
+        .pane(crate::tui::layout::PaneId::Footer)
+        .unwrap();
+    let footer_text = state.frame.renderer.grid_row_text(footer_rect.y);
+    let badge_byte = footer_text
+        .find("!1")
+        .expect("footer should display !1 badge");
+    let badge_col = unicode_width::UnicodeWidthStr::width(&footer_text[..badge_byte]) as u16;
+    assert_eq!(
+        state
+            .frame
+            .renderer
+            .hit_map()
+            .hit_click(badge_col, footer_rect.y),
+        Some(crate::tui::hit_map::HitAction::OpenAlerts)
+    );
+
+    // Opening Shortcuts hides Layer 1 toast so non-clickable toasts don't float over modals.
+    state.open_shortcuts();
+    buf.clear();
+    state.render_frame(&mut buf, 100, 30).unwrap();
+    assert!(state.frame.renderer.last_popup_rect().is_none());
+    state.close_shortcuts();
+
+    // 3. Open Alerts with 2 items, push a 3rd while open: stays read/dismissed & keeps selected item.
+    let long_detail = (0..40)
+        .map(|i| format!("detail line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    state.push_alert(
+        crate::tui::alerts::AlertLevel::Warning,
+        "usage",
+        &long_detail,
+    );
+    state.open_alerts();
+    buf.clear();
+    state.render_frame(&mut buf, 100, 30).unwrap();
+    assert_eq!(state.alerts_overlay().unwrap().selected, 0);
+
+    // Push a new alert while Alerts panel is open.
+    state.push_alert(
+        crate::tui::alerts::AlertLevel::Error,
+        "usage",
+        "arrived while open",
+    );
+    assert_eq!(state.alerts.unread_badge_count(), 0);
+    assert_eq!(
+        state.alerts_overlay().unwrap().selected,
+        1,
+        "selected index must shift +1 so user stays on the same alert"
+    );
+
+    // 4. Detail scroll clamps to max_scroll so reverse scroll responds immediately.
+    for _ in 0..50 {
+        state.scroll_alerts_detail(false, 3);
+    }
+    let max_seen = state.alerts_overlay().unwrap().detail_scroll;
+    assert!(max_seen > 0 && max_seen < 40);
+    state.scroll_alerts_detail(true, 3);
+    assert_eq!(
+        state.alerts_overlay().unwrap().detail_scroll,
+        max_seen.saturating_sub(3)
+    );
+
+    // Wheel over detail pane scrolls detail; click on list row 0 selects newest alert.
+    let alerts_rect = state.frame.renderer.last_overlay_rect().unwrap();
+    let before_wheel = state.alerts_overlay().unwrap().detail_scroll;
+    state.scroll_wheel_at(false, alerts_rect.x + 42, alerts_rect.y + 4, 100, 30);
+    assert!(state.alerts_overlay().unwrap().detail_scroll > before_wheel);
+
+    let list_row_0 = alerts_rect.y + 1;
+    // Stray MouseUp (without a matching list-row MouseDown, e.g. right after toast click) must NOT change selection.
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: event::MouseEventKind::Up(event::MouseButton::Left),
+            column: alerts_rect.x + 2,
+            row: list_row_0,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut tx,
+    );
+    assert_eq!(state.alerts_overlay().unwrap().selected, 1);
+
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: event::MouseEventKind::Down(event::MouseButton::Left),
+            column: alerts_rect.x + 2,
+            row: list_row_0,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut tx,
+    );
+    state.transcript_mouse(
+        event::MouseEvent {
+            kind: event::MouseEventKind::Up(event::MouseButton::Left),
+            column: alerts_rect.x + 2,
+            row: list_row_0,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut tx,
+    );
+    assert_eq!(state.alerts_overlay().unwrap().selected, 0);
+    assert_eq!(state.alerts_overlay().unwrap().detail_scroll, 0);
+
+    // 5. `Ctrl+O` inside Alerts overlay closes Alerts cleanly, and no delayed toast pops up.
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL,
+        )),
+        &mut tx,
+    )
+    .unwrap();
+    assert!(!state.is_alerts_open());
+    assert_eq!(state.alerts.unread_badge_count(), 0);
+    buf.clear();
+    state.render_frame(&mut buf, 100, 30).unwrap();
+    assert!(state.frame.renderer.last_popup_rect().is_none());
 }

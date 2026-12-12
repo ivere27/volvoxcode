@@ -1,5 +1,6 @@
 //! Layer 2 Modal Overlay placement & Canvas painting dispatcher + Shortcuts overlay.
 use crate::tui::{
+    alerts,
     canvas::Canvas,
     features::session::{ShortcutSection, SHORTCUT_QUICK_COMMANDS, SHORTCUT_SECTIONS},
     hit_map::HitMap,
@@ -11,6 +12,7 @@ use crate::tui::{
     transcript::clip,
     ui::overlay::Overlay,
 };
+use std::time::Instant;
 use unicode_width::UnicodeWidthStr;
 
 const SHORTCUTS_TWO_COL_MIN_WIDTH: usize = 96;
@@ -498,7 +500,11 @@ impl State {
             Overlay::Providers(modal) => modal.render(canvas, rect, hit_map, &self.theme),
             Overlay::Accounts(modal) => modal.render(canvas, rect, hit_map, &self.theme),
             Overlay::Resume(modal) => modal.render(canvas, rect, hit_map, &self.theme),
-            Overlay::Shortcuts { scroll } => self.paint_shortcuts_overlay(*scroll, canvas, rect),
+            Overlay::Shortcuts { scroll } => {
+                let cursor = self.paint_shortcuts_overlay(*scroll, canvas, rect);
+                self.paint_overlay_selection(canvas, rect);
+                cursor
+            }
             Overlay::Thoughts(view) => {
                 thoughts_view::render_thoughts_overlay(view, canvas, rect, hit_map, &self.theme)
             }
@@ -508,6 +514,70 @@ impl State {
             Overlay::AccountAdd(p) => p.render(canvas, rect, hit_map, &self.theme),
             Overlay::AccountRename(p) => p.render(canvas, rect, hit_map, &self.theme),
             Overlay::HistoryClear(hc) => hc.render(canvas, rect, hit_map, &self.theme),
+            Overlay::Alerts(panel) => {
+                let cursor = panel.render(&self.alerts, canvas, rect, &self.theme);
+                self.paint_overlay_selection(canvas, rect);
+                cursor
+            }
         }
+    }
+
+    fn paint_overlay_selection(&self, canvas: &mut Canvas<'_>, overlay_rect: Rect) {
+        if self.frame.selection_target != crate::tui::reducer::SelectionTarget::Overlay {
+            return;
+        }
+        let (Some(selection), Some(sel_rect)) = (
+            self.frame.selection.as_ref(),
+            self.frame.overlay_selection_rect,
+        ) else {
+            return;
+        };
+        if sel_rect.x < overlay_rect.x
+            || sel_rect.y < overlay_rect.y
+            || sel_rect.right() > overlay_rect.right()
+            || sel_rect.bottom() > overlay_rect.bottom()
+        {
+            return;
+        }
+        let rel_x = sel_rect.x - overlay_rect.x;
+        let rel_y = sel_rect.y - overlay_rect.y;
+        let max_w = usize::from(sel_rect.w);
+        for row in 0..sel_rect.h {
+            if let Some((col, selected)) = selection.fragment_spans(usize::from(row)) {
+                if !selected.is_empty() && col < max_w {
+                    canvas.draw_line(
+                        rel_x + col as u16,
+                        rel_y + row,
+                        &selected,
+                        &self.theme,
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) fn resolve_popup_rect(
+        &self,
+        screen: Rect,
+        workspace: Rect,
+        now: Instant,
+    ) -> Option<Rect> {
+        if self.has_overlay() {
+            return None;
+        }
+        let placement = alerts::toast_placement(&self.alerts, workspace, now)?;
+        let rect = layout::place(screen, workspace, placement);
+        (!rect.is_empty()).then_some(rect)
+    }
+
+    pub(super) fn paint_active_popup(
+        &self,
+        now: Instant,
+        canvas: &mut Canvas<'_>,
+        rect: Rect,
+        hit_map: &mut HitMap,
+    ) {
+        alerts::paint_toast(&self.alerts, now, canvas, rect, hit_map, &self.theme);
     }
 }

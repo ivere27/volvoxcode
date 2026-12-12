@@ -5,6 +5,8 @@ use crate::{
         codec, pb,
     },
     tui::{
+        alerts::AlertLevel,
+        dirty::DirtyFlags,
         markdown::Face,
         transcript::Entry,
         usage,
@@ -493,13 +495,22 @@ impl State {
                 }
             }
             (RpcTag::PrefetchModels { .. }, Err(_)) => return false,
-            (RpcTag::Usage { account_id, seq }, outcome) => {
+            (
+                RpcTag::Usage {
+                    account_id,
+                    seq,
+                    full_transcript,
+                },
+                outcome,
+            ) => {
                 let is_current = self.active_usage_seq == Some(seq)
                     && account_id == self.session.options.account;
                 if !is_current {
                     return false;
                 }
                 self.active_usage_seq = None;
+                self.active_usage_full = false;
+                self.dirty |= DirtyFlags::FOOTER;
                 match outcome {
                     Ok(RpcResponse::GetAccountUsage(report)) => {
                         self.finish_loading_if_idle();
@@ -508,22 +519,43 @@ impl State {
                                 let display_label = (web.account_id
                                     == self.session.options.account)
                                     .then(|| self.account_display_label());
-                                self.log_markdown(&usage::report_with_label(
-                                    &web,
-                                    display_label.as_deref(),
-                                ));
+                                if full_transcript {
+                                    self.log_markdown(&usage::report_with_label(
+                                        &web,
+                                        display_label.as_deref(),
+                                    ));
+                                } else {
+                                    let (level, summary, detail) =
+                                        usage::web_alert(&web, display_label.as_deref());
+                                    self.push_alert_replacing_info(
+                                        level,
+                                        "usage",
+                                        Some(&summary),
+                                        &detail,
+                                    );
+                                }
                                 self.daemon.web_usage = Some(web);
                                 self.daemon.web_usage_stale = false;
+                                self.daemon.api_usage = None;
+                                self.daemon.api_usage_stale = false;
                             }
                             _ => {
-                                let provider_id = match report.quota.as_ref() {
-                                    Some(pb::account_usage::Quota::Api(api))
-                                        if !api.provider_id.is_empty() =>
-                                    {
+                                let api_quota = match report.quota.as_ref() {
+                                    Some(pb::account_usage::Quota::Api(api)) => Some(api.clone()),
+                                    _ => None,
+                                };
+                                let provider_id = match api_quota.as_ref() {
+                                    Some(api) if !api.provider_id.is_empty() => {
                                         api.provider_id.clone()
                                     }
                                     _ => report.provider_id.clone(),
                                 };
+                                self.daemon.api_usage_stale = false;
+                                if let Some(api) = api_quota {
+                                    self.daemon.api_usage = Some(api);
+                                    self.daemon.web_usage = None;
+                                    self.daemon.web_usage_stale = false;
+                                }
                                 let provider_name =
                                     self.provider_display_name(&provider_id).to_owned();
                                 let account_label =
@@ -532,21 +564,46 @@ impl State {
                                     } else {
                                         report.account_id.clone()
                                     };
-                                self.log_markdown(&usage::api_report(
-                                    &report,
-                                    &provider_name,
-                                    &account_label,
-                                    self.turn.in_tokens,
-                                    self.turn.out_tokens,
-                                    self.turn.in_chars,
-                                    self.turn.out_chars,
-                                ));
+                                if full_transcript {
+                                    self.log_markdown(&usage::api_report(
+                                        &report,
+                                        &provider_name,
+                                        &account_label,
+                                        self.turn.in_tokens,
+                                        self.turn.out_tokens,
+                                        self.turn.in_chars,
+                                        self.turn.out_chars,
+                                    ));
+                                } else {
+                                    let (level, summary, detail) = usage::api_alert(
+                                        &report,
+                                        &provider_id,
+                                        &provider_name,
+                                        &account_label,
+                                        self.turn.in_tokens,
+                                        self.turn.out_tokens,
+                                        self.turn.in_chars,
+                                        self.turn.out_chars,
+                                    );
+                                    self.push_alert_replacing_info(
+                                        level,
+                                        "usage",
+                                        Some(&summary),
+                                        &detail,
+                                    );
+                                }
                             }
                         }
                     }
                     Err(error) => {
                         self.daemon.web_usage_stale = true;
-                        if self.turn.active.is_none() && self.turn.pending.is_none() {
+                        if self.is_api_provider(self.provider_id()) {
+                            self.daemon.api_usage_stale = true;
+                        }
+                        if !full_transcript {
+                            self.finish_loading_if_idle();
+                            self.push_alert(AlertLevel::Error, "usage", &error);
+                        } else if self.turn.active.is_none() && self.turn.pending.is_none() {
                             self.error(&error);
                         } else {
                             self.log_error(&format!("! {error}"));

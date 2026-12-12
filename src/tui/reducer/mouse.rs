@@ -20,6 +20,7 @@ fn dirty_flags_for_selection_target(target: SelectionTarget) -> DirtyFlags {
         SelectionTarget::Composer => DirtyFlags::COMPOSER,
         SelectionTarget::Subagents => DirtyFlags::SUBAGENTS,
         SelectionTarget::Footer => DirtyFlags::FOOTER,
+        SelectionTarget::Overlay => DirtyFlags::OVERLAY,
     }
 }
 
@@ -121,7 +122,7 @@ impl State {
             self.clear_selection();
             self.frame.last_click = None;
             self.frame.clipboard_notice = None;
-            self.handle_overlay_wheel(up);
+            self.handle_overlay_wheel_at(up, column, row);
             self.dirty |= DirtyFlags::OVERLAY;
             return;
         }
@@ -144,7 +145,7 @@ impl State {
                 self.clear_selection();
                 self.frame.last_click = None;
                 self.frame.clipboard_notice = None;
-                self.handle_overlay_wheel(up);
+                self.handle_overlay_wheel_at(up, column, row);
                 self.dirty |= DirtyFlags::OVERLAY;
             }
             Some(WheelTarget::Mention) if self.composer.mention.is_some() => {
@@ -309,9 +310,15 @@ impl State {
     }
 
     fn target_band(&self, target: SelectionTarget) -> Option<(Rect, usize)> {
+        if target == SelectionTarget::Overlay {
+            let rect = self.frame.overlay_selection_rect?;
+            return (!rect.is_empty()).then_some((rect, 0));
+        }
         let layout = self.frame.layout()?;
         let (pane, col_offset) = match target {
-            SelectionTarget::Transcript | SelectionTarget::Inspector => return None,
+            SelectionTarget::Transcript | SelectionTarget::Inspector | SelectionTarget::Overlay => {
+                return None
+            }
             SelectionTarget::Hint => (PaneId::Hint, 0),
             SelectionTarget::Composer => (PaneId::Composer, 2),
             SelectionTarget::Subagents => (PaneId::Subagents, 0),
@@ -348,6 +355,7 @@ impl State {
             SelectionTarget::Composer => DirtyFlags::COMPOSER,
             SelectionTarget::Subagents => DirtyFlags::SUBAGENTS,
             SelectionTarget::Footer => DirtyFlags::FOOTER,
+            SelectionTarget::Overlay => DirtyFlags::OVERLAY,
             _ => DirtyFlags::NONE,
         };
         self.dirty |= dirty_pane | DirtyFlags::HINT;
@@ -494,6 +502,7 @@ impl State {
                 SelectionTarget::Subagents => DirtyFlags::SUBAGENTS,
                 SelectionTarget::Footer => DirtyFlags::FOOTER,
                 SelectionTarget::Inspector => DirtyFlags::WORKSPACE,
+                SelectionTarget::Overlay => DirtyFlags::OVERLAY,
             };
             self.dirty |= dirty_band | DirtyFlags::HINT;
         } else {
@@ -511,6 +520,104 @@ impl State {
         })
     }
 
+    fn overlay_selection_region(&self, column: u16, row: u16) -> Option<Rect> {
+        let overlay_rect = self.frame.renderer.last_overlay_rect()?;
+        match self.overlay.as_ref()? {
+            crate::tui::ui::overlay::Overlay::Shortcuts { .. } => {
+                if overlay_rect.h < 2
+                    || !overlay_rect.contains(column, row)
+                    || row == overlay_rect.y
+                {
+                    return None;
+                }
+                Some(Rect::new(
+                    overlay_rect.x,
+                    overlay_rect.y + 1,
+                    overlay_rect.w,
+                    overlay_rect.h - 1,
+                ))
+            }
+            crate::tui::ui::overlay::Overlay::Alerts(panel) => {
+                panel.selection_region(self.alerts.len(), overlay_rect, column, row)
+            }
+            _ => None,
+        }
+    }
+
+    fn overlay_selection_mouse(&mut self, mouse: event::MouseEvent) -> Option<String> {
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.frame.clipboard_notice = None;
+                let Some(sel_rect) = self.overlay_selection_region(mouse.column, mouse.row) else {
+                    self.frame.last_click = None;
+                    self.clear_selection();
+                    return None;
+                };
+                let lines = self.frame.renderer.rect_selection_snapshot(sel_rect);
+                let viewport_row = usize::from(mouse.row.saturating_sub(sel_rect.y));
+                self.frame.overlay_selection_rect = Some(sel_rect);
+                self.start_band_selection(
+                    mouse,
+                    SelectionTarget::Overlay,
+                    sel_rect,
+                    0,
+                    lines,
+                    viewport_row,
+                );
+                if self.frame.selection.is_none() {
+                    self.frame.overlay_selection_rect = None;
+                }
+                None
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if self.frame.selection_target == SelectionTarget::Overlay {
+                    self.on_mouse_drag(mouse);
+                }
+                None
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let had_overlay_down = self.frame.selection_target == SelectionTarget::Overlay
+                    && self.frame.overlay_selection_rect.is_some();
+                let down_click = self.frame.last_click;
+                let copied = if had_overlay_down {
+                    self.on_mouse_up(mouse)
+                } else {
+                    None
+                };
+                if had_overlay_down && copied.is_none() {
+                    if let (Some(click), Some(overlay_rect)) =
+                        (down_click, self.frame.renderer.last_overlay_rect())
+                    {
+                        let alerts_len = self.alerts.len();
+                        if let Some(crate::tui::ui::overlay::Overlay::Alerts(panel)) =
+                            self.overlay.as_mut()
+                        {
+                            let down_idx = panel.list_index_at(
+                                alerts_len,
+                                overlay_rect,
+                                click.column,
+                                click.row,
+                            );
+                            let up_idx = panel.list_index_at(
+                                alerts_len,
+                                overlay_rect,
+                                mouse.column,
+                                mouse.row,
+                            );
+                            if let (Some(d), Some(u)) = (down_idx, up_idx) {
+                                if d == u && panel.select_index(u, alerts_len) {
+                                    self.dirty |= DirtyFlags::OVERLAY;
+                                }
+                            }
+                        }
+                    }
+                }
+                copied
+            }
+            _ => None,
+        }
+    }
+
     pub(in crate::tui) fn transcript_mouse(
         &mut self,
         mouse: event::MouseEvent,
@@ -521,6 +628,15 @@ impl State {
             .as_ref()
             .is_some_and(crate::tui::ui::overlay::Overlay::blocks_background_mouse)
         {
+            if matches!(
+                self.overlay,
+                Some(
+                    crate::tui::ui::overlay::Overlay::Shortcuts { .. }
+                        | crate::tui::ui::overlay::Overlay::Alerts(_)
+                )
+            ) {
+                return self.overlay_selection_mouse(mouse);
+            }
             self.clear_selection();
             self.frame.active_drag = None;
             self.frame.last_click = None;
@@ -544,6 +660,17 @@ impl State {
         self.frame.clipboard_notice = None;
         let hit = self.frame.hit_map().hit_click(mouse.column, mouse.row);
         match hit {
+            Some(HitAction::OpenAlerts) => {
+                self.open_alerts();
+                self.frame.last_click = None;
+                return;
+            }
+            Some(HitAction::DismissToasts) => {
+                self.dismiss_toasts();
+                self.clear_selection();
+                self.frame.last_click = None;
+                return;
+            }
             Some(HitAction::ScrollToBottom) => {
                 self.focus_composer();
                 self.reset_scroll();
@@ -865,6 +992,7 @@ impl State {
             .and_then(|selection| selection.text());
         self.frame.selection_drag = None;
         self.frame.inline_inspector_target = None;
+        self.frame.overlay_selection_rect = None;
         self.frame.bump_selection_rev();
         self.dirty |=
             dirty_flags_for_selection_target(self.frame.selection_target) | DirtyFlags::HINT;

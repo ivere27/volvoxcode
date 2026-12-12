@@ -31,6 +31,7 @@ pub(in crate::tui) enum SelectionTarget {
     Composer,
     Subagents,
     Footer,
+    Overlay,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -67,6 +68,7 @@ pub(in crate::tui) struct FrameState {
     pub active_drag: Option<ActiveDividerDrag>,
     pub selection: Option<selection::Selection>,
     pub selection_target: SelectionTarget,
+    pub overlay_selection_rect: Option<Rect>,
     pub selection_drag: Option<SelectionDrag>,
     pub selection_rev: u64,
     pub last_click: Option<LastClick>,
@@ -88,6 +90,7 @@ impl Default for FrameState {
             active_drag: None,
             selection: None,
             selection_target: SelectionTarget::Transcript,
+            overlay_selection_rect: None,
             selection_drag: None,
             selection_rev: 0,
             last_click: None,
@@ -115,10 +118,12 @@ impl FrameState {
     pub(in crate::tui) fn clear_selection(&mut self) {
         let had = self.selection.is_some()
             || self.selection_drag.is_some()
-            || self.inline_inspector_target.is_some();
+            || self.inline_inspector_target.is_some()
+            || self.overlay_selection_rect.is_some();
         self.selection = None;
         self.selection_drag = None;
         self.inline_inspector_target = None;
+        self.overlay_selection_rect = None;
         if had {
             self.bump_selection_rev();
         }

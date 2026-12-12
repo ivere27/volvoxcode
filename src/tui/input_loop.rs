@@ -616,6 +616,7 @@ fn handle_key_event(
 ) -> Result<bool> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     if state.handle_overlay_key(key, sink) {
+        state.clear_selection();
         state.dirty |= DirtyFlags::OVERLAY;
         return Ok(false);
     }
@@ -637,6 +638,15 @@ fn handle_key_event(
         && state.can_open_shortcuts()
     {
         state.open_shortcuts();
+        return Ok(false);
+    }
+    if !ctrl
+        && !alt
+        && key.code == KeyCode::Char('!')
+        && key.kind == event::KeyEventKind::Press
+        && state.can_open_alerts()
+    {
+        state.open_alerts();
         return Ok(false);
     }
     if !state.turn.tool_approvals.is_empty()
@@ -1143,13 +1153,16 @@ pub fn run_with_client(mut options: PromptOptions, client: Client) -> Result<()>
                 last_render = Instant::now();
             }
 
+            let now = Instant::now();
             let dragging = state.frame.selection_drag.is_some();
             let anim_flags = state.animated_dirty_flags();
             let animating = !anim_flags.is_empty();
+            let toast_expiry = state.alerts.next_toast_expiry();
             let deadline = [
                 dirty.then(|| last_render + UPDATE_FRAME),
                 animating.then(|| last_render + ANIMATION_FRAME),
-                dragging.then(|| Instant::now() + DRAG_FRAME),
+                dragging.then(|| now + DRAG_FRAME),
+                toast_expiry,
             ]
             .into_iter()
             .flatten()
@@ -1181,6 +1194,10 @@ pub fn run_with_client(mut options: PromptOptions, client: Client) -> Result<()>
                     }
                     if animating && last_render.elapsed() >= ANIMATION_FRAME {
                         state.dirty |= anim_flags;
+                        dirty = true;
+                    }
+                    if state.alerts.expire_toasts(Instant::now()) {
+                        state.dirty |= DirtyFlags::POPUP;
                         dirty = true;
                     }
                 }
