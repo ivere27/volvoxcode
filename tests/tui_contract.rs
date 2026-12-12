@@ -1134,16 +1134,20 @@ mod unix_pty {
             ])
         );
         pty.send("/usage\r");
-        let usage = pty.wait_for("75% remaining");
-        assert!(usage.contains("25% used") && usage.contains("Resets at 5:41"));
+        let usage = pty.wait_for("[usage] Fixture plan");
         assert!(usage.contains("Left:≈75% @5:41am Wk:≈100% @Nov 20 3:41pm"));
+        assert!(!frame(&usage).contains("75% remaining"));
+        pty.send("/usage full\r");
+        let usage_full = pty.wait_for("75% remaining");
+        assert!(usage_full.contains("25% used") && usage_full.contains("Resets at 5:41"));
+        assert!(usage_full.contains("Left:≈75% @5:41am Wk:≈100% @Nov 20 3:41pm"));
         pty.resize(48);
         pty.wait_for("Left:≈75% @5:41am Wk:≈100% @Nov 20 3:41pm");
         pty.resize(110);
         let restored = pty.wait_for("4.0 Argon");
         assert!(frame(&restored).contains("Medium"));
         assert!(frame(&restored).contains("? for shortcuts"));
-        assert_eq!(observations()["web_usage_queries"], 1);
+        assert_eq!(observations()["web_usage_queries"], 2);
         assert_eq!(observations()["model_probes"], 2);
         assert_eq!(observations()["tasks"].as_array().unwrap().len(), 0);
 
