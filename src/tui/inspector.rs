@@ -3011,13 +3011,11 @@ impl ToolBlockStore {
                 .get_mut(item_idx)
                 .and_then(ActivityItem::as_tool_mut)
             {
-                if tool.is_subagent() {
-                    if tool.expanded != Some(true) || !tool.show_all_children {
-                        tool.expanded = Some(true);
-                        tool.show_all_children = true;
-                        tool.rev = tool.rev.wrapping_add(1);
-                        changed = true;
-                    }
+                if tool.is_subagent() && (tool.expanded != Some(true) || !tool.show_all_children) {
+                    tool.expanded = Some(true);
+                    tool.show_all_children = true;
+                    tool.rev = tool.rev.wrapping_add(1);
+                    changed = true;
                 }
             }
         }

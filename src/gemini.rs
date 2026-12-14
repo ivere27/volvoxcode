@@ -305,7 +305,7 @@ pub(crate) fn activate_temporary_chat<T: TempChatActivationTarget>(
             Err(err) => return Err(err),
         };
         if clicked["already_active"] == true {
-            return Ok(probe_temporary(target)?);
+            return probe_temporary(target);
         }
         if clicked["ok"] == true {
             break;
@@ -341,7 +341,7 @@ pub(crate) fn activate_temporary_chat<T: TempChatActivationTarget>(
             retry_attempt = retry_attempt.saturating_add(1);
             next_retry = Instant::now() + policy.retry_interval;
             if retried["already_active"] == true {
-                return Ok(probe_temporary(target)?);
+                return probe_temporary(target);
             }
         }
         target.temp_pause()?;
