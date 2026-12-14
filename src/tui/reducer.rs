@@ -5,6 +5,7 @@ mod logging;
 mod mouse;
 mod overlays;
 mod provider;
+pub(in crate::tui) use provider::fallback_provider_display_name;
 mod scroll;
 mod status;
 mod updates;

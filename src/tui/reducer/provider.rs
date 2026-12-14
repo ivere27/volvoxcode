@@ -147,12 +147,7 @@ impl State {
                 return name;
             }
         }
-        match pid {
-            "gemini-web" => "Gemini Web",
-            "claude-web" => "Claude Web",
-            "chatgpt-web" => "ChatGPT Web",
-            _ => pid,
-        }
+        fallback_provider_display_name(pid)
     }
 
     pub(in crate::tui) fn provider_name(&self) -> &str {
@@ -495,5 +490,14 @@ impl State {
             .map(|v| v.label.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or(id)
+    }
+}
+
+pub(in crate::tui) fn fallback_provider_display_name(pid: &str) -> &str {
+    match pid {
+        "gemini-web" => "Gemini Web",
+        "claude-web" => "Claude Web",
+        "chatgpt-web" => "ChatGPT Web",
+        _ => pid,
     }
 }
