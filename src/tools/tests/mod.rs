@@ -180,7 +180,7 @@ fn compact_tool_signatures_rendering_contract() {
         "actual: {block}"
     );
     assert!(
-        block.contains("- spawn_agent(task: str, account_id?: str, label?: str, max_steps?: int, model?: str, read_only?: bool, thinking?: str) \u{2014}"),
+        block.contains("- spawn_agent(mode: \"explore\"|\"review\"|\"verify\"|\"edit\", label: str, task: str, scope?: list[str]) \u{2014}"),
         "actual: {block}"
     );
 
@@ -224,11 +224,9 @@ impl TypedTool for SleepTool {
     type Args = EmptyArgs;
 
     fn meta(&self) -> ToolMeta {
-        let m = ToolMeta::custom(self.0, "sleeps");
-        match self.1 {
-            Concurrency::Parallel => m.parallel(),
-            Concurrency::Sequential => m.sequential(),
-        }
+        let mut m = ToolMeta::custom(self.0, "sleeps");
+        m.concurrency = self.1.clone();
+        m
     }
 
     fn run(&self, _args: EmptyArgs, _ctx: &ToolContext) -> ToolResult {
@@ -296,9 +294,15 @@ fn parallel_calls_run_concurrently_sequential_calls_stay_ordered_and_panics_are_
     assert!(t.elapsed() >= Duration::from_millis(480));
     assert_eq!(seq_outs.len(), 2);
 
-    // Panicking tools never crash the caller.
+    // Panicking tools never crash the caller and surface panic details.
     let panicked = h.call_err("boom", json!({}));
-    assert!(panicked.output.contains("panicked"), "{}", panicked.output);
+    assert!(
+        panicked
+            .output
+            .contains("tool panicked: intentional tool panic"),
+        "{}",
+        panicked.output
+    );
 }
 
 #[test]
@@ -308,6 +312,43 @@ fn oversized_output_keeps_head_and_tail_and_detailed_validator_checks_nested_ite
     assert!(t.contains("line-0000"));
     assert!(t.contains("truncated"));
     assert!(t.contains("line-1999"));
+
+    // Oversized run_shell output includes a verify subagent hint only when spawn_agent is registered.
+    struct BigShellTool;
+    impl crate::tools::Tool for BigShellTool {
+        fn meta(&self) -> ToolMeta {
+            let mut m: ToolMeta = catalog::RUN_SHELL.into();
+            m.max_output_chars = 200;
+            m
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            json!({"type": "object", "properties": {}, "required": []})
+        }
+        fn execute(&self, _args: &serde_json::Value, _ctx: &ToolContext) -> ToolResult {
+            Ok(ToolResponse::text("x".repeat(1000)))
+        }
+    }
+
+    let mut with_delegate = ToolRegistry::builder().with_coding_tools().build();
+    with_delegate.register(std::sync::Arc::new(BigShellTool));
+    let h_parent = ToolHarness::with_registry("trunc_hint_parent", with_delegate);
+    let parent_out = h_parent.call_ok("run_shell", json!({}));
+    assert!(
+        parent_out.output.contains("spawn_agent(mode=\"verify\")"),
+        "{}",
+        parent_out.output
+    );
+
+    let mut without_delegate = ToolRegistry::new();
+    without_delegate.register(std::sync::Arc::new(BigShellTool));
+    let h_child = ToolHarness::with_registry("trunc_hint_child", without_delegate);
+    let child_out = h_child.call_ok("run_shell", json!({}));
+    assert!(
+        child_out.output.contains("truncated")
+            && !child_out.output.contains("spawn_agent(mode=\"verify\")"),
+        "{}",
+        child_out.output
+    );
 
     let schema = json!({
         "type": "object",

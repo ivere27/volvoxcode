@@ -55,16 +55,41 @@ Tool Protocol:
 {\"tool_calls\": [{\"tool\": \"<name>\", \"args\": { ... }}]}
 ```
 - Batch up to {{max_calls}} calls in one `tool_calls` array.
-- Batch read-only calls (find_files, grep_search, read_file, code_outline, find_symbol, find_references, web_fetch, spawn_agent) so they run in parallel; mutations/shell/browser run sequentially.
+- Batch read-only calls (find_files, grep_search, read_file, code_outline, find_symbol, find_references, web_fetch, spawn_agent with mode=\"explore\"/\"review\") so they run in parallel; disjoint-scope mode=\"edit\" sub-agents also run in parallel; other mutations/shell/browser and verify/unscoped-edit sub-agents run sequentially.
 - Stop immediately after the closing ``` and wait for `[TOOL_RESULTS]`. Follow any `[USER_MESSAGE]` updates.
 - When finished and verified, reply with a concise summary and NO tool call block.";
 
 pub const DEFAULT_AST_NOTE: &str =
     " (prefer code_outline/find_symbol/find_references for symbol structure and AST-verified references)";
 
-pub const DEFAULT_SUBAGENT_NOTE: &str = "\n- Sub-agents (spawn_agent): high turn latency. Never spawn for 1-2 file lookups or small edits; use ONLY to isolate noisy multi-file exploration or to run 2+ independent tasks in parallel.";
+pub const DEFAULT_SUBAGENT_NOTE: &str = "\n\
+- Sub-agents (spawn_agent): delegate self-contained work to keep main context clean and work in parallel:\n\
+  1) mode=\"explore\": broad search across 3+ files/modules or multi-page web/doc research (batch multiple calls in parallel),\n\
+  2) mode=\"review\": independent post-edit code review (bugs, security, concurrency) or deep second-opinion analysis,\n\
+  3) mode=\"verify\": noisy test/build/lint suites (e.g. full `cargo test`, `flutter test`) so verbose logs stay out of main context,\n\
+  4) mode=\"edit\": self-contained implementation inside a module/sub-project (set non-overlapping `scope` prefixes like `[\"frontend/\"]` and `[\"backend/\"]` to run independent sub-projects in parallel).\n\
+  Use direct tools for targeted 1-2 file reads, small direct edits, or quick single-test runs.";
 
-pub const DEFAULT_SUBAGENT_INSTRUCTIONS: &str = "Isolated worker sub-agent: complete ONLY the assigned task and return a concise summary (key findings, exact file:line references, verification results).";
+pub const DEFAULT_SUBAGENT_INSTRUCTIONS: &str = "Isolated worker sub-agent: complete ONLY the assigned task and return a concise, structured summary (conclusion, key file:line references, failing tests or diagnostics if any, and modified files if any). Keep output brief so the parent context stays clean.";
+
+pub const EXPLORE_SUBAGENT_INSTRUCTIONS: &str = "Exploration sub-agent (mode=explore, read-only): inspect only the files, symbols, or web/doc sources needed to answer the assigned question. Return a concise, structured summary with the conclusion and exact file:line references (or source URLs).";
+
+pub const REVIEW_SUBAGENT_INSTRUCTIONS: &str = "Code review & architecture consultation sub-agent (mode=review, read-only): focus strictly on substantive defects (bugs, regressions, edge cases, security, concurrency) and architectural risks. Omit generic praise. Return severity, exact file:line evidence, and concrete fix recommendations.";
+
+pub const VERIFY_SUBAGENT_INSTRUCTIONS: &str = "Verification-only sub-agent (mode=verify): run the requested test, build, or lint commands and analyze any failures. Do NOT modify source files. Return only a concise summary: commands run, pass/fail counts, failing test names, root cause with key stack trace excerpts, and exact file:line references.";
+
+pub const EDIT_SUBAGENT_INSTRUCTIONS: &str = "Implementation sub-agent (mode=edit): complete the assigned implementation/refactoring and verify your changes (build/tests) within the assigned task and write scope (if specified). Return a concise summary listing modified files, key changes, and verification results.";
+
+pub fn mode_subagent_instructions(
+    mode: crate::tools::SubagentMode,
+) -> (&'static str, &'static str) {
+    match mode {
+        crate::tools::SubagentMode::Explore => ("subagent:explore", EXPLORE_SUBAGENT_INSTRUCTIONS),
+        crate::tools::SubagentMode::Review => ("subagent:review", REVIEW_SUBAGENT_INSTRUCTIONS),
+        crate::tools::SubagentMode::Verify => ("subagent:verify", VERIFY_SUBAGENT_INSTRUCTIONS),
+        crate::tools::SubagentMode::Edit => ("subagent:edit", EDIT_SUBAGENT_INSTRUCTIONS),
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct LoadedPrompts {
@@ -177,6 +202,13 @@ impl LoadedPrompts {
                     "global:~/.volvoxcode/AGENTS.md".into(),
                     home_state_dir().join("AGENTS.md"),
                 ));
+            } else if dir.file_name().and_then(|n| n.to_str()) == Some("prompts") {
+                if let Some(parent) = dir.parent() {
+                    candidates.push((
+                        "global:~/.volvoxcode/AGENTS.md".into(),
+                        parent.join("AGENTS.md"),
+                    ));
+                }
             }
             candidates.push(("prompts:AGENTS.md".into(), dir.join("AGENTS.md")));
             candidates.push(("AGENTS.md".into(), ws.join("AGENTS.md")));
@@ -338,9 +370,13 @@ pub fn inspect_status(prompts_dir: Option<&Path>, workspace_root: Option<&Path>)
     }
 }
 
-pub fn load_subagent_instructions(prompts_dir: Option<&Path>) -> String {
+pub fn load_custom_subagent_instructions(prompts_dir: Option<&Path>) -> Option<String> {
     let dir = resolve_prompts_dir(prompts_dir);
     read_trimmed_capped(&dir.join("subagent.md"))
+}
+
+pub fn load_subagent_instructions(prompts_dir: Option<&Path>) -> String {
+    load_custom_subagent_instructions(prompts_dir)
         .unwrap_or_else(|| DEFAULT_SUBAGENT_INSTRUCTIONS.to_owned())
 }
 

@@ -30,6 +30,9 @@ const HEALTHY_STREAM_RESET: Duration = Duration::from_secs(5);
 struct AggregatorState {
     next_id: ClientLeaseId,
     clients: HashMap<ClientLeaseId, HashSet<String>>,
+    /// Ephemeral leases held by in-flight agent runs (including `OneShotSubagent`s),
+    /// keyed by a unique lease token and storing the local provider `Session.id`.
+    ephemeral_provider_sessions: HashMap<ClientLeaseId, String>,
 }
 
 pub struct WorkspaceLeaseAggregator {
@@ -50,6 +53,7 @@ impl WorkspaceLeaseAggregator {
             state: Mutex::new(AggregatorState {
                 next_id: 1,
                 clients: HashMap::new(),
+                ephemeral_provider_sessions: HashMap::new(),
             }),
             tx,
         }
@@ -88,21 +92,70 @@ impl WorkspaceLeaseAggregator {
         self.recompute(store);
     }
 
-    /// Re-resolve all currently leased Volvox session IDs to their remote provider session IDs
-    /// and notify `ProviderLeaseSync` if the union changed.
-    pub fn recompute(&self, store: &Store) {
-        let all_volvox: HashSet<String> = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let mut out = HashSet::new();
-            for set in st.clients.values() {
-                out.extend(set.iter().cloned());
+    /// Allocates a unique lease token for an in-flight ephemeral provider session
+    /// (such as a `OneShotSubagent` running across multiple tool steps).
+    pub fn register_ephemeral(&self) -> ClientLeaseId {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = st.next_id;
+        st.next_id = st.next_id.wrapping_add(1).max(1);
+        id
+    }
+
+    /// Associates (or clears) a local provider `Session.id` with an ephemeral lease token
+    /// and immediately recomputes the remote lease snapshot.
+    pub fn set_ephemeral_provider_session(
+        &self,
+        store: &Store,
+        lease_id: ClientLeaseId,
+        local_provider_session_id: Option<String>,
+    ) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match local_provider_session_id.filter(|s| !s.trim().is_empty()) {
+                Some(sid) => {
+                    st.ephemeral_provider_sessions.insert(lease_id, sid);
+                }
+                None => {
+                    st.ephemeral_provider_sessions.remove(&lease_id);
+                }
             }
-            out
+        }
+        self.recompute(store);
+    }
+
+    /// Releases an ephemeral lease token and recomputes the remote lease snapshot if it was active.
+    pub fn release_ephemeral_provider_session(&self, store: &Store, lease_id: ClientLeaseId) {
+        let removed = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.ephemeral_provider_sessions.remove(&lease_id).is_some()
+        };
+        if removed {
+            self.recompute(store);
+        }
+    }
+
+    /// Re-resolve all currently leased Volvox session IDs and ephemeral provider sessions
+    /// to their remote provider session IDs and notify `ProviderLeaseSync` if the union changed.
+    pub fn recompute(&self, store: &Store) {
+        let (all_volvox, all_ephemeral): (HashSet<String>, HashSet<String>) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut volvox = HashSet::new();
+            for set in st.clients.values() {
+                volvox.extend(set.iter().cloned());
+            }
+            let ephemeral = st.ephemeral_provider_sessions.values().cloned().collect();
+            (volvox, ephemeral)
         };
 
         let mut remote_set = HashSet::new();
         for volvox_sid in all_volvox {
             if let Some(remote_sid) = resolve_remote_provider_session_id(store, &volvox_sid) {
+                remote_set.insert(remote_sid);
+            }
+        }
+        for local_ps_id in all_ephemeral {
+            if let Some(remote_sid) = resolve_local_provider_session_to_remote(store, &local_ps_id)
+            {
                 remote_set.insert(remote_sid);
             }
         }
@@ -129,6 +182,25 @@ impl WorkspaceLeaseAggregator {
     }
 }
 
+/// 2-hop ID resolution for ephemeral/direct local provider sessions:
+/// 1. Local `Session.id` (`local_provider_sid`)
+/// 2. Local `Session.remote_session_id` (actual Provider Host `Session.id`)
+///
+/// Returns `None` while `remote_session_id` is not yet populated (e.g. during step 1 before
+/// the remote Provider Host emits its `"session"` -> `"remote_session"` event), avoiding
+/// transient propagation of workspace-local session IDs to the Provider Host `TabPool`.
+pub(crate) fn resolve_local_provider_session_to_remote(
+    store: &Store,
+    local_provider_sid: &str,
+) -> Option<String> {
+    let local_session = store
+        .get::<Session>("local", "session", local_provider_sid)
+        .ok()?;
+    local_session
+        .remote_session_id
+        .filter(|s| !s.trim().is_empty())
+}
+
 /// 3-hop ID resolution:
 /// 1. Core DB `sessions.id` (`volvox_session_id`)
 /// 2. Core DB `sessions.provider_session_id` (local `Session.id`)
@@ -142,14 +214,7 @@ pub(crate) fn resolve_remote_provider_session_id(
         .ok()
         .flatten()
         .filter(|s| !s.trim().is_empty())?;
-    let local_session = store
-        .get::<Session>("local", "session", &local_provider_sid)
-        .ok()?;
-    let remote_sid = local_session
-        .remote_session_id
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(local_session.id);
-    Some(remote_sid)
+    resolve_local_provider_session_to_remote(store, &local_provider_sid)
 }
 
 /// Spawns the `ProviderLeaseSync` background task for a Workspace Host.
@@ -648,5 +713,320 @@ mod tests {
         provider_host.shutdown();
         proxy_task.abort();
         let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn ephemeral_lease_propagates_to_provider_tab_pool_without_tui_hold() {
+        let prov_dir = tempfile::tempdir().unwrap();
+        let prov_store = Store::open(prov_dir.path()).unwrap();
+        let prov_svc = Service::new(prov_store, Arc::new(NoopBackend)).unwrap();
+        let provider_host = Host::with_service(prov_svc, None, "provider", None).unwrap();
+
+        let ws_dir = tempfile::tempdir().unwrap();
+        let ws_store = Store::open(ws_dir.path()).unwrap();
+        let ws_svc = Service::new(ws_store.clone(), Arc::new(NoopBackend)).unwrap();
+        let remote = RpcClient::embedded(
+            Arc::clone(&provider_host),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let ws_host = Host::with_service(ws_svc, Some(remote), "workspace", None).unwrap();
+
+        // Simulate a OneShotSubagent local Session (never stored in Core DB sessions.provider_session_id).
+        let local_ps = Session {
+            id: "local-sub-ps-1".into(),
+            provider: default_provider(),
+            account_id: "default".into(),
+            transport: ProviderTransport::Web,
+            mode: SessionMode::Temporary,
+            target_id: None,
+            remote_url: None,
+            remote_session_id: Some("remote-sub-ps-1".into()),
+            history: vec![],
+            state: SessionState::Ready,
+            model: None,
+            thinking: None,
+            tool_digest: String::new(),
+            remote_turns: 1,
+            last_used: 1,
+            reuse_scope: None,
+        };
+        ws_store
+            .put("local", "session", &local_ps.id, &local_ps)
+            .unwrap();
+
+        let lease_id = ws_host.session_leases.register_ephemeral();
+        ws_host.session_leases.set_ephemeral_provider_session(
+            &ws_store,
+            lease_id,
+            Some(local_ps.id.clone()),
+        );
+
+        let mut propagated = false;
+        for _ in 0..40 {
+            if provider_host
+                .service
+                .tab_pool
+                .is_session_leased("remote-sub-ps-1")
+            {
+                propagated = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            propagated,
+            "ephemeral subagent provider session must be leased in Provider Host TabPool"
+        );
+
+        ws_host
+            .session_leases
+            .release_ephemeral_provider_session(&ws_store, lease_id);
+
+        let mut released = false;
+        for _ in 0..40 {
+            if !provider_host
+                .service
+                .tab_pool
+                .is_session_leased("remote-sub-ps-1")
+            {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            released,
+            "ephemeral subagent provider session must be unleased after release"
+        );
+
+        ws_host.shutdown();
+        provider_host.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn oneshot_subagent_backend_leases_remote_session_between_steps_and_releases_on_drop() {
+        use crate::{
+            agent::AgentStepRequest,
+            core::orchestrator::{ProviderSessionLifecycle, RunBackendSpec},
+            domain::{Account, Block, StepTiming, TurnRequest, TurnResult},
+            rpc::relay,
+        };
+
+        struct EchoBackend;
+        impl Backend for EchoBackend {
+            fn generate(
+                &self,
+                _account: &Account,
+                session: &mut Session,
+                request: &TurnRequest,
+                _cancel: crate::agent::CancelToken,
+                _emit: Emit<'_>,
+            ) -> crate::domain::Result<TurnResult> {
+                session.remote_turns += 1;
+                let prompt = request
+                    .messages
+                    .last()
+                    .and_then(|m| {
+                        m.blocks.iter().find_map(|b| match b {
+                            Block::Text { text } => Some(text.clone()),
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or_default();
+                Ok(TurnResult {
+                    session_id: session.id.clone(),
+                    text: format!("echo:{prompt}"),
+                    tool_calls: Vec::new(),
+                    artifacts: Vec::new(),
+                    model: Some("test-model".into()),
+                    elapsed_ms: 5,
+                    usage: None,
+                    finish_reason: Some("stop".into()),
+                    thoughts: Vec::new(),
+                    timing: StepTiming::default(),
+                })
+            }
+            fn close(&self, _account: &Account, _session: &Session) -> crate::domain::Result<()> {
+                Ok(())
+            }
+        }
+
+        let prov_dir = tempfile::tempdir().unwrap();
+        let prov_store = Store::open(prov_dir.path()).unwrap();
+        let account = Account {
+            id: "acc-sub".into(),
+            provider: default_provider(),
+            state: "ready".into(),
+            identity: None,
+            label: Some("Subagent Test".into()),
+            browser: None,
+            api_key_env: None,
+            user_field: None,
+            header_names: Vec::new(),
+            credentials_configured: true,
+        };
+        prov_store
+            .put("local", "account", &account.id, &account)
+            .unwrap();
+        let prov_svc = Service::new(prov_store, Arc::new(EchoBackend)).unwrap();
+        let provider_host = Host::with_service(prov_svc, None, "provider", None).unwrap();
+
+        let ws_dir = tempfile::tempdir().unwrap();
+        let ws_host = relay::workspace_with_provider(
+            ws_dir.path(),
+            crate::rpc::client::Connection::Local,
+            Some(Arc::clone(&provider_host)),
+        )
+        .await
+        .unwrap();
+
+        struct TestLeaseBridge {
+            leases: Arc<WorkspaceLeaseAggregator>,
+            store: Store,
+        }
+        impl crate::core::service_backend::ProviderSessionLeaseBridge for TestLeaseBridge {
+            fn on_retained_session_changed(&self) {
+                self.leases.recompute(&self.store);
+            }
+            fn register_ephemeral_lease(&self) -> u64 {
+                self.leases.register_ephemeral()
+            }
+            fn set_ephemeral_lease(
+                &self,
+                lease_id: u64,
+                local_provider_session_id: Option<String>,
+            ) {
+                self.leases.set_ephemeral_provider_session(
+                    &self.store,
+                    lease_id,
+                    local_provider_session_id,
+                );
+            }
+            fn release_ephemeral_lease(&self, lease_id: u64) {
+                self.leases
+                    .release_ephemeral_provider_session(&self.store, lease_id);
+            }
+        }
+
+        let factory = crate::core::service_backend::service_backend_factory_with_lease_bridge(
+            Arc::clone(&ws_host.service),
+            Arc::clone(&ws_host.providers),
+            Some(Arc::new(TestLeaseBridge {
+                leases: Arc::clone(&ws_host.session_leases),
+                store: ws_host.service.store.clone(),
+            })),
+        );
+        let spec = RunBackendSpec {
+            workspace: pb::Workspace::default(),
+            session: pb::Session {
+                id: "sub-test-1".into(),
+                temporary: true,
+                ..Default::default()
+            },
+            profile: pb::AgentProfile {
+                id: "coding".into(),
+                ..Default::default()
+            },
+            model_selection: Some(pb::ModelSelection {
+                account_id: account.id.clone(),
+                model: None,
+                thinking: None,
+            }),
+            temporary: true,
+            lifecycle: ProviderSessionLifecycle::OneShotSubagent,
+        };
+        let mut backend = factory(&spec).unwrap();
+
+        // Step 1 on a blocking thread (mirrors CoreSubagentRunner running on a scoped worker thread).
+        let rt = tokio::runtime::Handle::current();
+        let (mut backend, step1_resp) = tokio::task::spawn_blocking(move || {
+            let _guard = rt.enter();
+            let req = AgentStepRequest {
+                step: 1,
+                messages: Vec::new(),
+                compacted_messages: None,
+                tools: Vec::new(),
+                tool_choice: crate::domain::ToolChoice::Unspecified,
+                is_first_step: true,
+                fallback_prompt: "step-1".into(),
+            };
+            let resp = backend.ask_structured(&req, &mut |_| {}).unwrap();
+            (backend, resp)
+        })
+        .await
+        .unwrap();
+        assert!(step1_resp.text.starts_with("echo:"));
+
+        // Between Step 1 and Step 2 (while local tools would execute), the remote temporary session
+        // must be actively leased in the Provider Host TabPool.
+        let sessions = provider_host
+            .service
+            .store
+            .list::<Session>("local", "session")
+            .unwrap();
+        assert_eq!(sessions.len(), 1);
+        let remote_sid = sessions[0].id.clone();
+        assert_eq!(sessions[0].mode, SessionMode::Temporary);
+        assert_eq!(sessions[0].state, SessionState::Ready);
+
+        let mut leased = false;
+        for _ in 0..40 {
+            if provider_host
+                .service
+                .tab_pool
+                .is_session_leased(&remote_sid)
+            {
+                leased = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            leased,
+            "OneShotSubagent remote temporary session must stay leased between steps"
+        );
+
+        // Step 2 reuses the same remote session cleanly.
+        let rt2 = tokio::runtime::Handle::current();
+        let (backend, step2_resp) = tokio::task::spawn_blocking(move || {
+            let _guard = rt2.enter();
+            let req = AgentStepRequest {
+                step: 2,
+                messages: Vec::new(),
+                compacted_messages: None,
+                tools: Vec::new(),
+                tool_choice: crate::domain::ToolChoice::Unspecified,
+                is_first_step: false,
+                fallback_prompt: "step-2".into(),
+            };
+            let resp = backend.ask_structured(&req, &mut |_| {}).unwrap();
+            (backend, resp)
+        })
+        .await
+        .unwrap();
+        assert_eq!(step2_resp.text, "echo:step-2");
+
+        // Dropping the OneShotSubagent backend must release the lease in Provider Host TabPool.
+        drop(backend);
+        let mut released = false;
+        for _ in 0..40 {
+            if !provider_host
+                .service
+                .tab_pool
+                .is_session_leased(&remote_sid)
+            {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            released,
+            "OneShotSubagent remote temporary session lease must be released on drop"
+        );
+
+        ws_host.shutdown();
+        provider_host.shutdown();
     }
 }

@@ -75,7 +75,7 @@ pub fn builtin_profiles() -> Vec<pb::AgentProfile> {
             description: "Full-featured software engineering agent with filesystem, AST, shell, browser, and subagent tools.".into(),
             system_instructions: "You are an expert software engineering agent. Inspect files before editing, run targeted tests after changes, and keep edits minimal and precise.".into(),
             default_policy: Some(ExecutionPolicy::default_coding().to_proto()),
-            default_max_steps: 40,
+            default_max_steps: 0,
             builtin: true,
         },
         pb::AgentProfile {
@@ -84,7 +84,7 @@ pub fn builtin_profiles() -> Vec<pb::AgentProfile> {
             description: "Knowledge and web research agent backed by workspace notes and FTS5 search; no local root_path required.".into(),
             system_instructions: "You are a research and synthesis assistant. Search workspace knowledge and notes, cite sources clearly, and save structured markdown notes when asked.".into(),
             default_policy: Some(ExecutionPolicy::notebook().to_proto()),
-            default_max_steps: 24,
+            default_max_steps: 0,
             builtin: true,
         },
         pb::AgentProfile {
@@ -93,7 +93,7 @@ pub fn builtin_profiles() -> Vec<pb::AgentProfile> {
             description: "General personal agent with memory/notes, web research, reminders/schedules, and interactive questions.".into(),
             system_instructions: "You are a helpful personal assistant. Keep responses concise, proactively remember key facts in notes when useful, and create scheduled triggers when asked for reminders or recurring briefings.".into(),
             default_policy: Some(ExecutionPolicy::assistant().to_proto()),
-            default_max_steps: 24,
+            default_max_steps: 0,
             builtin: true,
         },
         pb::AgentProfile {

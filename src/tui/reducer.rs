@@ -55,6 +55,13 @@ impl EffectSink for mpsc::SyncSender<Command> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(in crate::tui) enum ZoomFocus {
+    #[default]
+    Tree,
+    Detail,
+}
+
 pub(in crate::tui) struct State {
     pub session: SessionState,
     pub turn: TurnState,
@@ -69,6 +76,9 @@ pub(in crate::tui) struct State {
     pub theme: theme::Theme,
     pub layout: LayoutState,
     pub inspector_zoom_scroll: usize,
+    pub zoom_focus: ZoomFocus,
+    pub zoom_tree_scroll: usize,
+    pub zoom_tree_follow_selection: bool,
     pub inspector_last_active_mode: InspectorMode,
     pub thoughts_config: ThoughtsConfig,
     pub transcript: Transcript,
@@ -105,6 +115,9 @@ impl State {
             theme: theme::default_theme(),
             layout: LayoutState::default(),
             inspector_zoom_scroll: 0,
+            zoom_focus: ZoomFocus::Tree,
+            zoom_tree_scroll: 0,
+            zoom_tree_follow_selection: true,
             inspector_last_active_mode: InspectorMode::Inline,
             thoughts_config: ThoughtsConfig::default(),
             transcript: Transcript::default(),

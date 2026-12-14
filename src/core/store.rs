@@ -213,7 +213,6 @@ fn timeline_item_kind(item: &pb::TimelineItem) -> &'static str {
         Some(pb::timeline_item::Body::Thought(_)) => "thought",
         Some(pb::timeline_item::Body::ToolExecution(_)) => "tool_execution",
         Some(pb::timeline_item::Body::Interaction(_)) => "interaction",
-        Some(pb::timeline_item::Body::SubagentSummary(_)) => "subagent_summary",
         Some(pb::timeline_item::Body::SystemNotice(_)) => "system_notice",
         None => "system_notice",
     }
@@ -293,6 +292,26 @@ impl Store {
                 ],
             )
             .map_err(ServiceError::storage)?;
+        }
+        // One-shot migration (guarded by SQLite `PRAGMA user_version`) so existing built-in
+        // profiles still at their legacy finite defaults move to unlimited (0), without
+        // overwriting any user-customized values (even if the user later sets 40 or 24 again).
+        let user_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(ServiceError::storage)?;
+        if user_version < 1 {
+            for (id, legacy_steps) in [("coding", 40u32), ("notebook", 24u32), ("assistant", 24u32)]
+            {
+                conn.execute(
+                    "UPDATE agent_profiles
+                     SET default_max_steps = 0, updated_at_ms = ?1
+                     WHERE id = ?2 AND builtin = 1 AND default_max_steps = ?3",
+                    params![now, id, legacy_steps],
+                )
+                .map_err(ServiceError::storage)?;
+            }
+            conn.execute_batch("PRAGMA user_version = 1;")
+                .map_err(ServiceError::storage)?;
         }
         conn.execute(
             "INSERT OR IGNORE INTO workspaces

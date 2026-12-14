@@ -509,29 +509,59 @@ impl ExecutionPolicy {
     }
 
     /// Monotonically attenuates this policy for a child subagent (`child <= parent`).
-    pub fn attenuate_for_subagent(&self, read_only: bool) -> Self {
+    pub fn attenuate_for_subagent(&self, mode: crate::tools::SubagentMode) -> Self {
         let mut child = self.clone();
-        // Always prevent recursive subagent fan-out.
+        // Always prevent recursive subagent fan-out and restrict user-interaction/scheduling
+        // exclusively to the main agent.
         child
             .capabilities
             .enabled_packs
-            .retain(|p| p != PACK_DELEGATE);
+            .retain(|p| p != PACK_DELEGATE && p != PACK_INTERACT && p != PACK_SCHEDULE);
 
-        if read_only {
-            child.sandbox.mode = SandboxMode::ReadOnly;
-            child
-                .capabilities
-                .enabled_packs
-                .retain(|p| p != PACK_FS_EDIT);
-            child.sandbox.filesystem.extra_write_paths.clear();
-            child.sandbox.filesystem.allow_vcs_metadata_write = false;
-            child.sandbox.network.shell_mode = NetworkMode::Off;
-            child.sandbox.allow_escalation = false;
-            if child.approval.mode == ApprovalMode::BypassAll {
-                child.approval.mode = ApprovalMode::AutoInSandbox;
+        match mode {
+            crate::tools::SubagentMode::Explore | crate::tools::SubagentMode::Review => {
+                child.sandbox.mode = SandboxMode::ReadOnly;
+                child
+                    .capabilities
+                    .enabled_packs
+                    .retain(|p| p != PACK_FS_EDIT && p != PACK_SHELL);
+                child.sandbox.filesystem.extra_write_paths.clear();
+                child.sandbox.filesystem.allow_vcs_metadata_write = false;
+                child.sandbox.network.shell_mode = NetworkMode::Off;
+                child.sandbox.allow_escalation = false;
+                if child.approval.mode == ApprovalMode::BypassAll {
+                    child.approval.mode = ApprovalMode::AutoInSandbox;
+                }
+            }
+            crate::tools::SubagentMode::Verify => {
+                // Keep parent sandbox and shell pack so test/build suites can write
+                // build artifacts (e.g. target/, .dart_tool/), while preventing direct
+                // source edits via fs_edit tools.
+                child
+                    .capabilities
+                    .enabled_packs
+                    .retain(|p| p != PACK_FS_EDIT);
+            }
+            crate::tools::SubagentMode::Edit => {
+                // Inherits parent's remaining packs and sandbox unchanged
+                // (delegate/interact/schedule already removed).
             }
         }
         child
+    }
+
+    /// Individual tools excluded for a given subagent mode even when their parent pack
+    /// remains enabled (e.g., `explore`, `review`, and `verify` keep read-only web/knowledge
+    /// tools while excluding stateful/mutating `browser_control` and `save_note`).
+    pub fn excluded_tools_for_subagent(
+        mode: crate::tools::SubagentMode,
+    ) -> &'static [&'static str] {
+        match mode {
+            crate::tools::SubagentMode::Explore
+            | crate::tools::SubagentMode::Review
+            | crate::tools::SubagentMode::Verify => &["browser_control", "save_note"],
+            crate::tools::SubagentMode::Edit => &[],
+        }
     }
 
     /// Returns `true` if `self` widens ANY sandbox, filesystem, network, env, fallback, or
@@ -1091,36 +1121,60 @@ mod tests {
 
     #[test]
     fn subagent_attenuation_never_widens() {
+        use crate::tools::SubagentMode;
+
         let mut parent = ExecutionPolicy::default_coding();
+        parent.set_pack(PACK_SCHEDULE, true);
+        parent.set_pack(PACK_KNOWLEDGE, true);
         parent.sandbox.filesystem.read_boundary = ReadBoundary::WorkspaceOnly;
         parent.sandbox.filesystem.extra_write_paths = vec!["/tmp/extra".into()];
         parent.sandbox.network.shell_mode = NetworkMode::AllowPublic;
 
-        let ro_child = parent.attenuate_for_subagent(true);
-        assert_eq!(ro_child.sandbox.mode, SandboxMode::ReadOnly);
-        assert_eq!(
-            ro_child.sandbox.filesystem.read_boundary,
-            ReadBoundary::WorkspaceOnly
-        );
-        assert!(ro_child.sandbox.filesystem.extra_write_paths.is_empty());
-        assert_eq!(ro_child.sandbox.network.shell_mode, NetworkMode::Off);
-        assert!(!ro_child.sandbox.allow_escalation);
-        assert!(!ro_child
-            .capabilities
-            .enabled_packs
-            .contains(&PACK_DELEGATE.to_string()));
-        assert!(!ro_child
-            .capabilities
-            .enabled_packs
-            .contains(&PACK_FS_EDIT.to_string()));
-        assert!(!ro_child.widens_sandbox_compared_to(&parent));
+        for ro_mode in [SubagentMode::Explore, SubagentMode::Review] {
+            let child = parent.attenuate_for_subagent(ro_mode);
+            assert_eq!(child.sandbox.mode, SandboxMode::ReadOnly);
+            assert_eq!(
+                child.sandbox.filesystem.read_boundary,
+                ReadBoundary::WorkspaceOnly
+            );
+            assert!(child.sandbox.filesystem.extra_write_paths.is_empty());
+            assert_eq!(child.sandbox.network.shell_mode, NetworkMode::Off);
+            assert!(!child.sandbox.allow_escalation);
+            assert!(!child.has_pack(PACK_DELEGATE));
+            assert!(!child.has_pack(PACK_INTERACT));
+            assert!(!child.has_pack(PACK_SCHEDULE));
+            assert!(!child.has_pack(PACK_FS_EDIT));
+            assert!(!child.has_pack(PACK_SHELL));
+            assert!(child.has_pack(PACK_FS_READ));
+            assert!(child.has_pack(PACK_BROWSER));
+            assert!(!child.widens_sandbox_compared_to(&parent));
+            let excluded = ExecutionPolicy::excluded_tools_for_subagent(ro_mode);
+            assert!(excluded.contains(&"browser_control"));
+            assert!(excluded.contains(&"save_note"));
+        }
 
-        let rw_child = parent.attenuate_for_subagent(false);
-        assert!(!rw_child
-            .capabilities
-            .enabled_packs
-            .contains(&PACK_DELEGATE.to_string()));
-        assert!(!rw_child.widens_sandbox_compared_to(&parent));
+        let verify_excluded = ExecutionPolicy::excluded_tools_for_subagent(SubagentMode::Verify);
+        assert!(verify_excluded.contains(&"browser_control"));
+        assert!(verify_excluded.contains(&"save_note"));
+        assert!(ExecutionPolicy::excluded_tools_for_subagent(SubagentMode::Edit).is_empty());
+
+        let verify_child = parent.attenuate_for_subagent(SubagentMode::Verify);
+        assert_eq!(verify_child.sandbox.mode, parent.sandbox.mode);
+        assert!(!verify_child.has_pack(PACK_DELEGATE));
+        assert!(!verify_child.has_pack(PACK_INTERACT));
+        assert!(!verify_child.has_pack(PACK_SCHEDULE));
+        assert!(!verify_child.has_pack(PACK_FS_EDIT));
+        assert!(verify_child.has_pack(PACK_SHELL));
+        assert!(verify_child.has_pack(PACK_FS_READ));
+        assert!(!verify_child.widens_sandbox_compared_to(&parent));
+
+        let edit_child = parent.attenuate_for_subagent(SubagentMode::Edit);
+        assert!(!edit_child.has_pack(PACK_DELEGATE));
+        assert!(!edit_child.has_pack(PACK_INTERACT));
+        assert!(!edit_child.has_pack(PACK_SCHEDULE));
+        assert!(edit_child.has_pack(PACK_FS_EDIT));
+        assert!(edit_child.has_pack(PACK_SHELL));
+        assert!(!edit_child.widens_sandbox_compared_to(&parent));
     }
 
     #[test]

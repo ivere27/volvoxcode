@@ -115,16 +115,43 @@ impl Host {
         let logins = Arc::new(crate::account::login::Monitors::default());
         let browser_control = Arc::new(crate::browser_control::BrowserControlRegistry::default());
         let session_leases = Arc::new(super::session_leases::WorkspaceLeaseAggregator::new());
-        let lease_notify: Arc<dyn Fn() + Send + Sync> = {
-            let leases = Arc::clone(&session_leases);
-            let store = service.store.clone();
-            Arc::new(move || leases.recompute(&store))
-        };
+        struct HostLeaseBridge {
+            leases: Arc<super::session_leases::WorkspaceLeaseAggregator>,
+            store: Store,
+        }
+        impl crate::core::service_backend::ProviderSessionLeaseBridge for HostLeaseBridge {
+            fn on_retained_session_changed(&self) {
+                self.leases.recompute(&self.store);
+            }
+            fn register_ephemeral_lease(&self) -> u64 {
+                self.leases.register_ephemeral()
+            }
+            fn set_ephemeral_lease(
+                &self,
+                lease_id: u64,
+                local_provider_session_id: Option<String>,
+            ) {
+                self.leases.set_ephemeral_provider_session(
+                    &self.store,
+                    lease_id,
+                    local_provider_session_id,
+                );
+            }
+            fn release_ephemeral_lease(&self, lease_id: u64) {
+                self.leases
+                    .release_ephemeral_provider_session(&self.store, lease_id);
+            }
+        }
+        let lease_bridge: Arc<dyn crate::core::service_backend::ProviderSessionLeaseBridge> =
+            Arc::new(HostLeaseBridge {
+                leases: Arc::clone(&session_leases),
+                store: service.store.clone(),
+            });
         let backend_factory =
-            crate::core::service_backend::service_backend_factory_with_lease_notify(
+            crate::core::service_backend::service_backend_factory_with_lease_bridge(
                 Arc::clone(&service),
                 Arc::clone(&providers),
-                Some(lease_notify),
+                Some(lease_bridge),
             );
         let bridges = Arc::new(crate::core::orchestrator::RuntimeToolBridges {
             service: Arc::clone(&service),
@@ -320,6 +347,7 @@ impl Host {
             "/volvox.v1.PlatformService/GetInfo"
             | "/volvox.v1.PlatformService/GetStatus"
             | "/volvox.v1.PlatformService/GetUsage"
+            | "/volvox.v1.PlatformService/GetSubagentRoutes"
             | "/volvox.v1.ProviderService/ListProviders"
             | "/volvox.v1.ProviderService/GetProvider"
             | "/volvox.v1.AccountService/ListAccounts"

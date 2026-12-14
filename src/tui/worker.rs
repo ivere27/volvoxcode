@@ -116,6 +116,19 @@ pub(in crate::tui) enum RpcTag {
         rollback_disk: PolicyRollbackDisk,
         previous: Box<SessionPolicySnapshot>,
     },
+    SubagentRoutesOpen,
+    SubagentRoutesStatus,
+    SubagentRoutesMutate(crate::tui::features::subagent::SubagentRouteMutation),
+    SubagentRoutesSave {
+        seq: u64,
+        previous: Box<crate::store::SubagentRoutesConfig>,
+        announce: Option<String>,
+    },
+    SubagentModelCatalog {
+        seq: u64,
+        mode: crate::tools::SubagentMode,
+        account_id: String,
+    },
     FireAndForget,
 }
 

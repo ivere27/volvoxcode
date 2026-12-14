@@ -13,6 +13,7 @@ use crate::{
             policy::PermissionsOverlay,
             provider::ProviderMenuOverlay,
             resume::ResumeOverlay,
+            subagent::SubagentRoutesOverlay,
             theme::ThemePickerOverlay,
         },
         layout::{PaneId, Placement, Rect},
@@ -34,6 +35,7 @@ pub(in crate::tui) enum Overlay {
     Theme(ThemePickerOverlay),
     Inspector(InspectorOverlay),
     Permissions(Box<PermissionsOverlay>),
+    SubagentRoutes(Box<SubagentRoutesOverlay>),
     Providers(ProviderMenuOverlay),
     Accounts(AccountMenuOverlay),
     Resume(ResumeOverlay),
@@ -53,6 +55,7 @@ enum OverlayKind {
     Theme,
     Inspector,
     Permissions,
+    SubagentRoutes,
     Providers,
     Accounts,
     Resume,
@@ -73,6 +76,7 @@ impl Overlay {
             Self::Theme(_) => OverlayKind::Theme,
             Self::Inspector(_) => OverlayKind::Inspector,
             Self::Permissions(_) => OverlayKind::Permissions,
+            Self::SubagentRoutes(_) => OverlayKind::SubagentRoutes,
             Self::Providers(_) => OverlayKind::Providers,
             Self::Accounts(_) => OverlayKind::Accounts,
             Self::Resume(_) => OverlayKind::Resume,
@@ -97,6 +101,7 @@ impl Overlay {
             Self::Theme(picker) => picker.placement(workspace),
             Self::Inspector(modal) => modal.placement(),
             Self::Permissions(modal) => modal.placement(),
+            Self::SubagentRoutes(modal) => modal.placement(workspace),
             Self::Providers(modal) => modal.placement(),
             Self::Accounts(modal) => modal.placement(),
             Self::Resume(modal) => modal.placement(),
@@ -164,6 +169,7 @@ impl Overlay {
             | Self::Theme(_)
             | Self::Inspector(_)
             | Self::Permissions(_)
+            | Self::SubagentRoutes(_)
             | Self::Providers(_)
             | Self::Accounts(_)
             | Self::Resume(_)
@@ -284,6 +290,14 @@ impl State {
     }
 
     #[cfg(test)]
+    pub(in crate::tui) fn subagent_routes_overlay(&self) -> Option<&SubagentRoutesOverlay> {
+        match self.overlay.as_ref() {
+            Some(Overlay::SubagentRoutes(m)) => Some(m),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
     pub(in crate::tui) fn providers_overlay_mut(&mut self) -> Option<&mut ProviderMenuOverlay> {
         match self.overlay.as_mut() {
             Some(Overlay::Providers(m)) => Some(m),
@@ -369,6 +383,7 @@ impl State {
             OverlayKind::Theme => self.handle_theme_key(key),
             OverlayKind::Inspector => self.handle_inspector_menu_key(key),
             OverlayKind::Permissions => self.handle_permissions_key(key, sink),
+            OverlayKind::SubagentRoutes => self.handle_subagent_routes_key(key, sink),
             OverlayKind::Providers => self.handle_providers_key(key, sink),
             OverlayKind::Accounts => self.handle_accounts_key(key, sink),
             OverlayKind::Resume => self.handle_resume_key(key, sink),
@@ -403,6 +418,19 @@ impl State {
         }
     }
 
+    pub(in crate::tui) fn is_zoom_master_detail(&self) -> bool {
+        if !self.is_inspector_zoom() {
+            return false;
+        }
+        let width = self
+            .frame
+            .layout()
+            .and_then(|l| l.pane(PaneId::Inspector))
+            .map(|r| r.w)
+            .unwrap_or(self.frame.size.0);
+        width >= 100
+    }
+
     pub(in crate::tui) fn handle_inspector_zoom_key(
         &mut self,
         key: event::KeyEvent,
@@ -410,9 +438,128 @@ impl State {
         alt: bool,
         sink: &mut dyn EffectSink,
     ) {
+        let master_detail = self.is_zoom_master_detail();
         match key.code {
             KeyCode::Esc => self.exit_zoom(),
             KeyCode::Char('o' | 'O') if ctrl && !alt => self.exit_zoom(),
+            KeyCode::Tab if master_detail && !ctrl && !alt => {
+                self.zoom_focus = match self.zoom_focus {
+                    crate::tui::reducer::ZoomFocus::Tree => crate::tui::reducer::ZoomFocus::Detail,
+                    crate::tui::reducer::ZoomFocus::Detail => crate::tui::reducer::ZoomFocus::Tree,
+                };
+                self.dirty |= crate::tui::dirty::DirtyFlags::WORKSPACE;
+            }
+            KeyCode::Enter | KeyCode::Char(' ')
+                if master_detail
+                    && self.zoom_focus == crate::tui::reducer::ZoomFocus::Tree
+                    && !ctrl
+                    && !alt =>
+            {
+                if let Some(block_id) = self.tool_blocks.focused_id() {
+                    if let Some(item_idx) = self.tool_blocks.get(block_id).map(|b| b.selected.item)
+                    {
+                        self.tool_blocks.toggle_subagent_expand(block_id, item_idx);
+                        self.dirty |= crate::tui::dirty::DirtyFlags::WORKSPACE;
+                    }
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k' | 'K')
+                if master_detail
+                    && self.zoom_focus == crate::tui::reducer::ZoomFocus::Tree
+                    && !ctrl
+                    && !alt =>
+            {
+                self.select_prev_next_tool(false, sink);
+            }
+            KeyCode::Down | KeyCode::Char('j' | 'J')
+                if master_detail
+                    && self.zoom_focus == crate::tui::reducer::ZoomFocus::Tree
+                    && !ctrl
+                    && !alt =>
+            {
+                self.select_prev_next_tool(true, sink);
+            }
+            KeyCode::Right
+                if master_detail
+                    && self.zoom_focus == crate::tui::reducer::ZoomFocus::Tree
+                    && !ctrl
+                    && !alt =>
+            {
+                let mut handled = false;
+                if let Some(block_id) = self.tool_blocks.focused_id() {
+                    if let Some((item_idx, is_sub, is_exp, first_child)) =
+                        self.tool_blocks.get(block_id).and_then(|b| {
+                            if b.selected.child.is_some() {
+                                return None;
+                            }
+                            let tool = b.items.get(b.selected.item)?.as_tool()?;
+                            let (vis, _) = tool.visible_child_indices(self.thoughts_config, true);
+                            Some((
+                                b.selected.item,
+                                tool.is_subagent(),
+                                tool.is_tree_expanded(),
+                                vis.first().copied(),
+                            ))
+                        })
+                    {
+                        if is_sub && !is_exp {
+                            self.tool_blocks.toggle_subagent_expand(block_id, item_idx);
+                            self.zoom_tree_follow_selection = true;
+                            self.dirty |= crate::tui::dirty::DirtyFlags::WORKSPACE;
+                            handled = true;
+                        } else if is_sub && is_exp {
+                            if let Some(cidx) = first_child {
+                                self.tool_blocks.select_child(block_id, item_idx, cidx);
+                                self.set_inspector_zoom_scroll(0);
+                                self.zoom_tree_follow_selection = true;
+                                self.maybe_hydrate_selected_tool(sink);
+                                self.dirty |= crate::tui::dirty::DirtyFlags::WORKSPACE;
+                                handled = true;
+                            }
+                        }
+                    }
+                }
+                if !handled {
+                    self.select_prev_next_tool(true, sink);
+                }
+            }
+            KeyCode::Left
+                if master_detail
+                    && self.zoom_focus == crate::tui::reducer::ZoomFocus::Tree
+                    && !ctrl
+                    && !alt =>
+            {
+                let mut handled = false;
+                if let Some(block_id) = self.tool_blocks.focused_id() {
+                    if let Some((item_idx, has_child, is_sub_expanded)) =
+                        self.tool_blocks.get(block_id).map(|b| {
+                            let is_sub_exp = b
+                                .items
+                                .get(b.selected.item)
+                                .and_then(|e| e.as_tool())
+                                .is_some_and(|t| t.is_subagent() && t.is_tree_expanded());
+                            (b.selected.item, b.selected.child.is_some(), is_sub_exp)
+                        })
+                    {
+                        if has_child {
+                            self.tool_blocks.select_item(block_id, item_idx);
+                            self.set_inspector_zoom_scroll(0);
+                            self.zoom_tree_follow_selection = true;
+                            self.maybe_hydrate_selected_tool(sink);
+                            self.dirty |= crate::tui::dirty::DirtyFlags::WORKSPACE;
+                            handled = true;
+                        } else if is_sub_expanded {
+                            self.tool_blocks.toggle_subagent_expand(block_id, item_idx);
+                            self.zoom_tree_follow_selection = true;
+                            self.dirty |= crate::tui::dirty::DirtyFlags::WORKSPACE;
+                            handled = true;
+                        }
+                    }
+                }
+                if !handled {
+                    self.select_prev_next_tool(false, sink);
+                }
+            }
             KeyCode::Left if !ctrl && !alt => {
                 self.select_prev_next_tool(false, sink);
             }
@@ -451,6 +598,9 @@ impl State {
         if self.layout.zoomed_pane.take().is_some() {
             self.layout.bump_rev();
             self.inspector_zoom_scroll = 0;
+            self.zoom_focus = crate::tui::reducer::ZoomFocus::Tree;
+            self.zoom_tree_scroll = 0;
+            self.zoom_tree_follow_selection = true;
             if matches!(self.focus, FocusTarget::Pane(PaneId::Inspector)) {
                 self.focus = FocusTarget::Composer;
             }
@@ -691,6 +841,7 @@ impl State {
                 | Overlay::Theme(_)
                 | Overlay::Inspector(_)
                 | Overlay::Permissions(_)
+                | Overlay::SubagentRoutes(_)
                 | Overlay::Providers(_)
                 | Overlay::Accounts(_)
                 | Overlay::Resume(_),
@@ -748,6 +899,10 @@ impl State {
             }
             Some(Overlay::Permissions(p)) => {
                 p.move_selection(up);
+                true
+            }
+            Some(Overlay::SubagentRoutes(m)) => {
+                m.move_selection(up);
                 true
             }
             Some(Overlay::Providers(m)) => {

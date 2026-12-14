@@ -39,6 +39,8 @@ pub(crate) enum ConfigTarget {
     ModelSelection,
     /// `<root>/settings.json`: `{ "active_account": Option<String> }`
     ActiveAccount,
+    /// `<root>/settings.json`: `{ "subagent_routes": SubagentRoutesConfig }`
+    SubagentRoutes,
 }
 
 pub(crate) fn route(scope: &str, kind: &str, key: &str) -> Option<ConfigTarget> {
@@ -48,6 +50,7 @@ pub(crate) fn route(scope: &str, kind: &str, key: &str) -> Option<ConfigTarget> 
         ("ui", "settings", _) => Some(ConfigTarget::UiSetting),
         ("ui", "model_selection", _) => Some(ConfigTarget::ModelSelection),
         ("local", "runtime", "active_account") => Some(ConfigTarget::ActiveAccount),
+        ("local", "runtime", "subagent_routes") => Some(ConfigTarget::SubagentRoutes),
         _ => None,
     }
 }
@@ -82,9 +85,10 @@ fn target_file(root: &Path, target: ConfigTarget) -> PathBuf {
     match target {
         ConfigTarget::Account => root.join(ACCOUNTS_FILE),
         ConfigTarget::Provider => root.join(PROVIDERS_FILE),
-        ConfigTarget::UiSetting | ConfigTarget::ModelSelection | ConfigTarget::ActiveAccount => {
-            root.join(SETTINGS_FILE)
-        }
+        ConfigTarget::UiSetting
+        | ConfigTarget::ModelSelection
+        | ConfigTarget::ActiveAccount
+        | ConfigTarget::SubagentRoutes => root.join(SETTINGS_FILE),
     }
 }
 
@@ -133,7 +137,10 @@ fn normalize_document_order(target: ConfigTarget, doc: &Map<String, Value>) -> M
     let mut sorted = sort_object_keys(doc);
     if matches!(
         target,
-        ConfigTarget::UiSetting | ConfigTarget::ModelSelection | ConfigTarget::ActiveAccount
+        ConfigTarget::UiSetting
+            | ConfigTarget::ModelSelection
+            | ConfigTarget::ActiveAccount
+            | ConfigTarget::SubagentRoutes
     ) {
         for section in ["settings", "model_selection"] {
             if let Some(Value::Object(inner)) = sorted.get_mut(section) {
@@ -264,6 +271,7 @@ fn read_entry(doc: &Map<String, Value>, target: ConfigTarget, key: &str) -> Opti
             .map(|v| hydrate_account_from_disk(key, v)),
         ConfigTarget::Provider => doc.get(key).cloned(),
         ConfigTarget::ActiveAccount => doc.get("active_account").cloned(),
+        ConfigTarget::SubagentRoutes => doc.get("subagent_routes").cloned(),
         ConfigTarget::UiSetting | ConfigTarget::ModelSelection => {
             let section = section_name(target).unwrap();
             doc.get(section)
@@ -287,6 +295,13 @@ fn write_entry(doc: &mut Map<String, Value>, target: ConfigTarget, key: &str, en
                 doc.remove("active_account");
             } else {
                 doc.insert("active_account".into(), encoded);
+            }
+        }
+        ConfigTarget::SubagentRoutes => {
+            if encoded.is_null() {
+                doc.remove("subagent_routes");
+            } else {
+                doc.insert("subagent_routes".into(), encoded);
             }
         }
         ConfigTarget::UiSetting | ConfigTarget::ModelSelection => {
@@ -354,7 +369,7 @@ pub(crate) fn list<T: DeserializeOwned>(root: &Path, target: ConfigTarget) -> Re
                 .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default()
         }
-        ConfigTarget::ActiveAccount => BTreeMap::new(),
+        ConfigTarget::ActiveAccount | ConfigTarget::SubagentRoutes => BTreeMap::new(),
     };
 
     entries
@@ -374,6 +389,7 @@ pub(crate) fn delete(root: &Path, target: ConfigTarget, key: &str) -> Result<boo
     let removed = match target {
         ConfigTarget::Account | ConfigTarget::Provider => doc.remove(key).is_some(),
         ConfigTarget::ActiveAccount => doc.remove("active_account").is_some(),
+        ConfigTarget::SubagentRoutes => doc.remove("subagent_routes").is_some(),
         ConfigTarget::UiSetting | ConfigTarget::ModelSelection => {
             let section = section_name(target).unwrap();
             doc.get_mut(section)
@@ -615,6 +631,90 @@ mod tests {
             non_obj_err.message.contains(SETTINGS_FILE),
             "non-object error should name the file: {}",
             non_obj_err.message
+        );
+    }
+
+    #[test]
+    fn subagent_routes_persist_load_default_and_delete_in_settings_json() {
+        use crate::store::{SubagentRouteEntry, SubagentRoutesConfig};
+        use crate::tools::SubagentMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        // Default when unset: all inherit, fallback_to_parent = true.
+        let initial = store.get_subagent_routes().unwrap();
+        assert_eq!(initial, SubagentRoutesConfig::default());
+        assert!(initial.fallback_to_parent);
+        assert!(initial.for_mode(SubagentMode::Explore).is_none());
+
+        // Save per-mode routes and verify settings.json structure + reload.
+        let mut cfg = SubagentRoutesConfig {
+            fallback_to_parent: false,
+            routes: BTreeMap::new(),
+        };
+        cfg.set_mode(
+            SubagentMode::Explore,
+            Some(SubagentRouteEntry {
+                account_id: "gemini-work".into(),
+                model: Some("gemini-2.5-flash".into()),
+                thinking: Some("low".into()),
+            }),
+        );
+        cfg.set_mode(
+            SubagentMode::Review,
+            Some(SubagentRouteEntry {
+                account_id: "claude-api".into(),
+                model: Some("claude-opus-4-6".into()),
+                thinking: Some("high".into()),
+            }),
+        );
+        cfg.set_mode(
+            SubagentMode::Edit,
+            Some(SubagentRouteEntry {
+                account_id: "claude-api".into(),
+                model: Some("claude-sonnet-4-6".into()),
+                thinking: Some("medium".into()),
+            }),
+        );
+        let saved = store.set_subagent_routes(&cfg).unwrap();
+        assert_eq!(saved, cfg);
+        assert_eq!(store.get_subagent_routes().unwrap(), cfg);
+
+        let raw = fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            parsed["subagent_routes"]["routes"]["explore"]["account_id"],
+            "gemini-work"
+        );
+        assert_eq!(
+            parsed["subagent_routes"]["routes"]["review"]["model"],
+            "claude-opus-4-6"
+        );
+        assert!(parsed["subagent_routes"]["routes"]["verify"].is_null());
+        assert_eq!(parsed["subagent_routes"]["fallback_to_parent"], false);
+
+        // Hand-edited settings.json omitting fallback_to_parent defaults to true.
+        fs::write(
+            dir.path().join(SETTINGS_FILE),
+            r#"{"subagent_routes":{"routes":{"explore":{"account_id":"fast-acct"}}}}"#,
+        )
+        .unwrap();
+        let reloaded = store.get_subagent_routes().unwrap();
+        assert!(reloaded.fallback_to_parent);
+        assert_eq!(
+            reloaded
+                .for_mode(SubagentMode::Explore)
+                .map(|e| e.account_id.as_str()),
+            Some("fast-acct")
+        );
+
+        // Delete removes the subagent_routes key cleanly and restores default.
+        assert!(store.delete_subagent_routes().unwrap());
+        assert!(!store.delete_subagent_routes().unwrap());
+        assert_eq!(
+            store.get_subagent_routes().unwrap(),
+            SubagentRoutesConfig::default()
         );
     }
 }

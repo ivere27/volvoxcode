@@ -76,7 +76,7 @@ const PERMISSION_ORDER: [(PermissionKind, &str, &str); 5] = [
     (
         PermissionKind::Subagent,
         PACK_DELEGATE,
-        "subagent  Parallel worker sub-agents (spawn_agent)",
+        "subagent  Worker sub-agents (spawn_agent; explore/review follow read auto; /subagent to route)",
     ),
 ];
 

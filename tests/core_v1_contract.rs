@@ -208,6 +208,9 @@ async fn phase1_store_profiles_notes_idempotency_and_atomic_cas() {
                         suggested_shell_allow: vec![],
                     }],
                     source_label: None,
+                    parent_call_id: None,
+                    subagent_id: None,
+                    step: 1,
                 },
             )),
             resolution: None,
@@ -780,10 +783,9 @@ async fn phase6_proto_hardening_and_multi_provider_delegate() {
                             id: "call_alpha".into(),
                             name: "spawn_agent".into(),
                             arguments: json!({
-                                "task": "Research A",
+                                "mode": "explore",
                                 "label": "Alpha",
-                                "account_id": "provider_alpha",
-                                "model": "alpha-1"
+                                "task": "Research A"
                             }),
                         },
                         ToolCall {
@@ -791,10 +793,9 @@ async fn phase6_proto_hardening_and_multi_provider_delegate() {
                             id: "call_beta".into(),
                             name: "spawn_agent".into(),
                             arguments: json!({
-                                "task": "Research B",
+                                "mode": "review",
                                 "label": "Beta",
-                                "account_id": "provider_beta",
-                                "model": "beta-2"
+                                "task": "Research B"
                             }),
                         },
                     ],
@@ -830,6 +831,26 @@ async fn phase6_proto_hardening_and_multi_provider_delegate() {
             step: 0,
         }))
     });
+
+    // Configure user-owned per-mode multi-provider routing in settings.json.
+    let mut routes = volvoxcode::store::SubagentRoutesConfig::default();
+    routes.set_mode(
+        volvoxcode::tools::SubagentMode::Explore,
+        Some(volvoxcode::store::SubagentRouteEntry {
+            account_id: "provider_alpha".into(),
+            model: Some("alpha-1".into()),
+            thinking: None,
+        }),
+    );
+    routes.set_mode(
+        volvoxcode::tools::SubagentMode::Review,
+        Some(volvoxcode::store::SubagentRouteEntry {
+            account_id: "provider_beta".into(),
+            model: Some("beta-2".into()),
+            thinking: None,
+        }),
+    );
+    store.set_subagent_routes(&routes).unwrap();
 
     let core = VolvoxCore::new(store.clone(), factory);
     let session = core
@@ -2480,7 +2501,8 @@ async fn web_session_omits_system_prompt_when_digest_matches_and_resends_on_chan
         assert!(body.contains("First coding task"));
     }
 
-    // Turn 2: same config & live web session -> system prompt is omitted, only user text sent inline.
+    // Turn 2: same config & live web session -> full system prompt is omitted, user text + compact
+    // tool reminder are sent inline (no prompt attachment).
     send_and_wait("pd-2", "Second follow-up").await;
     assert_eq!(
         store.get_session_prompt_digest(&session.id).unwrap(),
@@ -2489,7 +2511,12 @@ async fn web_session_omits_system_prompt_when_digest_matches_and_resends_on_chan
     {
         let recorded = turns.lock().unwrap();
         assert!(recorded[1].attached_prompt.is_none());
-        assert_eq!(recorded[1].inline_prompt, "Second follow-up");
+        assert!(recorded[1]
+            .inline_prompt
+            .starts_with("Second follow-up\n\n[TOOL_REMINDER]"));
+        assert!(recorded[1].inline_prompt.contains("\"tool_calls\""));
+        assert!(!recorded[1].inline_prompt.contains("Workspace:"));
+        assert!(!recorded[1].inline_prompt.contains("[TOOLS]"));
     }
 
     // Turn 3: workspace instructions change -> digest changes -> full system prompt is re-sent.
@@ -2614,6 +2641,8 @@ async fn session_service_get_timeline_item_lookup_not_found_and_permission_denie
                     pruned: false,
                     cancelled: false,
                     call_index: 2,
+                    subagent: None,
+                    summary: None,
                 },
             )),
         })
@@ -2642,6 +2671,86 @@ async fn session_service_get_timeline_item_lookup_not_found_and_permission_denie
             assert_eq!(exec.call_id, "toolu_abc");
         }
         other => panic!("expected ToolExecution, got {other:?}"),
+    }
+
+    // 1b. SubagentTrace roundtrip through SQLite + GetTimelineItem
+    let stored_sub = store
+        .append_timeline_item(pb::TimelineItem {
+            id: String::new(),
+            session_id: session.id.clone(),
+            seq: 0,
+            run_id: None,
+            created_at_ms: 101,
+            body: Some(pb::timeline_item::Body::ToolExecution(
+                pb::ToolExecutionItem {
+                    step: 2,
+                    call_id: "s2_c0".into(),
+                    tool_name: "spawn_agent".into(),
+                    args_json: r#"{"mode":"explore","label":"Audit","task":"check"}"#.into(),
+                    ok: true,
+                    output: "Summary text".into(),
+                    artifacts: vec![],
+                    elapsed_ms: 120,
+                    pruned: false,
+                    cancelled: false,
+                    call_index: 0,
+                    summary: Some("explore · 1 tool · 120ms".into()),
+                    subagent: Some(pb::SubagentTrace {
+                        subagent_id: "sub_rt".into(),
+                        mode: "explore".into(),
+                        label: "Audit".into(),
+                        resolved_model: "gemini/flash".into(),
+                        fallback_reason: None,
+                        steps_used: 1,
+                        max_steps: 8,
+                        final_status: "completed".into(),
+                        usage: None,
+                        files_changed: vec![],
+                        children: vec![pb::ToolExecutionItem {
+                            step: 1,
+                            call_id: "s2_c0/s1_c0".into(),
+                            tool_name: "read_file".into(),
+                            args_json: r#"{"path":"src/main.rs"}"#.into(),
+                            ok: true,
+                            output: "fn main() {}".into(),
+                            artifacts: vec![],
+                            elapsed_ms: 5,
+                            pruned: false,
+                            cancelled: false,
+                            call_index: 0,
+                            subagent: None,
+                            summary: Some("1 lines (of 1)".into()),
+                        }],
+                        thoughts: vec![],
+                    }),
+                },
+            )),
+        })
+        .unwrap();
+    let sub_req = pb::TimelineItemRef {
+        session_id: session.id.clone(),
+        item_id: stored_sub.id.clone(),
+    }
+    .encode_to_vec();
+    let sub_resp = host
+        .dispatch_as(
+            &CallerIdentity::LocalOwner,
+            "/volvox.v1.SessionService/GetTimelineItem",
+            sub_req,
+        )
+        .await
+        .unwrap();
+    let fetched_sub = pb::TimelineItem::decode(sub_resp.as_slice()).unwrap();
+    match fetched_sub.body {
+        Some(pb::timeline_item::Body::ToolExecution(exec)) => {
+            assert_eq!(exec.summary.as_deref(), Some("explore · 1 tool · 120ms"));
+            let sub = exec.subagent.expect("SubagentTrace must roundtrip");
+            assert_eq!(sub.subagent_id, "sub_rt");
+            assert_eq!(sub.children.len(), 1);
+            assert_eq!(sub.children[0].call_id, "s2_c0/s1_c0");
+            assert_eq!(sub.children[0].summary.as_deref(), Some("1 lines (of 1)"));
+        }
+        other => panic!("expected ToolExecution with SubagentTrace, got {other:?}"),
     }
 
     // 2. Missing item_id -> NotFound
@@ -2686,4 +2795,230 @@ async fn session_service_get_timeline_item_lookup_not_found_and_permission_denie
         .await
         .unwrap_err();
     assert_eq!(err.code, volvoxcode::domain::ErrorCode::PermissionDenied);
+}
+
+#[tokio::test]
+async fn spawn_agent_explore_with_service_backend_runs_without_tokio_context_panic() {
+    use std::{sync::Mutex, time::Duration};
+    use volvoxcode::{
+        core::{orchestrator::RuntimeToolBridges, service_backend::service_backend_factory},
+        domain::{Account, ProviderTransport, Session as ProviderSession, TurnRequest, TurnResult},
+        provider::ProviderRegistry,
+        secrets::SecretStore,
+        service::{Backend, Emit, Service},
+    };
+
+    type RecordedSubagentCalls = Arc<Mutex<Vec<(Option<String>, String)>>>;
+
+    struct SubagentFlowBackend {
+        calls: RecordedSubagentCalls,
+        closed_sessions: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Backend for SubagentFlowBackend {
+        fn provider_transport(&self, _provider_id: &str) -> ProviderTransport {
+            ProviderTransport::Web
+        }
+
+        fn generate(
+            &self,
+            _account: &Account,
+            session: &mut ProviderSession,
+            request: &TurnRequest,
+            _cancel: volvoxcode::agent::CancelToken,
+            _emit: Emit<'_>,
+        ) -> volvoxcode::domain::Result<TurnResult> {
+            let prompt = request
+                .messages
+                .iter()
+                .flat_map(|m| m.blocks.iter())
+                .filter_map(|b| match b {
+                    volvoxcode::domain::Block::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut calls = self.calls.lock().unwrap();
+            let turn_num = calls.len() + 1;
+            calls.push((request.session_id.clone(), prompt.clone()));
+            drop(calls);
+
+            if session.target_id.is_none() {
+                session.target_id = Some(format!("tab-sub-{turn_num}"));
+            }
+            session.remote_turns += 1;
+
+            let text = match turn_num {
+                1 => r#"```json
+{"tool_calls": [{"tool": "spawn_agent", "args": {"task": "Inspect workspace files", "mode": "explore", "label": "Inspect"}}]}
+```"#.to_string(),
+                2 => "Subagent explored workspace cleanly.".to_string(),
+                _ => "Parent finished after subagent.".to_string(),
+            };
+            Ok(TurnResult {
+                session_id: session.id.clone(),
+                text,
+                tool_calls: Vec::new(),
+                artifacts: Vec::new(),
+                model: Some("gemini-pro".into()),
+                elapsed_ms: 5,
+                usage: None,
+                finish_reason: None,
+                thoughts: Vec::new(),
+                timing: Default::default(),
+            })
+        }
+
+        fn close(
+            &self,
+            _account: &Account,
+            session: &ProviderSession,
+        ) -> volvoxcode::domain::Result<()> {
+            self.closed_sessions
+                .lock()
+                .unwrap()
+                .push(session.id.clone());
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store
+        .put(
+            "local",
+            "account",
+            "gemini",
+            &Account {
+                id: "gemini".into(),
+                provider: "gemini-web".into(),
+                state: "ready".into(),
+                identity: None,
+                label: None,
+                browser: None,
+                api_key_env: None,
+                user_field: None,
+                header_names: Vec::new(),
+                credentials_configured: false,
+            },
+        )
+        .unwrap();
+    store.set_active_account_id("gemini").unwrap();
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let closed_sessions = Arc::new(Mutex::new(Vec::new()));
+    let backend = Arc::new(SubagentFlowBackend {
+        calls: Arc::clone(&calls),
+        closed_sessions: Arc::clone(&closed_sessions),
+    });
+    let service = Service::new(store.clone(), backend).unwrap();
+    let providers = ProviderRegistry::with_builtins();
+    let factory = service_backend_factory(Arc::clone(&service), Arc::clone(&providers));
+    let bridges = Arc::new(RuntimeToolBridges {
+        service: Arc::clone(&service),
+        providers: Arc::clone(&providers),
+        browser_control: Arc::new(volvoxcode::browser_control::BrowserControlRegistry::default()),
+        secrets: SecretStore::for_home(dir.path()),
+    });
+    let core = VolvoxCore::new_with_bridges(store.clone(), factory, Some(bridges));
+
+    let ws = store
+        .create_workspace(pb::CreateWorkspaceRequest {
+            name: "subagent-ws".into(),
+            root_path: Some(dir.path().display().to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    let session = core
+        .create_session(
+            &CallerIdentity::LocalOwner,
+            pb::CreateSessionRequest {
+                workspace_id: ws.id.clone(),
+                title: Some("Subagent Explore Test".into()),
+                profile_id: Some("coding".into()),
+                model: Some(pb::ModelSelection {
+                    account_id: "gemini".into(),
+                    model: None,
+                    thinking: None,
+                }),
+                isolation: pb::SessionIsolation::SharedDir as i32,
+                policy_override: None,
+                temporary: false,
+            },
+        )
+        .unwrap();
+
+    let resp = core
+        .orchestrator
+        .send_input(
+            pb::SendInputRequest {
+                session_id: session.id.clone(),
+                idempotency_key: "subagent-explore-1".into(),
+                origin: None,
+                parts: vec![pb::ContentPart {
+                    kind: Some(pb::content_part::Kind::Text("Delegate exploration".into())),
+                }],
+                busy_policy: pb::BusyPolicy::Steer as i32,
+                model_override: None,
+            },
+            "user_input",
+        )
+        .unwrap();
+
+    let mut sub = core
+        .session_bus
+        .subscribe(pb::SubscribeSessionRequest {
+            session_id: session.id.clone(),
+            start_from: Some(pb::subscribe_session_request::StartFrom::AfterSeq(resp.seq)),
+            include_ephemeral: false,
+            run_id: resp.run_id.clone(),
+        })
+        .unwrap();
+
+    let mut saw_spawn_ok = false;
+    let mut completed = false;
+    while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), sub.recv())
+        .await
+        .unwrap()
+    {
+        match ev.payload {
+            Some(pb::session_event::Payload::ItemAdded(item)) => {
+                if let Some(pb::timeline_item::Body::ToolExecution(exec)) = item.body {
+                    if exec.tool_name == "spawn_agent" {
+                        assert!(
+                            exec.ok,
+                            "spawn_agent must succeed without panicking, got: {}",
+                            exec.output
+                        );
+                        assert!(
+                            exec.output.contains("Subagent explored workspace cleanly."),
+                            "unexpected spawn_agent output: {}",
+                            exec.output
+                        );
+                        saw_spawn_ok = true;
+                    }
+                }
+            }
+            Some(pb::session_event::Payload::RunChanged(r))
+                if r.state == pb::RunState::Completed as i32 =>
+            {
+                completed = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(completed, "parent run did not complete");
+    assert!(
+        saw_spawn_ok,
+        "did not observe successful spawn_agent tool execution"
+    );
+
+    // Child one-shot provider session must be closed when ServiceAgentBackend drops.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        closed_sessions.lock().unwrap().len(),
+        1,
+        "one-shot subagent provider session must be closed on drop"
+    );
 }

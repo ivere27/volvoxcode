@@ -231,21 +231,27 @@ impl State {
             }
             pb::session_event::Payload::ThoughtDelta(d) => {
                 if !d.text.is_empty() {
-                    self.activity = Activity::Thinking(None);
+                    if d.parent_call_id.is_none() {
+                        self.activity = Activity::Thinking(None);
+                    }
                     self.tool_blocks.on_thought_delta(
                         d.step.max(1) as usize,
                         d.block_index as usize,
                         &d.text,
+                        d.parent_call_id.as_deref(),
                         self.layout.inspector.follow,
                     );
                 }
             }
             pb::session_event::Payload::ThoughtRedacted(d) => {
-                self.activity = Activity::Thinking(None);
+                if d.parent_call_id.is_none() {
+                    self.activity = Activity::Thinking(None);
+                }
                 self.tool_blocks.on_thought_redacted(
                     d.step.max(1) as usize,
                     d.block_index as usize,
                     d.bytes as usize,
+                    d.parent_call_id.as_deref(),
                     self.layout.inspector.follow,
                 );
             }
@@ -284,21 +290,31 @@ impl State {
             }
             pb::session_event::Payload::ToolStarted(t) => self.handle_tool_started(t),
             pb::session_event::Payload::ToolOutputDelta(d) => {
+                let suffix = d
+                    .call_id
+                    .rsplit_once('/')
+                    .map_or(d.call_id.as_str(), |(_, s)| s);
                 let (step, index) = self
                     .turn
                     .call_meta
                     .get(&d.call_id)
                     .map(|(s, i, _)| (*s, *i))
-                    .unwrap_or_else(|| parse_call_id(&d.call_id));
+                    .unwrap_or_else(|| parse_call_id(suffix));
                 let stream = match d.stream.as_str() {
                     "stderr" => OutputStream::Stderr,
                     _ => OutputStream::Stdout,
                 };
-                self.tool_blocks
-                    .on_tool_output_chunk(step, index, stream, &d.text);
+                self.tool_blocks.on_tool_output_chunk(
+                    step,
+                    index,
+                    &d.call_id,
+                    d.parent_call_id.as_deref(),
+                    stream,
+                    &d.text,
+                );
             }
             pb::session_event::Payload::ToolFinished(t) => self.handle_tool_finished(t),
-            pb::session_event::Payload::SubagentProgress(p) => self.handle_subagent_progress(p),
+            pb::session_event::Payload::SubagentStatus(s) => self.handle_subagent_status(s),
             pb::session_event::Payload::SessionUpdated(_)
             | pb::session_event::Payload::GapNotice(_) => {}
         }
@@ -487,18 +503,31 @@ impl State {
                 {
                     return;
                 }
-                let step = p
-                    .calls
-                    .first()
-                    .map(|c| parse_call_id(&c.call_id).0)
-                    .unwrap_or(0);
+                let step = if p.step > 0 {
+                    p.step as usize
+                } else {
+                    p.calls
+                        .first()
+                        .map(|c| {
+                            let suffix = c
+                                .call_id
+                                .rsplit_once('/')
+                                .map_or(c.call_id.as_str(), |(_, s)| s);
+                            parse_call_id(suffix).0
+                        })
+                        .unwrap_or(0)
+                };
                 let call_indices: Vec<usize> = p
                     .calls
                     .iter()
                     .enumerate()
                     .map(|(i, c)| {
-                        let (_, idx) = parse_call_id(&c.call_id);
-                        if c.call_id.starts_with('s') {
+                        let suffix = c
+                            .call_id
+                            .rsplit_once('/')
+                            .map_or(c.call_id.as_str(), |(_, s)| s);
+                        let (_, idx) = parse_call_id(suffix);
+                        if suffix.starts_with('s') {
                             idx
                         } else {
                             i
@@ -506,6 +535,7 @@ impl State {
                     })
                     .collect();
                 let source = p.source_label.filter(|s| !s.trim().is_empty());
+                let parent_call_id = p.parent_call_id.filter(|s| !s.trim().is_empty());
                 let calls: Vec<Value> = p
                     .calls
                     .iter()
@@ -535,6 +565,7 @@ impl State {
                     &calls,
                     &call_indices,
                     source,
+                    parent_call_id.as_deref(),
                     self.layout.inspector.follow,
                 );
                 self.activity = Activity::AwaitingApproval {
@@ -587,7 +618,11 @@ impl State {
     }
 
     fn handle_tool_started(&mut self, t: pb::ToolStarted) {
-        let (parsed_step, index) = parse_call_id(&t.call_id);
+        let suffix = t
+            .call_id
+            .rsplit_once('/')
+            .map_or(t.call_id.as_str(), |(_, s)| s);
+        let (parsed_step, index) = parse_call_id(suffix);
         let step = if t.step > 0 {
             t.step as usize
         } else {
@@ -598,20 +633,49 @@ impl State {
         } else {
             t.tool_name
         };
+        let call_id = (!t.call_id.is_empty()).then(|| t.call_id.clone());
         if !t.call_id.is_empty() {
             self.turn
                 .call_meta
                 .insert(t.call_id, (step, index, tool.clone()));
         }
-        self.activity = if self.debug.level >= 1 {
-            Activity::Tool(tool.clone())
-        } else {
-            Activity::Working
-        };
         let args: Value = serde_json::from_str(&t.args_json).unwrap_or_else(|_| json!({}));
-        self.tool_blocks.on_tool_started(
+        if let Some(pcid) = t.parent_call_id.as_deref().filter(|s| !s.is_empty()) {
+            let target_brief = args
+                .get("path")
+                .or_else(|| args.get("command"))
+                .or_else(|| args.get("pattern"))
+                .or_else(|| args.get("url"))
+                .or_else(|| args.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let current_tool = if target_brief.is_empty() {
+                tool.clone()
+            } else {
+                format!("{tool} {}", clip(target_brief, 44))
+            };
+            if let Some(sub) = self
+                .turn
+                .subagents
+                .iter_mut()
+                .find(|s| s.parent_call_id == pcid)
+            {
+                sub.tool_count = sub.tool_count.saturating_add(1);
+                sub.current_tool = current_tool;
+                sub.current_tool_call_id = call_id.clone().unwrap_or_default();
+            }
+        } else {
+            self.activity = if self.debug.level >= 1 {
+                Activity::Tool(tool.clone())
+            } else {
+                Activity::Working
+            };
+        }
+        self.tool_blocks.on_tool_started_with_call_id(
             step,
             index,
+            call_id,
+            t.parent_call_id.as_deref(),
             tool.clone(),
             args.clone(),
             self.layout.inspector.follow,
@@ -624,23 +688,43 @@ impl State {
     }
 
     fn handle_tool_finished(&mut self, t: pb::ToolFinished) {
+        let suffix = t
+            .call_id
+            .rsplit_once('/')
+            .map_or(t.call_id.as_str(), |(_, s)| s);
         let (step, index, tool) =
             self.turn
                 .call_meta
                 .get(&t.call_id)
                 .cloned()
                 .unwrap_or_else(|| {
-                    let (s, i) = parse_call_id(&t.call_id);
+                    let (s, i) = parse_call_id(suffix);
                     (s, i, "tool".to_owned())
                 });
+        if let Some(pcid) = t.parent_call_id.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(sub) = self
+                .turn
+                .subagents
+                .iter_mut()
+                .find(|s| s.parent_call_id == pcid)
+            {
+                if sub.current_tool_call_id == t.call_id {
+                    sub.current_tool.clear();
+                    sub.current_tool_call_id.clear();
+                }
+            }
+        }
         self.tool_blocks.on_tool_finished(
             step,
             index,
+            &t.call_id,
+            t.parent_call_id.as_deref(),
             &tool,
             t.ok,
             t.output.clone(),
             t.output_truncated,
             t.elapsed_ms,
+            t.summary,
         );
         if self.debug.level >= 2 {
             let header = format!(
@@ -674,84 +758,103 @@ impl State {
         }
     }
 
-    fn handle_subagent_progress(&mut self, p: pb::SubagentProgress) {
-        if p.subagent_id.is_empty() {
+    fn handle_subagent_status(&mut self, s: pb::SubagentStatus) {
+        if s.subagent_id.is_empty() && s.parent_call_id.is_empty() {
             return;
         }
-        let label = if p.label.is_empty() {
-            if p.detail.is_empty() {
-                "worker".to_owned()
-            } else {
-                p.detail.clone()
-            }
-        } else {
-            p.label.clone()
+        self.tool_blocks.on_subagent_status(&s);
+
+        let phase_enum =
+            pb::SubagentPhase::try_from(s.phase).unwrap_or(pb::SubagentPhase::Unspecified);
+        let phase_str = match phase_enum {
+            pb::SubagentPhase::Started => "started",
+            pb::SubagentPhase::Fallback => "fallback",
+            pb::SubagentPhase::Step => "step",
+            pb::SubagentPhase::Synthesizing => "synthesizing",
+            pb::SubagentPhase::Completed => "completed",
+            pb::SubagentPhase::Failed => "failed",
+            pb::SubagentPhase::Unspecified => "step",
         };
-        match p.phase.as_str() {
-            "started" => {
+        let label = if s.label.is_empty() {
+            "worker".to_owned()
+        } else {
+            s.label.clone()
+        };
+        let detail = s.detail.clone().unwrap_or_default();
+
+        match phase_enum {
+            pb::SubagentPhase::Completed | pb::SubagentPhase::Failed => {
                 if self.debug.level >= 1 {
+                    let ok = phase_enum == pb::SubagentPhase::Completed;
                     self.log_debug(
                         "subagent",
-                        &format!("started [{label}] ({})", p.subagent_id),
+                        &format!(
+                            "finished [{label}] · {} · {}ms",
+                            if ok { "ok" } else { "err" },
+                            s.elapsed_ms
+                        ),
                     );
                 }
-                self.tool_blocks.on_subagent_started(&p.subagent_id, &label);
+                self.turn.subagents.retain(|v| v.id != s.subagent_id);
+            }
+            _ => {
+                if self.debug.level >= 1 && phase_enum == pb::SubagentPhase::Started {
+                    self.log_debug(
+                        "subagent",
+                        &format!(
+                            "started [{label}] ({}) · {} · {}",
+                            s.subagent_id, s.mode, s.resolved_model
+                        ),
+                    );
+                }
                 if let Some(existing) = self
                     .turn
                     .subagents
                     .iter_mut()
-                    .find(|s| s.id == p.subagent_id)
+                    .find(|v| v.id == s.subagent_id)
                 {
+                    if !s.parent_call_id.is_empty() {
+                        existing.parent_call_id = s.parent_call_id;
+                    }
+                    if !s.mode.is_empty() {
+                        existing.mode = s.mode;
+                    }
                     existing.label = label;
-                    existing.phase = "starting".into();
-                    existing.detail.clear();
+                    if !s.resolved_model.is_empty() {
+                        existing.resolved_model = s.resolved_model;
+                    }
+                    if s.current_step > 0 {
+                        existing.current_step = s.current_step;
+                    }
+                    if s.max_steps > 0 {
+                        existing.max_steps = s.max_steps;
+                    }
+                    existing.phase = phase_str.to_owned();
+                    if matches!(
+                        phase_enum,
+                        pb::SubagentPhase::Synthesizing | pb::SubagentPhase::Fallback
+                    ) || !detail.is_empty()
+                    {
+                        existing.current_tool.clear();
+                        existing.current_tool_call_id.clear();
+                    }
+                    if !detail.is_empty() {
+                        existing.detail = detail;
+                    }
                 } else {
                     self.turn.subagents.push(SubagentView {
-                        id: p.subagent_id,
+                        id: s.subagent_id,
+                        parent_call_id: s.parent_call_id,
+                        mode: s.mode,
                         label,
-                        phase: "starting".into(),
-                        detail: String::new(),
-                        started: Instant::now(),
-                    });
-                }
-            }
-            "completed" | "failed" => {
-                let ok = p.phase == "completed";
-                self.tool_blocks.on_subagent_finished(&p.subagent_id, ok, 0);
-                if self.debug.level >= 1 {
-                    self.log_debug(
-                        "subagent",
-                        &format!(
-                            "finished [{label}] · {} · 0ms",
-                            if ok { "ok" } else { "err" }
-                        ),
-                    );
-                }
-                self.turn.subagents.retain(|s| s.id != p.subagent_id);
-            }
-            _ => {
-                if self.debug.level >= 2 {
-                    self.log_debug(
-                        "subagent",
-                        &format!("[{label}] {} · {}", p.phase, clip(&p.detail, 120)),
-                    );
-                }
-                self.tool_blocks
-                    .on_subagent_progress(&p.subagent_id, &p.phase, &p.detail);
-                if let Some(sub) = self
-                    .turn
-                    .subagents
-                    .iter_mut()
-                    .find(|s| s.id == p.subagent_id)
-                {
-                    sub.phase = p.phase;
-                    sub.detail = p.detail;
-                } else {
-                    self.turn.subagents.push(SubagentView {
-                        id: p.subagent_id,
-                        label,
-                        phase: p.phase,
-                        detail: p.detail,
+                        resolved_model: s.resolved_model,
+                        current_step: s.current_step,
+                        max_steps: s.max_steps,
+                        tool_count: 0,
+                        current_tool: String::new(),
+                        current_tool_call_id: String::new(),
+                        phase: phase_str.to_owned(),
+                        detail,
                         started: Instant::now(),
                     });
                 }

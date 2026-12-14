@@ -786,7 +786,15 @@ fn lower_ui_regions_are_independently_selectable_without_prompt_prefix() {
         .set("prompt alpha\nprompt beta".into());
     state.turn.subagents.push(SubagentView {
         id: "sub-1".into(),
+        parent_call_id: "s1_c0".into(),
+        mode: "explore".into(),
         label: "worker".into(),
+        resolved_model: "gemini/flash".into(),
+        current_step: 1,
+        max_steps: 8,
+        tool_count: 1,
+        current_tool: "read_file src/lib.rs".into(),
+        current_tool_call_id: "s1_c0/s1_c0".into(),
         phase: "working".into(),
         detail: "reading files".into(),
         started: Instant::now(),

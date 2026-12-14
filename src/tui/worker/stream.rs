@@ -54,12 +54,12 @@ impl RunTracker {
             pb::session_event::Payload::ToolOutputDelta(d) => (self.matches_run(&d.run_id), false),
             pb::session_event::Payload::ToolFinished(t) => {
                 let matched = self.matches_run(&t.run_id);
-                if matched {
+                if matched && t.parent_call_id.is_none() {
                     self.tool_finished_count = self.tool_finished_count.saturating_add(1);
                 }
                 (matched, false)
             }
-            pb::session_event::Payload::SubagentProgress(p) => (self.matches_run(&p.run_id), false),
+            pb::session_event::Payload::SubagentStatus(s) => (self.matches_run(&s.run_id), false),
             pb::session_event::Payload::InteractionRequested(_)
             | pb::session_event::Payload::InteractionResolved(_) => (true, false),
             pb::session_event::Payload::ItemAdded(item) => {
@@ -281,4 +281,58 @@ pub(super) async fn finish_if_terminal(
         return Ok(true);
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_tracker_ignores_child_tool_finished_for_top_level_count() {
+        let mut tracker = RunTracker {
+            run_id: Some("run_1".into()),
+            ..RunTracker::default()
+        };
+        let child_ev = pb::SessionEvent {
+            session_id: "ses_1".into(),
+            seq: 0,
+            at_ms: 1,
+            ephemeral: true,
+            payload: Some(pb::session_event::Payload::ToolFinished(pb::ToolFinished {
+                run_id: "run_1".into(),
+                call_id: "s1_c0/s1_c0".into(),
+                ok: true,
+                output: "ok".into(),
+                elapsed_ms: 5,
+                output_truncated: false,
+                parent_call_id: Some("s1_c0".into()),
+                summary: Some("1 lines".into()),
+            })),
+        };
+        let (forward, terminal) = tracker.observe(&child_ev);
+        assert!(forward);
+        assert!(!terminal);
+        assert_eq!(tracker.tool_finished_count, 0);
+
+        let parent_ev = pb::SessionEvent {
+            session_id: "ses_1".into(),
+            seq: 0,
+            at_ms: 2,
+            ephemeral: true,
+            payload: Some(pb::session_event::Payload::ToolFinished(pb::ToolFinished {
+                run_id: "run_1".into(),
+                call_id: "s1_c0".into(),
+                ok: true,
+                output: "summary".into(),
+                elapsed_ms: 50,
+                output_truncated: false,
+                parent_call_id: None,
+                summary: Some("explore · 1 tool · 50ms".into()),
+            })),
+        };
+        let (forward, terminal) = tracker.observe(&parent_ev);
+        assert!(forward);
+        assert!(!terminal);
+        assert_eq!(tracker.tool_finished_count, 1);
+    }
 }

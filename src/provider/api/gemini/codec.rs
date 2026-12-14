@@ -618,4 +618,32 @@ mod tests {
             "fn main() {}"
         );
     }
+
+    #[test]
+    fn serializes_spawn_agent_mode_enum_schema_cleanly() {
+        let reg = crate::tools::ToolRegistry::builder()
+            .with_coding_tools()
+            .build();
+        let spawn_def = reg
+            .tool_definitions(&std::collections::BTreeMap::new())
+            .into_iter()
+            .find(|t| t.name == "spawn_agent")
+            .expect("spawn_agent tool definition");
+        let session = empty_session();
+        let mut req = TurnRequest::text("explore");
+        req.tools = vec![spawn_def];
+        let body = build_generate_content_body(
+            None,
+            "gemini",
+            &session,
+            &req,
+            None,
+            None,
+            &ProviderCapabilities::default(),
+        )
+        .unwrap();
+        let mode = &body["tools"][0]["functionDeclarations"][0]["parameters"]["properties"]["mode"];
+        assert_eq!(mode["type"], "string");
+        assert_eq!(mode["enum"], json!(["explore", "review", "verify", "edit"]));
+    }
 }

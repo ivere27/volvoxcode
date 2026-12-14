@@ -201,6 +201,7 @@ fn provider_controls_and_completion_do_not_depend_on_display_labels() {
     }
 }
 
+// Legacy Angular Gemini Web contract (remove together with the LEGACY block in extract-response.js).
 #[test]
 #[ignore = "requires a local Chrome CDP endpoint; fixture only, no Google requests"]
 fn locale_independent_ui_and_markdown_contract() {
@@ -1025,20 +1026,52 @@ fn island_ui_editor_menus_temp_chat_chips_and_response_contract() {
     assert_eq!(thinking_state["thinkingText"], json!("Thinking…"));
     assert_eq!(thinking_state["text"], json!(""));
 
-    // Mid-stream code block with gem-copy-button must not trigger hasActionBar.
+    // Mid-stream turn with interactive JSON tree view & internal copy buttons must not
+    // trigger hasActionBar and must extract raw Markdown from the turn React fiber.
     eval(
         &mut cdp,
-        r#"document.getElementById('turns').innerHTML='<section data-test-id="user-query">Hello</section><section data-test-id="model-response" data-turn-status="streaming"><div data-model-response-turn-id="r_1"><div data-testid="code-block"><div data-suppress-highlight-to-ask=""><span>JSON</span><div><button data-testid="gem-copy-button"><span aria-hidden="true">content_copy</span></button></div></div><div role="region" aria-label="JSON"><pre><code data-testid="code-content">{"ok":true}\n</code></pre></div></div></div></section>';"#,
+        r#"document.getElementById('turns').innerHTML='<section data-test-id="user-query">Hello</section><section data-test-id="model-response" data-turn-status="streaming"><div data-model-response-turn-id="r_1"><div data-testid="json-yaml-tree-view"><button data-testid="code-block-header-copy-button"><span aria-hidden="true">content_copy</span></button><div>{tool_calls: [{ … } 3 keys]}</div></div></div></section>';
+        document.querySelector('[data-model-response-turn-id="r_1"]')['__reactFiber$test'] = {
+            child: {
+                memoizedProps: {
+                    modelResponse: {
+                        textResponse: {
+                            text: '```json\n{"tool_calls":[{"tool":"read_file","args":{"path":"a.rs"}}]}\n```\n'
+                        }
+                    }
+                }
+            }
+        };"#,
     );
     let streaming_state = eval(&mut cdp, &adapter::script("extract-response.js").unwrap());
     assert_eq!(streaming_state["hasActionBar"], json!(false));
     assert_eq!(streaming_state["ariaBusy"], json!("true"));
+    assert_eq!(
+        streaming_state["text"],
+        json!("```json\n{\"tool_calls\":[{\"tool\":\"read_file\",\"args\":{\"path\":\"a.rs\"}}]}\n```")
+    );
 
-    // Settled response with table + code block + paragraph + chat-response-action-bar.
+    // Settled response reads raw Markdown from ancestor turn container fiber (`aboveNotice.props.modelResponse`)
+    // regardless of how the DOM renders tables/widgets.
     eval(
         &mut cdp,
         r#"document.getElementById('stop-btn').hidden=true;
-           document.getElementById('turns').innerHTML='<section data-test-id="user-query">Hello</section><section data-test-id="model-response" data-turn-status="settled"><div data-model-response-turn-id="r_1"><div><table><thead><tr><th><p><span>Key</span></p><span aria-hidden="true" data-hide-from-message-actions=""></span></th><th><p><span>Value</span></p></th></tr></thead><tbody><tr><td><p><span>A</span></p></td><td><p><span>1</span></p></td></tr></tbody></table><div data-hide-from-message-actions=""><button data-testid="table-more-options-button"><span aria-hidden="true">more_horiz</span></button></div></div><div data-testid="code-block"><div data-suppress-highlight-to-ask=""><span>JSON</span><div><button data-testid="download-code-button"><span aria-hidden="true">arrow_circle_down</span></button><button data-testid="gem-copy-button"><span aria-hidden="true">content_copy</span></button></div></div><div role="region" aria-label="JSON"><pre><code data-testid="code-content"><span>{</span><span>"ok"</span><span>:</span><span>true</span><span>}</span>\n</code></pre></div></div><p><span><span data-stream-chunk="0">Done </span><span data-stream-chunk="1">now.</span></span></p></div><div data-testid="chat-response-action-bar" role="toolbar"><button data-testid="response-copy-button"><span aria-hidden="true">content_copy</span></button></div></section>';"#,
+           document.getElementById('turns').innerHTML='<section data-test-id="user-query">Hello</section><section data-test-id="model-response" data-turn-status="settled"><div data-model-response-turn-id="r_2"><div>rendered widget</div></div><div data-testid="chat-response-action-bar" role="toolbar"><button data-testid="response-copy-button"><span aria-hidden="true">content_copy</span></button></div></section>';
+           document.querySelector('[data-model-response-turn-id="r_2"]')['__reactFiber$test'] = {
+               return: {
+                   return: {
+                       memoizedProps: {
+                           aboveNotice: {
+                               props: {
+                                   modelResponse: {
+                                       markdownResponse: '| Key | Value |\n| --- | --- |\n| A | 1 |\n\n```json\n{"ok":true}\n```\n\nDone now.'
+                                   }
+                               }
+                           }
+                       }
+                   }
+               }
+           };"#,
     );
     let settled = eval(&mut cdp, &adapter::script("extract-response.js").unwrap());
     assert_eq!(settled["hasStop"], json!(false));
@@ -1052,7 +1085,7 @@ fn island_ui_editor_menus_temp_chat_chips_and_response_contract() {
         )
     );
 
-    // 6b. Island per-word <span data-stream-chunk> split inline formatting merges into single spans (no "****").
+    // 6b. DOM fallback: Island per-word <span data-stream-chunk> split inline formatting merges cleanly when no React fiber is present.
     eval(
         &mut cdp,
         r#"document.getElementById('turns').innerHTML='<section data-test-id="model-response" data-turn-status="settled"><div data-model-response-turn-id="r_chunks"><p dir="ltr"><span><span data-stream-chunk="0">네,</span><span data-stream-chunk="1"> <b>굵은</b></span><span data-stream-chunk="2"><b> 글씨</b></span><span data-stream-chunk="3"><b> 연속</b></span><span data-stream-chunk="4"><b> 테스트</b>,</span><span data-stream-chunk="5"> <i>기울임</i></span><span data-stream-chunk="6"><i> 연속</i>과</span><span data-stream-chunk="7"> <a href="https://example.com"><b>링크</b></a></span><span data-stream-chunk="8"><a href="https://example.com"><b> 전체</b></a>.</span></span></p></div><div data-testid="chat-response-action-bar" role="toolbar"></div></section>';"#,
@@ -1065,8 +1098,7 @@ fn island_ui_editor_menus_temp_chat_chips_and_response_contract() {
         )
     );
 
-    // 6c. Language-less Island code block must not extract icon ligatures (arrow_circle_down / content_copy)
-    //     and empty header spans must fall back to [role="region"][aria-label].
+    // 6c. DOM fallback: language-less Island code block omits icon ligatures and falls back to [role="region"][aria-label].
     eval(
         &mut cdp,
         r#"document.getElementById('turns').innerHTML='<section data-test-id="model-response" data-turn-status="settled"><div data-model-response-turn-id="r_plain"><div data-testid="code-block"><div data-suppress-highlight-to-ask=""><div><button data-testid="download-code-button"><span aria-hidden="true">arrow_circle_down</span></button><button data-testid="gem-copy-button"><span aria-hidden="true">content_copy</span></button></div></div><div role="region"><pre><code data-testid="code-content">plain text\n</code></pre></div></div><div data-testid="code-block"><div data-suppress-highlight-to-ask=""><span></span><div><button><span aria-hidden="true">content_copy</span></button></div></div><div role="region" aria-label="Rust"><pre><code data-testid="code-content">fn main() {}\n</code></pre></div></div></div><div data-testid="chat-response-action-bar" role="toolbar"></div></section>';"#,

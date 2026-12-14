@@ -952,7 +952,18 @@ mod tests {
         // Incremental append while the previous snapshot is still held.
         let held = render(&t, "", 40, &blocks);
         blocks.on_tool_started(1, 0, "run_shell".into(), json!({"command": "ls -la"}), true);
-        blocks.on_tool_finished(1, 0, "run_shell", true, "file.rs".into(), false, 5);
+        blocks.on_tool_finished(
+            1,
+            0,
+            "s1_c0",
+            None,
+            "run_shell",
+            true,
+            "file.rs".into(),
+            false,
+            5,
+            None,
+        );
         let (bid, plain) = blocks
             .seal_active_block(AfterTurnPolicy::Fit, false)
             .unwrap();
@@ -1085,7 +1096,18 @@ mod tests {
         let t = Transcript::default();
         let mut blocks = ToolBlockStore::default();
         blocks.on_tool_started(1, 0, "run_shell".into(), json!({"command": "ls"}), true);
-        blocks.on_tool_finished(1, 0, "run_shell", true, "ok".into(), false, 5);
+        blocks.on_tool_finished(
+            1,
+            0,
+            "s1_c0",
+            None,
+            "run_shell",
+            true,
+            "ok".into(),
+            false,
+            5,
+            None,
+        );
         let empty_approvals = VecDeque::new();
         let hl = HighlightCache::default();
         let (left_r, _, right_r) = super::super::layout::preset::inline_split_rects(

@@ -241,7 +241,8 @@ fn compact_tool_args(args: &serde_json::Value) -> serde_json::Value {
         "label",
         "action",
         "id",
-        "read_only",
+        "mode",
+        "scope",
         "replace_all",
         "query",
         "cwd",
@@ -260,6 +261,13 @@ fn compact_tool_args(args: &serde_json::Value) -> serde_json::Value {
         };
         let compacted = match val {
             serde_json::Value::String(s) => serde_json::Value::String(clip_summary_str(s, 256)),
+            serde_json::Value::Array(arr) if key == "scope" => serde_json::Value::Array(
+                arr.iter()
+                    .take(16)
+                    .filter_map(serde_json::Value::as_str)
+                    .map(|s| serde_json::Value::String(clip_summary_str(s, 128)))
+                    .collect(),
+            ),
             serde_json::Value::Bool(_) | serde_json::Value::Number(_) | serde_json::Value::Null => {
                 val.clone()
             }
@@ -290,6 +298,36 @@ fn compact_timeline_tool_item(item: &mut crate::rpc::pb::TimelineItem) -> bool {
         if serialized.len() < tool.args_json.len() {
             tool.args_json = serialized;
             changed = true;
+        }
+    }
+    if let Some(sub) = tool.subagent.as_mut() {
+        for child in &mut sub.children {
+            let mut child_changed = false;
+            if !child.output.is_empty() {
+                child.output.clear();
+                child_changed = true;
+            }
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&child.args_json) {
+                let compacted = compact_tool_args(&parsed);
+                let serialized = compacted.to_string();
+                if serialized.len() < child.args_json.len() {
+                    child.args_json = serialized;
+                    child_changed = true;
+                }
+            }
+            if child_changed {
+                child.pruned = true;
+                changed = true;
+            }
+        }
+        for thought_item in &mut sub.thoughts {
+            if let Some(thought) = thought_item.thought.as_mut() {
+                if !thought.blocks.is_empty() {
+                    thought.blocks.clear();
+                    thought.status = crate::rpc::pb::ThoughtStatus::Pruned as i32;
+                    changed = true;
+                }
+            }
         }
     }
     if changed && !tool.pruned {
@@ -1170,6 +1208,8 @@ mod tests {
                         pruned: false,
                         cancelled: false,
                         call_index: 0,
+                        subagent: None,
+                        summary: None,
                     },
                 )),
             };
@@ -1449,5 +1489,125 @@ mod tests {
             !plan.contains("SCAN "),
             "retention query must not full-scan any table: {plan}"
         );
+    }
+
+    #[test]
+    fn compact_tool_args_preserves_scope_and_drops_legacy_read_only() {
+        let compacted = compact_tool_args(&serde_json::json!({
+            "label": "Frontend",
+            "mode": "edit",
+            "scope": ["frontend/", "shared/"],
+            "read_only": true,
+            "task": "x".repeat(400)
+        }));
+        assert_eq!(compacted["mode"], serde_json::json!("edit"));
+        assert_eq!(
+            compacted["scope"],
+            serde_json::json!(["frontend/", "shared/"])
+        );
+        assert!(compacted.get("read_only").is_none());
+        assert!(compacted.get("task").is_none());
+    }
+
+    #[test]
+    fn compact_timeline_tool_item_prunes_subagent_heavy_payloads_preserving_skeleton() {
+        use crate::rpc::pb;
+        let mut item = pb::TimelineItem {
+            id: "ti_sub".into(),
+            session_id: "ses_1".into(),
+            seq: 1,
+            run_id: Some("run_1".into()),
+            created_at_ms: 100,
+            body: Some(pb::timeline_item::Body::ToolExecution(
+                pb::ToolExecutionItem {
+                    step: 1,
+                    call_id: "s1_c0".into(),
+                    tool_name: "spawn_agent".into(),
+                    args_json: serde_json::json!({
+                        "label": "Audit",
+                        "mode": "explore",
+                        "task": "t".repeat(500)
+                    })
+                    .to_string(),
+                    ok: true,
+                    output: "Detailed summary".repeat(40),
+                    artifacts: vec![],
+                    elapsed_ms: 2500,
+                    pruned: false,
+                    cancelled: false,
+                    call_index: 0,
+                    summary: Some("explore · 1 tool · 2.5s".into()),
+                    subagent: Some(pb::SubagentTrace {
+                        subagent_id: "sub_1".into(),
+                        mode: "explore".into(),
+                        label: "Audit".into(),
+                        resolved_model: "gemini/flash".into(),
+                        fallback_reason: None,
+                        steps_used: 1,
+                        max_steps: 8,
+                        final_status: "completed".into(),
+                        usage: None,
+                        files_changed: vec!["src/lib.rs".into()],
+                        children: vec![pb::ToolExecutionItem {
+                            step: 1,
+                            call_id: "s1_c0/s1_c0".into(),
+                            tool_name: "read_file".into(),
+                            args_json: serde_json::json!({
+                                "path": "src/lib.rs",
+                                "extra_big": "x".repeat(500)
+                            })
+                            .to_string(),
+                            ok: true,
+                            output: "fn main() {}\n".repeat(100),
+                            artifacts: vec![],
+                            elapsed_ms: 15,
+                            pruned: false,
+                            cancelled: false,
+                            call_index: 0,
+                            subagent: None,
+                            summary: Some("100 lines".into()),
+                        }],
+                        thoughts: vec![pb::ThoughtItem {
+                            step: 1,
+                            thought: Some(pb::StepThought {
+                                status: pb::ThoughtStatus::Available as i32,
+                                blocks: vec![pb::ThoughtBlock {
+                                    kind: Some(pb::thought_block::Kind::Plain(pb::PlainThought {
+                                        text: "Deep reasoning text".into(),
+                                        signature: None,
+                                    })),
+                                }],
+                                plain_chars: 19,
+                                redacted_count: 0,
+                                redacted_bytes: 0,
+                                tokens: Some(40),
+                            }),
+                            timing: None,
+                        }],
+                    }),
+                },
+            )),
+        };
+
+        assert!(compact_timeline_tool_item(&mut item));
+        let Some(pb::timeline_item::Body::ToolExecution(tool)) = item.body else {
+            panic!("expected tool execution");
+        };
+        assert!(tool.pruned);
+        assert!(tool.output.is_empty());
+        assert_eq!(tool.summary.as_deref(), Some("explore · 1 tool · 2.5s"));
+        let sub = tool.subagent.expect("subagent skeleton preserved");
+        assert_eq!(sub.resolved_model, "gemini/flash");
+        assert_eq!(sub.files_changed, vec!["src/lib.rs"]);
+        assert_eq!(sub.children.len(), 1);
+        assert!(sub.children[0].pruned);
+        assert!(sub.children[0].output.is_empty());
+        assert_eq!(sub.children[0].tool_name, "read_file");
+        assert_eq!(sub.children[0].summary.as_deref(), Some("100 lines"));
+        assert!(sub.children[0].args_json.contains("src/lib.rs"));
+        assert!(!sub.children[0].args_json.contains("extra_big"));
+        let th = sub.thoughts[0].thought.as_ref().unwrap();
+        assert!(th.blocks.is_empty());
+        assert_eq!(th.status, pb::ThoughtStatus::Pruned as i32);
     }
 }

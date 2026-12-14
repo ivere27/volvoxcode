@@ -34,7 +34,12 @@ pub(in crate::tui) enum HitAction {
     ResizeSplitDivider(DividerId),
     ResizeInlineInspector,
     ToggleBlockCollapse(BlockId),
+    ToggleSubagentExpand(BlockId, usize),
+    ExpandSubagentChildren(BlockId, usize),
     SelectToolItem(BlockId, usize),
+    SelectToolChild(BlockId, usize, usize),
+    FocusSubagent(usize),
+    FocusZoomTree,
     InspectorBadge(BlockId, InspectorBadgeAction),
     OpenAlerts,
     DismissToasts,
@@ -54,12 +59,17 @@ impl HitAction {
             | Self::ScrollToBottom
             | Self::MentionItem(_)
             | Self::SelectTab(_, _)
+            | Self::ToggleSubagentExpand(_, _)
+            | Self::ExpandSubagentChildren(_, _)
+            | Self::FocusSubagent(_)
             | Self::InspectorBadge(_, _)
             | Self::OpenAlerts
             | Self::DismissToasts => 3,
             Self::ResizeSplitDivider(_) | Self::ResizeInlineInspector => 2,
-            Self::ToggleBlockCollapse(_) | Self::SelectToolItem(_, _) => 1,
-            Self::FocusPane(_) => 0,
+            Self::ToggleBlockCollapse(_)
+            | Self::SelectToolItem(_, _)
+            | Self::SelectToolChild(_, _, _) => 1,
+            Self::FocusPane(_) | Self::FocusZoomTree => 0,
         }
     }
 }
@@ -70,6 +80,7 @@ pub(in crate::tui) enum WheelTarget {
     Mention,
     Pane(PaneId),
     InlineInspector(BlockId),
+    ZoomTree,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

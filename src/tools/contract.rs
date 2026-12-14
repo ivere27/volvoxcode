@@ -9,6 +9,7 @@
 //!   at runtime (e.g. external MCP tools) or uses a custom hand-crafted combinator schema.
 
 use std::borrow::Cow;
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use schemars::JsonSchema;
@@ -126,12 +127,32 @@ impl From<BuiltinPack> for ToolPack {
 }
 
 /// Controls whether adjacent tool calls in a single model step may execute concurrently.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Concurrency {
-    /// Read-only / side-effect-free call that can run in parallel with adjacent parallel calls.
+    /// Side-effect-free call; runs concurrently with adjacent `Parallel` calls.
     Parallel,
-    /// Stateful or mutating call that must execute sequentially in exact call order.
+    /// Workspace mutation restricted to normalized relative path prefixes; runs concurrently
+    /// ONLY with adjacent `Scoped` calls whose prefixes are pairwise disjoint.
+    Scoped(Vec<PathBuf>),
+    /// Unscoped or global stateful call; always executes alone sequentially in call order.
     Sequential,
+}
+
+impl Concurrency {
+    /// Returns `true` if two normalized relative prefix sets have no ancestor/descendant overlap.
+    pub fn scopes_disjoint(a: &[PathBuf], b: &[PathBuf]) -> bool {
+        if a.is_empty() || b.is_empty() {
+            return false;
+        }
+        for pa in a {
+            for pb in b {
+                if pa.starts_with(pb) || pb.starts_with(pa) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
 }
 
 /// Approval behavior under `ApprovalMode::AutoInSandbox`.
@@ -155,7 +176,7 @@ pub enum ShellPolicyClass {
 }
 
 /// Static Single-Source-of-Truth specification for a built-in tool.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolSpec {
     pub name: &'static str,
     pub pack: BuiltinPack,
@@ -256,10 +277,13 @@ impl From<ToolSpec> for ToolMeta {
 ///
 /// `artifacts` carries opaque artifact IDs (e.g. PNG screenshots) that are attached
 /// natively to the next model turn rather than serialized into prompt text.
+/// `subagent_trace` carries UI/storage-only subagent execution telemetry and is never
+/// serialized into parent model prompts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolResponse {
     pub text: String,
     pub artifacts: Vec<String>,
+    pub subagent_trace: Option<Box<crate::agent::events::SubagentTrace>>,
 }
 
 impl ToolResponse {
@@ -267,6 +291,7 @@ impl ToolResponse {
         Self {
             text: text.into(),
             artifacts: Vec::new(),
+            subagent_trace: None,
         }
     }
 
@@ -277,6 +302,11 @@ impl ToolResponse {
 
     pub fn with_artifacts(mut self, artifacts: Vec<String>) -> Self {
         self.artifacts = artifacts;
+        self
+    }
+
+    pub fn with_subagent_trace(mut self, trace: crate::agent::events::SubagentTrace) -> Self {
+        self.subagent_trace = Some(Box::new(trace));
         self
     }
 }
@@ -306,6 +336,11 @@ pub enum ToolError {
     Unavailable(String),
     #[error("{0}")]
     Execution(String),
+    #[error("{message}")]
+    SubagentFailed {
+        message: String,
+        trace: Box<crate::agent::events::SubagentTrace>,
+    },
 }
 
 impl ToolError {

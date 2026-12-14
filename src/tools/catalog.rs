@@ -208,7 +208,7 @@ pub const LIST_NOTES: ToolSpec = ToolSpec {
 pub const SPAWN_AGENT: ToolSpec = ToolSpec {
     name: "spawn_agent",
     pack: BuiltinPack::Delegate,
-    description: "Delegate a focused sub-task to an isolated subagent (read_only=true by default). Optionally specify account_id, model, and thinking to invoke a different provider/model.",
+    description: "Delegate a self-contained sub-task to an isolated subagent so verbose search results, web docs, or test/build logs stay out of main context. Modes: \"explore\" (read-only & parallel: multi-file codebase/web research), \"review\" (read-only & parallel: independent code review, security/concurrency audit, architecture consultation), \"verify\" (shell enabled, no source edits, sequential: noisy test/build/lint triage), \"edit\" (full implementation + self-verification; pass disjoint workspace-relative `scope` prefixes like [\"frontend/\"] and [\"backend/\"] to run independent sub-projects in parallel, or omit `scope` for workspace-wide sequential edit).",
     concurrency: Concurrency::Sequential,
     sandbox_approval: SandboxApproval::AutoInSandbox,
     shell_policy: ShellPolicyClass::None,

@@ -283,7 +283,11 @@ impl State {
         next: bool,
         sink: &mut dyn EffectSink,
     ) -> bool {
-        let changed = self.tool_blocks.select_prev_next(next);
+        let changed = self.tool_blocks.select_prev_next_with_cfg(
+            next,
+            self.thoughts_config,
+            self.is_inspector_zoom(),
+        );
         if changed {
             self.set_inspector_zoom_scroll(0);
             self.dirty |= DirtyFlags::WORKSPACE;
@@ -298,6 +302,7 @@ impl State {
         let changed = self.tool_blocks.toggle_follow();
         if changed {
             self.set_inspector_zoom_scroll(0);
+            self.zoom_tree_follow_selection = true;
             self.dirty |= DirtyFlags::WORKSPACE;
             self.maybe_hydrate_selected_tool(sink);
         }
@@ -353,10 +358,11 @@ impl State {
             (pane.total_lines, pane.body_rows)
         } else {
             let width = self.frame.size.0.max(80);
-            let detail = self.tool_blocks.detail_lines(
+            let detail = self.tool_blocks.detail_lines_with_zoom(
                 block_id,
                 usize::from(width).saturating_sub(2).max(1),
                 &self.highlights,
+                true,
             );
             let rows = self
                 .frame

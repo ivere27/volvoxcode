@@ -17,6 +17,142 @@ pub mod cache;
 mod json_config;
 pub mod thoughts;
 
+fn default_subagent_fallback_to_parent() -> bool {
+    true
+}
+
+/// Per-mode subagent provider/model routing target stored in `<VOLVOXCODE_HOME>/settings.json`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SubagentRouteEntry {
+    pub account_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+}
+
+impl SubagentRouteEntry {
+    pub fn normalized(self) -> Option<Self> {
+        let account_id = self.account_id.trim().to_owned();
+        if account_id.is_empty() {
+            return None;
+        }
+        let model = self
+            .model
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let thinking = self
+            .thinking
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        Some(Self {
+            account_id,
+            model,
+            thinking,
+        })
+    }
+
+    pub fn to_proto(&self) -> crate::rpc::pb::SubagentRouteEntry {
+        crate::rpc::pb::SubagentRouteEntry {
+            account_id: self.account_id.clone(),
+            model: self.model.clone(),
+            thinking: self.thinking.clone(),
+        }
+    }
+
+    pub fn from_proto(proto: crate::rpc::pb::SubagentRouteEntry) -> Option<Self> {
+        Self {
+            account_id: proto.account_id,
+            model: proto.model,
+            thinking: proto.thinking,
+        }
+        .normalized()
+    }
+}
+
+/// Per-mode subagent routing configuration (`settings.json` -> `"subagent_routes"`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SubagentRoutesConfig {
+    #[serde(default = "default_subagent_fallback_to_parent")]
+    pub fallback_to_parent: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub routes: std::collections::BTreeMap<crate::tools::SubagentMode, SubagentRouteEntry>,
+}
+
+impl Default for SubagentRoutesConfig {
+    fn default() -> Self {
+        Self {
+            fallback_to_parent: true,
+            routes: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+impl SubagentRoutesConfig {
+    pub fn normalized(self) -> Self {
+        let mut routes = std::collections::BTreeMap::new();
+        for (mode, entry) in self.routes {
+            if let Some(norm) = entry.normalized() {
+                routes.insert(mode, norm);
+            }
+        }
+        Self {
+            fallback_to_parent: self.fallback_to_parent,
+            routes,
+        }
+    }
+
+    pub fn for_mode(&self, mode: crate::tools::SubagentMode) -> Option<&SubagentRouteEntry> {
+        self.routes.get(&mode)
+    }
+
+    pub fn set_mode(
+        &mut self,
+        mode: crate::tools::SubagentMode,
+        entry: Option<SubagentRouteEntry>,
+    ) {
+        match entry.and_then(SubagentRouteEntry::normalized) {
+            Some(norm) => {
+                self.routes.insert(mode, norm);
+            }
+            None => {
+                self.routes.remove(&mode);
+            }
+        }
+    }
+
+    pub fn clear_all(&mut self) {
+        self.routes.clear();
+    }
+
+    pub fn to_proto(&self) -> crate::rpc::pb::SubagentRoutes {
+        let routes = self
+            .routes
+            .iter()
+            .map(|(mode, entry)| (mode.as_str().to_owned(), entry.to_proto()))
+            .collect();
+        crate::rpc::pb::SubagentRoutes {
+            routes,
+            fallback_to_parent: self.fallback_to_parent,
+        }
+    }
+
+    pub fn from_proto(proto: crate::rpc::pb::SubagentRoutes) -> Self {
+        let mut routes = std::collections::BTreeMap::new();
+        for (key, entry) in proto.routes {
+            if let Some(mode) = crate::tools::SubagentMode::parse(&key) {
+                if let Some(norm) = SubagentRouteEntry::from_proto(entry) {
+                    routes.insert(mode, norm);
+                }
+            }
+        }
+        Self {
+            fallback_to_parent: proto.fallback_to_parent,
+            routes,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
@@ -1277,6 +1413,59 @@ impl Store {
             "active_account",
             &Some(account_id.to_owned()),
         )
+    }
+    pub fn get_subagent_routes(&self) -> Result<SubagentRoutesConfig> {
+        match self.get::<SubagentRoutesConfig>("local", "runtime", "subagent_routes") {
+            Ok(cfg) => Ok(cfg.normalized()),
+            Err(error) if error.code == ErrorCode::NotFound => Ok(SubagentRoutesConfig::default()),
+            Err(error) => Err(error),
+        }
+    }
+    pub fn set_subagent_routes(
+        &self,
+        routes: &SubagentRoutesConfig,
+    ) -> Result<SubagentRoutesConfig> {
+        let normalized = routes.clone().normalized();
+        self.put("local", "runtime", "subagent_routes", &normalized)?;
+        Ok(normalized)
+    }
+    pub fn delete_subagent_routes(&self) -> Result<bool> {
+        self.delete("local", "runtime", "subagent_routes")
+    }
+    /// Looks up the saved `(model, thinking)` default preference for `account_id`,
+    /// checking `<VOLVOXCODE_HOME>/settings.json` (`model_selection`) first and
+    /// falling back to `<VOLVOXCODE_HOME>/tui.json` (`model_selection`).
+    pub fn account_model_selection(&self, account_id: &str) -> (Option<String>, Option<String>) {
+        #[derive(serde::Deserialize, Default)]
+        struct StoredModelPref {
+            #[serde(default)]
+            model: Option<String>,
+            #[serde(default)]
+            thinking: Option<String>,
+        }
+        let clean = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        if let Ok(pref) = self.get::<StoredModelPref>("ui", "model_selection", account_id) {
+            let m = clean(pref.model);
+            let t = clean(pref.thinking);
+            if m.is_some() || t.is_some() {
+                return (m, t);
+            }
+        }
+        let tui_path = self.root.join("tui.json");
+        if let Ok(raw) = fs::read_to_string(&tui_path) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(entry) = val
+                    .get("model_selection")
+                    .and_then(Value::as_object)
+                    .and_then(|map| map.get(account_id))
+                {
+                    if let Ok(pref) = serde_json::from_value::<StoredModelPref>(entry.clone()) {
+                        return (clean(pref.model), clean(pref.thinking));
+                    }
+                }
+            }
+        }
+        (None, None)
     }
     pub fn resolve_active_account_id(&self) -> Result<String> {
         if let Some(active) = self.active_account_id()? {

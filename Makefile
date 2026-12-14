@@ -65,7 +65,12 @@ build-macos:
 docker-linux:
 	docker buildx build --platform $(LINUX_PLATFORM) --target artifacts --build-arg RUST_TARGET=$(LINUX_TARGET) --build-arg VOLVOXCODE_GIT_HEAD=$(GIT_HEAD) --output type=local,dest=$(DIST_DIR)/docker-linux .
 docker-windows:
-	docker buildx build --platform linux/amd64 --target windows-artifacts --build-arg RUST_TARGET=$(WINDOWS_TARGET) --build-arg VOLVOXCODE_GIT_HEAD=$(GIT_HEAD) --output type=local,dest=$(DIST_DIR)/docker-windows .
+	@out_dir="$(CURDIR)/$(DIST_DIR)/docker-windows"; \
+	docker buildx build --platform linux/amd64 --target windows-artifacts --build-arg RUST_TARGET=$(WINDOWS_TARGET) --build-arg VOLVOXCODE_GIT_HEAD=$(GIT_HEAD) --build-arg BUILD_JOBS=$(BUILD_JOBS) --output type=local,dest="$(DIST_DIR)/docker-windows" . && \
+	printf '\nWindows build output:\n  dir: %s\n  exe: %s\n  zip: %s\n' \
+		"$$out_dir" \
+		"$$out_dir/volvoxcode-$(WINDOWS_TARGET)/vxc.exe" \
+		"$$out_dir/volvoxcode-$(WINDOWS_TARGET).zip"
 docker-windows-remote:
 	@host="$(REMOTE_HOST)"; \
 	if [ -z "$$host" ]; then \

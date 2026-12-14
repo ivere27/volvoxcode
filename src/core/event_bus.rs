@@ -286,7 +286,7 @@ fn session_event_matches_run(ev: &pb::SessionEvent, expected_run_id: Option<&str
         Some(pb::session_event::Payload::ToolStarted(t)) => t.run_id == expected,
         Some(pb::session_event::Payload::ToolOutputDelta(t)) => t.run_id == expected,
         Some(pb::session_event::Payload::ToolFinished(t)) => t.run_id == expected,
-        Some(pb::session_event::Payload::SubagentProgress(p)) => p.run_id == expected,
+        Some(pb::session_event::Payload::SubagentStatus(s)) => s.run_id == expected,
         Some(pb::session_event::Payload::StageUpdate(s)) => s.run_id == expected,
         Some(pb::session_event::Payload::InteractionRequested(ix))
         | Some(pb::session_event::Payload::InteractionResolved(ix)) => {

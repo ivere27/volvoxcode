@@ -67,6 +67,14 @@ impl ToolRegistry {
         self.tools.retain(|name, _| allowed.contains(name));
     }
 
+    pub fn remove_names(&mut self, excluded: &[&str]) {
+        if excluded.is_empty() {
+            return;
+        }
+        self.tools
+            .retain(|name, _| !excluded.contains(&name.as_str()));
+    }
+
     pub fn get(&self, name: &str) -> Option<&Arc<dyn Tool>> {
         self.tools.get(name)
     }
@@ -190,6 +198,7 @@ impl ToolRegistry {
             output,
             artifacts: Vec::new(),
             elapsed_ms: started.elapsed().as_millis() as u64,
+            subagent_trace: None,
         };
 
         let Some(tool) = self.tools.get(&call.tool) else {
@@ -214,14 +223,56 @@ impl ToolRegistry {
         let cleaned_args = strip_optional_nulls(&schema, &call.args);
         let effective_args = cleaned_args.as_ref().unwrap_or(&call.args);
         let max_output_chars = tool.meta().max_output_chars;
+        let bound_ctx;
+        let exec_ctx = if ctx.call_id.is_none() && call.call_id.is_some() {
+            bound_ctx = ctx.with_call_id(call.call_id.clone());
+            &bound_ctx
+        } else {
+            ctx
+        };
 
         // A panicking tool must never take the whole agent thread down.
-        let res = catch_unwind(AssertUnwindSafe(|| tool.execute(effective_args, ctx)))
-            .unwrap_or_else(|_| Err(ToolError::exec("tool panicked")));
+        let res = catch_unwind(AssertUnwindSafe(|| tool.execute(effective_args, exec_ctx)))
+            .unwrap_or_else(|payload| {
+                let detail = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let msg = match detail {
+                    Some(d) => format!("tool panicked: {d}"),
+                    None => "tool panicked".to_string(),
+                };
+                Err(ToolError::exec(msg))
+            });
+        let truncation_hint = if call.tool == "run_shell" && self.tools.contains_key("spawn_agent")
+        {
+            Some(
+                "for large test/build suites consider filtering flags or delegating to spawn_agent(mode=\"verify\")",
+            )
+        } else {
+            None
+        };
         match res {
             Ok(raw) => {
-                let mut out = make(true, truncate_tool_output(&raw.text, max_output_chars));
+                let mut out = make(
+                    true,
+                    truncate_tool_output_with_hint(&raw.text, max_output_chars, truncation_hint),
+                );
                 out.artifacts = raw.artifacts;
+                out.subagent_trace = raw.subagent_trace;
+                out
+            }
+            Err(ToolError::SubagentFailed { message, trace }) => {
+                let mut out = make(
+                    false,
+                    format!(
+                        "error: {}",
+                        truncate_tool_output(&message, max_output_chars)
+                    ),
+                );
+                out.subagent_trace = Some(trace);
                 out
             }
             Err(err) => make(
@@ -234,15 +285,22 @@ impl ToolRegistry {
         }
     }
 
-    fn is_parallel_call(&self, call: &ToolCallRequest) -> bool {
+    fn call_concurrency(&self, call: &ToolCallRequest) -> Concurrency {
         self.tools
             .get(&call.tool)
-            .is_some_and(|t| t.concurrency_for_args(&call.args) == Concurrency::Parallel)
+            .map_or(Concurrency::Sequential, |t| {
+                t.concurrency_for_args(&call.args)
+            })
     }
 
-    /// Execute all calls of one model step. Consecutive `Concurrency::Parallel` calls run
-    /// concurrently; everything else runs sequentially in call order. Results preserve call order,
-    /// and `on_start` / `on_output` / `on_done` fire in strict causal order per call.
+    /// Execute all calls of one model step.
+    /// - Adjacent `Concurrency::Parallel` calls run concurrently together.
+    /// - Adjacent `Concurrency::Scoped(prefixes)` calls run concurrently ONLY while their
+    ///   prefixes are pairwise disjoint with all prefixes already in the group.
+    /// - `Concurrency::Sequential` calls always run alone in call order.
+    ///
+    /// Results preserve call order, and `on_start` / `on_output` / `on_done` fire in strict
+    /// causal order per call.
     pub fn execute_batch(
         &self,
         calls: &[ToolCallRequest],
@@ -251,20 +309,89 @@ impl ToolRegistry {
         on_output: &(dyn Fn(usize, &ToolCallRequest, OutputStream, &str) + Sync),
         on_done: &(dyn Fn(usize, &ToolCallRequest, &ToolOutput) + Sync),
     ) -> Vec<ToolOutput> {
+        self.execute_batch_with_call_ids(
+            calls,
+            ctx,
+            &|_idx, call| call.call_id.clone(),
+            on_start,
+            on_output,
+            on_done,
+        )
+    }
+
+    /// Same as [`Self::execute_batch`], with a custom `call_id_for` provider injected into
+    /// each call's [`ToolContext::call_id`] (e.g. `s{step}_c{index}` from `CodingAgent`).
+    pub fn execute_batch_with_call_ids(
+        &self,
+        calls: &[ToolCallRequest],
+        ctx: &ToolContext,
+        call_id_for: &(dyn Fn(usize, &ToolCallRequest) -> Option<String> + Sync),
+        on_start: &(dyn Fn(usize, &ToolCallRequest) + Sync),
+        on_output: &(dyn Fn(usize, &ToolCallRequest, OutputStream, &str) + Sync),
+        on_done: &(dyn Fn(usize, &ToolCallRequest, &ToolOutput) + Sync),
+    ) -> Vec<ToolOutput> {
         enum BatchMsg {
-            Start(usize),
             Output(usize, OutputStream, String),
             Done(usize, ToolOutput),
         }
 
+        let canon_root = std::fs::canonicalize(&ctx.workspace_root)
+            .unwrap_or_else(|_| ctx.workspace_root.clone());
+        let concurrencies: Vec<Concurrency> = calls
+            .iter()
+            .map(|c| match self.call_concurrency(c) {
+                Concurrency::Scoped(prefixes) => {
+                    let mut resolved = Vec::with_capacity(prefixes.len());
+                    for rel in &prefixes {
+                        match crate::agent::sandbox::fs_jail::canonicalize_scope_prefix(
+                            &canon_root,
+                            rel,
+                        ) {
+                            Some(p) => resolved.push(p),
+                            // Any symlink pointing to workspace root, outside workspace, or
+                            // protected metadata falls back to sequential execution.
+                            None => return Concurrency::Sequential,
+                        }
+                    }
+                    if resolved.is_empty() {
+                        Concurrency::Sequential
+                    } else {
+                        Concurrency::Scoped(resolved)
+                    }
+                }
+                other => other,
+            })
+            .collect();
         let mut results: Vec<Option<ToolOutput>> = vec![None; calls.len()];
         let mut idx = 0;
         while idx < calls.len() {
             let mut end = idx + 1;
-            if self.is_parallel_call(&calls[idx]) {
-                while end < calls.len() && self.is_parallel_call(&calls[end]) {
-                    end += 1;
+            match &concurrencies[idx] {
+                Concurrency::Parallel => {
+                    while end < calls.len() && concurrencies[end] == Concurrency::Parallel {
+                        end += 1;
+                    }
                 }
+                Concurrency::Scoped(first_prefixes) if !first_prefixes.is_empty() => {
+                    let mut group_prefixes = first_prefixes.clone();
+                    while end < calls.len() {
+                        if let Concurrency::Scoped(next_prefixes) = &concurrencies[end] {
+                            if Concurrency::scopes_disjoint(&group_prefixes, next_prefixes) {
+                                group_prefixes.extend(next_prefixes.iter().cloned());
+                                end += 1;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                }
+                Concurrency::Scoped(_) | Concurrency::Sequential => {}
+            }
+            // Emit all `on_start` notifications synchronously on the coordinator thread before
+            // spawning worker threads so `ToolStarted` is causally ordered ahead of any
+            // in-execution events (e.g. `SubagentStatus(Started)`).
+            for (i, call) in calls.iter().enumerate().take(end).skip(idx) {
+                on_start(i, call);
             }
             let (tx, rx) = std::sync::mpsc::channel::<BatchMsg>();
             std::thread::scope(|s| {
@@ -273,16 +400,19 @@ impl ToolRegistry {
                     let worker_tx = tx.clone();
                     let existing_cb = ctx.on_output.clone();
                     let out_tx = worker_tx.clone();
-                    let call_ctx = ctx.with_output_callback(Arc::new(move |stream, text| {
-                        if let Some(prev) = &existing_cb {
-                            prev(stream, text);
-                        }
-                        let _ = out_tx.send(BatchMsg::Output(i, stream, text.to_owned()));
-                    }));
+                    let call_id = call_id_for(i, call);
+                    let call_ctx = ctx.with_call_context(
+                        call_id,
+                        Arc::new(move |stream, text| {
+                            if let Some(prev) = &existing_cb {
+                                prev(stream, text);
+                            }
+                            let _ = out_tx.send(BatchMsg::Output(i, stream, text.to_owned()));
+                        }),
+                    );
                     handles.push((
                         i,
                         s.spawn(move || {
-                            let _ = worker_tx.send(BatchMsg::Start(i));
                             let out = self.execute_call(call, &call_ctx);
                             let _ = worker_tx.send(BatchMsg::Done(i, out));
                         }),
@@ -291,7 +421,6 @@ impl ToolRegistry {
                 drop(tx);
                 for msg in rx {
                     match msg {
-                        BatchMsg::Start(i) => on_start(i, &calls[i]),
                         BatchMsg::Output(i, stream, text) => {
                             on_output(i, &calls[i], stream, &text);
                         }
@@ -310,6 +439,7 @@ impl ToolRegistry {
                             output: "error: tool worker thread panicked".into(),
                             artifacts: Vec::new(),
                             elapsed_ms: 0,
+                            subagent_trace: None,
                         };
                         on_done(i, &calls[i], &out);
                         results[i] = Some(out);
@@ -437,6 +567,11 @@ impl ToolRegistryBuilder {
 
 /// Keep the head (60%) and tail (40%) of oversized output (errors usually sit at the end).
 pub fn truncate_tool_output(s: &str, max_chars: usize) -> String {
+    truncate_tool_output_with_hint(s, max_chars, None)
+}
+
+/// Same as [`truncate_tool_output`], optionally appending a short hint inside the truncation marker.
+pub fn truncate_tool_output_with_hint(s: &str, max_chars: usize, hint: Option<&str>) -> String {
     let count = s.chars().count();
     if count <= max_chars {
         return s.to_owned();
@@ -445,8 +580,11 @@ pub fn truncate_tool_output(s: &str, max_chars: usize) -> String {
     let tail_n = max_chars - head_n;
     let head: String = s.chars().take(head_n).collect();
     let tail: String = s.chars().skip(count - tail_n).collect();
-    format!(
-        "{head}\n... [truncated {} chars] ...\n{tail}",
-        count - max_chars
-    )
+    let omitted = count - max_chars;
+    match hint {
+        Some(h) if !h.is_empty() => {
+            format!("{head}\n... [truncated {omitted} chars; {h}] ...\n{tail}")
+        }
+        _ => format!("{head}\n... [truncated {omitted} chars] ...\n{tail}"),
+    }
 }

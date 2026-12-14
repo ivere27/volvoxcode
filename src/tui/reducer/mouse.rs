@@ -170,6 +170,18 @@ impl State {
                     self.dirty |= DirtyFlags::WORKSPACE;
                 }
             }
+            Some(WheelTarget::ZoomTree) => {
+                self.clear_selection();
+                self.frame.last_click = None;
+                self.frame.clipboard_notice = None;
+                self.zoom_tree_follow_selection = false;
+                if up {
+                    self.zoom_tree_scroll = self.zoom_tree_scroll.saturating_sub(3);
+                } else {
+                    self.zoom_tree_scroll = self.zoom_tree_scroll.saturating_add(3);
+                }
+                self.dirty |= DirtyFlags::WORKSPACE;
+            }
             Some(WheelTarget::Pane(pane)) => {
                 self.clear_selection();
                 self.frame.last_click = None;
@@ -756,8 +768,49 @@ impl State {
                 self.dirty |= DirtyFlags::WORKSPACE;
                 return;
             }
+            Some(HitAction::ToggleSubagentExpand(block_id, idx)) => {
+                if !self.is_inspector_zoom() {
+                    self.focus_composer();
+                } else {
+                    self.zoom_focus = super::ZoomFocus::Tree;
+                    self.zoom_tree_follow_selection = true;
+                }
+                self.tool_blocks.toggle_subagent_expand(block_id, idx);
+                self.clear_selection();
+                self.frame.last_click = None;
+                self.dirty |= DirtyFlags::WORKSPACE;
+                return;
+            }
+            Some(HitAction::ExpandSubagentChildren(block_id, idx)) => {
+                if !self.is_inspector_zoom() {
+                    self.focus_composer();
+                } else {
+                    self.zoom_focus = super::ZoomFocus::Tree;
+                    self.zoom_tree_follow_selection = true;
+                }
+                self.tool_blocks.expand_subagent_children(block_id, idx);
+                self.clear_selection();
+                self.frame.last_click = None;
+                self.dirty |= DirtyFlags::WORKSPACE;
+                return;
+            }
+            Some(HitAction::FocusZoomTree) => {
+                if self.is_inspector_zoom() {
+                    self.zoom_focus = super::ZoomFocus::Tree;
+                    self.dirty |= DirtyFlags::WORKSPACE;
+                }
+                self.clear_selection();
+                self.frame.last_click = None;
+                return;
+            }
             Some(HitAction::SelectToolItem(block_id, idx)) => {
-                self.focus_composer();
+                if !self.is_inspector_zoom() {
+                    self.focus_composer();
+                } else {
+                    self.zoom_focus = super::ZoomFocus::Tree;
+                    self.zoom_tree_follow_selection = true;
+                    self.set_inspector_zoom_scroll(0);
+                }
                 self.tool_blocks.select_item(block_id, idx);
                 self.maybe_hydrate_selected_tool(sink);
                 self.clear_selection();
@@ -765,8 +818,79 @@ impl State {
                 self.dirty |= DirtyFlags::WORKSPACE;
                 return;
             }
-            Some(HitAction::FocusPane(PaneId::Inspector)) => {
+            Some(HitAction::SelectToolChild(block_id, idx, cidx)) => {
+                if !self.is_inspector_zoom() {
+                    self.focus_composer();
+                } else {
+                    self.zoom_focus = super::ZoomFocus::Tree;
+                    self.zoom_tree_follow_selection = true;
+                    self.set_inspector_zoom_scroll(0);
+                }
+                self.tool_blocks.select_child(block_id, idx, cidx);
+                self.maybe_hydrate_selected_tool(sink);
+                self.clear_selection();
+                self.frame.last_click = None;
+                self.dirty |= DirtyFlags::WORKSPACE;
+                return;
+            }
+            Some(HitAction::FocusSubagent(idx)) => {
+                let jumped = self
+                    .turn
+                    .subagents
+                    .get(idx)
+                    .map(|s| (s.parent_call_id.clone(), s.id.clone()))
+                    .is_some_and(|(parent_cid, sub_id)| {
+                        self.tool_blocks
+                            .focus_subagent(&parent_cid, &sub_id)
+                            .is_some()
+                    });
+                if jumped {
+                    if self.layout.inspector.mode == crate::tui::layout::InspectorMode::Off
+                        && !self.is_inspector_zoom()
+                    {
+                        self.close_shortcuts();
+                        self.close_alerts();
+                        self.layout.zoomed_pane = Some(PaneId::Inspector);
+                        self.layout.bump_rev();
+                        self.focus = FocusTarget::Pane(PaneId::Inspector);
+                        self.inspector_zoom_scroll = 0;
+                        self.zoom_focus = super::ZoomFocus::Tree;
+                        self.zoom_tree_scroll = 0;
+                        self.zoom_tree_follow_selection = true;
+                        self.dirty |= DirtyFlags::LAYOUT | DirtyFlags::HINT;
+                    }
+                    self.maybe_hydrate_selected_tool(sink);
+                    self.dirty |= DirtyFlags::WORKSPACE;
+                    self.clear_selection();
+                    self.frame.last_click = None;
+                    return;
+                }
                 self.focus_composer();
+                if let Some(rect) = self.frame.layout().and_then(|l| l.pane(PaneId::Subagents)) {
+                    if let Some(lines) = self.chrome_selection_snapshot(PaneId::Subagents) {
+                        let abs_row = usize::from(mouse.row.saturating_sub(rect.y));
+                        self.start_band_selection(
+                            mouse,
+                            SelectionTarget::Subagents,
+                            rect,
+                            0,
+                            lines,
+                            abs_row,
+                        );
+                        return;
+                    }
+                }
+                self.clear_selection();
+                self.frame.last_click = None;
+                return;
+            }
+            Some(HitAction::FocusPane(PaneId::Inspector)) => {
+                if self.is_inspector_zoom() {
+                    self.zoom_focus = super::ZoomFocus::Detail;
+                    self.dirty |= DirtyFlags::WORKSPACE;
+                } else {
+                    self.focus_composer();
+                }
                 if let Some(meta) = self.frame.inspector {
                     if !self.is_inspector_zoom() {
                         self.tool_blocks.set_focused(meta.block_id);

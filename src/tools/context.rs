@@ -89,6 +89,12 @@ pub struct ToolContext {
     pub proxy_tcp_port: Option<u16>,
     /// Lazy-startable proxy handle for live `shell_mode` transitions to `Allowlist`/`AllowPublic`.
     pub live_proxy: Option<crate::agent::sandbox::LiveNetworkProxy>,
+    /// Canonical call ID of the currently executing tool invocation (e.g. `s1_c0`), injected by
+    /// `ToolRegistry` so tools like `spawn_agent` can bind progress events 1:1 to their parent card.
+    pub call_id: Option<String>,
+    /// Optional workspace-relative path prefixes restricting where file-editing tools may write
+    /// (used by scoped `edit` subagents).
+    pub write_scope: Option<Vec<PathBuf>>,
     read_cache: ReadCache,
     changed_files: Arc<Mutex<BTreeSet<String>>>,
     run_state: RunState,
@@ -111,6 +117,8 @@ impl ToolContext {
             proxy_uds_path: None,
             proxy_tcp_port: None,
             live_proxy: None,
+            call_id: None,
+            write_scope: None,
             read_cache: Arc::new(Mutex::new(BTreeMap::new())),
             changed_files: Arc::new(Mutex::new(BTreeSet::new())),
             run_state: RunState::default(),
@@ -120,6 +128,36 @@ impl ToolContext {
     /// O(1) shallow clone sharing mutable per-run state (`read_cache`, `changed_files`,
     /// `run_state`, `background`, `cancel`, `execution_policy`) with a call-scoped stream callback.
     pub fn with_output_callback(&self, cb: ToolOutputFn) -> Self {
+        self.with_call_context(self.call_id.clone(), cb)
+    }
+
+    /// O(1) shallow clone with an explicit `call_id` (preserving current output callback).
+    pub fn with_call_id(&self, call_id: Option<String>) -> Self {
+        Self {
+            environment: self.environment.clone(),
+            workspace_root: self.workspace_root.clone(),
+            shell_timeout: self.shell_timeout,
+            allow_shell: self.allow_shell,
+            cancel: self.cancel.clone(),
+            background: Arc::clone(&self.background),
+            on_output: self.on_output.clone(),
+            dedup_reads: self.dedup_reads,
+            execution_policy: self.execution_policy.clone(),
+            volvoxcode_home: self.volvoxcode_home.clone(),
+            session_tmp_dir: self.session_tmp_dir.clone(),
+            proxy_uds_path: self.proxy_uds_path.clone(),
+            proxy_tcp_port: self.proxy_tcp_port,
+            live_proxy: self.live_proxy.clone(),
+            call_id,
+            write_scope: self.write_scope.clone(),
+            read_cache: Arc::clone(&self.read_cache),
+            changed_files: Arc::clone(&self.changed_files),
+            run_state: self.run_state.clone(),
+        }
+    }
+
+    /// O(1) shallow clone with both a call-scoped `call_id` and stream output callback.
+    pub fn with_call_context(&self, call_id: Option<String>, cb: ToolOutputFn) -> Self {
         Self {
             environment: self.environment.clone(),
             workspace_root: self.workspace_root.clone(),
@@ -135,6 +173,8 @@ impl ToolContext {
             proxy_uds_path: self.proxy_uds_path.clone(),
             proxy_tcp_port: self.proxy_tcp_port,
             live_proxy: self.live_proxy.clone(),
+            call_id,
+            write_scope: self.write_scope.clone(),
             read_cache: Arc::clone(&self.read_cache),
             changed_files: Arc::clone(&self.changed_files),
             run_state: self.run_state.clone(),
@@ -192,6 +232,7 @@ impl ToolContext {
             self.volvoxcode_home.clone(),
             self.session_tmp_dir.clone(),
         )
+        .map(|j| j.with_write_scope(self.write_scope.clone()))
         .map_err(ToolError::exec)
     }
 

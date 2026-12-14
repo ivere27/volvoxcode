@@ -426,7 +426,7 @@ pub fn assert_registry_contracts(registry: &ToolRegistry) {
                 meta.name
             );
             assert_eq!(
-                spec.to_meta(),
+                spec.clone().to_meta(),
                 meta,
                 "tool '{}' metadata diverged from catalog::BUILTIN_SPECS",
                 meta.name

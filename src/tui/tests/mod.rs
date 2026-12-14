@@ -4,6 +4,7 @@ mod mode_policy;
 mod provider_account;
 mod session_status;
 mod streaming_inspector;
+mod subagent_routing;
 
 pub(super) use crate::tui::editor::{self, Editor};
 pub(super) use crate::tui::features::{
@@ -314,6 +315,7 @@ pub(super) fn ev_tool_started(
             call_id: format!("s{step}_c{index}"),
             tool_name: tool.into(),
             args_json: args.to_string(),
+            parent_call_id: None,
         }),
     )
 }
@@ -336,6 +338,8 @@ pub(super) fn ev_tool_finished(
             output: output.into(),
             elapsed_ms,
             output_truncated: false,
+            parent_call_id: None,
+            summary: None,
         }),
     )
 }
@@ -364,6 +368,9 @@ pub(super) fn ev_approval(
                         })
                         .collect(),
                     source_label: source.map(str::to_owned),
+                    parent_call_id: None,
+                    subagent_id: None,
+                    step: step as u32,
                 },
             )),
             ..Default::default()
@@ -395,13 +402,21 @@ pub(super) fn ev_approval_resolved(seq: u64, id: &str, approved: bool) -> Update
 }
 
 pub(super) fn ev_subagent(seq: u64, id: &str, label: &str, phase: &str, detail: &str) -> Update {
+    let phase_enum = match phase {
+        "started" => pb::SubagentPhase::Started,
+        "fallback" => pb::SubagentPhase::Fallback,
+        "synthesizing" => pb::SubagentPhase::Synthesizing,
+        "completed" => pb::SubagentPhase::Completed,
+        "failed" => pb::SubagentPhase::Failed,
+        _ => pb::SubagentPhase::Step,
+    };
     ev(
         seq,
-        pb::session_event::Payload::SubagentProgress(pb::SubagentProgress {
+        pb::session_event::Payload::SubagentStatus(pb::SubagentStatus {
             subagent_id: id.into(),
             label: label.into(),
-            phase: phase.into(),
-            detail: detail.into(),
+            phase: phase_enum as i32,
+            detail: (!detail.is_empty()).then(|| detail.into()),
             ..Default::default()
         }),
     )
