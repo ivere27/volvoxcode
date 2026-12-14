@@ -355,6 +355,7 @@ impl Backend for Relay {
                             if event.kind == "session" {
                                 session.remote_session_id = event.data["session_id"].as_str().map(str::to_owned);
                                 self.store.put("local", "session", &session.id, session)?;
+                                emit("remote_session", json!({"session_id": session.id}))?;
                             } else if [
                                 "text_delta",
                                 "thought_delta",

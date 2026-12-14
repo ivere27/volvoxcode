@@ -1724,8 +1724,22 @@ pub(crate) fn describe_tool_approval_call(call: &Value) -> ToolCallPreview {
         }
         "spawn_agent" => {
             let label = args["label"].as_str().unwrap_or("worker");
-            let ro = args["read_only"].as_bool().unwrap_or(true);
-            detail = format!(": [{label}] (read_only={ro})");
+            let mode_str = crate::tools::SubagentMode::parse_from_json(args)
+                .map_or("invalid", crate::tools::SubagentMode::as_str);
+            let scope_part = args
+                .get("scope")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| !v.is_empty())
+                .map(|v| format!(", scope=[{}]", v.join(", ")))
+                .unwrap_or_default();
+            detail = format!(": [{label}] (mode={mode_str}{scope_part})");
             if let Some(task) = args["task"].as_str() {
                 blocks.push(ToolPreviewBlock {
                     prefix: "      ",
@@ -2113,12 +2127,54 @@ fn follow_agent_from(
                     }
                 }
                 Some(pb::session_event::Payload::ToolStarted(t)) if !quiet && !json => {
-                    eprintln!("\n[{}]", t.tool_name);
+                    if t.parent_call_id.is_some() {
+                        let args: serde_json::Value =
+                            serde_json::from_str(&t.args_json).unwrap_or(serde_json::Value::Null);
+                        let target = args
+                            .get("path")
+                            .or_else(|| args.get("command"))
+                            .or_else(|| args.get("pattern"))
+                            .or_else(|| args.get("url"))
+                            .or_else(|| args.get("name"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if target.is_empty() {
+                            eprintln!("  ├─ [{}]", t.tool_name);
+                        } else {
+                            let brief: String = target.chars().take(60).collect();
+                            eprintln!("  ├─ [{}] {}", t.tool_name, brief);
+                        }
+                    } else {
+                        eprintln!("\n[{}]", t.tool_name);
+                    }
                 }
-                Some(pb::session_event::Payload::SubagentProgress(p))
-                    if !quiet && !json && p.phase == "started" =>
+                Some(pb::session_event::Payload::ToolFinished(t))
+                    if !quiet && !json && t.parent_call_id.is_some() && !t.ok =>
                 {
-                    eprintln!("\n[worker: {}]", p.label);
+                    let summary = t
+                        .summary
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("failed");
+                    eprintln!("  │  ✗ {summary} ({}ms)", t.elapsed_ms);
+                }
+                Some(pb::session_event::Payload::SubagentStatus(s)) if !quiet && !json => {
+                    match pb::SubagentPhase::try_from(s.phase) {
+                        Ok(pb::SubagentPhase::Started) => {
+                            eprintln!(
+                                "\n[spawn_agent: {}] {} · {}",
+                                s.label, s.mode, s.resolved_model
+                            );
+                        }
+                        Ok(pb::SubagentPhase::Fallback) => {
+                            let reason = s.detail.as_deref().unwrap_or("");
+                            eprintln!(
+                                "\n[spawn_agent: {}] fallback→parent ({}) {}",
+                                s.label, s.resolved_model, reason
+                            );
+                        }
+                        _ => {}
+                    }
                 }
                 Some(pb::session_event::Payload::ItemAdded(item)) => {
                     if item.seq > 0 && item.seq <= after_seq {

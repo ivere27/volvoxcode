@@ -15,6 +15,8 @@ pub(in crate::tui) struct SessionState {
     pub active_workspace_name: Option<String>,
     pub exit_requested: bool,
     pub policy_sync_seq: u64,
+    pub subagent_routes_seq: u64,
+    pub subagent_catalog_seq: u64,
 }
 
 impl SessionState {
@@ -30,6 +32,8 @@ impl SessionState {
             active_workspace_name: None,
             exit_requested: false,
             policy_sync_seq: 0,
+            subagent_routes_seq: 0,
+            subagent_catalog_seq: 0,
         }
     }
 }

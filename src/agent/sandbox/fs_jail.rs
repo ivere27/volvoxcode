@@ -129,6 +129,33 @@ pub struct WorkspaceJail {
     volvoxcode_home: Option<PathBuf>,
     session_tmp_dir: Option<PathBuf>,
     builtin_deny_paths: Vec<PathBuf>,
+    write_scope: Option<Vec<PathBuf>>,
+}
+
+/// Protected workspace-relative root directories that `edit` subagent `scope` must never target.
+pub(crate) const PROTECTED_SCOPE_ROOTS: &[&str] =
+    &[".git", ".volvox", ".agents", ".claude", ".codex"];
+
+/// Returns the matching protected root component name if `rel` targets a protected metadata root.
+pub(crate) fn protected_scope_root(rel: &Path) -> Option<&str> {
+    let first = rel.components().next()?.as_os_str().to_str()?;
+    PROTECTED_SCOPE_ROOTS
+        .iter()
+        .any(|root| root.eq_ignore_ascii_case(first))
+        .then_some(first)
+}
+
+/// Resolves symlinks along a workspace-relative scope prefix against `canon_root`.
+/// Returns `Ok(stripped)` only if the target stays strictly inside `canon_root` (not empty/`""`)
+/// and does not point into [`PROTECTED_SCOPE_ROOTS`].
+pub(crate) fn canonicalize_scope_prefix(canon_root: &Path, rel: &Path) -> Option<PathBuf> {
+    let abs = canon_root.join(rel);
+    let resolved = resolve_deepest_real_path(&normalize_lexical(&abs));
+    let stripped = resolved.strip_prefix(canon_root).ok()?;
+    if stripped.as_os_str().is_empty() || protected_scope_root(stripped).is_some() {
+        return None;
+    }
+    Some(stripped.to_path_buf())
 }
 
 impl WorkspaceJail {
@@ -165,7 +192,51 @@ impl WorkspaceJail {
             volvoxcode_home: canon_vxc_home,
             session_tmp_dir: canon_tmp,
             builtin_deny_paths,
+            write_scope: None,
         })
+    }
+
+    /// Restricts `PathAccessMode::Write` to the given normalized workspace-relative prefixes
+    /// (used by scoped `edit` subagents so parallel workers cannot mutate files outside their scope).
+    ///
+    /// Fail-closed: prefixes that resolve outside the workspace root, to the workspace root itself
+    /// (`""`), or into protected VCS/agent metadata roots (`.git`, `.volvox`, `.agents`, `.claude`,
+    /// `.codex`) are rejected. If all supplied prefixes are rejected, `Some(Vec::new())` is kept
+    /// so every write is denied rather than falling back to unscoped access.
+    pub fn with_write_scope(mut self, write_scope: Option<Vec<PathBuf>>) -> Self {
+        self.write_scope = write_scope.filter(|v| !v.is_empty()).map(|prefixes| {
+            prefixes
+                .into_iter()
+                .filter_map(|rel| canonicalize_scope_prefix(&self.canon_root, &rel))
+                .collect()
+        });
+        self
+    }
+
+    fn check_write_scope(&self, raw_path: &str, resolved: &Path) -> Option<PathAccessVerdict> {
+        let prefixes = self.write_scope.as_deref()?;
+        let allowed = resolved
+            .strip_prefix(&self.canon_root)
+            .ok()
+            .is_some_and(|rel| {
+                prefixes
+                    .iter()
+                    .any(|prefix| !prefix.as_os_str().is_empty() && rel.starts_with(prefix))
+            });
+        if allowed {
+            None
+        } else {
+            let scopes = prefixes
+                .iter()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Some(PathAccessVerdict::DeniedHard {
+                reason: format!(
+                    "write path '{raw_path}' is outside allowed write scope [{scopes}]"
+                ),
+            })
+        }
     }
 
     pub fn canon_root(&self) -> &Path {
@@ -195,6 +266,11 @@ impl WorkspaceJail {
         let resolved = resolve_deepest_real_path(&normalized);
 
         if policy.is_yolo() {
+            if mode == PathAccessMode::Write {
+                if let Some(denied) = self.check_write_scope(raw_path, &resolved) {
+                    return denied;
+                }
+            }
             return PathAccessVerdict::Allowed(resolved);
         }
 
@@ -295,6 +371,9 @@ impl WorkspaceJail {
 
                 // Inside workspace root: reject symlink escape where normalized was inside root
                 // but resolved escapes outside root!
+                if let Some(denied) = self.check_write_scope(raw_path, &resolved) {
+                    return denied;
+                }
                 if resolved.starts_with(&self.canon_root) {
                     return PathAccessVerdict::Allowed(resolved);
                 }

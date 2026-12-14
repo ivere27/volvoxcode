@@ -232,17 +232,22 @@ fn spawn_agent_runs_read_only_in_parallel_serializes_writers_and_invalidates_par
         p.fetch_max(cur, Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(120));
         a.fetch_sub(1, Ordering::SeqCst);
-        let files_changed = if req.read_only {
+        let files_changed = if req.mode.is_read_only() {
             Vec::new()
         } else {
             vec!["notes.txt".to_owned()]
         };
         Ok(SubagentOutcome {
             summary: format!(
-                "[{}] provider={:?} model={:?} steps={} ro={}",
-                req.label, req.account_id, req.model, req.max_steps, req.read_only
+                "[{}] mode={} steps={} ro={} cid={:?}",
+                req.label,
+                req.mode.as_str(),
+                req.max_steps,
+                req.mode.is_read_only(),
+                req.parent_call_id
             ),
             files_changed,
+            trace: None,
         })
     }));
 
@@ -257,48 +262,51 @@ fn spawn_agent_runs_read_only_in_parallel_serializes_writers_and_invalidates_par
     let r1 = h.call_ok("read_file", json!({"path": "notes.txt"}));
     assert!(r1.output.contains("before"));
 
-    // Two read_only=true calls execute in parallel.
+    // Explore & Review calls execute in parallel.
     let (outs, _) = h.exec_batch(&[
         tool_call(
             "spawn_agent",
-            json!({"task": "Inspect A", "label": "Worker A", "read_only": true, "account_id": "acct_g", "model": "gemini-pro", "max_steps": 4}),
+            json!({"mode": "explore", "label": "Worker A", "task": "Inspect A"}),
         ),
         tool_call(
             "spawn_agent",
-            json!({"task": "Inspect B", "label": "Worker B"}),
+            json!({"mode": "review", "label": "Worker B", "task": "Review B"}),
         ),
     ]);
     assert!(outs.iter().all(|o| o.ok));
     assert!(
         peak.load(Ordering::SeqCst) >= 2,
-        "read_only subagents must execute concurrently"
+        "explore/review subagents must execute concurrently"
     );
     assert!(
-        outs[0].output.contains("provider=Some(\"acct_g\")")
-            && outs[0].output.contains("model=Some(\"gemini-pro\")")
-            && outs[0].output.contains("steps=4"),
+        outs[0].output.contains("[Worker A]") && outs[0].output.contains("steps=16"),
         "{}",
         outs[0].output
     );
+    assert!(
+        outs[1].output.contains("[Worker B]") && outs[1].output.contains("mode=review"),
+        "{}",
+        outs[1].output
+    );
 
-    // Two read_only=false calls execute sequentially (peak stays 1) and record changed_files + invalidate read_cache.
+    // Unscoped edit calls execute sequentially (peak stays 1) and invalidate parent read_cache.
     peak.store(0, Ordering::SeqCst);
     h.write("notes.txt", "after\n");
     let (w_outs, _) = h.exec_batch(&[
         tool_call(
             "spawn_agent",
-            json!({"task": "Edit 1", "label": "Writer 1", "read_only": false}),
+            json!({"mode": "edit", "label": "Writer 1", "task": "Edit 1"}),
         ),
         tool_call(
             "spawn_agent",
-            json!({"task": "Edit 2", "label": "Writer 2", "read_only": false}),
+            json!({"mode": "edit", "label": "Writer 2", "task": "Edit 2"}),
         ),
     ]);
     assert!(w_outs.iter().all(|o| o.ok));
     assert_eq!(
         peak.load(Ordering::SeqCst),
         1,
-        "write-enabled subagents must run sequentially"
+        "unscoped edit subagents must run sequentially"
     );
     h.assert_changed(&["notes.txt"]);
 
@@ -310,43 +318,252 @@ fn spawn_agent_runs_read_only_in_parallel_serializes_writers_and_invalidates_par
         r2.output
     );
 
-    // Graceful clamping/fallback: oversized max_steps, 0 max_steps, blank label, and >60-char label succeed.
+    // Label clipping (>60 chars) succeeds; empty/whitespace label or task fails closed.
     let long_label = "L".repeat(80);
-    let clamped = h.call_ok(
-        "spawn_agent",
-        json!({
-            "task": "Fallback title line\nsecond line",
-            "label": "",
-            "max_steps": 25
-        }),
-    );
-    assert!(
-        clamped.output.contains("[Fallback title line]") && clamped.output.contains("steps=20"),
-        "{}",
-        clamped.output
-    );
     let truncated = h.call_ok(
         "spawn_agent",
         json!({
-            "task": "Work",
+            "mode": "explore",
             "label": long_label,
-            "max_steps": 0
+            "task": "Work"
         }),
     );
     let expected_trunc = format!("[{}]", "L".repeat(60));
     assert!(
-        truncated.output.contains(&expected_trunc) && truncated.output.contains("steps=1"),
+        truncated.output.contains(&expected_trunc),
         "{}",
         truncated.output
     );
+    assert!(
+        !h.call_err(
+            "spawn_agent",
+            json!({"mode": "explore", "label": "   ", "task": "Work"})
+        )
+        .ok
+    );
+    assert!(
+        !h.call_err(
+            "spawn_agent",
+            json!({"mode": "explore", "label": "Title", "task": "   "})
+        )
+        .ok
+    );
+
+    // Legacy fields are rejected via deny_unknown_fields.
+    for legacy in [
+        json!({"mode": "explore", "label": "A", "task": "T", "read_only": true}),
+        json!({"mode": "explore", "label": "A", "task": "T", "account_id": "other"}),
+        json!({"mode": "explore", "label": "A", "task": "T", "model": "gpt-5"}),
+        json!({"mode": "explore", "label": "A", "task": "T", "thinking": "high"}),
+        json!({"mode": "explore", "label": "A", "task": "T", "max_steps": 4}),
+    ] {
+        let err = h.call_err("spawn_agent", legacy);
+        assert!(!err.ok, "legacy field should be rejected: {}", err.output);
+    }
 
     // Without a runner, spawn_agent blocks recursive spawning cleanly.
     let no_runner = ToolHarness::for_typed_tool("delegate_no_runner", SpawnAgentTool::new(None));
-    let blocked = no_runner.call_err("spawn_agent", json!({"task": "recurse"}));
+    let blocked = no_runner.call_err(
+        "spawn_agent",
+        json!({"mode": "explore", "label": "Recurse", "task": "recurse"}),
+    );
     assert!(
         blocked.output.contains("unavailable") || blocked.output.contains("recursively"),
         "{}",
         blocked.output
+    );
+}
+
+#[test]
+fn spawn_agent_modes_scoped_parallel_edit_and_fail_closed_validation() {
+    use crate::tools::SubagentMode;
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let a = Arc::clone(&active);
+    let p = Arc::clone(&peak);
+
+    let runner = Arc::new(MockSubagentRunner::new(move |req, _cancel| {
+        let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+        p.fetch_max(cur, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(80));
+        a.fetch_sub(1, Ordering::SeqCst);
+        Ok(SubagentOutcome {
+            summary: format!(
+                "mode={} ro={} steps={} scope={:?}",
+                req.mode.as_str(),
+                req.mode.is_read_only(),
+                req.max_steps,
+                req.scope
+            ),
+            files_changed: Vec::new(),
+            trace: None,
+        })
+    }));
+
+    let reg = ToolRegistry::builder()
+        .with_coding_tools()
+        .with_subagent(runner)
+        .build();
+    assert_registry_contracts(&reg);
+
+    // Verify normalized JSON Schema exposes all 4 modes and ZERO provider/model/step fields.
+    let spawn_schema = reg
+        .list_schemas()
+        .into_iter()
+        .find(|s| s["name"] == "spawn_agent")
+        .expect("spawn_agent schema");
+    let props = spawn_schema["parameters"]["properties"]
+        .as_object()
+        .expect("properties object");
+    assert_eq!(props["mode"]["type"], json!("string"));
+    assert_eq!(
+        props["mode"]["enum"],
+        json!(["explore", "review", "verify", "edit"])
+    );
+    for forbidden in ["read_only", "account_id", "model", "thinking", "max_steps"] {
+        assert!(
+            !props.contains_key(forbidden),
+            "forbidden field '{forbidden}' leaked into schema"
+        );
+    }
+
+    let h = ToolHarness::with_registry("delegate_modes_test", reg);
+
+    // 1. Disjoint `scope` edit subagents run in parallel (default max_steps=32).
+    let (disjoint_outs, _) = h.exec_batch(&[
+        tool_call(
+            "spawn_agent",
+            json!({"mode": "edit", "label": "FE", "task": "Update frontend", "scope": ["frontend/"]}),
+        ),
+        tool_call(
+            "spawn_agent",
+            json!({"mode": "edit", "label": "BE", "task": "Update backend", "scope": ["backend/"]}),
+        ),
+    ]);
+    assert!(disjoint_outs.iter().all(|o| o.ok));
+    assert!(
+        peak.load(Ordering::SeqCst) >= 2,
+        "disjoint scoped edit subagents must execute concurrently"
+    );
+    assert!(disjoint_outs[0]
+        .output
+        .contains("mode=edit ro=false steps=32"));
+
+    // 2. Overlapping `scope` edit subagents (`a/` vs `a/sub/`) run sequentially.
+    peak.store(0, Ordering::SeqCst);
+    let (overlap_outs, _) = h.exec_batch(&[
+        tool_call(
+            "spawn_agent",
+            json!({"mode": "edit", "label": "Parent", "task": "Edit a", "scope": ["a/"]}),
+        ),
+        tool_call(
+            "spawn_agent",
+            json!({"mode": "edit", "label": "Child", "task": "Edit a/sub", "scope": ["a/sub/"]}),
+        ),
+    ]);
+    assert!(overlap_outs.iter().all(|o| o.ok));
+    assert_eq!(
+        peak.load(Ordering::SeqCst),
+        1,
+        "overlapping scoped edit subagents must run sequentially"
+    );
+
+    // 2b. Symlink alias pointing to the same directory (`fe_link` -> `frontend`) must also
+    //     run sequentially rather than concurrently.
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(h.ctx.workspace_root.join("frontend")).unwrap();
+        std::os::unix::fs::symlink(
+            h.ctx.workspace_root.join("frontend"),
+            h.ctx.workspace_root.join("fe_link"),
+        )
+        .unwrap();
+        peak.store(0, Ordering::SeqCst);
+        let (alias_outs, _) = h.exec_batch(&[
+            tool_call(
+                "spawn_agent",
+                json!({"mode": "edit", "label": "Link", "task": "Edit via symlink", "scope": ["fe_link/"]}),
+            ),
+            tool_call(
+                "spawn_agent",
+                json!({"mode": "edit", "label": "Real", "task": "Edit real dir", "scope": ["frontend/"]}),
+            ),
+        ]);
+        assert!(alias_outs.iter().all(|o| o.ok));
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            1,
+            "symlink alias and target directory edit scopes must run sequentially"
+        );
+    }
+
+    // 3. `mode: "verify"` runs sequentially with default max_steps=16.
+    peak.store(0, Ordering::SeqCst);
+    let (ver_outs, _) = h.exec_batch(&[
+        tool_call(
+            "spawn_agent",
+            json!({"mode": "verify", "label": "Test", "task": "Run cargo test"}),
+        ),
+        tool_call(
+            "spawn_agent",
+            json!({"mode": "verify", "label": "Lint", "task": "Run clippy"}),
+        ),
+    ]);
+    assert!(ver_outs.iter().all(|o| o.ok));
+    assert_eq!(peak.load(Ordering::SeqCst), 1);
+    assert!(ver_outs[0].output.contains("mode=verify ro=false steps=16"));
+
+    // 4. Non-edit modes reject non-empty `scope`; invalid scopes are rejected in `edit`.
+    let non_edit_scope = h.call_err(
+        "spawn_agent",
+        json!({"mode": "explore", "label": "Bad", "task": "X", "scope": ["src/"]}),
+    );
+    assert!(
+        non_edit_scope
+            .output
+            .contains("only valid when mode=\"edit\""),
+        "{}",
+        non_edit_scope.output
+    );
+    let empty_non_edit = h.call_err(
+        "spawn_agent",
+        json!({"mode": "explore", "label": "Bad", "task": "X", "scope": []}),
+    );
+    assert!(!empty_non_edit.ok, "empty scope must fail closed");
+    for bad_scope in [
+        json!([]),
+        json!([""]),
+        json!(["../outside"]),
+        json!(["/etc/passwd"]),
+        json!(["."]),
+        json!(["/"]),
+        json!([".git/hooks"]),
+        json!([".GIT/hooks"]),
+        json!([".volvox"]),
+        json!([".VOLVOX"]),
+    ] {
+        let err = h.call_err(
+            "spawn_agent",
+            json!({"mode": "edit", "label": "Bad", "task": "X", "scope": bad_scope}),
+        );
+        assert!(!err.ok, "bad scope should be rejected: {}", err.output);
+    }
+
+    // 5. Fail-closed SubagentMode::parse_from_json checks.
+    assert_eq!(SubagentMode::parse_from_json(&json!({})), None);
+    assert_eq!(
+        SubagentMode::parse_from_json(&json!({"mode": "VERIFY"})),
+        None
+    );
+    assert_eq!(SubagentMode::parse_from_json(&json!({"mode": 123})), None);
+    assert_eq!(
+        SubagentMode::parse_from_json(&json!({"mode": "review"})),
+        Some(SubagentMode::Review)
+    );
+    assert_eq!(
+        SubagentMode::parse_from_json(&json!({"mode": "verify"})),
+        Some(SubagentMode::Verify)
     );
 }
 

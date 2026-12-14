@@ -997,6 +997,20 @@ impl SessionOrchestrator {
             (None, None)
         };
 
+        let resolved_parent_model = match model_selection.clone() {
+            Some(mut sel) => {
+                if sel.account_id.trim().is_empty() {
+                    sel.account_id = account_id.clone();
+                }
+                Some(sel)
+            }
+            None => Some(pb::ModelSelection {
+                account_id: account_id.clone(),
+                model: None,
+                thinking: None,
+            }),
+        };
+
         let subagent_runner: Arc<dyn crate::tools::SubagentRunner> = Arc::new(CoreSubagentRunner {
             store: self.store.clone(),
             gate: Arc::clone(&self.interactions),
@@ -1007,7 +1021,7 @@ impl SessionOrchestrator {
             workspace: workspace.clone(),
             session: session.clone(),
             profile: profile.clone(),
-            parent_model: model_selection.clone(),
+            parent_model: resolved_parent_model,
             parent_policy: shared_exec_policy.clone(),
             workspace_root: effective_root.clone(),
             volvoxcode_home: Some(volvoxcode_home.clone()),
@@ -1089,6 +1103,9 @@ impl SessionOrchestrator {
         let exec_policy_clone = shared_exec_policy.clone();
         let cancel_clone = cancel.clone();
         let rt_for_events = runtime.clone();
+        let started_tool_args: Arc<
+            std::sync::Mutex<std::collections::HashMap<(usize, usize), serde_json::Value>>,
+        > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
 
         let events = EventSink::new(move |ev| match ev {
             AgentEvent::ModelChunk { step, text } => {
@@ -1119,6 +1136,7 @@ impl SessionOrchestrator {
                         step: step as u32,
                         block_index: block_index as u32,
                         text,
+                        parent_call_id: None,
                     })),
                 });
             }
@@ -1138,6 +1156,7 @@ impl SessionOrchestrator {
                             step: step as u32,
                             block_index: block_index as u32,
                             bytes: bytes as u64,
+                            parent_call_id: None,
                         },
                     )),
                 });
@@ -1148,6 +1167,9 @@ impl SessionOrchestrator {
                 tool,
                 args,
             } => {
+                if let Ok(mut map) = started_tool_args.lock() {
+                    map.insert((step, index), args.clone());
+                }
                 bus.publish(pb::SessionEvent {
                     session_id: ses_id.clone(),
                     seq: 0,
@@ -1159,6 +1181,7 @@ impl SessionOrchestrator {
                         call_id: format!("s{step}_c{index}"),
                         tool_name: tool,
                         args_json: args.to_string(),
+                        parent_call_id: None,
                     })),
                 });
             }
@@ -1183,6 +1206,7 @@ impl SessionOrchestrator {
                                 OutputStream::Stderr => "stderr".into(),
                             },
                             text,
+                            parent_call_id: None,
                         },
                     )),
                 });
@@ -1190,11 +1214,19 @@ impl SessionOrchestrator {
             AgentEvent::ToolFinished {
                 step,
                 index,
+                tool,
                 ok,
                 output,
                 elapsed_ms,
-                ..
             } => {
+                let args_val = started_tool_args
+                    .lock()
+                    .ok()
+                    .and_then(|mut map| map.remove(&(step, index)))
+                    .unwrap_or(serde_json::Value::Null);
+                let summary = crate::agent::events::summarize_tool_result(
+                    &tool, &args_val, ok, &output, elapsed_ms,
+                );
                 let (output, output_truncated) = truncate_tool_finished_output(&output);
                 bus.publish(pb::SessionEvent {
                     session_id: ses_id.clone(),
@@ -1208,29 +1240,9 @@ impl SessionOrchestrator {
                         output,
                         elapsed_ms,
                         output_truncated,
+                        parent_call_id: None,
+                        summary: Some(summary),
                     })),
-                });
-            }
-            AgentEvent::SubagentProgress {
-                id,
-                label,
-                phase,
-                detail,
-            } => {
-                bus.publish(pb::SessionEvent {
-                    session_id: ses_id.clone(),
-                    seq: 0,
-                    at_ms: now_ms(),
-                    ephemeral: true,
-                    payload: Some(pb::session_event::Payload::SubagentProgress(
-                        pb::SubagentProgress {
-                            run_id: r_id.clone(),
-                            subagent_id: id,
-                            label,
-                            phase,
-                            detail,
-                        },
-                    )),
                 });
             }
             AgentEvent::BrowserStage { stage, detail } => {
@@ -1248,9 +1260,10 @@ impl SessionOrchestrator {
             }
             AgentEvent::ToolApprovalRequested {
                 id: approval_id,
+                step,
                 calls,
+                call_indices,
                 source,
-                ..
             } => {
                 spawn_approval_bridge(
                     &rt_for_events,
@@ -1263,8 +1276,12 @@ impl SessionOrchestrator {
                     &ses_id,
                     &r_id,
                     approval_id,
+                    step,
+                    &call_indices,
                     calls,
                     source,
+                    None,
+                    None,
                     &cancel_clone,
                 );
             }
@@ -1281,10 +1298,9 @@ impl SessionOrchestrator {
             | AgentEvent::StepUsage { .. }
             | AgentEvent::Started { .. }
             | AgentEvent::StepStarted { .. }
+            | AgentEvent::Synthesizing { .. }
             | AgentEvent::ModelResponse { .. }
             | AgentEvent::ToolApprovalResolved { .. }
-            | AgentEvent::SubagentStarted { .. }
-            | AgentEvent::SubagentFinished { .. }
             | AgentEvent::Steered { .. }
             | AgentEvent::Retrying { .. }
             | AgentEvent::Warning { .. }
@@ -1461,23 +1477,29 @@ impl SessionOrchestrator {
             for idx in 0..tool_count {
                 let tc = step.tool_calls.get(idx);
                 let obs = step.observations.get(idx);
-                let (tool_name, args_json, call_id, ok, output, elapsed_ms, cancelled) =
+                let (tool_name, args_val, args_json, call_id, ok, output, elapsed_ms, cancelled) =
                     match (tc, obs) {
-                        (tc, Some(obs)) => (
-                            obs.tool.clone(),
-                            tc.map(|c| c.args.to_string())
-                                .unwrap_or_else(|| "{}".into()),
-                            obs.call_id
-                                .clone()
-                                .or_else(|| tc.and_then(|c| c.call_id.clone()))
-                                .unwrap_or_else(|| format!("s{}_c{idx}", step.step)),
-                            obs.ok,
-                            obs.output.clone(),
-                            obs.elapsed_ms,
-                            false,
-                        ),
+                        (tc, Some(obs)) => {
+                            let val = tc
+                                .map(|c| c.args.clone())
+                                .unwrap_or_else(|| serde_json::json!({}));
+                            (
+                                obs.tool.clone(),
+                                val.clone(),
+                                val.to_string(),
+                                obs.call_id
+                                    .clone()
+                                    .or_else(|| tc.and_then(|c| c.call_id.clone()))
+                                    .unwrap_or_else(|| format!("s{}_c{idx}", step.step)),
+                                obs.ok,
+                                obs.output.clone(),
+                                obs.elapsed_ms,
+                                false,
+                            )
+                        }
                         (Some(tc), None) => (
                             tc.tool.clone(),
+                            tc.args.clone(),
                             tc.args.to_string(),
                             tc.call_id
                                 .clone()
@@ -1489,6 +1511,20 @@ impl SessionOrchestrator {
                         ),
                         (None, None) => continue,
                     };
+                let pb_subagent = obs.and_then(|o| o.subagent_trace.as_deref()).map(|trace| {
+                    crate::core::subagent::build_pb_subagent_trace(trace, &call_id, temporary)
+                });
+                let summary = if cancelled {
+                    Some("cancelled".to_owned())
+                } else if let Some(trace) = obs.and_then(|o| o.subagent_trace.as_deref()) {
+                    Some(crate::agent::events::summarize_subagent_trace(
+                        trace, elapsed_ms,
+                    ))
+                } else {
+                    Some(crate::agent::events::summarize_tool_result(
+                        &tool_name, &args_val, ok, &output, elapsed_ms,
+                    ))
+                };
                 let item = self.store.append_timeline_item(pb::TimelineItem {
                     id: String::new(),
                     session_id: session_id.to_string(),
@@ -1508,6 +1544,8 @@ impl SessionOrchestrator {
                             pruned: false,
                             cancelled,
                             call_index: idx as u32,
+                            subagent: pb_subagent,
+                            summary,
                         },
                     )),
                 })?;
@@ -1686,8 +1724,12 @@ pub(crate) fn spawn_approval_bridge(
     ses_id: &str,
     r_id: &str,
     approval_id: String,
+    step: usize,
+    call_indices: &[usize],
     calls: Vec<crate::agent::ToolCallRequest>,
     source: Option<String>,
+    parent_call_id: Option<String>,
+    subagent_id: Option<String>,
     cancel: &CancelToken,
 ) {
     let ix_gate = Arc::clone(ix_gate);
@@ -1728,8 +1770,13 @@ pub(crate) fn spawn_approval_bridge(
             } else {
                 (pb::EscalationKind::ToolExecution as i32, None)
             };
+            let call_idx = call_indices.get(i).copied().unwrap_or(i);
+            let canonical_call_id = match parent_call_id.as_deref() {
+                Some(p) if !p.is_empty() => format!("{p}/s{step}_c{call_idx}"),
+                _ => c.call_id.unwrap_or_else(|| format!("s{step}_c{call_idx}")),
+            };
             pb::ProposedToolCall {
-                call_id: c.call_id.unwrap_or_else(|| format!("call_{i}")),
+                call_id: canonical_call_id,
                 summary: format!("{} {}", c.tool, c.args),
                 tool_name: c.tool,
                 args_json: c.args.to_string(),
@@ -1749,6 +1796,9 @@ pub(crate) fn spawn_approval_bridge(
         let prompt = pb::interaction::Prompt::ToolApproval(pb::ToolApprovalPrompt {
             calls: proposed,
             source_label: source,
+            parent_call_id,
+            subagent_id,
+            step: step as u32,
         });
         match ix_gate
             .request_and_wait(&ws_id, &ses_id, &r_id, prompt, &cancel_clone)

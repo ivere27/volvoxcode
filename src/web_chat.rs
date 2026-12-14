@@ -461,7 +461,13 @@ impl WebChatTab {
                 return Ok(current);
             }
             if Instant::now() >= next_click {
-                let clicked = self.human_click("new_chat", json!({}))?["ok"] == true;
+                let clicked = {
+                    let input_lock = self.input_lock.clone();
+                    let _input_guard = input_lock
+                        .as_ref()
+                        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+                    self.human_click("new_chat", json!({}))?["ok"] == true
+                };
                 next_click = Instant::now() + Duration::from_millis(jitter_u64(380, 620));
                 if clicked && Instant::now() >= click_deadline {
                     let post_click = Instant::now() + Duration::from_millis(600);
@@ -520,6 +526,7 @@ impl WebChatTab {
             cancel,
             deadline,
             capture_media,
+            None,
             crate::gemini::ReadinessPolicy::default(),
             None,
         )
@@ -534,6 +541,7 @@ impl WebChatTab {
         cancel: CancelToken,
         deadline: Instant,
         capture_media: bool,
+        input_lock: Option<Arc<std::sync::Mutex<()>>>,
         on_stage: &mut dyn FnMut(&str, &str),
     ) -> Result<Self, String> {
         Self::attach_inner(
@@ -545,6 +553,7 @@ impl WebChatTab {
             cancel,
             deadline,
             capture_media,
+            input_lock,
             crate::gemini::ReadinessPolicy::default(),
             Some(on_stage),
         )
@@ -568,6 +577,7 @@ impl WebChatTab {
             cancel,
             deadline,
             capture_media,
+            None,
             crate::gemini::ReadinessPolicy::default(),
             None,
         )
@@ -582,6 +592,7 @@ impl WebChatTab {
         cancel: CancelToken,
         deadline: Instant,
         capture_media: bool,
+        input_lock: Option<Arc<std::sync::Mutex<()>>>,
         on_stage: &mut dyn FnMut(&str, &str),
     ) -> Result<Self, String> {
         Self::attach_inner(
@@ -593,6 +604,7 @@ impl WebChatTab {
             cancel,
             deadline,
             capture_media,
+            input_lock,
             crate::gemini::ReadinessPolicy::default(),
             Some(on_stage),
         )
@@ -608,6 +620,7 @@ impl WebChatTab {
         cancel: CancelToken,
         deadline: Instant,
         capture_media: bool,
+        input_lock: Option<Arc<std::sync::Mutex<()>>>,
         policy: crate::gemini::ReadinessPolicy,
         mut on_stage: Option<crate::gemini::StageCallback<'_>>,
     ) -> Result<Self, String> {
@@ -618,7 +631,7 @@ impl WebChatTab {
             cdp,
             target,
             config,
-            input_lock: None,
+            input_lock,
             cancel,
             deadline,
             network,
@@ -651,6 +664,10 @@ impl WebChatTab {
             return Err("new chat target already contains messages".into());
         }
         if mode != ChatSessionMode::Continue && tab.ready_probe["has_draft"] == true {
+            let input_lock = tab.input_lock.clone();
+            let _input_guard = input_lock
+                .as_ref()
+                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
             let _ = tab.cdp.call(
                 "Emulation.setFocusEmulationEnabled",
                 json!({"enabled": true}),
@@ -666,24 +683,11 @@ impl WebChatTab {
             }
         }
         if mode == ChatSessionMode::TempChat {
-            let ready = Instant::now() + Duration::from_secs(12);
-            while tab.human_click("temporary", json!({}))?["ok"] != true {
-                if Instant::now() >= ready {
-                    return Err("unsupported capability: temporary chat control unavailable".into());
-                }
-                tab.pause_jitter(90, 165)?;
-            }
-            let until = Instant::now() + Duration::from_secs(5);
-            loop {
-                if tab.probe()?["temporary"] == true {
-                    break;
-                }
-                if Instant::now() >= until {
-                    return Err(
-                        "UI contract changed: temporary chat activation not verified".into(),
-                    );
-                }
-                tab.pause_jitter(90, 165)?;
+            if let Some(probed) = crate::gemini::activate_temporary_chat(
+                &mut tab,
+                crate::gemini::TempChatActivationPolicy::default(),
+            )? {
+                tab.ready_probe = probed;
             }
         }
         Ok(tab)
@@ -1898,6 +1902,36 @@ pub fn read_web_usage_with_identity(
     }
 }
 
+impl crate::gemini::TempChatActivationTarget for WebChatTab {
+    fn temp_check(&mut self) -> Result<(), String> {
+        self.check()
+    }
+
+    fn temp_probe(&mut self) -> Result<Value, String> {
+        self.probe()
+    }
+
+    fn temp_human_click(&mut self) -> Result<Value, String> {
+        let input_lock = self.input_lock.clone();
+        let _input_guard = input_lock
+            .as_ref()
+            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        self.human_click("temporary", json!({}))
+    }
+
+    fn temp_dom_click(&mut self) -> Result<Value, String> {
+        let input_lock = self.input_lock.clone();
+        let _input_guard = input_lock
+            .as_ref()
+            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        self.action("temporary", json!({}))
+    }
+
+    fn temp_pause(&mut self) -> Result<(), String> {
+        self.pause_jitter(90, 165)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2004,6 +2038,7 @@ mod tests {
             CancelToken::new(),
             Instant::now() + Duration::from_secs(5),
             false,
+            None,
             crate::gemini::ReadinessPolicy {
                 reload_after: Duration::from_millis(50),
                 warn_after: Duration::from_secs(5),
@@ -2056,6 +2091,7 @@ mod tests {
             CancelToken::new(),
             Instant::now() + Duration::from_millis(900),
             false,
+            None,
             crate::gemini::ReadinessPolicy {
                 reload_after: Duration::from_millis(100),
                 warn_after: Duration::from_millis(250),

@@ -12,7 +12,7 @@ pub mod shell;
 pub mod web;
 
 pub use delegate::{
-    SpawnAgentArgs, SpawnAgentTool, SubagentOutcome, SubagentRequest, SubagentRunner,
+    SpawnAgentArgs, SpawnAgentTool, SubagentMode, SubagentOutcome, SubagentRequest, SubagentRunner,
 };
 pub use interact::{AskUserArgs, AskUserTool, QuestionOptionArg};
 pub use knowledge::{

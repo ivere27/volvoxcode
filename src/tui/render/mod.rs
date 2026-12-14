@@ -528,6 +528,46 @@ impl State {
                 p.selected.hash(&mut h);
                 p.policy.summary().hash(&mut h);
             }
+            Some(Overlay::SubagentRoutes(s)) => {
+                16u8.hash(&mut h);
+                s.selected.hash(&mut h);
+                s.loading_models.hash(&mut h);
+                s.routes.fallback_to_parent.hash(&mut h);
+                for mode in crate::tools::SubagentMode::ALL {
+                    mode.hash(&mut h);
+                    let entry = s.routes.for_mode(mode);
+                    entry.is_some().hash(&mut h);
+                    if let Some(e) = entry {
+                        e.account_id.hash(&mut h);
+                        e.model.hash(&mut h);
+                        e.thinking.hash(&mut h);
+                    }
+                }
+                match &s.step {
+                    crate::tui::features::subagent::SubagentStep::Master => 0u8.hash(&mut h),
+                    crate::tui::features::subagent::SubagentStep::PickAccount {
+                        mode,
+                        selected,
+                    } => {
+                        1u8.hash(&mut h);
+                        mode.as_str().hash(&mut h);
+                        selected.hash(&mut h);
+                    }
+                    crate::tui::features::subagent::SubagentStep::PickModel {
+                        mode,
+                        account_id,
+                        picker,
+                    } => {
+                        2u8.hash(&mut h);
+                        mode.as_str().hash(&mut h);
+                        account_id.hash(&mut h);
+                        picker.selected.hash(&mut h);
+                        if let Some(item) = picker.items.get(picker.selected) {
+                            item.choice.selected.hash(&mut h);
+                        }
+                    }
+                }
+            }
             Some(Overlay::Providers(p)) => {
                 6u8.hash(&mut h);
                 p.selected.hash(&mut h);
@@ -1495,6 +1535,7 @@ mod tests {
                     call_id: "s1_c0".into(),
                     tool_name: "read_file".into(),
                     args_json: json!({"path": "src/lib.rs"}).to_string(),
+                    parent_call_id: None,
                 })),
             }),
             &mut sink,
@@ -1827,6 +1868,7 @@ mod tests {
                     call_id: "s1_c0".into(),
                     tool_name: "read_file".into(),
                     args_json: json!({"path": "src/lib.rs"}).to_string(),
+                    parent_call_id: None,
                 })),
             }),
             &mut sink,

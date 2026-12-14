@@ -67,17 +67,29 @@ pub(crate) fn resolvable_provider_session_id(
     Some(sid)
 }
 
+/// Bridges `ServiceAgentBackend` session lifecycle events to workspace-level lease propagation.
+pub trait ProviderSessionLeaseBridge: Send + Sync {
+    /// Recomputes retained session leases after a session's persisted `provider_session_id` changed.
+    fn on_retained_session_changed(&self);
+    /// Allocates a unique lease token for an in-flight backend instance (e.g. a one-shot subagent).
+    fn register_ephemeral_lease(&self) -> u64;
+    /// Updates (or clears) the local provider session ID held by `lease_id`.
+    fn set_ephemeral_lease(&self, lease_id: u64, local_provider_session_id: Option<String>);
+    /// Releases `lease_id` when the backend instance finishes or drops.
+    fn release_ephemeral_lease(&self, lease_id: u64);
+}
+
 pub fn service_backend_factory(
     service: Arc<Service>,
     providers: Arc<ProviderRegistry>,
 ) -> BackendFactory {
-    service_backend_factory_with_lease_notify(service, providers, None)
+    service_backend_factory_with_lease_bridge(service, providers, None)
 }
 
-pub fn service_backend_factory_with_lease_notify(
+pub fn service_backend_factory_with_lease_bridge(
     service: Arc<Service>,
     providers: Arc<ProviderRegistry>,
-    on_provider_session_changed: Option<Arc<dyn Fn() + Send + Sync>>,
+    lease_bridge: Option<Arc<dyn ProviderSessionLeaseBridge>>,
 ) -> BackendFactory {
     Arc::new(move |spec: &RunBackendSpec| {
         let account_id = spec
@@ -119,8 +131,9 @@ pub fn service_backend_factory_with_lease_notify(
             info.transport == ProviderTransport::Api && info.capabilities.native_tools
         });
 
-        Ok(Box::new(ServiceAgentBackend {
+        let mut backend = ServiceAgentBackend {
             service: Arc::clone(&service),
+            runtime: tokio::runtime::Handle::try_current().ok(),
             session_id: spec.session.id.clone(),
             provider_session_id,
             account_id,
@@ -135,13 +148,18 @@ pub fn service_backend_factory_with_lease_notify(
             step_artifacts: Vec::new(),
             events: EventSink::default(),
             cancel: CancelToken::new(),
-            on_provider_session_changed: on_provider_session_changed.clone(),
-        }))
+            lease_bridge: lease_bridge.clone(),
+            ephemeral_lease_id: None,
+            local_tab_lease_id: None,
+        };
+        backend.sync_ephemeral_lease();
+        Ok(Box::new(backend))
     })
 }
 
 struct ServiceAgentBackend {
     service: Arc<Service>,
+    runtime: Option<tokio::runtime::Handle>,
     session_id: String,
     provider_session_id: Option<String>,
     account_id: String,
@@ -156,15 +174,22 @@ struct ServiceAgentBackend {
     step_artifacts: Vec<String>,
     events: EventSink,
     cancel: CancelToken,
-    on_provider_session_changed: Option<Arc<dyn Fn() + Send + Sync>>,
+    lease_bridge: Option<Arc<dyn ProviderSessionLeaseBridge>>,
+    ephemeral_lease_id: Option<u64>,
+    local_tab_lease_id: Option<crate::tab_pool::LeaseId>,
 }
 
 impl Drop for ServiceAgentBackend {
     fn drop(&mut self) {
+        self.release_ephemeral_leases();
         if self.lifecycle == ProviderSessionLifecycle::OneShotSubagent {
             if let Some(sid) = self.provider_session_id.take() {
                 let service = Arc::clone(&self.service);
-                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                if let Some(rt) = self
+                    .runtime
+                    .clone()
+                    .or_else(|| tokio::runtime::Handle::try_current().ok())
+                {
                     rt.spawn(async move {
                         let _ = service.close_session(&sid).await;
                     });
@@ -175,6 +200,63 @@ impl Drop for ServiceAgentBackend {
 }
 
 impl ServiceAgentBackend {
+    /// Holds an in-flight lease on the current `provider_session_id` in both the local
+    /// `TabPool` (for direct/standalone `Service`) and the workspace `ProviderSessionLeaseBridge`
+    /// (for 2-hop propagation to a remote Provider Host `TabPool`).
+    ///
+    /// This ensures `OneShotSubagent` (and multi-step `/temp` runs) stay `Pinned` in `TabPool`
+    /// while executing local tools between steps instead of being evicted under `worker_tabs`
+    /// contention or reaped after 30s.
+    fn sync_ephemeral_lease(&mut self) {
+        let sid = self
+            .provider_session_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        match sid {
+            Some(sid) => {
+                let local_id = *self
+                    .local_tab_lease_id
+                    .get_or_insert_with(|| self.service.tab_pool.register_client_lease());
+                self.service
+                    .tab_pool
+                    .update_client_lease(local_id, std::iter::once(sid.clone()));
+                if let Some(bridge) = &self.lease_bridge {
+                    let lease_id = *self
+                        .ephemeral_lease_id
+                        .get_or_insert_with(|| bridge.register_ephemeral_lease());
+                    bridge.set_ephemeral_lease(lease_id, Some(sid));
+                }
+            }
+            None => {
+                if let Some(local_id) = self.local_tab_lease_id {
+                    self.service
+                        .tab_pool
+                        .update_client_lease(local_id, std::iter::empty());
+                }
+                if let (Some(bridge), Some(lease_id)) =
+                    (&self.lease_bridge, self.ephemeral_lease_id)
+                {
+                    bridge.set_ephemeral_lease(lease_id, None);
+                }
+            }
+        }
+    }
+
+    fn release_ephemeral_leases(&mut self) {
+        if let Some(local_id) = self.local_tab_lease_id.take() {
+            // Clear the snapshot first so dropping the lease doesn't put a finished
+            // one-shot subagent into 120s DISCONNECT_GRACE.
+            self.service
+                .tab_pool
+                .update_client_lease(local_id, std::iter::empty());
+            self.service.tab_pool.drop_client_lease(local_id);
+        }
+        if let (Some(bridge), Some(lease_id)) = (&self.lease_bridge, self.ephemeral_lease_id.take())
+        {
+            bridge.release_ephemeral_lease(lease_id);
+        }
+    }
     fn maybe_attach_prompt_file(
         &mut self,
         turn_req: &mut TurnRequest,
@@ -291,7 +373,14 @@ impl ServiceAgentBackend {
                         session_id: sid.to_string(),
                     });
                     self.provider_session_id = Some(sid.to_string());
+                    self.sync_ephemeral_lease();
                 }
+            }
+            "remote_session" => {
+                if let Some(sid) = ev.data.get("session_id").and_then(|v| v.as_str()) {
+                    self.provider_session_id = Some(sid.to_string());
+                }
+                self.sync_ephemeral_lease();
             }
             "model_info" => {
                 if let Some(model) = ev.data.get("model").and_then(|v| v.as_str()) {
@@ -377,13 +466,14 @@ impl AgentBackend for ServiceAgentBackend {
     }
     fn reset_session(&mut self) -> Result<(), String> {
         self.provider_session_id = None;
+        self.sync_ephemeral_lease();
         if self.lifecycle == ProviderSessionLifecycle::RetainForSession {
             let _ = self
                 .service
                 .store
                 .set_session_provider_session_id(&self.session_id, None);
-            if let Some(cb) = &self.on_provider_session_changed {
-                cb();
+            if let Some(bridge) = &self.lease_bridge {
+                bridge.on_retained_session_changed();
             }
         }
         Ok(())
@@ -404,6 +494,7 @@ impl AgentBackend for ServiceAgentBackend {
             }],
             compacted_messages: None,
             tools: Vec::new(),
+            tool_choice: crate::domain::ToolChoice::Unspecified,
             is_first_step,
             fallback_prompt: prompt.to_string(),
         };
@@ -451,7 +542,10 @@ impl AgentBackend for ServiceAgentBackend {
                 Vec::new()
             },
             tool_choice: if self.native_tools && !req.tools.is_empty() {
-                crate::domain::ToolChoice::Auto
+                match &req.tool_choice {
+                    crate::domain::ToolChoice::Unspecified => crate::domain::ToolChoice::Auto,
+                    other => other.clone(),
+                }
             } else {
                 crate::domain::ToolChoice::Unspecified
             },
@@ -470,7 +564,11 @@ impl AgentBackend for ServiceAgentBackend {
             self.maybe_attach_prompt_file(&mut turn_req, &req.fallback_prompt)?;
         }
 
-        let rt = tokio::runtime::Handle::current();
+        let rt = self
+            .runtime
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+            .ok_or_else(|| "no active Tokio runtime handle for ServiceAgentBackend".to_string())?;
         let turn_id = rt
             .block_on(self.service.submit_async(turn_req))
             .map_err(|e| e.message)?;
@@ -511,13 +609,14 @@ impl AgentBackend for ServiceAgentBackend {
                     }
                     if !result.session_id.is_empty() {
                         self.provider_session_id = Some(result.session_id.clone());
+                        self.sync_ephemeral_lease();
                         if self.lifecycle == ProviderSessionLifecycle::RetainForSession {
                             let _ = self.service.store.set_session_provider_session_id(
                                 &self.session_id,
                                 Some(&result.session_id),
                             );
-                            if let Some(cb) = &self.on_provider_session_changed {
-                                cb();
+                            if let Some(bridge) = &self.lease_bridge {
+                                bridge.on_retained_session_changed();
                             }
                         }
                     }

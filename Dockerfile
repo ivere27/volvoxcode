@@ -27,7 +27,10 @@ ARG VOLVOXCODE_GIT_HEAD=unknown
 ENV VOLVOXCODE_GIT_HEAD=${VOLVOXCODE_GIT_HEAD}
 ARG VOLVOXCODE_BUILD_CHANNEL=dev
 ENV VOLVOXCODE_BUILD_CHANNEL=${VOLVOXCODE_BUILD_CHANNEL}
-RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git --mount=type=cache,target=/src/target cargo run --locked -q -p xtask -- package --target ${RUST_TARGET}
+ARG BUILD_JOBS=
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git --mount=type=cache,target=/src/target \
+    jobs="${BUILD_JOBS:-$(cpus=$(nproc 2>/dev/null || echo 1); if [ "$cpus" -gt 2 ]; then echo $((cpus - 2)); else echo 1; fi)}"; \
+    cargo run --locked -q -j "$jobs" -p xtask -- package --target ${RUST_TARGET} --jobs "$jobs"
 FROM scratch AS windows-artifacts
 COPY --from=windows-build /src/dist/ /
 

@@ -25,6 +25,8 @@ impl State {
         self.highlights.rev().hash(&mut h);
         self.is_inspector_zoom().hash(&mut h);
         self.inspector_zoom_scroll().hash(&mut h);
+        self.zoom_focus.hash(&mut h);
+        self.zoom_tree_scroll.hash(&mut h);
         self.frame.selection_rev.hash(&mut h);
         (self.frame.selection_target == SelectionTarget::Inspector).hash(&mut h);
         self.frame.inline_inspector_target.hash(&mut h);
@@ -58,9 +60,9 @@ impl State {
         canvas.clear(self.theme.text.into(), self.theme.background.into());
 
         let inner_w = col_len.saturating_sub(1).max(1);
-        let detail = self
-            .tool_blocks
-            .detail_lines(block_id, inner_w, &self.highlights);
+        let detail =
+            self.tool_blocks
+                .detail_lines_with_zoom(block_id, inner_w, &self.highlights, zoom_mode);
         let header_rows: u16 = 1;
         let (body_rows, has_footer) = if vis_len >= 3 {
             (vis_len - 2, true)
@@ -182,7 +184,11 @@ impl State {
                 let right_clean = clip(&right, row_w);
                 let right_w = right_clean.width();
                 let left_hint = clip(
-                    " ←/→ tool · ↑↓/PgUp/PgDn scroll · f follow · Ctrl+O/Esc close",
+                    if self.is_zoom_master_detail() {
+                        " ↑↓ select · Enter/←→ fold · Tab pane · f follow · Ctrl+O/Esc close"
+                    } else {
+                        " ←/→ tool · ↑↓/PgUp/PgDn scroll · f follow · Ctrl+O/Esc close"
+                    },
                     row_w.saturating_sub(right_w + 1),
                 );
                 let left_w = left_hint.width();
@@ -268,17 +274,184 @@ impl State {
         let spinner = self.spinner();
         let scroll_override = zoom_mode.then(|| self.inspector_zoom_scroll());
         let sel_matches = zoom_mode || self.frame.inline_inspector_target.is_none();
-        self.frame.inspector = self.paint_inspector_block(
-            canvas,
-            rect,
-            screen,
-            focused_id,
-            scroll_override,
-            zoom_mode,
-            spinner,
-            sel_matches,
-            hit_map,
-        );
+
+        if zoom_mode && rect.w >= 100 {
+            let tree_w = ((usize::from(rect.w) * 30) / 100).clamp(28, 44) as u16;
+            let tree_rect = Rect::new(rect.x, rect.y, tree_w, rect.h);
+            let div_local_x = tree_w;
+            let detail_local_x = tree_w.saturating_add(1);
+            let detail_w = rect.w.saturating_sub(detail_local_x);
+            let detail_rect = Rect::new(rect.x + detail_local_x, rect.y, detail_w, rect.h);
+
+            hit_map.push_wheel(tree_rect, WheelTarget::ZoomTree);
+            hit_map.push_click(tree_rect, HitAction::FocusZoomTree);
+            hit_map.push_wheel(detail_rect, WheelTarget::Pane(PaneId::Inspector));
+            hit_map.push_click(detail_rect, HitAction::FocusPane(PaneId::Inspector));
+
+            // Paint left Activity Tree
+            {
+                let mut tree_canvas = canvas.sub(Rect::new(0, 0, tree_w, rect.h));
+                tree_canvas.clear(self.theme.text.into(), self.theme.background.into());
+                if let Some(block) = self.tool_blocks.get(focused_id) {
+                    let tw = usize::from(tree_w);
+                    let header_face = if self.zoom_focus == crate::tui::reducer::ZoomFocus::Tree {
+                        Face::ACCENT_BOLD
+                    } else {
+                        Face::MUTED
+                    };
+                    let header = vec![Span {
+                        text: clip(&format!(" Activity Tree ({})", block.items.len()), tw),
+                        face: header_face,
+                    }];
+                    tree_canvas.draw_line_padded(0, 0, &header, &self.theme, false, tree_w);
+
+                    let vis_h = usize::from(rect.h);
+                    let (body_rows, has_footer) = if vis_h >= 3 {
+                        (vis_h - 2, true)
+                    } else if vis_h == 2 {
+                        (1, false)
+                    } else {
+                        (0, false)
+                    };
+
+                    // Build full unlimited tree rows for the focused block.
+                    let paths = block.visible_paths(self.thoughts_config, true);
+                    let selected_row_idx =
+                        paths.iter().position(|&p| p == block.selected).unwrap_or(0);
+                    let max_tree_scroll = paths.len().saturating_sub(body_rows.max(1));
+                    let mut tree_scroll = self.zoom_tree_scroll.min(max_tree_scroll);
+                    if self.zoom_tree_follow_selection && body_rows > 0 {
+                        if selected_row_idx < tree_scroll {
+                            tree_scroll = selected_row_idx;
+                        } else if selected_row_idx >= tree_scroll + body_rows {
+                            tree_scroll = selected_row_idx + 1 - body_rows;
+                        }
+                    }
+                    self.zoom_tree_scroll = tree_scroll;
+
+                    for row_i in 0..body_rows {
+                        let abs_idx = tree_scroll + row_i;
+                        let Some(&path) = paths.get(abs_idx) else {
+                            break;
+                        };
+                        let local_y = 1 + row_i as u16;
+                        let abs_y = rect.y + local_y;
+                        let is_sel = path == block.selected;
+                        let row_line = match path.child {
+                            None => block.items.get(path.item).map(|entry| {
+                                inspector::render_tool_item_row(entry, is_sel, tw, spinner)
+                            }),
+                            Some(cidx) => block
+                                .items
+                                .get(path.item)
+                                .and_then(|e| e.as_tool())
+                                .and_then(|parent| {
+                                    let child = parent.children.get(cidx)?;
+                                    let (vis, _) =
+                                        parent.visible_child_indices(self.thoughts_config, true);
+                                    let is_last = vis.last().copied() == Some(cidx);
+                                    Some(inspector::render_child_item_row(
+                                        child, is_sel, is_last, tw, spinner,
+                                    ))
+                                }),
+                        };
+                        if let Some(line) = row_line {
+                            tree_canvas.draw_line_padded(
+                                0,
+                                local_y,
+                                &line,
+                                &self.theme,
+                                false,
+                                tree_w,
+                            );
+                        }
+                        let row_hit = Rect::new(tree_rect.x, abs_y, tree_w, 1);
+                        match path.child {
+                            None => {
+                                hit_map.push_click(
+                                    row_hit,
+                                    HitAction::SelectToolItem(focused_id, path.item),
+                                );
+                                if block
+                                    .items
+                                    .get(path.item)
+                                    .and_then(|e| e.as_tool())
+                                    .is_some_and(|t| t.is_subagent())
+                                {
+                                    let caret_w = 3u16.min(tree_w);
+                                    hit_map.push_click(
+                                        Rect::new(tree_rect.x, abs_y, caret_w, 1),
+                                        HitAction::ToggleSubagentExpand(focused_id, path.item),
+                                    );
+                                }
+                            }
+                            Some(cidx) => {
+                                hit_map.push_click(
+                                    row_hit,
+                                    HitAction::SelectToolChild(focused_id, path.item, cidx),
+                                );
+                            }
+                        }
+                    }
+
+                    if has_footer {
+                        let footer_y = rect.h.saturating_sub(1);
+                        let hint = vec![Span {
+                            text: clip(" Tab pane · Enter fold", tw),
+                            face: Face::MUTED,
+                        }];
+                        tree_canvas.draw_line_padded(
+                            0,
+                            footer_y,
+                            &hint,
+                            &self.theme,
+                            false,
+                            tree_w,
+                        );
+                    }
+                }
+            }
+
+            // Paint 1-col vertical divider
+            for local_y in 0..rect.h {
+                canvas.draw_str(
+                    div_local_x,
+                    local_y,
+                    "│",
+                    self.theme.subtle.into(),
+                    self.theme.background.into(),
+                    crate::tui::canvas::StyleBits::NONE,
+                );
+            }
+
+            // Paint right Detail pane
+            if detail_w > 0 {
+                let mut detail_canvas = canvas.sub(Rect::new(detail_local_x, 0, detail_w, rect.h));
+                self.frame.inspector = self.paint_inspector_block(
+                    &mut detail_canvas,
+                    detail_rect,
+                    screen,
+                    focused_id,
+                    scroll_override,
+                    zoom_mode,
+                    spinner,
+                    sel_matches,
+                    hit_map,
+                );
+            }
+        } else {
+            self.frame.inspector = self.paint_inspector_block(
+                canvas,
+                rect,
+                screen,
+                focused_id,
+                scroll_override,
+                zoom_mode,
+                spinner,
+                sel_matches,
+                hit_map,
+            );
+        }
         hit_map.end_owner();
         None
     }
@@ -289,9 +462,12 @@ impl State {
         meta: InspectorPaneMeta,
     ) -> Vec<markdown::Line> {
         let inner_w = usize::from(meta.rect.w).saturating_sub(1).max(1);
-        let detail = self
-            .tool_blocks
-            .detail_lines(meta.block_id, inner_w, &self.highlights);
+        let detail = self.tool_blocks.detail_lines_with_zoom(
+            meta.block_id,
+            inner_w,
+            &self.highlights,
+            self.is_inspector_zoom(),
+        );
         (*detail).clone()
     }
 }

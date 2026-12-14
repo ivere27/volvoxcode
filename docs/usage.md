@@ -40,6 +40,7 @@ Common flags: `--agent`, `--yolo`, `--chat`, `--temp`, `-m/--model`, `--thinking
 | `/provider` | Add, edit, test, select, or remove API and web providers |
 | `/account [TARGET\|login\|view\|hide\|refresh\|status\|add\|rename\|remove\|clear-history]` | Switch or manage accounts and their web browser sessions (`1 Account = 1 Chrome Profile = 1 Port`) |
 | `/permissions [readonly\|strict\|default\|all\|rules\|allow\|deny\|rm-allow\|rm-deny]` | Toggle tool packs (`read`, `ast`, `edit`, `shell`, `browser`, `subagent`) and shell allow/deny rules (live mid-turn) |
+| `/subagent` (`/sa`) `[status\|set\|unset\|fallback]` | Open the 4-mode subagent routing matrix (`explore`/`review`/`verify`/`edit`) or bind per-mode accounts/models in `settings.json` |
 | `/thoughts [all\|search\|stats\|display\|retention\|prune]` | Browse, search, configure, or prune Chain-of-Thought records |
 | `/browser COMMAND` | Control external web pages interactively (`/browser help` lists commands) |
 | `/usage [full]` | Show token usage and provider rate/quota status (default updates status bar & toast; `full` prints to transcript) |
@@ -53,7 +54,7 @@ Common flags: `--agent`, `--yolo`, `--chat`, `--temp`, `-m/--model`, `--thinking
 | Esc / Ctrl-C | Cancel active work or selection; Ctrl-C clears an idle draft, then exits on a second press |
 | Tab / Shift-Tab | Complete `/command` or `@[path]` mention / toggle Chat & Agent mode |
 | Alt-Enter / Shift-Enter / Ctrl-J | Insert a newline |
-| Alt-T / Alt-Shift-T / Ctrl-O | Toggle latest thought / toggle global thought display / fullscreen inspector zoom |
+| Alt-T / Alt-Shift-T / Ctrl-O | Toggle latest thought / toggle global thought display / fullscreen inspector zoom (Master-Detail 2-pane Activity Tree + Detail at width ≥ 100; click a subagent row in the bottom bar to jump & expand) |
 | `?` / `!` | Toggle shortcuts panel / alerts panel (when input is empty) |
 
 ## Native Attachments, Hybrid AST Diffs, and Accounts

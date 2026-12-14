@@ -179,6 +179,30 @@ impl State {
                             row_hit_rect,
                             HitAction::SelectToolItem(span.block_id, idx),
                         );
+                        if block
+                            .items
+                            .get(idx)
+                            .and_then(|e| e.as_tool())
+                            .is_some_and(|t| t.is_subagent())
+                        {
+                            let caret_w = 3u16.min(left_w_u16);
+                            hit_map.push_click(
+                                Rect::new(rect.x, abs_y, caret_w, 1),
+                                HitAction::ToggleSubagentExpand(span.block_id, idx),
+                            );
+                        }
+                    }
+                    BlockRowKind::ChildItem(idx, cidx) => {
+                        hit_map.push_click(
+                            row_hit_rect,
+                            HitAction::SelectToolChild(span.block_id, idx, cidx),
+                        );
+                    }
+                    BlockRowKind::ChildOverflow(idx) => {
+                        hit_map.push_click(
+                            row_hit_rect,
+                            HitAction::ExpandSubagentChildren(span.block_id, idx),
+                        );
                     }
                     _ => {}
                 }
@@ -213,20 +237,34 @@ impl State {
                 row_safe_w
             };
 
-            // For visible ToolItem rows, paint live selection marker `›` directly
+            // For visible ToolItem / ChildItem rows, paint live selection marker `›` directly
             // during viewport compositing so moving selection incurs 0 LineCache invalidations.
             let live_item_line: Option<markdown::Line> = if !transcript_sel_active {
-                if let Some((bid, BlockRowKind::ToolItem(idx), _)) = owner {
-                    self.tool_blocks.get(bid).and_then(|block| {
-                        let item = block.items.get(idx)?;
-                        let selected =
-                            idx == block.selected.min(block.items.len().saturating_sub(1));
-                        Some(inspector::render_tool_item_row(
-                            item, selected, col_limit, spinner,
-                        ))
-                    })
-                } else {
-                    None
+                match owner {
+                    Some((bid, BlockRowKind::ToolItem(idx), _)) => {
+                        self.tool_blocks.get(bid).and_then(|block| {
+                            let item = block.items.get(idx)?;
+                            let selected = block.selected == inspector::SelectionPath::item(idx);
+                            Some(inspector::render_tool_item_row(
+                                item, selected, col_limit, spinner,
+                            ))
+                        })
+                    }
+                    Some((bid, BlockRowKind::ChildItem(idx, cidx), _)) => {
+                        self.tool_blocks.get(bid).and_then(|block| {
+                            let parent = block.items.get(idx)?.as_tool()?;
+                            let child = parent.children.get(cidx)?;
+                            let (vis, _) =
+                                parent.visible_child_indices(self.thoughts_config, false);
+                            let is_last = vis.last().copied() == Some(cidx);
+                            let selected =
+                                block.selected == inspector::SelectionPath::child(idx, cidx);
+                            Some(inspector::render_child_item_row(
+                                child, selected, is_last, col_limit, spinner,
+                            ))
+                        })
+                    }
+                    _ => None,
                 }
             } else {
                 None

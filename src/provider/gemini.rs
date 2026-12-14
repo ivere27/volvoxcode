@@ -907,6 +907,7 @@ fn acquire_tab(
             cancel.clone(),
             deadline,
             request.generate_image,
+            input_lock.clone(),
             &mut on_stage,
         )
     } else {
@@ -918,12 +919,12 @@ fn acquire_tab(
             cancel.clone(),
             deadline,
             request.generate_image,
+            input_lock.clone(),
             &mut on_stage,
         )
     }
     .map_err(|e| ServiceError::backend(e, false))?;
     tab.set_control(cancel.clone(), deadline);
-    tab.set_input_lock(input_lock);
     let is_continue = mode == ChatSessionMode::Continue;
     Ok((tab, is_continue, is_continue && same_warm_tab))
 }

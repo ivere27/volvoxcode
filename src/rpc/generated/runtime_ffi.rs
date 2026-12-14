@@ -79,6 +79,22 @@ pub trait PlatformServiceService: synurang_call::Service + 'static {
     ) -> impl synurang_call::ServiceFuture<Result<Empty>>;
 
 
+    fn get_subagent_routes(&self, context: Context,
+
+        request: Empty,
+
+
+    ) -> impl synurang_call::ServiceFuture<Result<SubagentRoutes>>;
+
+
+    fn set_subagent_routes(&self, context: Context,
+
+        request: SubagentRoutes,
+
+
+    ) -> impl synurang_call::ServiceFuture<Result<SubagentRoutes>>;
+
+
 }
 pub fn register_platform_service<S: PlatformServiceService>(instance: &mut Instance, service: Arc<S>) -> Result<()> {
 
@@ -273,6 +289,50 @@ pub fn register_platform_service<S: PlatformServiceService>(instance: &mut Insta
 
 
                     let response = service.revoke_principal(context,
+                        request).await?;
+                    responses.send(response).await
+
+                })
+            })?;
+    }
+
+    {
+        let service = service.clone();
+        instance.register("/volvox.v1.PlatformService/GetSubagentRoutes",
+            false,
+            false,
+            move |context, requests, responses| {
+                let service = service.clone();
+                Box::pin(async move {
+                    let mut requests = requests.typed::<Empty>();
+                    let responses = responses.typed::<SubagentRoutes>();
+
+                    let request = requests.one().await?;
+
+
+                    let response = service.get_subagent_routes(context,
+                        request).await?;
+                    responses.send(response).await
+
+                })
+            })?;
+    }
+
+    {
+        let service = service.clone();
+        instance.register("/volvox.v1.PlatformService/SetSubagentRoutes",
+            false,
+            false,
+            move |context, requests, responses| {
+                let service = service.clone();
+                Box::pin(async move {
+                    let mut requests = requests.typed::<SubagentRoutes>();
+                    let responses = responses.typed::<SubagentRoutes>();
+
+                    let request = requests.one().await?;
+
+
+                    let response = service.set_subagent_routes(context,
                         request).await?;
                     responses.send(response).await
 

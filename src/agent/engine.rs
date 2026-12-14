@@ -129,6 +129,10 @@ impl<B: AgentBackend> CodingAgent<B> {
         ))
     }
 
+    fn build_tool_reminder(&self) -> &'static str {
+        "[TOOL_REMINDER] To call workspace tools, output a single ```json code block: {\"tool_calls\": [{\"tool\": \"<name>\", \"args\": {...}}]}; otherwise reply directly."
+    }
+
     pub fn build_initial_prompt(&self, user_task: &str) -> String {
         if self.registry.is_empty() {
             return user_task.to_string();
@@ -207,6 +211,7 @@ impl<B: AgentBackend> CodingAgent<B> {
         ctx.proxy_uds_path = self.config.proxy_uds_path.clone();
         ctx.proxy_tcp_port = self.config.proxy_tcp_port;
         ctx.live_proxy = self.config.live_proxy.clone();
+        ctx.write_scope = self.config.write_scope.clone();
         let scope = RunScope {
             task,
             start,
@@ -236,7 +241,11 @@ impl<B: AgentBackend> CodingAgent<B> {
             task.to_string()
         } else {
             let base = if self.config.omit_system_prompt {
-                task.to_string()
+                if self.registry.is_empty() {
+                    task.to_string()
+                } else {
+                    format!("{task}\n\n{}", self.build_tool_reminder())
+                }
             } else {
                 self.build_initial_prompt(task)
             };
@@ -392,6 +401,11 @@ impl<B: AgentBackend> CodingAgent<B> {
                     tool_defs.clone()
                 } else {
                     Vec::new()
+                },
+                tool_choice: if native_tools && !tool_defs.is_empty() {
+                    crate::domain::ToolChoice::Auto
+                } else {
+                    crate::domain::ToolChoice::Unspecified
                 },
                 is_first_step: step == 1,
                 fallback_prompt: prompt,
@@ -761,9 +775,10 @@ impl<B: AgentBackend> CodingAgent<B> {
             };
 
             let observations = if exec_indices.len() == calls.len() {
-                self.registry.execute_batch(
+                self.registry.execute_batch_with_call_ids(
                     &calls,
                     scope.ctx,
+                    &|i, _| Some(format!("s{step}_c{i}")),
                     &emit_started,
                     &emit_output,
                     &emit_finished,
@@ -774,9 +789,10 @@ impl<B: AgentBackend> CodingAgent<B> {
                 let exec_outputs = if exec_calls.is_empty() {
                     Vec::new()
                 } else {
-                    self.registry.execute_batch(
+                    self.registry.execute_batch_with_call_ids(
                         &exec_calls,
                         scope.ctx,
+                        &|local_idx, _| Some(format!("s{step}_c{}", exec_indices[local_idx])),
                         &|local_idx, call| emit_started(exec_indices[local_idx], call),
                         &|local_idx, call, stream, text| {
                             emit_output(exec_indices[local_idx], call, stream, text)
@@ -859,7 +875,9 @@ impl<B: AgentBackend> CodingAgent<B> {
                     "\n\n[WARNING] You are repeating the same tool call(s) with the same arguments. Change your approach (re-read the error, inspect other files) or give your final answer.",
                 );
             }
-            feedback.push_str("\n\nNext tool call or final answer:");
+            feedback.push_str(
+                "\n\nNext: output a ```json code block with {\"tool_calls\": [{\"tool\": \"<name>\", \"args\": {...}}]} or give your final answer:",
+            );
             transcript.push_user(feedback.clone(), true);
             outgoing.push(feedback);
 
@@ -938,6 +956,101 @@ impl<B: AgentBackend> CodingAgent<B> {
                 "step budget of {max_steps} exhausted before the model gave a final answer"
             ),
         });
+        if self.config.synthesize_on_max_steps && !control.cancel.is_cancelled() {
+            const GRACE_SYNTHESIS_PROMPT: &str = "[SYSTEM] Step budget reached. Do not emit any tool calls. Synthesize everything discovered or changed so far concisely with exact file:line references and note any remaining unchecked items.";
+            let synth_step = max_steps.saturating_add(1);
+            ev.emit(AgentEvent::Synthesizing { step: synth_step });
+            transcript.push_user(GRACE_SYNTHESIS_PROMPT.to_owned(), false);
+            outgoing.push(GRACE_SYNTHESIS_PROMPT.to_owned());
+            if native_tools || use_structured_chat {
+                let synth_msg = Message::user(GRACE_SYNTHESIS_PROMPT);
+                msg_history.push(synth_msg.clone());
+                outgoing_msgs.push(synth_msg);
+            }
+            let fallback_prompt = if !native_tools && self.config.temp_chat {
+                transcript.render(self.config.context_budget_chars)
+            } else {
+                outgoing.join("\n\n")
+            };
+            let compacted_messages = if native_tools || use_structured_chat {
+                let compacted = msg_history
+                    .compact_for_window(context_window, self.config.context_budget_chars);
+                if compacted || self.config.temp_chat {
+                    Some(msg_history.messages().to_vec())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let synth_request = AgentStepRequest {
+                step: synth_step,
+                messages: if native_tools || use_structured_chat {
+                    outgoing_msgs.clone()
+                } else {
+                    Vec::new()
+                },
+                compacted_messages,
+                // Keep declared tools for native_tools providers (Anthropic requires `tools`
+                // whenever history contains `tool_use`/`tool_result` blocks) and disable calls
+                // via `ToolChoice::None`.
+                tools: if native_tools {
+                    tool_defs.clone()
+                } else {
+                    Vec::new()
+                },
+                tool_choice: if native_tools && !tool_defs.is_empty() {
+                    crate::domain::ToolChoice::None
+                } else {
+                    crate::domain::ToolChoice::Unspecified
+                },
+                is_first_step: false,
+                fallback_prompt,
+            };
+            let mut on_chunk = |chunk: &str| {
+                ev.emit(AgentEvent::ModelChunk {
+                    step: synth_step,
+                    text: chunk.to_string(),
+                })
+            };
+            match self.backend.ask_structured(&synth_request, &mut on_chunk) {
+                Ok(synth_resp) => {
+                    if let Some(u) = &synth_resp.usage {
+                        merge_usage(&mut total_usage, u);
+                    }
+                    let synth_thought = crate::domain::StepThought::from_blocks_and_tokens(
+                        synth_resp.thoughts.clone(),
+                        synth_resp.usage.as_ref().and_then(|u| u.reasoning_tokens),
+                    );
+                    let synth_text = strip_raw_tool_call_blocks(&synth_resp.text);
+                    ev.emit(AgentEvent::ModelResponse {
+                        step: synth_step,
+                        text: synth_text.clone(),
+                    });
+                    if !synth_text.is_empty() {
+                        last_response = synth_text.clone();
+                    } else {
+                        last_response = strip_raw_tool_call_blocks(&last_response);
+                    }
+                    steps.push(record(
+                        synth_step,
+                        synth_text,
+                        synth_thought,
+                        synth_resp.timing,
+                        synth_resp.usage,
+                        vec![],
+                        vec![],
+                        vec!["grace synthesis turn after step budget exhaustion".into()],
+                    ));
+                }
+                Err(err) => {
+                    last_response = strip_raw_tool_call_blocks(&last_response);
+                    ev.emit(AgentEvent::Warning {
+                        message: format!("grace synthesis turn failed: {err}"),
+                    });
+                }
+            }
+        }
         Ok(self.result(
             &scope,
             AgentStatus::MaxSteps,
@@ -1006,6 +1119,49 @@ fn merge_usage(acc: &mut Option<TokenUsage>, step: &TokenUsage) {
     }
 }
 
+/// Strips fenced or standalone raw `{"tool_calls": ...}` JSON blocks from a synthesis turn
+/// so non-native models that ignore the tool-disabled instruction never leak raw JSON.
+pub(crate) fn strip_raw_tool_call_blocks(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if is_raw_tool_calls_json(trimmed) {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("```") {
+        out.push_str(&rest[..start]);
+        let after_fence = &rest[start + 3..];
+        let Some(end_rel) = after_fence.find("```") else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let block = &after_fence[..end_rel];
+        let body = block
+            .split_once('\n')
+            .map(|(_, b)| b.trim())
+            .unwrap_or_else(|| block.trim());
+        if !is_raw_tool_calls_json(body) {
+            out.push_str(&rest[start..start + 3 + end_rel + 3]);
+        }
+        rest = &after_fence[end_rel + 3..];
+    }
+    out.push_str(rest);
+    let cleaned = out.trim();
+    if is_raw_tool_calls_json(cleaned) {
+        String::new()
+    } else {
+        cleaned.to_owned()
+    }
+}
+
+fn is_raw_tool_calls_json(s: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(s)
+        .ok()
+        .and_then(|v| v.as_object().map(|m| m.contains_key("tool_calls")))
+        .unwrap_or(false)
+}
+
 fn rejected_output(call_id: Option<String>, tool: &str, message: &str) -> ToolOutput {
     ToolOutput {
         call_id,
@@ -1014,5 +1170,6 @@ fn rejected_output(call_id: Option<String>, tool: &str, message: &str) -> ToolOu
         output: message.to_string(),
         artifacts: Vec::new(),
         elapsed_ms: 0,
+        subagent_trace: None,
     }
 }

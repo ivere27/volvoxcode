@@ -12,6 +12,7 @@ pub(in crate::tui) mod provider;
 pub(in crate::tui) mod resume;
 pub(in crate::tui) mod session;
 pub(in crate::tui) mod status;
+pub(in crate::tui) mod subagent;
 pub(in crate::tui) mod theme;
 pub(in crate::tui) mod thoughts;
 pub(in crate::tui) mod workspace;
@@ -66,6 +67,7 @@ pub(in crate::tui) const REGISTRY: &[CommandSpec] = &[
     session::SPEC_CLEAR,
     policy::SPEC_PERMISSIONS,
     policy::SPEC_SANDBOX,
+    subagent::SPEC,
     mode::SPEC_PACE,
     mode::SPEC_PROMPTS,
     mode::SPEC_DEBUG,

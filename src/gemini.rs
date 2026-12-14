@@ -253,6 +253,131 @@ impl Default for ReadinessPolicy {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TempChatActivationPolicy {
+    pub(crate) control_ready_timeout: Duration,
+    pub(crate) verify_timeout: Duration,
+    pub(crate) first_retry_after: Duration,
+    pub(crate) retry_interval: Duration,
+}
+
+impl Default for TempChatActivationPolicy {
+    fn default() -> Self {
+        Self {
+            control_ready_timeout: Duration::from_secs(12),
+            verify_timeout: Duration::from_secs(8),
+            first_retry_after: Duration::from_millis(1200),
+            retry_interval: Duration::from_millis(1500),
+        }
+    }
+}
+
+pub(crate) trait TempChatActivationTarget {
+    fn temp_check(&mut self) -> Result<(), String>;
+    fn temp_probe(&mut self) -> Result<Value, String>;
+    fn temp_human_click(&mut self) -> Result<Value, String>;
+    fn temp_dom_click(&mut self) -> Result<Value, String>;
+    fn temp_pause(&mut self) -> Result<(), String>;
+}
+
+pub(crate) fn activate_temporary_chat<T: TempChatActivationTarget>(
+    target: &mut T,
+    policy: TempChatActivationPolicy,
+) -> Result<Option<Value>, String> {
+    let probe_temporary = |t: &mut T| -> Result<Option<Value>, String> {
+        match t.temp_probe() {
+            Ok(v) if v["temporary"] == true => Ok(Some(v)),
+            Ok(_) => Ok(None),
+            Err(err) if is_nav_context_error(&err) => Ok(None),
+            Err(err) => Err(err),
+        }
+    };
+
+    let ready = Instant::now() + policy.control_ready_timeout;
+    loop {
+        target.temp_check()?;
+        if let Some(probed) = probe_temporary(target)? {
+            return Ok(Some(probed));
+        }
+        let clicked = match target.temp_human_click() {
+            Ok(v) => v,
+            Err(err) if is_nav_context_error(&err) => Value::Null,
+            Err(err) => return Err(err),
+        };
+        if clicked["already_active"] == true {
+            return Ok(probe_temporary(target)?);
+        }
+        if clicked["ok"] == true {
+            break;
+        }
+        if Instant::now() >= ready {
+            return Err("unsupported capability: temporary chat control unavailable".into());
+        }
+        target.temp_pause()?;
+    }
+
+    let until = Instant::now() + policy.verify_timeout;
+    let mut next_retry = Instant::now() + policy.first_retry_after;
+    let mut retry_attempt = 0u32;
+    loop {
+        target.temp_check()?;
+        if let Some(probed) = probe_temporary(target)? {
+            return Ok(Some(probed));
+        }
+        let now = Instant::now();
+        if now >= until {
+            return Err("UI contract changed: temporary chat activation not verified".into());
+        }
+        if now >= next_retry {
+            let retried = match if retry_attempt == 0 {
+                target.temp_human_click()
+            } else {
+                target.temp_dom_click()
+            } {
+                Ok(v) => v,
+                Err(err) if is_nav_context_error(&err) => Value::Null,
+                Err(err) => return Err(err),
+            };
+            retry_attempt = retry_attempt.saturating_add(1);
+            next_retry = Instant::now() + policy.retry_interval;
+            if retried["already_active"] == true {
+                return Ok(probe_temporary(target)?);
+            }
+        }
+        target.temp_pause()?;
+    }
+}
+
+impl TempChatActivationTarget for GeminiTab {
+    fn temp_check(&mut self) -> Result<(), String> {
+        self.check()
+    }
+
+    fn temp_probe(&mut self) -> Result<Value, String> {
+        self.probe()
+    }
+
+    fn temp_human_click(&mut self) -> Result<Value, String> {
+        let input_lock = self.input_lock.clone();
+        let _input_guard = input_lock
+            .as_ref()
+            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        self.human_click("temporary", json!({}))
+    }
+
+    fn temp_dom_click(&mut self) -> Result<Value, String> {
+        let input_lock = self.input_lock.clone();
+        let _input_guard = input_lock
+            .as_ref()
+            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        self.action("temporary", json!({}))
+    }
+
+    fn temp_pause(&mut self) -> Result<(), String> {
+        self.pause_jitter(90, 165)
+    }
+}
+
 pub(crate) type StageCallback<'a> = &'a mut dyn FnMut(&str, &str);
 
 pub(crate) struct ReadinessWatch {
@@ -551,6 +676,7 @@ impl GeminiTab {
             cancel,
             deadline,
             capture_media,
+            None,
             ReadinessPolicy::default(),
             None,
         )
@@ -565,6 +691,7 @@ impl GeminiTab {
         cancel: CancelToken,
         deadline: Instant,
         capture_media: bool,
+        input_lock: Option<Arc<Mutex<()>>>,
         on_stage: &mut dyn FnMut(&str, &str),
     ) -> Result<Self, String> {
         Self::attach_inner(
@@ -576,6 +703,7 @@ impl GeminiTab {
             cancel,
             deadline,
             capture_media,
+            input_lock,
             ReadinessPolicy::default(),
             Some(on_stage),
         )
@@ -620,6 +748,7 @@ impl GeminiTab {
             cancel,
             deadline,
             capture_media,
+            None,
             ReadinessPolicy::default(),
             None,
         )
@@ -634,6 +763,7 @@ impl GeminiTab {
         cancel: CancelToken,
         deadline: Instant,
         capture_media: bool,
+        input_lock: Option<Arc<Mutex<()>>>,
         on_stage: &mut dyn FnMut(&str, &str),
     ) -> Result<Self, String> {
         Self::attach_inner(
@@ -645,6 +775,7 @@ impl GeminiTab {
             cancel,
             deadline,
             capture_media,
+            input_lock,
             ReadinessPolicy::default(),
             Some(on_stage),
         )
@@ -792,7 +923,13 @@ impl GeminiTab {
                 return Ok(current);
             }
             if Instant::now() >= next_click {
-                let clicked = self.human_click("new_chat", json!({}))?["ok"] == true;
+                let clicked = {
+                    let input_lock = self.input_lock.clone();
+                    let _input_guard = input_lock
+                        .as_ref()
+                        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+                    self.human_click("new_chat", json!({}))?["ok"] == true
+                };
                 next_click = Instant::now() + Duration::from_millis(jitter_u64(380, 620));
                 if clicked && Instant::now() >= click_deadline {
                     let post_click = Instant::now() + Duration::from_millis(600);
@@ -844,6 +981,7 @@ impl GeminiTab {
         cancel: CancelToken,
         deadline: Instant,
         capture_media: bool,
+        input_lock: Option<Arc<Mutex<()>>>,
         policy: ReadinessPolicy,
         mut on_stage: Option<StageCallback<'_>>,
     ) -> Result<Self, String> {
@@ -856,7 +994,7 @@ impl GeminiTab {
             image_requests: std::collections::HashMap::new(),
             target,
             home_url,
-            input_lock: None,
+            input_lock,
             cancel,
             deadline,
             cursor: None,
@@ -890,6 +1028,10 @@ impl GeminiTab {
             // Gemini can restore a draft into a freshly created /app target.
             // Clear only this newly owned non-empty composer; continuations refuse unexpected drafts.
             // Emulate focus without Page.bringToFront so visible Chrome windows do not steal OS focus.
+            let input_lock = tab.input_lock.clone();
+            let _input_guard = input_lock
+                .as_ref()
+                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
             let _ = tab.cdp.call(
                 "Emulation.setFocusEmulationEnabled",
                 json!({"enabled": true}),
@@ -902,24 +1044,10 @@ impl GeminiTab {
             }
         }
         if mode == ChatSessionMode::TempChat {
-            let ready = Instant::now() + Duration::from_secs(12);
-            while tab.human_click("temporary", json!({}))?["ok"] != true {
-                if Instant::now() >= ready {
-                    return Err("unsupported capability: temporary chat control unavailable".into());
-                }
-                tab.pause_jitter(90, 165)?;
-            }
-            let until = Instant::now() + Duration::from_secs(5);
-            loop {
-                if tab.probe()?["temporary"] == true {
-                    break;
-                }
-                if Instant::now() >= until {
-                    return Err(
-                        "UI contract changed: temporary chat activation not verified".into(),
-                    );
-                }
-                tab.pause_jitter(90, 165)?;
+            if let Some(probed) =
+                activate_temporary_chat(&mut tab, TempChatActivationPolicy::default())?
+            {
+                tab.ready_probe = probed;
             }
         }
         Ok(tab)
@@ -1296,6 +1424,7 @@ mod tests {
             CancelToken::new(),
             Instant::now() + Duration::from_secs(6),
             false,
+            None,
             ReadinessPolicy {
                 reload_after: Duration::from_millis(120),
                 warn_after: Duration::from_secs(5),
@@ -1354,6 +1483,7 @@ mod tests {
             CancelToken::new(),
             Instant::now() + Duration::from_millis(900),
             false,
+            None,
             ReadinessPolicy {
                 reload_after: Duration::from_millis(100),
                 warn_after: Duration::from_millis(250),
@@ -1413,6 +1543,7 @@ mod tests {
             CancelToken::new(),
             Instant::now() + Duration::from_millis(450),
             false,
+            None,
             ReadinessPolicy {
                 reload_after: Duration::from_millis(50),
                 warn_after: Duration::from_secs(5),
@@ -1455,6 +1586,7 @@ mod tests {
             CancelToken::new(),
             Instant::now() + Duration::from_millis(650),
             false,
+            None,
             ReadinessPolicy {
                 reload_after: Duration::from_secs(5),
                 warn_after: Duration::from_millis(180),
@@ -1516,6 +1648,7 @@ mod tests {
             CancelToken::new(),
             Instant::now() + Duration::from_secs(6),
             false,
+            None,
             ReadinessPolicy {
                 reload_after: Duration::from_millis(80),
                 warn_after: Duration::from_secs(5),
@@ -1575,6 +1708,7 @@ mod tests {
             CancelToken::new(),
             Instant::now() + Duration::from_secs(4),
             false,
+            None,
             ReadinessPolicy {
                 reload_after: Duration::from_millis(80),
                 warn_after: Duration::from_secs(5),
@@ -1672,5 +1806,126 @@ mod tests {
         assert_eq!(probed["editor"], true);
         drop(tab);
         server.join();
+    }
+
+    struct FakeTempChatTarget {
+        temporary: bool,
+        control_available: bool,
+        human_clicks: usize,
+        dom_clicks: usize,
+        activate_on_human_click: Option<usize>,
+        activate_on_dom_click: Option<usize>,
+        nav_errors_remaining: usize,
+    }
+
+    impl FakeTempChatTarget {
+        fn new() -> Self {
+            Self {
+                temporary: false,
+                control_available: true,
+                human_clicks: 0,
+                dom_clicks: 0,
+                activate_on_human_click: None,
+                activate_on_dom_click: None,
+                nav_errors_remaining: 0,
+            }
+        }
+    }
+
+    impl TempChatActivationTarget for FakeTempChatTarget {
+        fn temp_check(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn temp_probe(&mut self) -> Result<Value, String> {
+            if self.nav_errors_remaining > 0 {
+                self.nav_errors_remaining -= 1;
+                return Err("Execution context was destroyed.".into());
+            }
+            Ok(json!({ "temporary": self.temporary }))
+        }
+
+        fn temp_human_click(&mut self) -> Result<Value, String> {
+            self.human_clicks += 1;
+            if self.temporary {
+                return Ok(json!({ "ok": true, "already_active": true }));
+            }
+            if !self.control_available {
+                return Ok(json!({ "ok": false }));
+            }
+            if self.activate_on_human_click == Some(self.human_clicks) {
+                self.temporary = true;
+            }
+            Ok(json!({ "ok": true }))
+        }
+
+        fn temp_dom_click(&mut self) -> Result<Value, String> {
+            self.dom_clicks += 1;
+            if self.temporary {
+                return Ok(json!({ "ok": true }));
+            }
+            if !self.control_available {
+                return Ok(json!({ "ok": false }));
+            }
+            if self.activate_on_dom_click == Some(self.dom_clicks) {
+                self.temporary = true;
+            }
+            Ok(json!({ "ok": true }))
+        }
+
+        fn temp_pause(&mut self) -> Result<(), String> {
+            std::thread::sleep(Duration::from_millis(5));
+            Ok(())
+        }
+    }
+
+    fn fast_temp_policy() -> TempChatActivationPolicy {
+        TempChatActivationPolicy {
+            control_ready_timeout: Duration::from_millis(60),
+            verify_timeout: Duration::from_millis(250),
+            first_retry_after: Duration::from_millis(25),
+            retry_interval: Duration::from_millis(25),
+        }
+    }
+
+    #[test]
+    fn temp_chat_activation_retries_human_click_then_falls_back_to_dom_click() {
+        // 1. Already active: succeeds without clicking.
+        let mut already = FakeTempChatTarget::new();
+        already.temporary = true;
+        activate_temporary_chat(&mut already, fast_temp_policy()).unwrap();
+        assert_eq!(already.human_clicks, 0);
+        assert_eq!(already.dom_clicks, 0);
+
+        // 2. First human_click dropped (e.g. concurrent tab focus/hydration race), second succeeds.
+        let mut retry_human = FakeTempChatTarget::new();
+        retry_human.activate_on_human_click = Some(2);
+        activate_temporary_chat(&mut retry_human, fast_temp_policy()).unwrap();
+        assert_eq!(retry_human.human_clicks, 2);
+        assert_eq!(retry_human.dom_clicks, 0);
+
+        // 3. Both CDP human_clicks dropped; DOM click fallback succeeds (even across transient nav errors).
+        let mut dom_fallback = FakeTempChatTarget::new();
+        dom_fallback.activate_on_dom_click = Some(1);
+        dom_fallback.nav_errors_remaining = 2;
+        activate_temporary_chat(&mut dom_fallback, fast_temp_policy()).unwrap();
+        assert_eq!(dom_fallback.human_clicks, 2);
+        assert_eq!(dom_fallback.dom_clicks, 1);
+
+        // 4. Control unavailable: returns unsupported capability error.
+        let mut unavailable = FakeTempChatTarget::new();
+        unavailable.control_available = false;
+        let err = activate_temporary_chat(&mut unavailable, fast_temp_policy()).unwrap_err();
+        assert!(err.contains("temporary chat control unavailable"), "{err}");
+
+        // 5. Control clickable but never activates: returns verification error after retries + DOM fallback.
+        let mut stuck = FakeTempChatTarget::new();
+        let err = activate_temporary_chat(&mut stuck, fast_temp_policy()).unwrap_err();
+        assert!(
+            err.contains("temporary chat activation not verified"),
+            "{err}"
+        );
+        assert_eq!(stuck.human_clicks, 2);
+        assert!(stuck.dom_clicks >= 1);
     }
 }

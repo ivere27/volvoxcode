@@ -753,6 +753,80 @@ impl State {
                     "Policy change ({requested_summary}) rejected by daemon: {error}"
                 ));
             }
+            (RpcTag::SubagentRoutesOpen, Ok(RpcResponse::GetSubagentRoutes(proto))) => {
+                let routes = crate::store::SubagentRoutesConfig::from_proto(proto);
+                self.open_subagent_routes(routes);
+            }
+            (RpcTag::SubagentRoutesStatus, Ok(RpcResponse::GetSubagentRoutes(proto))) => {
+                let routes = crate::store::SubagentRoutesConfig::from_proto(proto);
+                self.log(
+                    &crate::tui::features::subagent::format_subagent_routes_summary(
+                        &routes,
+                        self.daemon.status.as_ref(),
+                    ),
+                );
+            }
+            (RpcTag::SubagentRoutesMutate(mutation), Ok(RpcResponse::GetSubagentRoutes(proto))) => {
+                let routes = crate::store::SubagentRoutesConfig::from_proto(proto);
+                self.apply_subagent_route_mutation(routes, mutation, sink);
+            }
+            (
+                RpcTag::SubagentRoutesSave { seq, announce, .. },
+                Ok(RpcResponse::SetSubagentRoutes(proto)),
+            ) => {
+                let saved = crate::store::SubagentRoutesConfig::from_proto(proto);
+                if seq == self.session.subagent_routes_seq {
+                    if let Some(crate::tui::ui::overlay::Overlay::SubagentRoutes(modal)) =
+                        self.overlay.as_mut()
+                    {
+                        modal.routes = saved;
+                    }
+                }
+                if let Some(msg) = announce {
+                    self.log(&msg);
+                }
+            }
+            (RpcTag::SubagentRoutesSave { seq, previous, .. }, Err(error)) => {
+                if seq == self.session.subagent_routes_seq {
+                    if let Some(crate::tui::ui::overlay::Overlay::SubagentRoutes(modal)) =
+                        self.overlay.as_mut()
+                    {
+                        modal.routes = *previous;
+                    }
+                }
+                self.log_warning(&format!(
+                    "Subagent routing change rejected by daemon: {error}"
+                ));
+            }
+            (
+                RpcTag::SubagentModelCatalog {
+                    seq,
+                    mode,
+                    account_id,
+                },
+                Ok(RpcResponse::GetCatalog(catalog)),
+            ) => {
+                if seq == self.session.subagent_catalog_seq {
+                    self.open_subagent_model_picker(mode, account_id, catalog);
+                }
+            }
+            (
+                RpcTag::SubagentModelCatalog {
+                    seq, account_id, ..
+                },
+                Err(error),
+            ) => {
+                if seq == self.session.subagent_catalog_seq {
+                    if let Some(crate::tui::ui::overlay::Overlay::SubagentRoutes(modal)) =
+                        self.overlay.as_mut()
+                    {
+                        modal.loading_models = false;
+                    }
+                    self.log_warning(&format!(
+                        "Failed to load model catalog for '{account_id}': {error}"
+                    ));
+                }
+            }
             (_, Err(error)) => self.error(&error),
             (_, Ok(_)) => return false,
         }

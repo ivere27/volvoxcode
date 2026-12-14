@@ -37,8 +37,17 @@ fn subagent_dynamic_status_lines_appear_update_and_disappear_on_completion() {
     assert_eq!(state.subagent_rows(26), 2);
     let lines = state.subagent_status_lines(100);
     assert_eq!(lines.len(), 2);
-    assert!(lines[0].contains("worker #1 [Trace auth flow] · starting"));
-    assert!(lines[1].contains("worker #2 [Run RPC contract] · starting"));
+    assert!(
+        lines[0].contains("#1 [Trace auth flow]") && lines[0].contains("Inspect src/auth.rs"),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains("#2 [Run RPC contract]")
+            && lines[1].contains("Inspect tests/rpc_contract.rs"),
+        "{}",
+        lines[1]
+    );
 
     // Progress updates individual worker line in place.
     apply(
@@ -52,7 +61,11 @@ fn subagent_dynamic_status_lines_appear_update_and_disappear_on_completion() {
         ),
     );
     let lines = state.subagent_status_lines(100);
-    assert!(lines[0].contains("worker #1 [Trace auth flow] · step 2 · read_file src/auth.rs"));
+    assert!(
+        lines[0].contains("#1 [Trace auth flow]") && lines[0].contains("read_file src/auth.rs"),
+        "{}",
+        lines[0]
+    );
 
     // When worker #1 finishes, its line is removed immediately and only 1 line remains.
     apply(
@@ -589,7 +602,7 @@ fn inspector_mouse_wheel_click_follow_separation_and_divider_drag_resize() {
     let mut out = Vec::new();
     state.render_frame(&mut out, 120, 24).unwrap();
     let block_id = state.tool_blocks.focused_id().unwrap();
-    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected.item, 1);
     assert!(state.tool_blocks.get(block_id).unwrap().follow_tool);
 
     // 1. Click tool #0 in left list -> selected=0, follow_tool=false.
@@ -608,7 +621,7 @@ fn inspector_mouse_wheel_click_follow_separation_and_divider_drag_resize() {
         },
         &mut NoopSink,
     );
-    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 0);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected.item, 0);
     assert!(!state.tool_blocks.get(block_id).unwrap().follow_tool);
 
     out.clear();
@@ -645,7 +658,7 @@ fn inspector_mouse_wheel_click_follow_separation_and_divider_drag_resize() {
             json!({"pattern": "*.rs"}),
         ),
     );
-    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 0);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected.item, 0);
 
     // Clicking `[▶ Follow]` badge jumps straight back to latest tool #2 and re-enables live Follow!
     out.clear();
@@ -668,7 +681,7 @@ fn inspector_mouse_wheel_click_follow_separation_and_divider_drag_resize() {
         &mut NoopSink,
     );
     assert!(state.tool_blocks.get(block_id).unwrap().follow_tool);
-    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 2);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected.item, 2);
     assert_eq!(
         state.tool_blocks.get(block_id).unwrap().scroll_from_bottom,
         0
@@ -763,7 +776,7 @@ fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
     let mut out = Vec::new();
     state.render_frame(&mut out, 120, 24).unwrap();
     let block_id = state.tool_blocks.focused_id().unwrap();
-    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected.item, 1);
     assert!(state.tool_blocks.get(block_id).unwrap().follow_tool);
 
     // Pressing `→` while already in Live Feed stays pinned in Live Feed.
@@ -774,7 +787,7 @@ fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
     )
     .unwrap();
     assert!(state.tool_blocks.get(block_id).unwrap().follow_tool);
-    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected.item, 1);
 
     // Empty composer `←` from Live Feed steps to the latest (max) tool #1 (follow_tool = false),
     // then another `←` moves to tool #0, and further `←` stays clamped at #0.
@@ -784,7 +797,7 @@ fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
         &mut tx,
     )
     .unwrap();
-    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected.item, 1);
     assert!(!state.tool_blocks.get(block_id).unwrap().follow_tool);
     crate::tui::input_loop::handle_input(
         &mut state,
@@ -792,7 +805,7 @@ fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
         &mut tx,
     )
     .unwrap();
-    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 0);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected.item, 0);
     assert!(!state.tool_blocks.get(block_id).unwrap().follow_tool);
     crate::tui::input_loop::handle_input(
         &mut state,
@@ -800,7 +813,7 @@ fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
         &mut tx,
     )
     .unwrap();
-    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 0);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected.item, 0);
     assert!(!state.tool_blocks.get(block_id).unwrap().follow_tool);
     assert!(state.composer.editor.text.is_empty());
 
@@ -811,7 +824,7 @@ fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
         &mut tx,
     )
     .unwrap();
-    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected.item, 1);
     assert!(!state.tool_blocks.get(block_id).unwrap().follow_tool);
     crate::tui::input_loop::handle_input(
         &mut state,
@@ -820,7 +833,7 @@ fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
     )
     .unwrap();
     assert!(state.tool_blocks.get(block_id).unwrap().follow_tool);
-    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected.item, 1);
     crate::tui::input_loop::handle_input(
         &mut state,
         event::Event::Key(event::KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)),
@@ -828,7 +841,7 @@ fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
     )
     .unwrap();
     assert!(state.tool_blocks.get(block_id).unwrap().follow_tool);
-    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected.item, 1);
 
     // Non-empty composer keeps `←`/`→` purely for cursor movement without altering Inspector.
     state.composer.editor.set("draft".into());
@@ -839,7 +852,7 @@ fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
     )
     .unwrap();
     assert!(state.tool_blocks.get(block_id).unwrap().follow_tool);
-    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected.item, 1);
 
     // Alt+Z is removed (does not open zoom); Ctrl+O opens zoom even while composer has draft text!
     crate::tui::input_loop::handle_input(
@@ -859,7 +872,7 @@ fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
         &mut tx,
     )
     .unwrap();
-    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected.item, 1);
     assert!(!state.tool_blocks.get(block_id).unwrap().follow_tool);
     crate::tui::input_loop::handle_input(
         &mut state,
@@ -867,7 +880,7 @@ fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
         &mut tx,
     )
     .unwrap();
-    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 0);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected.item, 0);
 
     state.render_frame(&mut out, 120, 24).unwrap();
     crate::tui::input_loop::handle_input(
@@ -896,7 +909,7 @@ fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
     )
     .unwrap();
     assert!(state.tool_blocks.get(block_id).unwrap().follow_tool);
-    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected.item, 1);
 
     // Select tool #0 again (Live Feed -> Left (#1) -> Left (#0)) and verify Alt+I toggles Off <-> Inline without losing manual selection.
     crate::tui::input_loop::handle_input(
@@ -905,14 +918,14 @@ fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
         &mut tx,
     )
     .unwrap();
-    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected.item, 1);
     crate::tui::input_loop::handle_input(
         &mut state,
         event::Event::Key(event::KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
         &mut tx,
     )
     .unwrap();
-    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 0);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected.item, 0);
     crate::tui::input_loop::handle_input(
         &mut state,
         event::Event::Key(event::KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT)),
@@ -960,6 +973,13 @@ fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
     .unwrap();
     assert_eq!(state.composer.editor.text, "keep draft");
 
+    // At width=120 (>= 100), Master-Detail Zoom starts with Tree focus; Tab switches to Detail so Up scrolls.
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+        &mut tx,
+    )
+    .unwrap();
     crate::tui::input_loop::handle_input(
         &mut state,
         event::Event::Key(event::KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
@@ -974,7 +994,7 @@ fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
         &mut tx,
     )
     .unwrap();
-    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected.item, 1);
 
     crate::tui::input_loop::handle_input(
         &mut state,
@@ -1021,14 +1041,14 @@ fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
         &mut tx,
     )
     .unwrap();
-    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 1);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected.item, 1);
     crate::tui::input_loop::handle_input(
         &mut state,
         event::Event::Key(event::KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
         &mut tx,
     )
     .unwrap();
-    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected, 0);
+    assert_eq!(state.tool_blocks.get(block_id).unwrap().selected.item, 0);
     out.clear();
     state.render_frame(&mut out, 120, 24).unwrap();
     let painted = *state.frame.blocks.last().unwrap();
@@ -1344,7 +1364,7 @@ fn alt_shift_t_toggles_global_thoughts_display_and_persists() {
 
     let b = state
         .tool_blocks
-        .on_thought_delta(1, 0, "Reasoning line 1", true);
+        .on_thought_delta(1, 0, "Reasoning line 1", None, true);
     state.tool_blocks.finish_active_thought(Some(50));
 
     // Alt+t toggles only the latest thought without changing global display mode
@@ -1418,6 +1438,8 @@ fn run_tracker_forwards_tool_execution_items_and_run_shell_preserves_full_output
                     pruned: false,
                     cancelled: false,
                     call_index: 0,
+                    subagent: None,
+                    summary: None,
                 },
             )),
         })),
@@ -1454,6 +1476,7 @@ fn run_tracker_forwards_tool_execution_items_and_run_shell_preserves_full_output
                 call_id: "s1_c0".into(),
                 stream: "stdout".into(),
                 text: "streaming chunk\n".into(),
+                parent_call_id: None,
             }),
         ),
     );
@@ -1498,6 +1521,7 @@ fn lazy_hydration_emits_concurrent_rpc_handles_stale_session_rollback_and_skips_
             &[
                 RestoredActivity::Tool {
                     timeline_item_id: "ti-1".into(),
+                    call_id: "s1_c0".into(),
                     step: 1,
                     index: 0,
                     tool: "read_file".into(),
@@ -1507,9 +1531,12 @@ fn lazy_hydration_emits_concurrent_rpc_handles_stale_session_rollback_and_skips_
                     output: "a".repeat(160),
                     elapsed_ms: 5,
                     pruned: false,
+                    summary: None,
+                    subagent: None,
                 },
                 RestoredActivity::Tool {
                     timeline_item_id: "ti-2".into(),
+                    call_id: "s1_c1".into(),
                     step: 1,
                     index: 1,
                     tool: "read_file".into(),
@@ -1519,6 +1546,8 @@ fn lazy_hydration_emits_concurrent_rpc_handles_stale_session_rollback_and_skips_
                     output: "b".repeat(160),
                     elapsed_ms: 6,
                     pruned: false,
+                    summary: None,
+                    subagent: None,
                 },
             ],
             AfterTurnPolicy::Fit,
@@ -1533,6 +1562,7 @@ fn lazy_hydration_emits_concurrent_rpc_handles_stale_session_rollback_and_skips_
         .build_from_activities(
             &[RestoredActivity::Tool {
                 timeline_item_id: "ti-perm".into(),
+                call_id: "s1_c0".into(),
                 step: 1,
                 index: 0,
                 tool: "edit_file".into(),
@@ -1542,6 +1572,8 @@ fn lazy_hydration_emits_concurrent_rpc_handles_stale_session_rollback_and_skips_
                 output: String::new(),
                 elapsed_ms: 4,
                 pruned: true,
+                summary: None,
+                subagent: None,
             }],
             AfterTurnPolicy::Fit,
             false,
@@ -1555,6 +1587,7 @@ fn lazy_hydration_emits_concurrent_rpc_handles_stale_session_rollback_and_skips_
         .build_from_activities(
             &[RestoredActivity::Tool {
                 timeline_item_id: "ti-3".into(),
+                call_id: "s1_c0".into(),
                 step: 1,
                 index: 0,
                 tool: "read_file".into(),
@@ -1564,6 +1597,8 @@ fn lazy_hydration_emits_concurrent_rpc_handles_stale_session_rollback_and_skips_
                 output: "c".repeat(180),
                 elapsed_ms: 7,
                 pruned: false,
+                summary: None,
+                subagent: None,
             }],
             AfterTurnPolicy::Fit,
             false,
@@ -1653,6 +1688,8 @@ fn lazy_hydration_emits_concurrent_rpc_handles_stale_session_rollback_and_skips_
                         pruned: false,
                         cancelled: false,
                         call_index: 1,
+                        subagent: None,
+                        summary: None,
                     },
                 )),
             }))),
@@ -1720,6 +1757,8 @@ fn lazy_hydration_emits_concurrent_rpc_handles_stale_session_rollback_and_skips_
                         pruned: false,
                         cancelled: false,
                         call_index: 1,
+                        subagent: None,
+                        summary: None,
                     },
                 )),
             }))),
@@ -1750,6 +1789,7 @@ fn collapsed_pruned_block_hydrates_in_zoom_and_side_modes_and_truncated_rolls_ba
         .build_from_activities(
             &[RestoredActivity::Tool {
                 timeline_item_id: "ti-col".into(),
+                call_id: "s1_c0".into(),
                 step: 1,
                 index: 0,
                 tool: "read_file".into(),
@@ -1759,6 +1799,8 @@ fn collapsed_pruned_block_hydrates_in_zoom_and_side_modes_and_truncated_rolls_ba
                 output: "x".repeat(180),
                 elapsed_ms: 5,
                 pruned: false,
+                summary: None,
+                subagent: None,
             }],
             AfterTurnPolicy::Collapse,
             false,
@@ -1770,6 +1812,7 @@ fn collapsed_pruned_block_hydrates_in_zoom_and_side_modes_and_truncated_rolls_ba
         .build_from_activities(
             &[RestoredActivity::Tool {
                 timeline_item_id: "ti-evict".into(),
+                call_id: "s1_c0".into(),
                 step: 1,
                 index: 0,
                 tool: "read_file".into(),
@@ -1779,6 +1822,8 @@ fn collapsed_pruned_block_hydrates_in_zoom_and_side_modes_and_truncated_rolls_ba
                 output: "y".repeat(180),
                 elapsed_ms: 5,
                 pruned: false,
+                summary: None,
+                subagent: None,
             }],
             AfterTurnPolicy::Fit,
             false,
@@ -1852,9 +1897,18 @@ fn collapsed_pruned_block_hydrates_in_zoom_and_side_modes_and_truncated_rolls_ba
         json!({"path": "big.rs"}),
         false,
     );
-    state2
-        .tool_blocks
-        .on_tool_finished(1, 0, "read_file", true, "partial".into(), true, 10);
+    state2.tool_blocks.on_tool_finished(
+        1,
+        0,
+        "s1_c0",
+        None,
+        "read_file",
+        true,
+        "partial".into(),
+        true,
+        10,
+        None,
+    );
     state2.tool_blocks.attach_timeline_item(
         "ti-trunc".into(),
         &pb::ToolExecutionItem {
@@ -1869,6 +1923,8 @@ fn collapsed_pruned_block_hydrates_in_zoom_and_side_modes_and_truncated_rolls_ba
             pruned: false,
             cancelled: false,
             call_index: 0,
+            subagent: None,
+            summary: None,
         },
     );
     assert_eq!(
@@ -1919,4 +1975,376 @@ fn collapsed_pruned_block_hydrates_in_zoom_and_side_modes_and_truncated_rolls_ba
     // Pressing ← again at boundary 0 retries hydration even though changed == false!
     assert!(!state2.select_prev_next_tool(false, &mut tx2));
     assert!(rx2.try_recv().is_ok());
+}
+
+#[test]
+fn run_tracker_counts_only_top_level_tool_finished_events() {
+    use crate::tui::worker::stream::RunTracker;
+
+    let mut tracker = RunTracker {
+        run_id: Some("run-1".into()),
+        ..Default::default()
+    };
+    let parent_ev = pb::SessionEvent {
+        session_id: "ses-1".into(),
+        seq: 0,
+        at_ms: 1,
+        ephemeral: true,
+        payload: Some(pb::session_event::Payload::ToolFinished(pb::ToolFinished {
+            run_id: "run-1".into(),
+            call_id: "s1_c0".into(),
+            ok: true,
+            output: "ok".into(),
+            elapsed_ms: 10,
+            output_truncated: false,
+            parent_call_id: None,
+            summary: None,
+        })),
+    };
+    let child_ev = pb::SessionEvent {
+        session_id: "ses-1".into(),
+        seq: 0,
+        at_ms: 2,
+        ephemeral: true,
+        payload: Some(pb::session_event::Payload::ToolFinished(pb::ToolFinished {
+            run_id: "run-1".into(),
+            call_id: "s1_c0/s1_c0".into(),
+            ok: true,
+            output: "child ok".into(),
+            elapsed_ms: 5,
+            output_truncated: false,
+            parent_call_id: Some("s1_c0".into()),
+            summary: Some("5 lines".into()),
+        })),
+    };
+    assert_eq!(tracker.observe(&parent_ev), (true, false));
+    assert_eq!(tracker.observe(&child_ev), (true, false));
+    assert_eq!(
+        tracker.tool_finished_count, 1,
+        "child ToolFinished must not inflate top-level tool_finished_count"
+    );
+}
+
+#[test]
+fn subagent_zoom_master_detail_and_status_bar_click_jump() {
+    use crate::tui::hit_map::HitAction;
+    use crate::tui::inspector::SelectionPath;
+    use crate::tui::layout::{InspectorMode, PaneId};
+    use crate::tui::reducer::ZoomFocus;
+
+    let mut state = State::new(PromptOptions::default());
+    apply(
+        &mut state,
+        Update::Started {
+            id: "ses-sub".into(),
+            conversation_id: "ses-sub".into(),
+        },
+    );
+    // Start parent spawn_agent + SubagentStatus + 2 child tools + live output delta
+    apply(
+        &mut state,
+        ev_tool_started(
+            1,
+            "run-1",
+            1,
+            0,
+            "spawn_agent",
+            json!({"mode": "explore", "label": "Trace auth", "task": "Trace auth flow"}),
+        ),
+    );
+    apply(
+        &mut state,
+        ev(
+            2,
+            pb::session_event::Payload::SubagentStatus(pb::SubagentStatus {
+                run_id: "run-1".into(),
+                parent_call_id: "s1_c0".into(),
+                subagent_id: "sub_1".into(),
+                mode: "explore".into(),
+                label: "Trace auth".into(),
+                phase: pb::SubagentPhase::Started as i32,
+                resolved_model: "gemini/flash (low)".into(),
+                current_step: 1,
+                max_steps: 8,
+                detail: None,
+                usage: None,
+                elapsed_ms: 0,
+            }),
+        ),
+    );
+    apply(
+        &mut state,
+        ev(
+            3,
+            pb::session_event::Payload::ToolStarted(pb::ToolStarted {
+                run_id: "run-1".into(),
+                step: 1,
+                call_id: "s1_c0/s1_c0".into(),
+                tool_name: "read_file".into(),
+                args_json: json!({"path": "src/auth.rs"}).to_string(),
+                parent_call_id: Some("s1_c0".into()),
+            }),
+        ),
+    );
+    apply(
+        &mut state,
+        ev(
+            4,
+            pb::session_event::Payload::ToolOutputDelta(pb::ToolOutputDelta {
+                run_id: "run-1".into(),
+                call_id: "s1_c0/s1_c0".into(),
+                stream: "stdout".into(),
+                text: "streaming line 1\n".into(),
+                parent_call_id: Some("s1_c0".into()),
+            }),
+        ),
+    );
+
+    // Bottom subagent bar tracks tool_count and current_tool
+    assert_eq!(state.turn.subagents.len(), 1);
+    assert_eq!(state.turn.subagents[0].tool_count, 1);
+    assert!(state.turn.subagents[0].current_tool.contains("read_file"));
+
+    // Turn InspectorMode::Off, then click bottom Subagents row -> auto-opens Zoom + selects running child!
+    let mut off_cfg = state.layout.inspector;
+    off_cfg.mode = InspectorMode::Off;
+    state.apply_inspector_config(off_cfg, false);
+    let mut out = Vec::new();
+    state.render_frame(&mut out, 120, 32).unwrap();
+    let sub_rect = state
+        .frame
+        .hit_map()
+        .rect_for_action(HitAction::FocusSubagent(0))
+        .expect("bottom subagents row must register FocusSubagent(0)");
+    let (mut tx, _rx) = mpsc::sync_channel(8);
+    state.transcript_mouse(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: sub_rect.x + 1,
+            row: sub_rect.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        },
+        &mut tx,
+    );
+    assert!(
+        state.is_inspector_zoom(),
+        "clicking Subagents row while InspectorMode::Off must auto-open Zoom"
+    );
+    assert!(state.is_zoom_master_detail());
+    let focused_block = state.tool_blocks.focused_block().unwrap();
+    assert_eq!(focused_block.selected, SelectionPath::child(0, 0));
+
+    // Render Zoom at width=120 (>= 100 Master-Detail) and verify Tab switches ZoomFocus Tree <-> Detail
+    state.render_frame(&mut out, 120, 32).unwrap();
+    assert_eq!(state.zoom_focus, ZoomFocus::Tree);
+    state.handle_inspector_zoom_key(
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Tab,
+            crossterm::event::KeyModifiers::NONE,
+        ),
+        false,
+        false,
+        &mut tx,
+    );
+    assert_eq!(state.zoom_focus, ZoomFocus::Detail);
+
+    // Narrow width (< 100) falls back to single-pane zoom
+    state.render_frame(&mut out, 80, 24).unwrap();
+    assert!(!state.is_zoom_master_detail());
+    assert_eq!(state.layout.zoomed_pane, Some(PaneId::Inspector));
+}
+
+#[test]
+fn pruned_subagent_child_selection_hydrates_parent_and_children_in_one_rpc() {
+    use crate::rpc::client::RpcResponse;
+    use crate::session_restore::{RestoredActivity, RestoredSubagentTrace};
+    use crate::tui::inspector::PayloadState;
+    use crate::tui::layout::AfterTurnPolicy;
+    use crate::tui::worker::{Command, RpcTag};
+
+    let mut state = State::new(PromptOptions::default());
+    state.session.conversation_id = Some("ses-sub-hyd".into());
+    state.tool_blocks.set_max_payload_bytes_for_test(200);
+
+    let (b_sub, _) = state
+        .tool_blocks
+        .build_from_activities(
+            &[RestoredActivity::Tool {
+                timeline_item_id: "ti-parent".into(),
+                call_id: "s1_c0".into(),
+                step: 1,
+                index: 0,
+                tool: "spawn_agent".into(),
+                args: json!({"mode": "explore", "label": "Audit", "task": "check"}),
+                ok: true,
+                cancelled: false,
+                output: "parent summary ".repeat(20),
+                elapsed_ms: 100,
+                pruned: false,
+                summary: Some("explore · 1 tool · 100ms".into()),
+                subagent: Some(Box::new(RestoredSubagentTrace {
+                    subagent_id: "sub_1".into(),
+                    mode: "explore".into(),
+                    label: "Audit".into(),
+                    resolved_model: "gemini/flash".into(),
+                    fallback_reason: None,
+                    steps_used: 1,
+                    max_steps: 8,
+                    final_status: "completed".into(),
+                    usage: None,
+                    files_changed: vec![],
+                    children: vec![RestoredActivity::Tool {
+                        timeline_item_id: "ti-parent".into(),
+                        call_id: "s1_c0/s1_c0".into(),
+                        step: 1,
+                        index: 0,
+                        tool: "read_file".into(),
+                        args: json!({"path": "src/lib.rs"}),
+                        ok: true,
+                        cancelled: false,
+                        output: "child body ".repeat(20),
+                        elapsed_ms: 10,
+                        pruned: false,
+                        summary: Some("1 lines".into()),
+                        subagent: None,
+                    }],
+                })),
+            }],
+            AfterTurnPolicy::Fit,
+            false,
+            false,
+        )
+        .unwrap();
+
+    // Evict b_sub by adding another block
+    let (_b2, _) = state
+        .tool_blocks
+        .build_from_activities(
+            &[RestoredActivity::Tool {
+                timeline_item_id: "ti-other".into(),
+                call_id: "s1_c0".into(),
+                step: 1,
+                index: 0,
+                tool: "read_file".into(),
+                args: json!({"path": "other.rs"}),
+                ok: true,
+                cancelled: false,
+                output: "z".repeat(220),
+                elapsed_ms: 5,
+                pruned: false,
+                summary: None,
+                subagent: None,
+            }],
+            AfterTurnPolicy::Fit,
+            false,
+            false,
+        )
+        .unwrap();
+
+    assert_eq!(
+        state.tool_blocks.get(b_sub).unwrap().items[0]
+            .as_tool()
+            .unwrap()
+            .payload_state,
+        PayloadState::Pruned
+    );
+
+    // Select child 0 inside pruned parent -> triggers parent GetTimelineItem RPC!
+    state.tool_blocks.select_child(b_sub, 0, 0);
+    let (mut tx, rx) = mpsc::sync_channel(8);
+    state.maybe_hydrate_selected_tool(&mut tx);
+    let cmd = rx
+        .try_recv()
+        .expect("selecting pruned child must hydrate parent");
+    let Command::Rpc {
+        tag:
+            RpcTag::TimelineItemDetail {
+                session_id,
+                block_id,
+                item_idx,
+                item_id,
+                previous_state,
+            },
+        ..
+    } = cmd
+    else {
+        panic!("expected TimelineItemDetail RPC");
+    };
+    assert_eq!(item_id, "ti-parent");
+
+    // Apply hydrated parent TimelineItem containing full SubagentTrace
+    apply(
+        &mut state,
+        Update::Rpc {
+            tag: RpcTag::TimelineItemDetail {
+                session_id,
+                block_id,
+                item_idx,
+                item_id: item_id.clone(),
+                previous_state,
+            },
+            result: Ok(Box::new(RpcResponse::GetTimelineItem(pb::TimelineItem {
+                id: item_id,
+                session_id: "ses-sub-hyd".into(),
+                seq: 1,
+                run_id: None,
+                created_at_ms: 1,
+                body: Some(pb::timeline_item::Body::ToolExecution(
+                    pb::ToolExecutionItem {
+                        step: 1,
+                        call_id: "s1_c0".into(),
+                        tool_name: "spawn_agent".into(),
+                        args_json: json!({"mode": "explore", "label": "Audit", "task": "check"})
+                            .to_string(),
+                        ok: true,
+                        output: "RESTORED_PARENT_SUMMARY".into(),
+                        artifacts: vec![],
+                        elapsed_ms: 100,
+                        pruned: false,
+                        cancelled: false,
+                        call_index: 0,
+                        summary: Some("explore · 1 tool · 100ms".into()),
+                        subagent: Some(pb::SubagentTrace {
+                            subagent_id: "sub_1".into(),
+                            mode: "explore".into(),
+                            label: "Audit".into(),
+                            resolved_model: "gemini/flash".into(),
+                            fallback_reason: None,
+                            steps_used: 1,
+                            max_steps: 8,
+                            final_status: "completed".into(),
+                            usage: None,
+                            files_changed: vec![],
+                            children: vec![pb::ToolExecutionItem {
+                                step: 1,
+                                call_id: "s1_c0/s1_c0".into(),
+                                tool_name: "read_file".into(),
+                                args_json: json!({"path": "src/lib.rs"}).to_string(),
+                                ok: true,
+                                output: "RESTORED_CHILD_BODY".into(),
+                                artifacts: vec![],
+                                elapsed_ms: 10,
+                                pruned: false,
+                                cancelled: false,
+                                call_index: 0,
+                                subagent: None,
+                                summary: Some("1 lines".into()),
+                            }],
+                            thoughts: vec![],
+                        }),
+                    },
+                )),
+            }))),
+        },
+    );
+
+    let parent = state.tool_blocks.get(b_sub).unwrap().items[0]
+        .as_tool()
+        .unwrap();
+    assert_eq!(parent.payload_state, PayloadState::Loaded);
+    assert_eq!(parent.output.as_deref(), Some("RESTORED_PARENT_SUMMARY"));
+    assert_eq!(
+        parent.children[0].as_tool().unwrap().output.as_deref(),
+        Some("RESTORED_CHILD_BODY")
+    );
 }

@@ -150,7 +150,10 @@ Local stdio MCP servers configured on a workspace default to host-trusted (`sand
 
 ### Authorization & Attenuation Invariants
 - **Remote Principals**: Remote paired devices, API clients, and channel adapters may only **tighten** an inherited `ExecutionPolicy`. Any widening change (expanding `SandboxMode`, `ReadBoundary`, `extra_read/write_paths`, removing `deny_*`, enabling `allow_vcs_metadata_write`, widening network/env/fallback, or requesting `--yolo` / `UNRESTRICTED` / `BYPASS_ALL`) requires `CallerIdentity::LocalOwner` and otherwise fails with `PERMISSION_DENIED`.
-- **Subagents (`spawn_agent`)**: Always monotonically attenuated (`child <= parent`) from the parent run's live `SharedExecutionPolicy` snapshot with `delegate` removed to prevent recursive fan-out; `read_only = true` forces `SandboxMode::ReadOnly`, removes `fs_edit`, clears `extra_write_paths`, sets `shell_mode = OFF`, and disables escalation.
+- **Subagents (`spawn_agent`)**: Always monotonically attenuated (`child <= parent`) from the parent run's live `SharedExecutionPolicy` snapshot with `delegate`, `interact`, and `schedule` removed (depth = 1 fixed; user prompts and triggers remain exclusive to the main agent):
+  - `explore` & `review`: force `SandboxMode::ReadOnly`, remove `fs_edit` and `shell`, exclude `browser_control` and `save_note`, clear `extra_write_paths`, disable VCS metadata writes and escalation, set `shell_mode = OFF` (no host network proxy), and downgrade `BypassAll` to `AutoInSandbox`.
+  - `verify`: removes `fs_edit`, excludes `browser_control` and `save_note`, keeps the parent's sandbox mode, `shell` pack, and host network proxy so test/build suites can write build artifacts without editing source files (and flags any shell-mutated workspace files).
+  - `edit`: inherits the parent's remaining packs, sandbox, and host network proxy (minus `delegate`/`interact`/`schedule`), and when `scope` prefixes are specified, `WorkspaceJail` hard-denies any file writes outside those prefixes.
 
 ---
 

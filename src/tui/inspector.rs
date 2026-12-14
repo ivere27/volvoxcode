@@ -22,8 +22,8 @@ use std::{cell::RefCell, collections::HashMap, path::Path, rc::Rc, sync::Arc, ti
 use unicode_width::UnicodeWidthStr;
 
 pub(super) const MAX_LIVE_BYTES: usize = 64 * 1024;
-pub(super) const MAX_SUBAGENT_LOGS: usize = 64;
-pub(super) const MAX_SUBAGENT_LOG_BYTES: usize = 16 * 1024;
+pub(super) const LIVE_TREE_VISIBLE_CHILDREN: usize = 4;
+const INLINE_EXPANDED_MAX_CHILDREN: usize = 24;
 pub(super) const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 const ITEM_CACHE_MIN_CAP: usize = 128;
 const FEED_PRIOR_MAX_LINES: usize = 40;
@@ -81,14 +81,48 @@ pub(in crate::tui) enum PayloadState {
     PermanentlyPruned,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) struct SelectionPath {
+    pub item: usize,
+    pub child: Option<usize>,
+}
+
+impl SelectionPath {
+    pub(super) const fn item(item: usize) -> Self {
+        Self { item, child: None }
+    }
+
+    pub(super) const fn child(item: usize, child: usize) -> Self {
+        Self {
+            item,
+            child: Some(child),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct SubagentMeta {
+    pub subagent_id: String,
+    pub mode: String,
+    pub label: String,
+    pub resolved_model: String,
+    pub fallback_reason: Option<String>,
+    pub current_step: u32,
+    pub max_steps: u32,
+    pub phase: String,
+    pub detail: Option<String>,
+    pub usage: Option<crate::domain::TokenUsage>,
+    pub files_changed: Vec<String>,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct ToolItem {
     pub step: usize,
     pub index: usize,
+    pub call_id: Option<String>,
     pub timeline_item_id: Option<String>,
     pub approval_id: Option<String>,
     pub source: Option<String>,
-    pub subagent_id: Option<String>,
     pub tool: String,
     pub args: Value,
     pub status: ToolStatus,
@@ -97,10 +131,13 @@ pub(super) struct ToolItem {
     pub live_chunks: Vec<(OutputStream, String)>,
     pub live_bytes: usize,
     pub live_capped: bool,
-    pub subagent_logs: Vec<String>,
-    pub subagent_log_bytes: usize,
     pub output: Option<String>,
     pub ok: Option<bool>,
+    pub summary: Option<String>,
+    pub subagent: Option<SubagentMeta>,
+    pub children: Vec<ActivityItem>,
+    pub expanded: Option<bool>,
+    pub show_all_children: bool,
     pub payload_state: PayloadState,
     pub rev: u64,
 }
@@ -131,10 +168,93 @@ fn json_value_bytes(val: &Value) -> usize {
 
 impl ToolItem {
     fn estimated_payload_bytes(&self) -> usize {
+        let child_bytes: usize = self
+            .children
+            .iter()
+            .map(ActivityItem::estimated_payload_bytes)
+            .sum();
         json_value_bytes(&self.args)
             + self.live_bytes
-            + self.subagent_log_bytes
             + self.output.as_ref().map_or(0, String::len)
+            + child_bytes
+    }
+
+    pub(super) fn is_subagent(&self) -> bool {
+        self.tool == "spawn_agent" || self.subagent.is_some() || !self.children.is_empty()
+    }
+
+    pub(super) fn has_pending_child(&self) -> bool {
+        self.children
+            .iter()
+            .any(|c| c.status() == ToolStatus::Pending)
+    }
+
+    pub(super) fn is_tree_expanded(&self) -> bool {
+        if !self.is_subagent() {
+            return false;
+        }
+        if self.has_pending_child() {
+            return true;
+        }
+        match self.expanded {
+            Some(v) => v,
+            None => self.status == ToolStatus::Running,
+        }
+    }
+
+    /// Returns `(visible_child_indices, hidden_earlier_count)` honoring `/thoughts` visibility
+    /// and the inline 4-item live window (unlimited in `Ctrl+O` Zoom).
+    pub(super) fn visible_child_indices(
+        &self,
+        thoughts_cfg: ThoughtsConfig,
+        zoom_mode: bool,
+    ) -> (Vec<usize>, usize) {
+        let all: Vec<usize> = self
+            .children
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, child)| {
+                if thoughts_cfg.display == ThoughtsDisplayMode::Off && child.is_thought() {
+                    None
+                } else {
+                    Some(idx)
+                }
+            })
+            .collect();
+        if zoom_mode {
+            return (all, 0);
+        }
+        let cap = if self.expanded == Some(true) || self.show_all_children {
+            INLINE_EXPANDED_MAX_CHILDREN
+        } else {
+            LIVE_TREE_VISIBLE_CHILDREN
+        };
+        if all.len() > cap {
+            let hidden = all.len() - cap;
+            (all[hidden..].to_vec(), hidden)
+        } else {
+            (all, 0)
+        }
+    }
+
+    /// Returns `(tool_count, error_count, running_count)` across child tool calls.
+    pub(super) fn child_stats(&self) -> (usize, usize, usize) {
+        let mut tools = 0usize;
+        let mut errs = 0usize;
+        let mut running = 0usize;
+        for child in &self.children {
+            if let Some(t) = child.as_tool() {
+                tools += 1;
+                match t.status {
+                    ToolStatus::Running => running += 1,
+                    ToolStatus::Done(false) | ToolStatus::Rejected | ToolStatus::Cancelled => {
+                        errs += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (tools, errs, running)
     }
 
     pub(super) fn target_summary(&self) -> String {
@@ -285,13 +405,17 @@ impl ToolItem {
                     .map(|d| format!(" {}", clip(d, 24)))
                     .unwrap_or_default()
             }
-            "spawn_agent" => {
-                if args["read_only"].as_bool() == Some(false) {
-                    " (rw)".into()
-                } else {
-                    " (ro)".into()
+            "spawn_agent" => match crate::tools::SubagentMode::parse_from_json(args) {
+                Some(mode) => {
+                    let scope_suffix = format_scope_inline(args);
+                    if scope_suffix.is_empty() {
+                        format!(" ({})", mode.as_str())
+                    } else {
+                        format!(" ({} · {scope_suffix})", mode.as_str())
+                    }
                 }
-            }
+                None => " (invalid)".into(),
+            },
             _ => String::new(),
         }
     }
@@ -336,10 +460,11 @@ impl ToolItem {
         let before = self.estimated_payload_bytes();
         self.live_chunks.clear();
         self.live_bytes = 0;
-        self.subagent_logs.clear();
-        self.subagent_log_bytes = 0;
         self.output = None;
         self.args = compact_args_for_retention(&self.args);
+        for child in &mut self.children {
+            child.prune_heavy_payload();
+        }
         self.payload_state = if self.timeline_item_id.is_some() {
             PayloadState::Pruned
         } else {
@@ -347,6 +472,23 @@ impl ToolItem {
         };
         self.rev = self.rev.wrapping_add(1);
         before.saturating_sub(self.estimated_payload_bytes())
+    }
+}
+
+fn format_scope_inline(args: &Value) -> String {
+    let Some(arr) = args.get("scope").and_then(Value::as_array) else {
+        return String::new();
+    };
+    let entries: Vec<&str> = arr
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if entries.is_empty() {
+        String::new()
+    } else {
+        clip(&entries.join(", "), 28)
     }
 }
 
@@ -361,7 +503,8 @@ fn compact_args_for_retention(args: &Value) -> Value {
         "label",
         "action",
         "id",
-        "read_only",
+        "mode",
+        "scope",
         "replace_all",
         "query",
         "cwd",
@@ -386,6 +529,13 @@ fn compact_args_for_retention(args: &Value) -> Value {
         };
         let compacted = match val {
             Value::String(s) => Value::String(clip_utf8_bytes(s, 256)),
+            Value::Array(arr) if key == "scope" => Value::Array(
+                arr.iter()
+                    .take(16)
+                    .filter_map(Value::as_str)
+                    .map(|s| Value::String(clip_utf8_bytes(s, 128)))
+                    .collect(),
+            ),
             Value::Bool(_) | Value::Number(_) | Value::Null => val.clone(),
             _ => continue,
         };
@@ -530,6 +680,7 @@ impl ThoughtActivity {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub(super) enum ActivityItem {
     Thought(ThoughtActivity),
@@ -626,7 +777,7 @@ impl ActivityItem {
 pub(super) struct ToolBlock {
     pub id: BlockId,
     pub items: Vec<ActivityItem>,
-    pub selected: usize,
+    pub selected: SelectionPath,
     pub follow_tool: bool,
     pub scroll_from_bottom: usize,
     pub active: bool,
@@ -665,7 +816,43 @@ impl ToolBlock {
     }
 
     pub(super) fn selected_item(&self) -> Option<&ActivityItem> {
-        self.items.get(self.selected).or_else(|| self.items.last())
+        self.items
+            .get(self.selected.item)
+            .or_else(|| self.items.last())
+    }
+
+    /// Returns `(parent_item, optional_selected_child)` for the current `SelectionPath`.
+    pub(super) fn selected_entry(&self) -> Option<(&ActivityItem, Option<&ActivityItem>)> {
+        let parent = self.selected_item()?;
+        let child = self
+            .selected
+            .child
+            .and_then(|cidx| parent.as_tool().and_then(|t| t.children.get(cidx)));
+        Some((parent, child))
+    }
+
+    /// Single source of truth for visible tree traversal order (parents + expanded children).
+    pub(super) fn visible_paths(
+        &self,
+        thoughts_cfg: ThoughtsConfig,
+        zoom_mode: bool,
+    ) -> Vec<SelectionPath> {
+        let mut paths = Vec::new();
+        for (idx, entry) in self.items.iter().enumerate() {
+            if thoughts_cfg.display == ThoughtsDisplayMode::Off && entry.is_thought() {
+                continue;
+            }
+            paths.push(SelectionPath::item(idx));
+            if let Some(tool) = entry.as_tool() {
+                if tool.is_tree_expanded() {
+                    let (vis_children, _) = tool.visible_child_indices(thoughts_cfg, zoom_mode);
+                    for cidx in vis_children {
+                        paths.push(SelectionPath::child(idx, cidx));
+                    }
+                }
+            }
+        }
+        paths
     }
 
     pub(super) fn step_range_label(&self) -> String {
@@ -758,6 +945,8 @@ pub(super) enum BlockRowKind {
     CollapsedHeader,
     Header,
     ToolItem(usize),
+    ChildItem(usize, usize),
+    ChildOverflow(usize),
     Preview,
     ApprovalFooter,
     Padding,
@@ -798,10 +987,11 @@ pub(in crate::tui) struct InlineBlockMeta {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DetailCacheKey {
     block_id: BlockId,
-    /// `None` = continuous live feed (`follow_tool && items.len() > 1`); `Some(i)` = single tool `i`.
-    selected: Option<usize>,
+    /// `None` = continuous live feed (`follow_tool && items.len() > 1`); `Some(path)` = single item or child.
+    selected: Option<SelectionPath>,
     item_rev: u64,
     inner_width: usize,
+    zoom_mode: bool,
 }
 
 #[derive(Default)]
@@ -812,7 +1002,7 @@ struct DetailCache {
     lines: Rc<Vec<markdown::Line>>,
 }
 
-type ItemCacheEntry = (u64, usize, u64, bool, Rc<Vec<markdown::Line>>);
+type ItemCacheEntry = (u64, usize, bool, u64, bool, Rc<Vec<markdown::Line>>);
 
 pub(super) struct ToolBlockStore {
     blocks: HashMap<BlockId, ToolBlock>,
@@ -828,9 +1018,9 @@ pub(super) struct ToolBlockStore {
     payload_bytes: usize,
     max_payload_bytes: usize,
     detail_cache: RefCell<DetailCache>,
-    /// Per-item wrapped-lines cache keyed by `(block_id, item_idx) -> (item_rev, width, hl_rev, had_pending, lines)`.
+    /// Per-item wrapped-lines cache keyed by `(block_id, path) -> (item_rev, width, hl_rev, had_pending, lines)`.
     /// Prevents re-wrapping completed earlier tools on every live `tool_output_chunk` in Feed mode.
-    item_detail_cache: RefCell<HashMap<(BlockId, usize), ItemCacheEntry>>,
+    item_detail_cache: RefCell<HashMap<(BlockId, SelectionPath), ItemCacheEntry>>,
     #[cfg(test)]
     detail_cache_hits: Cell<u64>,
     #[cfg(test)]
@@ -922,11 +1112,53 @@ impl ToolBlockStore {
         self.active_block
             .and_then(|id| self.blocks.get(&id))
             .is_some_and(|block| {
-                block
-                    .items
-                    .iter()
-                    .any(|item| item.status() == ToolStatus::Running)
+                block.items.iter().any(|item| {
+                    item.status() == ToolStatus::Running
+                        || item.as_tool().is_some_and(|t| {
+                            t.children.iter().any(|c| c.status() == ToolStatus::Running)
+                        })
+                })
             })
+    }
+
+    fn find_subagent_parent_pos(
+        &self,
+        parent_call_id: &str,
+        subagent_id: Option<&str>,
+    ) -> Option<(BlockId, usize)> {
+        let ids: Vec<BlockId> = self
+            .active_block
+            .into_iter()
+            .chain(self.order.iter().rev().copied())
+            .filter(|id| id.0 >= self.turn_min_block_id)
+            .collect();
+        if !parent_call_id.is_empty() {
+            for &bid in &ids {
+                if let Some(block) = self.blocks.get(&bid) {
+                    if let Some(pos) = block.items.iter().rposition(|entry| {
+                        entry
+                            .as_tool()
+                            .is_some_and(|t| t.call_id.as_deref() == Some(parent_call_id))
+                    }) {
+                        return Some((bid, pos));
+                    }
+                }
+            }
+        }
+        if let Some(sid) = subagent_id.filter(|s| !s.is_empty()) {
+            for &bid in &ids {
+                if let Some(block) = self.blocks.get(&bid) {
+                    if let Some(pos) = block.items.iter().rposition(|entry| {
+                        entry.as_tool().is_some_and(|t| {
+                            t.subagent.as_ref().is_some_and(|m| m.subagent_id == sid)
+                        })
+                    }) {
+                        return Some((bid, pos));
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub(super) fn on_thought_delta(
@@ -934,8 +1166,84 @@ impl ToolBlockStore {
         step: usize,
         block_index: usize,
         text: &str,
+        parent_call_id: Option<&str>,
         follow_default: bool,
     ) -> BlockId {
+        if let Some(pcid) = parent_call_id.filter(|s| !s.is_empty()) {
+            if let Some((block_id, parent_pos)) = self.find_subagent_parent_pos(pcid, None) {
+                let mut added_bytes = 0usize;
+                let mut grew_layout = false;
+                if let Some(block) = self.blocks.get_mut(&block_id) {
+                    if let Some(parent) = block.items[parent_pos].as_tool_mut() {
+                        let cpos = parent
+                            .children
+                            .iter()
+                            .rposition(|item| {
+                                item.as_thought().is_some_and(|t| {
+                                    t.step == step && t.status == ToolStatus::Running
+                                })
+                            })
+                            .unwrap_or_else(|| {
+                                grew_layout = true;
+                                parent.children.push(ActivityItem::Thought(ThoughtActivity {
+                                    step,
+                                    status: ToolStatus::Running,
+                                    availability: ThoughtStatus::Available,
+                                    started_at: Some(Instant::now()),
+                                    elapsed_ms: None,
+                                    blocks: Vec::new(),
+                                    plain_chars: 0,
+                                    redacted_count: 0,
+                                    redacted_bytes: 0,
+                                    tokens: None,
+                                    live_bytes: 0,
+                                    live_capped: false,
+                                    rev: 1,
+                                }));
+                                parent.children.len() - 1
+                            });
+                        if let Some(thought) = parent.children[cpos].as_thought_mut() {
+                            thought.plain_chars = thought
+                                .plain_chars
+                                .saturating_add(text.chars().count() as u64);
+                            if thought.live_bytes < MAX_LIVE_BYTES {
+                                let remaining = MAX_LIVE_BYTES - thought.live_bytes;
+                                let slice = if text.len() <= remaining {
+                                    text.to_owned()
+                                } else {
+                                    thought.live_capped = true;
+                                    clip_utf8_bytes(text, remaining)
+                                };
+                                if !slice.is_empty() {
+                                    added_bytes = slice.len();
+                                    thought.live_bytes += slice.len();
+                                    let _ = block_index;
+                                    match thought.blocks.last_mut() {
+                                        Some(ThoughtBlock::Plain { text: existing, .. }) => {
+                                            existing.push_str(&slice);
+                                        }
+                                        _ => {
+                                            thought.blocks.push(ThoughtBlock::plain(slice));
+                                        }
+                                    }
+                                }
+                            } else {
+                                thought.live_capped = true;
+                            }
+                            thought.rev = thought.rev.wrapping_add(1);
+                        }
+                        parent.rev = parent.rev.wrapping_add(1);
+                    }
+                }
+                self.payload_bytes = self.payload_bytes.saturating_add(added_bytes);
+                if grew_layout && Some(block_id) != self.active_block {
+                    self.layout_rev = self.layout_rev.wrapping_add(1);
+                }
+                self.content_rev = self.content_rev.wrapping_add(1);
+                self.enforce_payload_budget(None);
+                return block_id;
+            }
+        }
         let block_id = self.ensure_active_block(follow_default);
         let mut added_bytes = 0usize;
         if let Some(block) = self.blocks.get_mut(&block_id) {
@@ -995,7 +1303,7 @@ impl ToolBlockStore {
                 thought.rev = thought.rev.wrapping_add(1);
             }
             if block.follow_tool {
-                block.selected = pos;
+                block.selected = SelectionPath::item(pos);
                 block.scroll_from_bottom = 0;
             }
         }
@@ -1013,8 +1321,60 @@ impl ToolBlockStore {
         step: usize,
         _block_index: usize,
         bytes: usize,
+        parent_call_id: Option<&str>,
         follow_default: bool,
     ) -> BlockId {
+        if let Some(pcid) = parent_call_id.filter(|s| !s.is_empty()) {
+            if let Some((block_id, parent_pos)) = self.find_subagent_parent_pos(pcid, None) {
+                let mut grew_layout = false;
+                if let Some(block) = self.blocks.get_mut(&block_id) {
+                    if let Some(parent) = block.items[parent_pos].as_tool_mut() {
+                        let cpos = parent
+                            .children
+                            .iter()
+                            .rposition(|item| {
+                                item.as_thought().is_some_and(|t| {
+                                    t.step == step && t.status == ToolStatus::Running
+                                })
+                            })
+                            .unwrap_or_else(|| {
+                                grew_layout = true;
+                                parent.children.push(ActivityItem::Thought(ThoughtActivity {
+                                    step,
+                                    status: ToolStatus::Running,
+                                    availability: ThoughtStatus::Available,
+                                    started_at: Some(Instant::now()),
+                                    elapsed_ms: None,
+                                    blocks: Vec::new(),
+                                    plain_chars: 0,
+                                    redacted_count: 0,
+                                    redacted_bytes: 0,
+                                    tokens: None,
+                                    live_bytes: 0,
+                                    live_capped: false,
+                                    rev: 1,
+                                }));
+                                parent.children.len() - 1
+                            });
+                        if let Some(thought) = parent.children[cpos].as_thought_mut() {
+                            thought.redacted_count = thought.redacted_count.saturating_add(1);
+                            thought.redacted_bytes =
+                                thought.redacted_bytes.saturating_add(bytes as u64);
+                            thought.blocks.push(ThoughtBlock::Redacted {
+                                data: format!("({bytes} bytes encrypted by provider)"),
+                            });
+                            thought.rev = thought.rev.wrapping_add(1);
+                        }
+                        parent.rev = parent.rev.wrapping_add(1);
+                    }
+                }
+                if grew_layout && Some(block_id) != self.active_block {
+                    self.layout_rev = self.layout_rev.wrapping_add(1);
+                }
+                self.content_rev = self.content_rev.wrapping_add(1);
+                return block_id;
+            }
+        }
         let block_id = self.ensure_active_block(follow_default);
         if let Some(block) = self.blocks.get_mut(&block_id) {
             let pos = block
@@ -1051,7 +1411,7 @@ impl ToolBlockStore {
                 thought.rev = thought.rev.wrapping_add(1);
             }
             if block.follow_tool {
-                block.selected = pos;
+                block.selected = SelectionPath::item(pos);
                 block.scroll_from_bottom = 0;
             }
         }
@@ -1178,7 +1538,7 @@ impl ToolBlockStore {
         let block = ToolBlock {
             id,
             items: Vec::new(),
-            selected: 0,
+            selected: SelectionPath::default(),
             follow_tool: follow_default,
             scroll_from_bottom: 0,
             active: true,
@@ -1197,6 +1557,7 @@ impl ToolBlockStore {
         id
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn on_approval_requested(
         &mut self,
         approval_id: String,
@@ -1204,8 +1565,66 @@ impl ToolBlockStore {
         calls: &[Value],
         call_indices: &[usize],
         source: Option<String>,
+        parent_call_id: Option<&str>,
         follow_default: bool,
     ) -> BlockId {
+        if let Some(pcid) = parent_call_id.filter(|s| !s.is_empty()) {
+            if let Some((block_id, parent_pos)) = self.find_subagent_parent_pos(pcid, None) {
+                let mut added_bytes = 0usize;
+                if let Some(block) = self.blocks.get_mut(&block_id) {
+                    if let Some(parent) = block.items[parent_pos].as_tool_mut() {
+                        let first_new = parent.children.len();
+                        for (i, call) in calls.iter().enumerate() {
+                            let tool = call["tool"].as_str().unwrap_or("tool").to_owned();
+                            let args = call["args"].clone();
+                            let index = call_indices.get(i).copied().unwrap_or(i);
+                            let item = ToolItem {
+                                step,
+                                index,
+                                call_id: Some(format!("{pcid}/s{step}_c{index}")),
+                                timeline_item_id: None,
+                                approval_id: Some(approval_id.clone()),
+                                source: source.clone(),
+                                tool,
+                                args,
+                                status: ToolStatus::Pending,
+                                started_at: None,
+                                elapsed_ms: None,
+                                live_chunks: Vec::new(),
+                                live_bytes: 0,
+                                live_capped: false,
+                                output: None,
+                                ok: None,
+                                summary: None,
+                                subagent: None,
+                                children: Vec::new(),
+                                expanded: None,
+                                show_all_children: false,
+                                payload_state: PayloadState::Loaded,
+                                rev: 1,
+                            };
+                            added_bytes =
+                                added_bytes.saturating_add(item.estimated_payload_bytes());
+                            parent.children.push(ActivityItem::Tool(item));
+                        }
+                        parent.rev = parent.rev.wrapping_add(1);
+                        if block.follow_tool && !calls.is_empty() {
+                            block.selected = SelectionPath::child(parent_pos, first_new);
+                            block.scroll_from_bottom = 0;
+                        }
+                    }
+                }
+                self.payload_bytes = self.payload_bytes.saturating_add(added_bytes);
+                if follow_default || self.focused.is_none() {
+                    self.focused = Some(block_id);
+                }
+                if Some(block_id) != self.active_block {
+                    self.layout_rev = self.layout_rev.wrapping_add(1);
+                }
+                self.content_rev = self.content_rev.wrapping_add(1);
+                return block_id;
+            }
+        }
         let block_id = self.ensure_active_block(follow_default);
         let mut added_bytes = 0usize;
         if let Some(block) = self.blocks.get_mut(&block_id) {
@@ -1217,10 +1636,10 @@ impl ToolBlockStore {
                 let item = ToolItem {
                     step,
                     index,
+                    call_id: Some(format!("s{step}_c{index}")),
                     timeline_item_id: None,
                     approval_id: Some(approval_id.clone()),
                     source: source.clone(),
-                    subagent_id: None,
                     tool,
                     args,
                     status: ToolStatus::Pending,
@@ -1229,10 +1648,13 @@ impl ToolBlockStore {
                     live_chunks: Vec::new(),
                     live_bytes: 0,
                     live_capped: false,
-                    subagent_logs: Vec::new(),
-                    subagent_log_bytes: 0,
                     output: None,
                     ok: None,
+                    summary: None,
+                    subagent: None,
+                    children: Vec::new(),
+                    expanded: None,
+                    show_all_children: false,
                     payload_state: PayloadState::Loaded,
                     rev: 1,
                 };
@@ -1240,7 +1662,7 @@ impl ToolBlockStore {
                 block.items.push(ActivityItem::Tool(item));
             }
             if block.follow_tool && !calls.is_empty() {
-                block.selected = first_new;
+                block.selected = SelectionPath::item(first_new);
                 block.scroll_from_bottom = 0;
             }
         }
@@ -1278,14 +1700,27 @@ impl ToolBlockStore {
                         item.ok = Some(false);
                         item.rev = item.rev.wrapping_add(1);
                         changed = true;
-                    } else if item.source.is_some() {
-                        // Subagent ToolStarted/ToolFinished are not forwarded to parent;
-                        // mark approved subagent items Done(true) so they never stick Pending.
-                        item.status = ToolStatus::Done(true);
-                        item.ok = Some(true);
-                        item.rev = item.rev.wrapping_add(1);
-                        changed = true;
                     }
+                }
+                let mut child_changed = false;
+                for child in &mut item.children {
+                    if let Some(ct) = child.as_tool_mut() {
+                        if ct.approval_id.as_deref() == Some(approval_id)
+                            && ct.status == ToolStatus::Pending
+                        {
+                            block_hit = true;
+                            if !approved {
+                                ct.status = ToolStatus::Rejected;
+                                ct.ok = Some(false);
+                                ct.rev = ct.rev.wrapping_add(1);
+                                child_changed = true;
+                            }
+                        }
+                    }
+                }
+                if child_changed {
+                    item.rev = item.rev.wrapping_add(1);
+                    changed = true;
                 }
             }
             if block_hit {
@@ -1303,6 +1738,7 @@ impl ToolBlockStore {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn on_tool_started(
         &mut self,
         step: usize,
@@ -1311,6 +1747,131 @@ impl ToolBlockStore {
         args: Value,
         follow_default: bool,
     ) -> BlockId {
+        self.on_tool_started_with_call_id(
+            step,
+            index,
+            Some(format!("s{step}_c{index}")),
+            None,
+            tool,
+            args,
+            follow_default,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn on_tool_started_with_call_id(
+        &mut self,
+        step: usize,
+        index: usize,
+        call_id: Option<String>,
+        parent_call_id: Option<&str>,
+        tool: String,
+        args: Value,
+        follow_default: bool,
+    ) -> BlockId {
+        if let Some(pcid) = parent_call_id.filter(|s| !s.is_empty()) {
+            if let Some((block_id, parent_pos)) = self.find_subagent_parent_pos(pcid, None) {
+                let child_cid = call_id
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| Some(format!("{pcid}/s{step}_c{index}")));
+                let mut added_bytes = 0usize;
+                let mut sub_bytes = 0usize;
+                let mut grew_layout = false;
+                if let Some(block) = self.blocks.get_mut(&block_id) {
+                    if let Some(parent) = block.items[parent_pos].as_tool_mut() {
+                        // Finish any active running child thought in this subagent.
+                        for ch in &mut parent.children {
+                            if let Some(th) = ch.as_thought_mut() {
+                                if th.status == ToolStatus::Running {
+                                    th.status = ToolStatus::Done(true);
+                                    th.elapsed_ms = th
+                                        .started_at
+                                        .map(|s| s.elapsed().as_millis() as u64)
+                                        .or(th.elapsed_ms);
+                                    th.rev = th.rev.wrapping_add(1);
+                                }
+                            }
+                        }
+                        let matched_pos = parent
+                            .children
+                            .iter()
+                            .position(|entry| {
+                                entry.as_tool().is_some_and(|item| {
+                                    item.status == ToolStatus::Pending
+                                        && ((child_cid.is_some() && item.call_id == child_cid)
+                                            || (item.step == step && item.index == index))
+                                })
+                            })
+                            .or_else(|| {
+                                parent.children.iter().position(|entry| {
+                                    entry.as_tool().is_some_and(|item| {
+                                        item.status == ToolStatus::Pending
+                                            && item.step == step
+                                            && item.tool == tool
+                                            && item.args == args
+                                    })
+                                })
+                            });
+                        if let Some(cpos) = matched_pos {
+                            let item = parent.children[cpos].as_tool_mut().expect("matched child");
+                            sub_bytes = item.estimated_payload_bytes();
+                            item.call_id = child_cid;
+                            item.status = ToolStatus::Running;
+                            item.started_at = Some(Instant::now());
+                            item.args = args;
+                            item.rev = item.rev.wrapping_add(1);
+                            added_bytes = item.estimated_payload_bytes();
+                        } else {
+                            grew_layout = true;
+                            let item = ToolItem {
+                                step,
+                                index,
+                                call_id: child_cid,
+                                timeline_item_id: None,
+                                approval_id: None,
+                                source: None,
+                                tool,
+                                args,
+                                status: ToolStatus::Running,
+                                started_at: Some(Instant::now()),
+                                elapsed_ms: None,
+                                live_chunks: Vec::new(),
+                                live_bytes: 0,
+                                live_capped: false,
+                                output: None,
+                                ok: None,
+                                summary: None,
+                                subagent: None,
+                                children: Vec::new(),
+                                expanded: None,
+                                show_all_children: false,
+                                payload_state: PayloadState::Loaded,
+                                rev: 1,
+                            };
+                            added_bytes = item.estimated_payload_bytes();
+                            parent.children.push(ActivityItem::Tool(item));
+                        }
+                        parent.rev = parent.rev.wrapping_add(1);
+                        if block.follow_tool {
+                            block.selected = SelectionPath::item(parent_pos);
+                            block.scroll_from_bottom = 0;
+                        }
+                    }
+                }
+                self.payload_bytes = self
+                    .payload_bytes
+                    .saturating_sub(sub_bytes)
+                    .saturating_add(added_bytes);
+                if grew_layout && Some(block_id) != self.active_block {
+                    self.layout_rev = self.layout_rev.wrapping_add(1);
+                }
+                self.content_rev = self.content_rev.wrapping_add(1);
+                return block_id;
+            }
+        }
+        let call_id = call_id
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some(format!("s{step}_c{index}")));
         self.finish_active_thought(None);
         let block_id = self.ensure_active_block(follow_default);
         let mut added_bytes = 0usize;
@@ -1341,6 +1902,7 @@ impl ToolBlockStore {
             let pos = if let Some(pos) = matched_pos {
                 let item = block.items[pos].as_tool_mut().expect("matched tool");
                 sub_bytes = item.estimated_payload_bytes();
+                item.call_id = call_id;
                 item.status = ToolStatus::Running;
                 item.started_at = Some(Instant::now());
                 item.args = args;
@@ -1351,10 +1913,10 @@ impl ToolBlockStore {
                 let item = ToolItem {
                     step,
                     index,
+                    call_id,
                     timeline_item_id: None,
                     approval_id: None,
                     source: None,
-                    subagent_id: None,
                     tool,
                     args,
                     status: ToolStatus::Running,
@@ -1363,10 +1925,13 @@ impl ToolBlockStore {
                     live_chunks: Vec::new(),
                     live_bytes: 0,
                     live_capped: false,
-                    subagent_logs: Vec::new(),
-                    subagent_log_bytes: 0,
                     output: None,
                     ok: None,
+                    summary: None,
+                    subagent: None,
+                    children: Vec::new(),
+                    expanded: None,
+                    show_all_children: false,
                     payload_state: PayloadState::Loaded,
                     rev: 1,
                 };
@@ -1375,7 +1940,7 @@ impl ToolBlockStore {
                 block.items.len() - 1
             };
             if block.follow_tool {
-                block.selected = pos;
+                block.selected = SelectionPath::item(pos);
                 block.scroll_from_bottom = 0;
             }
         }
@@ -1394,11 +1959,49 @@ impl ToolBlockStore {
         &mut self,
         step: usize,
         index: usize,
+        call_id: &str,
+        parent_call_id: Option<&str>,
         stream: OutputStream,
         text: &str,
     ) {
         if text.is_empty() {
             return;
+        }
+        if let Some(pcid) = parent_call_id.filter(|s| !s.is_empty()) {
+            if let Some((block_id, parent_pos)) = self.find_subagent_parent_pos(pcid, None) {
+                let mut added_bytes = 0usize;
+                if let Some(block) = self.blocks.get_mut(&block_id) {
+                    if let Some(parent) = block.items[parent_pos].as_tool_mut() {
+                        let cpos = parent
+                            .children
+                            .iter()
+                            .rposition(|entry| {
+                                entry.as_tool().is_some_and(|item| {
+                                    (!call_id.is_empty()
+                                        && item.call_id.as_deref() == Some(call_id))
+                                        || (item.step == step && item.index == index)
+                                })
+                            })
+                            .or_else(|| {
+                                parent.children.iter().rposition(|entry| {
+                                    entry
+                                        .as_tool()
+                                        .is_some_and(|item| item.status == ToolStatus::Running)
+                                })
+                            });
+                        if let Some(cpos) = cpos {
+                            let item = parent.children[cpos].as_tool_mut().expect("matched child");
+                            if append_live_chunk(item, stream, text, &mut added_bytes) {
+                                parent.rev = parent.rev.wrapping_add(1);
+                                self.content_rev = self.content_rev.wrapping_add(1);
+                            }
+                        }
+                    }
+                }
+                self.payload_bytes = self.payload_bytes.saturating_add(added_bytes);
+                self.enforce_payload_budget(None);
+                return;
+            }
         }
         let Some(block_id) = self.active_block else {
             return;
@@ -1410,7 +2013,9 @@ impl ToolBlockStore {
                 .iter()
                 .rposition(|entry| {
                     entry.as_tool().is_some_and(|item| {
-                        item.source.is_none() && item.step == step && item.index == index
+                        item.source.is_none()
+                            && ((!call_id.is_empty() && item.call_id.as_deref() == Some(call_id))
+                                || (item.step == step && item.index == index))
                     })
                 })
                 .or_else(|| {
@@ -1422,34 +2027,7 @@ impl ToolBlockStore {
                 });
             if let Some(pos) = pos {
                 let item = block.items[pos].as_tool_mut().expect("matched tool");
-                if item.live_bytes >= MAX_LIVE_BYTES {
-                    if !item.live_capped {
-                        item.live_capped = true;
-                        item.rev = item.rev.wrapping_add(1);
-                        self.content_rev = self.content_rev.wrapping_add(1);
-                    }
-                    return;
-                }
-                let remaining = MAX_LIVE_BYTES - item.live_bytes;
-                let slice = if text.len() <= remaining {
-                    text.to_owned()
-                } else {
-                    item.live_capped = true;
-                    clip_utf8_bytes(text, remaining)
-                };
-                if !slice.is_empty() {
-                    added_bytes = slice.len();
-                    item.live_bytes += slice.len();
-                    if let Some((last_stream, last_text)) = item.live_chunks.last_mut() {
-                        if *last_stream == stream {
-                            last_text.push_str(&slice);
-                        } else {
-                            item.live_chunks.push((stream, slice));
-                        }
-                    } else {
-                        item.live_chunks.push((stream, slice));
-                    }
-                    item.rev = item.rev.wrapping_add(1);
+                if append_live_chunk(item, stream, text, &mut added_bytes) {
                     self.content_rev = self.content_rev.wrapping_add(1);
                 }
             }
@@ -1463,17 +2041,79 @@ impl ToolBlockStore {
         &mut self,
         step: usize,
         index: usize,
+        call_id: &str,
+        parent_call_id: Option<&str>,
         tool: &str,
         ok: bool,
         output: String,
         output_truncated: bool,
         elapsed_ms: u64,
+        summary: Option<String>,
     ) {
+        if let Some(pcid) = parent_call_id.filter(|s| !s.is_empty()) {
+            if let Some((block_id, parent_pos)) = self.find_subagent_parent_pos(pcid, None) {
+                let mut delta_add = 0usize;
+                let mut delta_sub = 0usize;
+                if let Some(block) = self.blocks.get_mut(&block_id) {
+                    if let Some(parent) = block.items[parent_pos].as_tool_mut() {
+                        let cpos = parent
+                            .children
+                            .iter()
+                            .rposition(|entry| {
+                                entry.as_tool().is_some_and(|item| {
+                                    (!call_id.is_empty()
+                                        && item.call_id.as_deref() == Some(call_id))
+                                        || (item.step == step && item.index == index)
+                                })
+                            })
+                            .or_else(|| {
+                                parent.children.iter().rposition(|entry| {
+                                    entry.as_tool().is_some_and(|item| {
+                                        item.status == ToolStatus::Running && item.tool == tool
+                                    })
+                                })
+                            });
+                        if let Some(cpos) = cpos {
+                            let item = parent.children[cpos].as_tool_mut().expect("matched child");
+                            delta_sub = item.output.as_ref().map_or(0, String::len);
+                            delta_add = output.len();
+                            if !output.is_empty() && !item.live_chunks.is_empty() {
+                                delta_sub = delta_sub.saturating_add(item.live_bytes);
+                                item.live_chunks.clear();
+                                item.live_chunks.shrink_to_fit();
+                                item.live_bytes = 0;
+                                item.live_capped = false;
+                            }
+                            item.status = ToolStatus::Done(ok);
+                            item.ok = Some(ok);
+                            item.elapsed_ms = Some(elapsed_ms);
+                            item.output = Some(output);
+                            item.summary = summary;
+                            item.payload_state = if output_truncated {
+                                PayloadState::Truncated
+                            } else {
+                                PayloadState::Loaded
+                            };
+                            item.rev = item.rev.wrapping_add(1);
+                            parent.rev = parent.rev.wrapping_add(1);
+                            self.content_rev = self.content_rev.wrapping_add(1);
+                        }
+                    }
+                }
+                self.payload_bytes = self
+                    .payload_bytes
+                    .saturating_sub(delta_sub)
+                    .saturating_add(delta_add);
+                self.enforce_payload_budget(None);
+                return;
+            }
+        }
         let Some(block_id) = self.active_block.or_else(|| self.order.last().copied()) else {
             return;
         };
         let mut delta_add = 0usize;
         let mut delta_sub = 0usize;
+        let mut layout_changed = false;
         if let Some(block) = self.blocks.get_mut(&block_id) {
             let pos = block
                 .items
@@ -1481,8 +2121,8 @@ impl ToolBlockStore {
                 .position(|entry| {
                     entry.as_tool().is_some_and(|item| {
                         item.source.is_none()
-                            && item.step == step
-                            && item.index == index
+                            && ((!call_id.is_empty() && item.call_id.as_deref() == Some(call_id))
+                                || (item.step == step && item.index == index))
                             && matches!(item.status, ToolStatus::Running | ToolStatus::Pending)
                     })
                 })
@@ -1504,10 +2144,9 @@ impl ToolBlockStore {
                 });
             if let Some(pos) = pos {
                 let item = block.items[pos].as_tool_mut().expect("matched tool");
+                let was_expanded = item.is_tree_expanded();
                 delta_sub = item.output.as_ref().map_or(0, String::len);
                 delta_add = output.len();
-                // Once final non-empty output arrives, release live streaming chunks immediately
-                // so completed tools never double-store up to 64 KiB of duplicate RAM.
                 if !output.is_empty() && !item.live_chunks.is_empty() {
                     delta_sub = delta_sub.saturating_add(item.live_bytes);
                     item.live_chunks.clear();
@@ -1519,14 +2158,27 @@ impl ToolBlockStore {
                 item.ok = Some(ok);
                 item.elapsed_ms = Some(elapsed_ms);
                 item.output = Some(output);
+                if summary.is_some() {
+                    item.summary = summary;
+                }
                 item.payload_state = if output_truncated {
                     PayloadState::Truncated
                 } else {
                     PayloadState::Loaded
                 };
                 item.rev = item.rev.wrapping_add(1);
+                if was_expanded != item.is_tree_expanded() {
+                    layout_changed = true;
+                }
+                if block.follow_tool && item.is_subagent() {
+                    block.selected = SelectionPath::item(pos);
+                    block.scroll_from_bottom = 0;
+                }
                 self.content_rev = self.content_rev.wrapping_add(1);
             }
+        }
+        if layout_changed && Some(block_id) != self.active_block {
+            self.layout_rev = self.layout_rev.wrapping_add(1);
         }
         self.payload_bytes = self
             .payload_bytes
@@ -1599,11 +2251,68 @@ impl ToolBlockStore {
         let Some((bid, pos)) = matched else {
             return false;
         };
+        let mut layout_changed = false;
         let (before, after) = {
             let block = self.blocks.get_mut(&bid).expect("matched block");
             let item = block.items[pos].as_tool_mut().expect("matched tool");
             let before = item.estimated_payload_bytes();
+            let prev_children_len = item.children.len();
+            let was_expanded = item.is_tree_expanded();
             item.timeline_item_id = Some(item_id);
+            if exec.summary.is_some() {
+                item.summary = exec.summary.clone();
+            }
+            if let Some(pb_sub) = exec.subagent.as_ref() {
+                let restored = crate::session_restore::reconstruct_subagent_trace(
+                    pb_sub.clone(),
+                    item.timeline_item_id.as_deref().unwrap_or(""),
+                );
+                let meta = subagent_meta_from_restored(&restored);
+                if item.children.is_empty() {
+                    item.children = activities_from_restored(&restored.children);
+                } else {
+                    // Merge durable summaries/outputs by call_id or (step, index) so parallel
+                    // arrival order or rejected approvals never misalign child updates.
+                    for child_act in &restored.children {
+                        if let crate::session_restore::RestoredActivity::Tool {
+                            call_id: r_cid,
+                            step: r_step,
+                            index: r_idx,
+                            tool: r_tool,
+                            output,
+                            pruned,
+                            summary,
+                            ..
+                        } = child_act
+                        {
+                            let matched = item.children.iter_mut().find_map(|c| {
+                                let ct = c.as_tool_mut()?;
+                                let cid_match = !r_cid.is_empty()
+                                    && ct.call_id.as_deref() == Some(r_cid.as_str());
+                                let pos_match =
+                                    ct.step == *r_step && ct.index == *r_idx && ct.tool == *r_tool;
+                                (cid_match || pos_match).then_some(ct)
+                            });
+                            if let Some(existing) = matched {
+                                if summary.is_some() {
+                                    existing.summary = summary.clone();
+                                }
+                                if !*pruned && existing.payload_state == PayloadState::Truncated {
+                                    existing.output = Some(output.clone());
+                                    existing.payload_state = PayloadState::Loaded;
+                                    existing.rev = existing.rev.wrapping_add(1);
+                                }
+                            }
+                        }
+                    }
+                }
+                item.subagent = Some(meta);
+                if (item.children.len() != prev_children_len && item.is_tree_expanded())
+                    || was_expanded != item.is_tree_expanded()
+                {
+                    layout_changed = true;
+                }
+            }
             if exec.pruned {
                 item.payload_state = PayloadState::PermanentlyPruned;
             } else if item.payload_state == PayloadState::Truncated && !exec.output.is_empty() {
@@ -1628,6 +2337,9 @@ impl ToolBlockStore {
             .payload_bytes
             .saturating_sub(before)
             .saturating_add(after);
+        if layout_changed && Some(bid) != self.active_block {
+            self.layout_rev = self.layout_rev.wrapping_add(1);
+        }
         self.content_rev = self.content_rev.wrapping_add(1);
         self.enforce_payload_budget(None);
         true
@@ -1649,14 +2361,27 @@ impl ToolBlockStore {
         {
             return None;
         }
-        let item_idx = block.selected.min(block.items.len().saturating_sub(1));
+        let item_idx = block.selected.item.min(block.items.len().saturating_sub(1));
         let ActivityItem::Tool(item) = block.items.get_mut(item_idx)? else {
             return None;
         };
+        // Locally RAM-pruned parents already have `item.payload_state == PayloadState::Pruned`,
+        // so child Thoughts with `ThoughtStatus::Pruned` under a `Loaded`/`PermanentlyPruned`
+        // parent are permanently pruned in SQLite and must not trigger endless RPC reloads.
+        let child_needs_hydration = block.selected.child.is_some_and(|cidx| {
+            item.children.get(cidx).is_some_and(|c| match c {
+                ActivityItem::Tool(ct) => matches!(
+                    ct.payload_state,
+                    PayloadState::Pruned | PayloadState::Truncated
+                ),
+                ActivityItem::Thought(_) => false,
+            })
+        });
         if !matches!(
             item.payload_state,
             PayloadState::Pruned | PayloadState::Truncated
-        ) {
+        ) && !child_needs_hydration
+        {
             return None;
         }
         let item_id = item
@@ -1705,6 +2430,19 @@ impl ToolBlockStore {
             item.live_bytes = 0;
             item.live_capped = false;
         }
+        if exec.summary.is_some() {
+            item.summary = exec.summary;
+        }
+        let prev_children_len = item.children.len();
+        let was_expanded = item.is_tree_expanded();
+        if let Some(pb_sub) = exec.subagent {
+            let restored =
+                crate::session_restore::reconstruct_subagent_trace(pb_sub, expected_item_id);
+            item.subagent = Some(subagent_meta_from_restored(&restored));
+            item.children = activities_from_restored(&restored.children);
+        }
+        let layout_changed = (item.children.len() != prev_children_len && item.is_tree_expanded())
+            || was_expanded != item.is_tree_expanded();
         if exec.pruned {
             item.output = None;
             item.payload_state = PayloadState::PermanentlyPruned;
@@ -1719,6 +2457,9 @@ impl ToolBlockStore {
             .payload_bytes
             .saturating_sub(before)
             .saturating_add(after);
+        if layout_changed && Some(block_id) != self.active_block {
+            self.layout_rev = self.layout_rev.wrapping_add(1);
+        }
         self.content_rev = self.content_rev.wrapping_add(1);
         let protected = (self.focused_id() == Some(block_id)).then_some(block_id);
         self.enforce_payload_budget(protected);
@@ -1750,118 +2491,82 @@ impl ToolBlockStore {
         true
     }
 
-    pub(super) fn on_subagent_started(&mut self, sub_id: &str, label: &str) {
-        if sub_id.is_empty() {
+    pub(super) fn on_subagent_status(&mut self, s: &crate::rpc::pb::SubagentStatus) {
+        if s.subagent_id.is_empty() && s.parent_call_id.is_empty() {
             return;
         }
-        let ids: Vec<BlockId> = self
-            .active_block
-            .into_iter()
-            .chain(self.order.iter().rev().copied())
-            .collect();
-        for id in ids {
-            let Some(block) = self.blocks.get_mut(&id) else {
-                continue;
-            };
-            let pos = block
-                .items
-                .iter()
-                .position(|entry| {
-                    entry.as_tool().is_some_and(|item| {
-                        item.tool == "spawn_agent"
-                            && item.subagent_id.is_none()
-                            && item.status == ToolStatus::Running
-                            && item.args["label"].as_str() == Some(label)
-                    })
-                })
-                .or_else(|| {
-                    block.items.iter().position(|entry| {
-                        entry.as_tool().is_some_and(|item| {
-                            item.tool == "spawn_agent"
-                                && item.subagent_id.is_none()
-                                && item.status == ToolStatus::Running
-                        })
-                    })
-                });
-            if let Some(pos) = pos {
-                let item = block.items[pos].as_tool_mut().expect("matched subagent");
-                item.subagent_id = Some(sub_id.to_owned());
-                let entry = format!("started [{label}]");
-                let added = push_subagent_log(item, entry);
-                item.rev = item.rev.wrapping_add(1);
-                self.payload_bytes = self.payload_bytes.saturating_add(added);
-                self.content_rev = self.content_rev.wrapping_add(1);
-                return;
-            }
-        }
-    }
-
-    pub(super) fn on_subagent_progress(&mut self, sub_id: &str, phase: &str, detail: &str) {
-        if sub_id.is_empty() {
+        let Some((block_id, pos)) =
+            self.find_subagent_parent_pos(&s.parent_call_id, Some(&s.subagent_id))
+        else {
             return;
-        }
-        let line = if detail.is_empty() {
-            phase.to_owned()
-        } else {
-            format!("{phase} · {detail}")
         };
-        let ids: Vec<BlockId> = self
-            .active_block
-            .into_iter()
-            .chain(self.order.iter().rev().copied())
-            .collect();
-        for id in ids {
-            let Some(block) = self.blocks.get_mut(&id) else {
-                continue;
-            };
-            if let Some(item) = block.items.iter_mut().find_map(|entry| {
-                entry
-                    .as_tool_mut()
-                    .filter(|item| item.subagent_id.as_deref() == Some(sub_id))
-            }) {
-                let added = push_subagent_log(item, line);
-                if added > 0 {
-                    item.rev = item.rev.wrapping_add(1);
-                    self.payload_bytes = self.payload_bytes.saturating_add(added);
-                    self.content_rev = self.content_rev.wrapping_add(1);
+        let phase_enum = crate::rpc::pb::SubagentPhase::try_from(s.phase)
+            .unwrap_or(crate::rpc::pb::SubagentPhase::Unspecified);
+        let phase_str = match phase_enum {
+            crate::rpc::pb::SubagentPhase::Started => "started",
+            crate::rpc::pb::SubagentPhase::Fallback => "fallback",
+            crate::rpc::pb::SubagentPhase::Step => "step",
+            crate::rpc::pb::SubagentPhase::Synthesizing => "synthesizing",
+            crate::rpc::pb::SubagentPhase::Completed => "completed",
+            crate::rpc::pb::SubagentPhase::Failed => "failed",
+            crate::rpc::pb::SubagentPhase::Unspecified => "step",
+        };
+        let mut layout_changed = false;
+        if let Some(block) = self.blocks.get_mut(&block_id) {
+            if let Some(item) = block.items[pos].as_tool_mut() {
+                let meta = item.subagent.get_or_insert_with(|| SubagentMeta {
+                    subagent_id: s.subagent_id.clone(),
+                    mode: s.mode.clone(),
+                    label: s.label.clone(),
+                    resolved_model: s.resolved_model.clone(),
+                    max_steps: s.max_steps,
+                    phase: phase_str.to_owned(),
+                    ..SubagentMeta::default()
+                });
+                if !s.subagent_id.is_empty() {
+                    meta.subagent_id = s.subagent_id.clone();
                 }
-                return;
+                if !s.mode.is_empty() {
+                    meta.mode = s.mode.clone();
+                }
+                if !s.label.is_empty() {
+                    meta.label = s.label.clone();
+                }
+                if !s.resolved_model.is_empty() {
+                    meta.resolved_model = s.resolved_model.clone();
+                }
+                if s.max_steps > 0 {
+                    meta.max_steps = s.max_steps;
+                }
+                if s.current_step > 0 {
+                    meta.current_step = s.current_step;
+                }
+                meta.phase = phase_str.to_owned();
+                if phase_enum == crate::rpc::pb::SubagentPhase::Fallback {
+                    if let Some(reason) = s.detail.as_ref().filter(|d| !d.is_empty()) {
+                        meta.fallback_reason = Some(reason.clone());
+                    }
+                }
+                if s.detail.is_some() {
+                    meta.detail = s.detail.clone();
+                }
+                if let Some(u) = s.usage {
+                    meta.usage = Some(crate::rpc::codec::token_usage_from(u));
+                }
+                if matches!(
+                    phase_enum,
+                    crate::rpc::pb::SubagentPhase::Completed
+                        | crate::rpc::pb::SubagentPhase::Failed
+                ) {
+                    layout_changed = true;
+                }
+                item.rev = item.rev.wrapping_add(1);
             }
         }
-    }
-
-    pub(super) fn on_subagent_finished(&mut self, sub_id: &str, ok: bool, elapsed_ms: u64) {
-        if sub_id.is_empty() {
-            return;
+        if layout_changed && Some(block_id) != self.active_block {
+            self.layout_rev = self.layout_rev.wrapping_add(1);
         }
-        let line = format!(
-            "finished · {} · {}",
-            if ok { "ok" } else { "err" },
-            format_elapsed_ms(elapsed_ms)
-        );
-        let ids: Vec<BlockId> = self
-            .active_block
-            .into_iter()
-            .chain(self.order.iter().rev().copied())
-            .collect();
-        for id in ids {
-            let Some(block) = self.blocks.get_mut(&id) else {
-                continue;
-            };
-            if let Some(item) = block.items.iter_mut().find_map(|entry| {
-                entry
-                    .as_tool_mut()
-                    .filter(|item| item.subagent_id.as_deref() == Some(sub_id))
-            }) {
-                let added = push_subagent_log(item, line);
-                if added > 0 {
-                    item.rev = item.rev.wrapping_add(1);
-                    self.payload_bytes = self.payload_bytes.saturating_add(added);
-                    self.content_rev = self.content_rev.wrapping_add(1);
-                }
-                return;
-            }
-        }
+        self.content_rev = self.content_rev.wrapping_add(1);
     }
 
     pub(super) fn seal_active_block(
@@ -1894,6 +2599,38 @@ impl ToolBlockStore {
                             t.status = ToolStatus::Cancelled;
                             t.ok = Some(false);
                             t.rev = t.rev.wrapping_add(1);
+                        }
+                        for child in &mut t.children {
+                            match child {
+                                ActivityItem::Tool(ct) => {
+                                    if cancel_incomplete
+                                        && matches!(
+                                            ct.status,
+                                            ToolStatus::Pending | ToolStatus::Running
+                                        )
+                                    {
+                                        ct.status = ToolStatus::Cancelled;
+                                        ct.ok = Some(false);
+                                        ct.rev = ct.rev.wrapping_add(1);
+                                        t.rev = t.rev.wrapping_add(1);
+                                    }
+                                }
+                                ActivityItem::Thought(cth) => {
+                                    if cth.status == ToolStatus::Running {
+                                        cth.status = if cancel_incomplete {
+                                            ToolStatus::Cancelled
+                                        } else {
+                                            ToolStatus::Done(true)
+                                        };
+                                        cth.elapsed_ms = cth
+                                            .started_at
+                                            .map(|s| s.elapsed().as_millis() as u64)
+                                            .or(cth.elapsed_ms);
+                                        cth.rev = cth.rev.wrapping_add(1);
+                                        t.rev = t.rev.wrapping_add(1);
+                                    }
+                                }
+                            }
                         }
                     }
                     ActivityItem::Thought(t) => {
@@ -1950,6 +2687,7 @@ impl ToolBlockStore {
                 }
                 RestoredActivity::Tool {
                     timeline_item_id,
+                    call_id,
                     step,
                     index,
                     tool,
@@ -1959,6 +2697,8 @@ impl ToolBlockStore {
                     output,
                     elapsed_ms,
                     pruned,
+                    summary,
+                    subagent,
                 } => {
                     tool_count += 1;
                     if *pruned {
@@ -1969,14 +2709,25 @@ impl ToolBlockStore {
                     } else {
                         ToolStatus::Done(*ok)
                     };
+                    let (sub_meta, children) = match subagent.as_deref() {
+                        Some(tr) => (
+                            Some(subagent_meta_from_restored(tr)),
+                            activities_from_restored(&tr.children),
+                        ),
+                        None => (None, Vec::new()),
+                    };
                     let item = ToolItem {
                         step: *step,
                         index: *index,
+                        call_id: if call_id.is_empty() {
+                            Some(format!("s{step}_c{index}"))
+                        } else {
+                            Some(call_id.clone())
+                        },
                         timeline_item_id: (!timeline_item_id.is_empty())
                             .then(|| timeline_item_id.clone()),
                         approval_id: None,
                         source: None,
-                        subagent_id: None,
                         tool: tool.clone(),
                         args: args.clone(),
                         status,
@@ -1985,10 +2736,13 @@ impl ToolBlockStore {
                         live_chunks: Vec::new(),
                         live_bytes: 0,
                         live_capped: false,
-                        subagent_logs: Vec::new(),
-                        subagent_log_bytes: 0,
                         output: (!*pruned && !*cancelled).then(|| output.clone()),
                         ok: Some(if *cancelled { false } else { *ok }),
+                        summary: summary.clone(),
+                        subagent: sub_meta,
+                        children,
+                        expanded: None,
+                        show_all_children: false,
                         payload_state: if *pruned {
                             PayloadState::PermanentlyPruned
                         } else {
@@ -2006,7 +2760,7 @@ impl ToolBlockStore {
         }
         let id = BlockId(self.next_id);
         self.next_id = self.next_id.wrapping_add(1).max(1);
-        let selected = items.len().saturating_sub(1);
+        let selected = SelectionPath::item(items.len().saturating_sub(1));
         let all_tools_pruned = tool_count > 0 && pruned_tool_count == tool_count;
         let block = ToolBlock {
             id,
@@ -2063,10 +2817,13 @@ impl ToolBlockStore {
                 let item = ToolItem {
                     step: step.step,
                     index: idx,
+                    call_id: tc
+                        .call_id
+                        .clone()
+                        .or_else(|| Some(format!("s{}_c{idx}", step.step))),
                     timeline_item_id: None,
                     approval_id: None,
                     source: None,
-                    subagent_id: None,
                     tool: tc.tool.clone(),
                     args: tc.args.clone(),
                     status,
@@ -2075,10 +2832,13 @@ impl ToolBlockStore {
                     live_chunks: Vec::new(),
                     live_bytes: 0,
                     live_capped: false,
-                    subagent_logs: Vec::new(),
-                    subagent_log_bytes: 0,
                     output,
                     ok,
+                    summary: None,
+                    subagent: None,
+                    children: Vec::new(),
+                    expanded: None,
+                    show_all_children: false,
                     payload_state: if inspector_pruned {
                         PayloadState::PermanentlyPruned
                     } else {
@@ -2095,7 +2855,7 @@ impl ToolBlockStore {
         }
         let id = BlockId(self.next_id);
         self.next_id = self.next_id.wrapping_add(1).max(1);
-        let selected = items.len().saturating_sub(1);
+        let selected = SelectionPath::item(items.len().saturating_sub(1));
         let block = ToolBlock {
             id,
             items,
@@ -2155,7 +2915,48 @@ impl ToolBlockStore {
         let mut grew_layout = false;
         if let Some(block) = self.blocks.get_mut(&block_id) {
             if item_idx < block.items.len() {
-                block.selected = item_idx;
+                let already_selected = block.selected == SelectionPath::item(item_idx)
+                    && !block.follow_tool
+                    && self.focused == Some(block_id);
+                if already_selected {
+                    if let Some(tool) = block.items[item_idx].as_tool_mut() {
+                        if tool.is_subagent() {
+                            let next = !tool.is_tree_expanded();
+                            tool.expanded = Some(next);
+                            if next {
+                                tool.show_all_children = true;
+                            }
+                            tool.rev = tool.rev.wrapping_add(1);
+                            grew_layout = true;
+                        }
+                    }
+                }
+                block.selected = SelectionPath::item(item_idx);
+                block.follow_tool = false;
+                block.scroll_from_bottom = 0;
+                if !block.active && block.expanded_override != Some(true) {
+                    block.expanded_override = Some(true);
+                    grew_layout = true;
+                }
+            }
+        }
+        self.focused = Some(block_id);
+        if grew_layout && Some(block_id) != self.active_block {
+            self.layout_rev = self.layout_rev.wrapping_add(1);
+        }
+        self.content_rev = self.content_rev.wrapping_add(1);
+    }
+
+    pub(super) fn select_child(&mut self, block_id: BlockId, item_idx: usize, child_idx: usize) {
+        let mut grew_layout = false;
+        if let Some(block) = self.blocks.get_mut(&block_id) {
+            let valid = block
+                .items
+                .get(item_idx)
+                .and_then(ActivityItem::as_tool)
+                .is_some_and(|t| child_idx < t.children.len());
+            if valid {
+                block.selected = SelectionPath::child(item_idx, child_idx);
                 block.follow_tool = false;
                 block.scroll_from_bottom = 0;
                 if !block.active && block.expanded_override != Some(true) {
@@ -2171,6 +2972,98 @@ impl ToolBlockStore {
         self.content_rev = self.content_rev.wrapping_add(1);
     }
 
+    pub(super) fn toggle_subagent_expand(&mut self, block_id: BlockId, item_idx: usize) {
+        let mut changed = false;
+        if let Some(block) = self.blocks.get_mut(&block_id) {
+            if let Some(tool) = block
+                .items
+                .get_mut(item_idx)
+                .and_then(ActivityItem::as_tool_mut)
+            {
+                if tool.is_subagent() {
+                    let next = !tool.is_tree_expanded();
+                    tool.expanded = Some(next);
+                    if next {
+                        tool.show_all_children = true;
+                    } else if block.selected.item == item_idx && block.selected.child.is_some() {
+                        block.selected = SelectionPath::item(item_idx);
+                    }
+                    tool.rev = tool.rev.wrapping_add(1);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.focused = Some(block_id);
+            if Some(block_id) != self.active_block {
+                self.layout_rev = self.layout_rev.wrapping_add(1);
+            }
+            self.content_rev = self.content_rev.wrapping_add(1);
+        }
+    }
+
+    /// Expands a `spawn_agent` card to show all children (used when clicking the `… +N earlier` overflow row).
+    pub(super) fn expand_subagent_children(&mut self, block_id: BlockId, item_idx: usize) {
+        let mut changed = false;
+        if let Some(block) = self.blocks.get_mut(&block_id) {
+            if let Some(tool) = block
+                .items
+                .get_mut(item_idx)
+                .and_then(ActivityItem::as_tool_mut)
+            {
+                if tool.is_subagent() {
+                    if tool.expanded != Some(true) || !tool.show_all_children {
+                        tool.expanded = Some(true);
+                        tool.show_all_children = true;
+                        tool.rev = tool.rev.wrapping_add(1);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.focused = Some(block_id);
+            if Some(block_id) != self.active_block {
+                self.layout_rev = self.layout_rev.wrapping_add(1);
+            }
+            self.content_rev = self.content_rev.wrapping_add(1);
+        }
+    }
+
+    /// Locates a `spawn_agent` card by `parent_call_id` (or `subagent_id`), expands its tree,
+    /// focuses its block, and selects the running child (or parent if none is running).
+    pub(super) fn focus_subagent(
+        &mut self,
+        parent_call_id: &str,
+        subagent_id: &str,
+    ) -> Option<(BlockId, usize)> {
+        let (block_id, item_idx) =
+            self.find_subagent_parent_pos(parent_call_id, Some(subagent_id))?;
+        if let Some(block) = self.blocks.get_mut(&block_id) {
+            block.expanded_override = Some(true);
+            block.follow_tool = false;
+            block.scroll_from_bottom = 0;
+            let running_child = block.items[item_idx].as_tool_mut().and_then(|tool| {
+                tool.expanded = Some(true);
+                tool.show_all_children = true;
+                tool.rev = tool.rev.wrapping_add(1);
+                tool.children
+                    .iter()
+                    .rposition(|c| c.status() == ToolStatus::Running)
+            });
+            block.selected = match running_child {
+                Some(cidx) => SelectionPath::child(item_idx, cidx),
+                None => SelectionPath::item(item_idx),
+            };
+        }
+        self.focused = Some(block_id);
+        if Some(block_id) != self.active_block {
+            self.layout_rev = self.layout_rev.wrapping_add(1);
+        }
+        self.content_rev = self.content_rev.wrapping_add(1);
+        Some((block_id, item_idx))
+    }
+
     pub(super) fn toggle_collapse(&mut self, block_id: BlockId) {
         if let Some(block) = self.blocks.get_mut(&block_id) {
             if block.active && !block.is_standalone_thought() {
@@ -2184,7 +3077,12 @@ impl ToolBlockStore {
         }
     }
 
-    pub(super) fn select_prev_next(&mut self, next: bool) -> bool {
+    pub(super) fn select_prev_next_with_cfg(
+        &mut self,
+        next: bool,
+        thoughts_cfg: ThoughtsConfig,
+        zoom_mode: bool,
+    ) -> bool {
         let Some(id) = self.focused_id() else {
             return false;
         };
@@ -2197,43 +3095,48 @@ impl ToolBlockStore {
                     block.expanded_override = Some(true);
                     layout_changed = true;
                 }
-                let last_idx = block.items.len().saturating_sub(1);
-                let has_feed = block.items.len() > 1 || block.active;
+                let paths = block.visible_paths(thoughts_cfg, zoom_mode);
+                if paths.is_empty() {
+                    return false;
+                }
+                let last_path = *paths.last().expect("non-empty paths");
+                let has_feed = !zoom_mode && (block.items.len() > 1 || block.active);
+                let cur_pos = paths
+                    .iter()
+                    .position(|&p| p == block.selected)
+                    .unwrap_or(paths.len().saturating_sub(1));
                 if next {
                     if block.follow_tool && has_feed {
-                        // Already in Live Feed / Feed: stay pinned at the live tail.
                         let moved = layout_changed
-                            || block.selected != last_idx
+                            || block.selected != last_path
                             || block.scroll_from_bottom != 0;
-                        block.selected = last_idx;
+                        block.selected = last_path;
                         block.scroll_from_bottom = 0;
                         moved
-                    } else if has_feed && block.selected >= last_idx {
-                        // Pressing `→` past the final tool enters Live Feed / Feed.
+                    } else if has_feed && cur_pos + 1 >= paths.len() {
                         block.follow_tool = true;
-                        block.selected = last_idx;
+                        block.selected = last_path;
                         block.scroll_from_bottom = 0;
                         true
                     } else {
-                        let next_idx = (block.selected + 1).min(last_idx);
+                        let next_path = paths[(cur_pos + 1).min(paths.len() - 1)];
                         block.follow_tool = false;
                         block.scroll_from_bottom = 0;
-                        let moved = next_idx != block.selected || layout_changed;
-                        block.selected = next_idx;
+                        let moved = next_path != block.selected || layout_changed;
+                        block.selected = next_path;
                         moved
                     }
-                } else if block.follow_tool {
-                    // Pressing `←` from Live Feed / Feed steps to the latest (max) tool.
+                } else if block.follow_tool && has_feed {
                     block.follow_tool = false;
-                    block.selected = last_idx;
+                    block.selected = last_path;
                     block.scroll_from_bottom = 0;
                     true
                 } else {
-                    let next_idx = block.selected.saturating_sub(1);
+                    let prev_path = paths[cur_pos.saturating_sub(1)];
                     block.follow_tool = false;
                     block.scroll_from_bottom = 0;
-                    let moved = next_idx != block.selected || layout_changed;
-                    block.selected = next_idx;
+                    let moved = prev_path != block.selected || layout_changed;
+                    block.selected = prev_path;
                     moved
                 }
             }
@@ -2257,16 +3160,16 @@ impl ToolBlockStore {
         if let Some(active_id) = self.active_block {
             let focused_is_active = self.focused_id() == Some(active_id);
             if let Some(block) = self.blocks.get_mut(&active_id) {
-                let last_idx = block.items.len().saturating_sub(1);
+                let last_path = SelectionPath::item(block.items.len().saturating_sub(1));
                 let already_live_following = focused_is_active
                     && block.follow_tool
                     && block.scroll_from_bottom == 0
-                    && (block.items.is_empty() || block.selected >= last_idx);
+                    && (block.items.is_empty() || block.selected == last_path);
                 if already_live_following {
                     block.follow_tool = false;
                 } else {
                     block.follow_tool = true;
-                    block.selected = last_idx;
+                    block.selected = last_path;
                     block.scroll_from_bottom = 0;
                     self.focused = Some(active_id);
                 }
@@ -2347,7 +3250,7 @@ impl ToolBlockStore {
             if let Some(block) = self.blocks.get_mut(&id) {
                 block.follow_tool = follow;
                 if follow && !block.items.is_empty() {
-                    block.selected = block.items.len() - 1;
+                    block.selected = SelectionPath::item(block.items.len() - 1);
                 }
                 self.content_rev = self.content_rev.wrapping_add(1);
             }
@@ -2394,26 +3297,28 @@ impl ToolBlockStore {
         }
     }
 
-    /// Return cached wrapped lines for a single `(block_id, item_idx)` at `inner_width`,
+    /// Return cached wrapped lines for a single `(block_id, path)` at `inner_width`,
     /// wrapping at most once per `(item.rev, inner_width)` (plus once more when pending async
     /// syntax highlights arrive).
     fn cached_item_lines(
         &self,
         block_id: BlockId,
-        idx: usize,
+        path: SelectionPath,
         item: &ActivityItem,
         inner_width: usize,
+        zoom_mode: bool,
         highlights: &HighlightCache,
     ) -> (Rc<Vec<markdown::Line>>, bool) {
         let hl_rev = highlights.rev();
         let rev = item.rev();
         {
             let map = self.item_detail_cache.borrow();
-            if let Some((cached_rev, w, cached_hl_rev, had_pending, lines)) =
-                map.get(&(block_id, idx))
+            if let Some((cached_rev, w, cached_zoom, cached_hl_rev, had_pending, lines)) =
+                map.get(&(block_id, path))
             {
                 if *cached_rev == rev
                     && *w == inner_width
+                    && *cached_zoom == zoom_mode
                     && (!*had_pending || *cached_hl_rev == hl_rev)
                 {
                     return (Rc::clone(lines), *had_pending);
@@ -2424,46 +3329,70 @@ impl ToolBlockStore {
         self.item_wrap_count.set(self.item_wrap_count.get() + 1);
         let (rendered_vec, had_pending) = match item {
             ActivityItem::Thought(t) => (render_thought_detail_lines(t, inner_width, false), false),
-            ActivityItem::Tool(t) => render_item_detail_lines(t, inner_width, highlights),
+            ActivityItem::Tool(t) => {
+                render_item_detail_lines(t, inner_width, zoom_mode, highlights)
+            }
         };
         let rendered = Rc::new(rendered_vec);
         let cache_cap = self.blocks.get(&block_id).map_or(ITEM_CACHE_MIN_CAP, |b| {
-            b.items.len().max(ITEM_CACHE_MIN_CAP)
+            b.items.len().saturating_mul(4).max(ITEM_CACHE_MIN_CAP)
         });
         let mut map = self.item_detail_cache.borrow_mut();
-        if map.len() >= cache_cap && !map.contains_key(&(block_id, idx)) {
+        if map.len() >= cache_cap && !map.contains_key(&(block_id, path)) {
             map.retain(|(bid, _), _| *bid == block_id);
             if map.len() >= cache_cap {
                 map.clear();
             }
         }
         map.insert(
-            (block_id, idx),
-            (rev, inner_width, hl_rev, had_pending, Rc::clone(&rendered)),
+            (block_id, path),
+            (
+                rev,
+                inner_width,
+                zoom_mode,
+                hl_rev,
+                had_pending,
+                Rc::clone(&rendered),
+            ),
         );
         (rendered, had_pending)
     }
 
     /// Lazily wrap and cache detail lines for `block_id`.
-    /// - When `block.follow_tool && block.items.len() > 1`: renders a continuous scrolling feed
-    ///   of recent tools in the block using per-item cached wrapped lines (zero re-wrap of completed items).
-    /// - When `block.follow_tool == false` (or single item): renders ONLY the selected tool in full.
+    /// - When `block.follow_tool && block.items.len() > 1 && block.selected.child.is_none()`:
+    ///   renders a continuous scrolling feed of recent tools in the block using per-item cached wrapped lines.
+    /// - Otherwise: renders ONLY the selected parent or child item in full.
     pub(super) fn detail_lines(
         &self,
         block_id: BlockId,
         inner_width: usize,
         highlights: &HighlightCache,
     ) -> Rc<Vec<markdown::Line>> {
+        self.detail_lines_with_zoom(block_id, inner_width, highlights, false)
+    }
+
+    pub(super) fn detail_lines_with_zoom(
+        &self,
+        block_id: BlockId,
+        inner_width: usize,
+        highlights: &HighlightCache,
+        zoom_mode: bool,
+    ) -> Rc<Vec<markdown::Line>> {
         let inner_width = inner_width.max(1);
         let hl_rev = highlights.rev();
         let Some(block) = self.blocks.get(&block_id) else {
             return Rc::new(Vec::new());
         };
-        let Some(item) = block.selected_item() else {
+        let Some((parent, child_opt)) = block.selected_entry() else {
             return Rc::new(Vec::new());
         };
-        let feed_mode = block.follow_tool && block.items.len() > 1;
-        let selected_idx = block.selected.min(block.items.len().saturating_sub(1));
+        let feed_mode = block.follow_tool && block.items.len() > 1 && child_opt.is_none();
+        let selected_item_idx = block.selected.item.min(block.items.len().saturating_sub(1));
+        let eff_path = match child_opt {
+            Some(_) => SelectionPath::child(selected_item_idx, block.selected.child.unwrap_or(0)),
+            None => SelectionPath::item(selected_item_idx),
+        };
+        let target_item = child_opt.unwrap_or(parent);
         let (selected_key, item_rev) = if feed_mode {
             let mut h = (block.items.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
             for it in &block.items {
@@ -2474,13 +3403,14 @@ impl ToolBlockStore {
             }
             (None, h)
         } else {
-            (Some(selected_idx), item.rev())
+            (Some(eff_path), target_item.rev())
         };
         let key = DetailCacheKey {
             block_id,
             selected: selected_key,
             item_rev,
             inner_width,
+            zoom_mode,
         };
         {
             let cache = self.detail_cache.borrow();
@@ -2497,7 +3427,14 @@ impl ToolBlockStore {
             let (lines, pending) = self.render_block_feed_lines(block, inner_width, highlights);
             (Rc::new(lines), pending)
         } else {
-            self.cached_item_lines(block_id, selected_idx, item, inner_width, highlights)
+            self.cached_item_lines(
+                block_id,
+                eff_path,
+                target_item,
+                inner_width,
+                zoom_mode,
+                highlights,
+            )
         };
         let mut cache = self.detail_cache.borrow_mut();
         cache.key = Some(key);
@@ -2552,8 +3489,14 @@ impl ToolBlockStore {
                     // Keep completed earlier thoughts 1-line compact in Live Feed;
                     // show live/latest thought snippet and full detail when explicitly selected.
                     if is_latest || thought.status == ToolStatus::Running {
-                        let (item_lines, pending) =
-                            self.cached_item_lines(block.id, idx, entry, w, highlights);
+                        let (item_lines, pending) = self.cached_item_lines(
+                            block.id,
+                            SelectionPath::item(idx),
+                            entry,
+                            w,
+                            false,
+                            highlights,
+                        );
                         any_pending |= pending;
                         let cap = 12usize;
                         if item_lines.len() <= cap {
@@ -2610,8 +3553,14 @@ impl ToolBlockStore {
                         continue;
                     }
 
-                    let (item_lines, pending) =
-                        self.cached_item_lines(block.id, idx, entry, w, highlights);
+                    let (item_lines, pending) = self.cached_item_lines(
+                        block.id,
+                        SelectionPath::item(idx),
+                        entry,
+                        w,
+                        false,
+                        highlights,
+                    );
                     any_pending |= pending;
                     let (max_lines, head_keep, tail_keep) = if is_latest {
                         (FEED_LATEST_MAX_LINES, FEED_LATEST_HEAD, FEED_LATEST_TAIL)
@@ -2661,16 +3610,130 @@ impl ToolBlockStore {
     }
 }
 
-fn push_subagent_log(item: &mut ToolItem, line: String) -> usize {
-    if item.subagent_logs.len() >= MAX_SUBAGENT_LOGS
-        || item.subagent_log_bytes.saturating_add(line.len()) > MAX_SUBAGENT_LOG_BYTES
-    {
-        return 0;
+fn append_live_chunk(
+    item: &mut ToolItem,
+    stream: OutputStream,
+    text: &str,
+    added_bytes: &mut usize,
+) -> bool {
+    if item.live_bytes >= MAX_LIVE_BYTES {
+        if !item.live_capped {
+            item.live_capped = true;
+            item.rev = item.rev.wrapping_add(1);
+            return true;
+        }
+        return false;
     }
-    let len = line.len();
-    item.subagent_log_bytes += len;
-    item.subagent_logs.push(line);
-    len
+    let remaining = MAX_LIVE_BYTES - item.live_bytes;
+    let slice = if text.len() <= remaining {
+        text.to_owned()
+    } else {
+        item.live_capped = true;
+        clip_utf8_bytes(text, remaining)
+    };
+    if slice.is_empty() {
+        return false;
+    }
+    *added_bytes = added_bytes.saturating_add(slice.len());
+    item.live_bytes += slice.len();
+    if let Some((last_stream, last_text)) = item.live_chunks.last_mut() {
+        if *last_stream == stream {
+            last_text.push_str(&slice);
+        } else {
+            item.live_chunks.push((stream, slice));
+        }
+    } else {
+        item.live_chunks.push((stream, slice));
+    }
+    item.rev = item.rev.wrapping_add(1);
+    true
+}
+
+fn subagent_meta_from_restored(tr: &crate::session_restore::RestoredSubagentTrace) -> SubagentMeta {
+    SubagentMeta {
+        subagent_id: tr.subagent_id.clone(),
+        mode: tr.mode.clone(),
+        label: tr.label.clone(),
+        resolved_model: tr.resolved_model.clone(),
+        fallback_reason: tr.fallback_reason.clone(),
+        current_step: tr.steps_used,
+        max_steps: tr.max_steps,
+        phase: tr.final_status.clone(),
+        detail: None,
+        usage: tr.usage.clone(),
+        files_changed: tr.files_changed.clone(),
+    }
+}
+
+fn activities_from_restored(
+    activities: &[crate::session_restore::RestoredActivity],
+) -> Vec<ActivityItem> {
+    use crate::session_restore::RestoredActivity;
+    activities
+        .iter()
+        .map(|a| match a {
+            RestoredActivity::Thought {
+                step,
+                thought,
+                thinking_ms,
+            } => ActivityItem::Thought(ThoughtActivity::from_step_thought(
+                *step,
+                thought,
+                *thinking_ms,
+            )),
+            RestoredActivity::Tool {
+                timeline_item_id,
+                call_id,
+                step,
+                index,
+                tool,
+                args,
+                ok,
+                cancelled,
+                output,
+                elapsed_ms,
+                pruned,
+                summary,
+                ..
+            } => ActivityItem::Tool(ToolItem {
+                step: *step,
+                index: *index,
+                call_id: if call_id.is_empty() {
+                    Some(format!("s{step}_c{index}"))
+                } else {
+                    Some(call_id.clone())
+                },
+                timeline_item_id: (!timeline_item_id.is_empty()).then(|| timeline_item_id.clone()),
+                approval_id: None,
+                source: None,
+                tool: tool.clone(),
+                args: args.clone(),
+                status: if *cancelled {
+                    ToolStatus::Cancelled
+                } else {
+                    ToolStatus::Done(*ok)
+                },
+                started_at: None,
+                elapsed_ms: (!*cancelled || *elapsed_ms > 0).then_some(*elapsed_ms),
+                live_chunks: Vec::new(),
+                live_bytes: 0,
+                live_capped: false,
+                output: (!*pruned && !*cancelled).then(|| output.clone()),
+                ok: Some(if *cancelled { false } else { *ok }),
+                summary: summary.clone(),
+                subagent: None,
+                children: Vec::new(),
+                expanded: None,
+                show_all_children: false,
+                payload_state: if *pruned {
+                    PayloadState::PermanentlyPruned
+                } else {
+                    PayloadState::Loaded
+                },
+                rev: 1,
+            }),
+        })
+        .collect()
 }
 
 /// Target content rows (excluding bottom `───┴───` border) for the live active inline block.
@@ -2741,13 +3804,14 @@ pub(super) fn render_block_left(
     }]);
     row_kinds.push(BlockRowKind::Header);
 
-    // Item rows (plus inline single-column approval preview when !split_active)
-    let selected_idx = block.selected.min(block.items.len().saturating_sub(1));
+    // Item rows (plus 2-level subagent children and inline single-column approval preview)
+    let selected_path = block.selected;
     for (idx, item) in block.items.iter().enumerate() {
         if thoughts_cfg.display == ThoughtsDisplayMode::Off && item.is_thought() {
             continue;
         }
-        lines.push(render_tool_item_row(item, idx == selected_idx, w, spinner));
+        let is_parent_selected = selected_path == SelectionPath::item(idx);
+        lines.push(render_tool_item_row(item, is_parent_selected, w, spinner));
         row_kinds.push(BlockRowKind::ToolItem(idx));
 
         if let Some(tool) = item.as_tool() {
@@ -2756,6 +3820,41 @@ pub(super) fn render_block_left(
                 for pl in preview_lines {
                     lines.push(pl);
                     row_kinds.push(BlockRowKind::Preview);
+                }
+            }
+            if tool.is_tree_expanded() {
+                let (vis_children, hidden_earlier) =
+                    tool.visible_child_indices(thoughts_cfg, false);
+                if hidden_earlier > 0 {
+                    lines.push(render_child_overflow_row(hidden_earlier, w));
+                    row_kinds.push(BlockRowKind::ChildOverflow(idx));
+                }
+                let vis_len = vis_children.len();
+                for (pos, cidx) in vis_children.into_iter().enumerate() {
+                    if let Some(child) = tool.children.get(cidx) {
+                        let is_child_selected = selected_path == SelectionPath::child(idx, cidx);
+                        let is_last = pos + 1 == vis_len;
+                        lines.push(render_child_item_row(
+                            child,
+                            is_child_selected,
+                            is_last,
+                            w,
+                            spinner,
+                        ));
+                        row_kinds.push(BlockRowKind::ChildItem(idx, cidx));
+                        if !split_active {
+                            if let Some(ct) = child.as_tool() {
+                                if ct.status == ToolStatus::Pending {
+                                    let preview_lines =
+                                        render_single_col_approval_preview(ct, w, highlights);
+                                    for pl in preview_lines {
+                                        lines.push(pl);
+                                        row_kinds.push(BlockRowKind::Preview);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3139,14 +4238,89 @@ pub(super) fn render_tool_item_row(
     } else {
         Face::BOLD
     };
-    let mut parts: Vec<(String, Face)> = vec![
-        (marker.into(), marker_face),
-        (format!("{icon} "), icon_face),
-        (item.tool.clone(), tool_face),
-    ];
+    let mut parts: Vec<(String, Face)> = if item.is_subagent() {
+        let caret = if item.is_tree_expanded() {
+            "▾ "
+        } else {
+            "▸ "
+        };
+        let caret_face = if selected {
+            Face::ACCENT_BOLD
+        } else {
+            Face::MUTED
+        };
+        if selected {
+            vec![
+                ("›".into(), Face::ACCENT_BOLD),
+                (caret.into(), caret_face),
+                (format!("{icon} "), icon_face),
+                (item.tool.clone(), tool_face),
+            ]
+        } else {
+            vec![
+                (caret.into(), caret_face),
+                (format!("{icon} "), icon_face),
+                (item.tool.clone(), tool_face),
+            ]
+        }
+    } else {
+        vec![
+            (marker.into(), marker_face),
+            (format!("{icon} "), icon_face),
+            (item.tool.clone(), tool_face),
+        ]
+    };
     let prefix_w: usize = parts.iter().map(|(t, _)| t.width()).sum();
     let target = item.target_summary();
-    let suffix = item.compact_option_suffix();
+    let mut subagent_err_badge: Option<String> = None;
+    let suffix = if item.is_subagent() {
+        let mode = item
+            .subagent
+            .as_ref()
+            .map(|m| m.mode.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                crate::tools::SubagentMode::parse_from_json(&item.args)
+                    .map(crate::tools::SubagentMode::as_str)
+            })
+            .unwrap_or("subagent");
+        if item.status == ToolStatus::Running {
+            let mut segs = vec![mode.to_owned()];
+            if let Some(meta) = &item.subagent {
+                if !meta.resolved_model.is_empty() {
+                    segs.push(clip(&meta.resolved_model, 24));
+                }
+                if meta.max_steps > 0 && meta.current_step > 0 {
+                    segs.push(format!("{}/{}", meta.current_step, meta.max_steps));
+                }
+            }
+            format!(" ({})", segs.join(" · "))
+        } else {
+            let (tool_n, err_n, _) = item.child_stats();
+            let files_n = item.subagent.as_ref().map_or(0, |m| m.files_changed.len());
+            let mut segs = vec![mode.to_owned()];
+            if tool_n > 0 {
+                segs.push(format!(
+                    "{tool_n} {}",
+                    if tool_n == 1 { "tool" } else { "tools" }
+                ));
+            }
+            if err_n > 0 {
+                subagent_err_badge = Some(format!(" · {err_n} err"));
+            } else if files_n > 0 {
+                segs.push(format!(
+                    "{files_n} {}",
+                    if files_n == 1 { "file" } else { "files" }
+                ));
+            }
+            if let Some(el) = item.elapsed_display() {
+                segs.push(el);
+            }
+            format!(" ({})", segs.join(" · "))
+        }
+    } else {
+        item.compact_option_suffix()
+    };
     let src_suffix = item
         .source
         .as_deref()
@@ -3155,7 +4329,10 @@ pub(super) fn render_tool_item_row(
         .unwrap_or_default();
     if !target.is_empty() || !suffix.is_empty() {
         parts.push(("  ".into(), Face::MUTED));
-        let fixed_w = prefix_w + 2 + suffix.width() + src_suffix.width();
+        let err_w = subagent_err_badge
+            .as_deref()
+            .map_or(0, UnicodeWidthStr::width);
+        let fixed_w = prefix_w + 2 + suffix.width() + err_w + src_suffix.width();
         let target_budget = width.saturating_sub(fixed_w);
         let fitted_target = if target_budget > 0 && target.width() > target_budget {
             clip_preserving_tail(&target, target_budget)
@@ -3169,16 +4346,27 @@ pub(super) fn render_tool_item_row(
             ));
         }
         if !suffix.is_empty() {
-            let opt_face = if item.tool == "read_file" {
-                if selected {
-                    Face::ACCENT
+            if let Some(err_badge) = subagent_err_badge {
+                if let Some(without_close) = suffix.strip_suffix(')') {
+                    parts.push((without_close.to_owned(), Face::MUTED));
+                    parts.push((err_badge, Face::DANGER_BOLD));
+                    parts.push((")".into(), Face::MUTED));
                 } else {
-                    Face::MUTED
+                    parts.push((suffix, Face::MUTED));
+                    parts.push((err_badge, Face::DANGER_BOLD));
                 }
             } else {
-                Face::MUTED
-            };
-            parts.push((suffix, opt_face));
+                let opt_face = if item.tool == "read_file" {
+                    if selected {
+                        Face::ACCENT
+                    } else {
+                        Face::MUTED
+                    }
+                } else {
+                    Face::MUTED
+                };
+                parts.push((suffix, opt_face));
+            }
         }
     }
     if !src_suffix.is_empty() {
@@ -3186,6 +4374,108 @@ pub(super) fn render_tool_item_row(
     }
     let refs: Vec<(&str, Face)> = parts.iter().map(|(t, f)| (t.as_str(), *f)).collect();
     clip_line_spans(&refs, width)
+}
+
+pub(super) fn render_child_overflow_row(hidden_count: usize, width: usize) -> markdown::Line {
+    let text = format!("… +{hidden_count} earlier (click or Ctrl+O)");
+    clip_line_spans(
+        &[
+            ("    ├─ ", Face::SUBTLE),
+            ("· ", Face::MUTED),
+            (&text, Face::MUTED),
+        ],
+        width,
+    )
+}
+
+pub(super) fn render_child_item_row(
+    entry: &ActivityItem,
+    selected: bool,
+    is_last: bool,
+    width: usize,
+    spinner: &str,
+) -> markdown::Line {
+    let branch = if is_last { "└─ " } else { "├─ " };
+    let lead = if selected { "  › " } else { "    " };
+    let lead_face = if selected {
+        Face::ACCENT_BOLD
+    } else {
+        Face::MUTED
+    };
+    match entry {
+        ActivityItem::Thought(thought) => {
+            let (icon, icon_face) = if thought.status == ToolStatus::Running {
+                (spinner, Face::ACCENT_BOLD)
+            } else {
+                (
+                    "✦",
+                    if selected {
+                        Face::ACCENT_BOLD
+                    } else {
+                        Face::MUTED
+                    },
+                )
+            };
+            let label_face = if selected {
+                Face::ACCENT_BOLD
+            } else {
+                Face::MUTED
+            };
+            let mut parts: Vec<(String, Face)> = vec![
+                (lead.into(), lead_face),
+                (branch.into(), Face::SUBTLE),
+                (format!("{icon} "), icon_face),
+                ("thought".into(), label_face),
+                (format!(" · step {}", thought.step), Face::MUTED),
+            ];
+            let metrics = thought.compact_metrics();
+            if !metrics.is_empty() {
+                parts.push((format!(" ({metrics})"), Face::MUTED));
+            }
+            let refs: Vec<(&str, Face)> = parts.iter().map(|(t, f)| (t.as_str(), *f)).collect();
+            clip_line_spans(&refs, width)
+        }
+        ActivityItem::Tool(item) => {
+            let (icon, icon_face) = item.status.icon(spinner);
+            let tool_face = if selected {
+                Face::ACCENT_BOLD
+            } else {
+                Face::TEXT
+            };
+            let mut parts: Vec<(String, Face)> = vec![
+                (lead.into(), lead_face),
+                (branch.into(), Face::SUBTLE),
+                (format!("{icon} "), icon_face),
+                (item.tool.clone(), tool_face),
+            ];
+            let target = item.target_summary();
+            let opt_suffix = item.compact_option_suffix();
+            let elapsed = item.elapsed_display();
+            let elapsed_w = elapsed.as_deref().map_or(0, |e| e.width() + 2);
+            let prefix_w: usize = parts.iter().map(|(t, _)| t.width()).sum();
+            if !target.is_empty() || !opt_suffix.is_empty() {
+                parts.push((" ".into(), Face::MUTED));
+                let fixed_w = prefix_w + 1 + opt_suffix.width() + elapsed_w;
+                let target_budget = width.saturating_sub(fixed_w);
+                let fitted = if target_budget > 0 && target.width() > target_budget {
+                    clip_preserving_tail(&target, target_budget)
+                } else {
+                    target
+                };
+                if !fitted.is_empty() {
+                    parts.push((fitted, if selected { Face::TEXT } else { Face::MUTED }));
+                }
+                if !opt_suffix.is_empty() {
+                    parts.push((opt_suffix, Face::MUTED));
+                }
+            }
+            if let Some(el) = elapsed {
+                parts.push((format!("  {el}"), Face::SUBTLE));
+            }
+            let refs: Vec<(&str, Face)> = parts.iter().map(|(t, f)| (t.as_str(), *f)).collect();
+            clip_line_spans(&refs, width)
+        }
+    }
 }
 
 fn render_single_col_approval_preview(
@@ -3288,7 +4578,7 @@ pub(super) fn inspector_header_line(
     spinner: &str,
 ) -> markdown::Line {
     let total = block.items.len();
-    if block.follow_tool && total > 1 {
+    if block.follow_tool && total > 1 && block.selected.child.is_none() {
         let running = block
             .items
             .iter()
@@ -3321,10 +4611,61 @@ pub(super) fn inspector_header_line(
         let refs: Vec<(&str, Face)> = parts.iter().map(|(t, f)| (t.as_str(), *f)).collect();
         return clip_line_spans(&refs, width);
     }
-    let Some(entry) = block.selected_item() else {
+    let Some((parent_entry, child_opt)) = block.selected_entry() else {
         return clip_line_spans(&[(" Inspector", Face::MUTED)], width);
     };
-    let idx = block.selected.min(total.saturating_sub(1)) + 1;
+    if let (Some(parent_tool), Some(child_entry)) = (parent_entry.as_tool(), child_opt) {
+        let cidx = block.selected.child.unwrap_or(0) + 1;
+        let ctotal = parent_tool.children.len();
+        let parent_label = clip(&parent_tool.target_summary(), 24);
+        match child_entry {
+            ActivityItem::Thought(thought) => {
+                let metrics = thought.compact_metrics();
+                let mut parts: Vec<(String, Face)> = vec![
+                    (
+                        format!(" Inspector · spawn_agent [{parent_label}] › [{cidx}/{ctotal}] "),
+                        Face::MUTED,
+                    ),
+                    ("thought".into(), Face::ACCENT_BOLD),
+                    (format!(" · step {}", thought.step), Face::TEXT),
+                ];
+                if !metrics.is_empty() {
+                    parts.push((" · ".into(), Face::MUTED));
+                    parts.push((metrics, Face::MUTED));
+                }
+                let refs: Vec<(&str, Face)> = parts.iter().map(|(t, f)| (t.as_str(), *f)).collect();
+                return clip_line_spans(&refs, width);
+            }
+            ActivityItem::Tool(child) => {
+                let (_, icon_face) = child.status.icon(spinner);
+                let status_text = match child.elapsed_display() {
+                    Some(el) => format!("{} {el}", child.status.label()),
+                    None => child.status.label().to_owned(),
+                };
+                let mut parts: Vec<(String, Face)> = vec![
+                    (
+                        format!(" Inspector · spawn_agent [{parent_label}] › [{cidx}/{ctotal}] "),
+                        Face::MUTED,
+                    ),
+                    (child.tool.clone(), Face::ACCENT_BOLD),
+                ];
+                let target = child.target_summary();
+                if !target.is_empty() {
+                    let target_budget = width / 4;
+                    if target_budget >= 8 {
+                        parts.push((" · ".into(), Face::MUTED));
+                        parts.push((clip_preserving_tail(&target, target_budget), Face::TEXT));
+                    }
+                }
+                parts.push((" · ".into(), Face::MUTED));
+                parts.push((status_text, icon_face));
+                let refs: Vec<(&str, Face)> = parts.iter().map(|(t, f)| (t.as_str(), *f)).collect();
+                return clip_line_spans(&refs, width);
+            }
+        }
+    }
+    let entry = parent_entry;
+    let idx = block.selected.item.min(total.saturating_sub(1)) + 1;
     let item = match entry {
         ActivityItem::Thought(thought) => {
             let metrics = thought.compact_metrics();
@@ -3854,6 +5195,7 @@ fn push_prenumbered_or_plain_code(
 fn render_item_detail_lines(
     item: &ToolItem,
     width: usize,
+    zoom_mode: bool,
     highlights: &HighlightCache,
 ) -> (Vec<markdown::Line>, bool) {
     let w = width.max(1);
@@ -4303,30 +5645,7 @@ fn render_item_detail_lines(
             append_output_section(&mut out, item, w, "Response");
         }
         "spawn_agent" => {
-            let label = args["label"].as_str().unwrap_or("worker");
-            let ro = args["read_only"].as_bool().unwrap_or(true);
-            out.extend(markdown::literal(
-                &format!("worker [{label}] · read_only={ro}"),
-                Face::ACCENT_BOLD,
-                w,
-            ));
-            if let Some(task) = args["task"].as_str().filter(|s| !s.is_empty()) {
-                out.extend(markdown::literal(task, Face::MUTED, w));
-            }
-            if !item.subagent_logs.is_empty() {
-                out.push(Vec::new());
-                out.extend(markdown::literal("Progress", Face::HEADING, w));
-                for entry in &item.subagent_logs {
-                    out.extend(markdown::prefixed(
-                        "  · ",
-                        Face::ACCENT,
-                        entry,
-                        Face::TEXT,
-                        w,
-                    ));
-                }
-            }
-            append_output_section(&mut out, item, w, "Summary");
+            render_spawn_agent_overview(&mut out, item, w, zoom_mode);
         }
         _ => {
             if !args.is_null() && args.as_object().is_none_or(|m| !m.is_empty()) {
@@ -4372,6 +5691,295 @@ fn render_item_detail_lines(
         out.extend(markdown::literal("(no details)", Face::MUTED, w));
     }
     (out, had_pending)
+}
+
+fn format_token_count_short(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn render_spawn_agent_overview(
+    out: &mut Vec<markdown::Line>,
+    item: &ToolItem,
+    w: usize,
+    zoom_mode: bool,
+) {
+    let args = &item.args;
+    let label = item
+        .subagent
+        .as_ref()
+        .map(|m| m.label.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| args["label"].as_str().filter(|s| !s.is_empty()))
+        .unwrap_or("worker");
+    let mode_str = item
+        .subagent
+        .as_ref()
+        .map(|m| m.mode.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            crate::tools::SubagentMode::parse_from_json(args)
+                .map(crate::tools::SubagentMode::as_str)
+        })
+        .unwrap_or("invalid");
+    let resolved_model = item
+        .subagent
+        .as_ref()
+        .map(|m| m.resolved_model.as_str())
+        .filter(|s| !s.is_empty());
+
+    let mut header_parts = vec![format!("worker [{label}]"), mode_str.to_owned()];
+    if let Some(m) = resolved_model {
+        header_parts.push(m.to_owned());
+    }
+    out.extend(markdown::literal(
+        &header_parts.join(" · "),
+        Face::ACCENT_BOLD,
+        w,
+    ));
+
+    // Stats line
+    let (tool_n, err_n, run_n) = item.child_stats();
+    let mut stats_parts = Vec::new();
+    if let Some(meta) = &item.subagent {
+        if meta.max_steps > 0 {
+            stats_parts.push(format!("step {}/{}", meta.current_step, meta.max_steps));
+        } else if meta.current_step > 0 {
+            stats_parts.push(format!("step {}", meta.current_step));
+        }
+        if meta.phase == "synthesizing" {
+            stats_parts.push("synthesizing".into());
+        } else if meta.phase == "timed_out" {
+            stats_parts.push("timed out".into());
+        }
+    }
+    if tool_n > 0 {
+        let mut tool_seg = format!("{tool_n} {}", if tool_n == 1 { "tool" } else { "tools" });
+        if run_n > 0 {
+            tool_seg.push_str(&format!(" ({run_n} running)"));
+        } else if err_n > 0 {
+            tool_seg.push_str(&format!(" ({err_n} err)"));
+        }
+        stats_parts.push(tool_seg);
+    }
+    if let Some(usage) = item.subagent.as_ref().and_then(|m| m.usage.as_ref()) {
+        if usage.input_tokens > 0 || usage.output_tokens > 0 {
+            stats_parts.push(format!(
+                "{} in / {} out",
+                format_token_count_short(usage.input_tokens),
+                format_token_count_short(usage.output_tokens)
+            ));
+        }
+    }
+    if let Some(el) = item.elapsed_display() {
+        stats_parts.push(el);
+    }
+    if !stats_parts.is_empty() {
+        out.extend(markdown::literal(&stats_parts.join(" · "), Face::MUTED, w));
+    }
+
+    // Optional scope & fallback badges
+    let scope_suffix = format_scope_inline(args);
+    let fallback_reason = item
+        .subagent
+        .as_ref()
+        .and_then(|m| m.fallback_reason.as_deref())
+        .filter(|s| !s.is_empty());
+    if !scope_suffix.is_empty() || fallback_reason.is_some() {
+        let mut badges: Vec<(String, Face)> = Vec::new();
+        if !scope_suffix.is_empty() {
+            badges.push((format!("[scope: {scope_suffix}]"), Face::ACCENT));
+        }
+        if let Some(reason) = fallback_reason {
+            if !badges.is_empty() {
+                badges.push(("  ".into(), Face::MUTED));
+            }
+            badges.push((
+                format!("[fallback→parent: {}]", clip(reason, 48)),
+                Face::HEADING,
+            ));
+        }
+        let refs: Vec<(&str, Face)> = badges.iter().map(|(t, f)| (t.as_str(), *f)).collect();
+        out.push(clip_line_spans(&refs, w));
+    }
+
+    // Task section (auto-collapse to 3 lines when completed with a summary)
+    if let Some(task) = args["task"].as_str().filter(|s| !s.is_empty()) {
+        out.push(Vec::new());
+        out.extend(markdown::literal("Task", Face::HEADING, w));
+        let has_summary = item.output.as_deref().is_some_and(|s| !s.trim().is_empty())
+            && item.status != ToolStatus::Running;
+        let task_lines: Vec<&str> = task.lines().collect();
+        if !zoom_mode && has_summary && task_lines.len() > 4 {
+            let preview = task_lines[..3].join("\n");
+            out.extend(markdown::prefixed(
+                "  ",
+                Face::MUTED,
+                &preview,
+                Face::MUTED,
+                w,
+            ));
+            out.extend(markdown::literal(
+                &format!("  … (+{} lines)", task_lines.len() - 3),
+                Face::SUBTLE,
+                w,
+            ));
+        } else {
+            out.extend(markdown::prefixed("  ", Face::MUTED, task, Face::MUTED, w));
+        }
+    }
+
+    // Structured Tool Calls table
+    if tool_n > 0 {
+        out.push(Vec::new());
+        out.push(clip_line_spans(
+            &[
+                (&format!("Tool Calls ({tool_n})"), Face::HEADING),
+                ("  · select child or → for detail", Face::SUBTLE),
+            ],
+            w,
+        ));
+        let mut num = 0usize;
+        for child in &item.children {
+            let Some(ct) = child.as_tool() else {
+                continue;
+            };
+            num += 1;
+            let (icon, icon_face) = ct.status.icon("⠋");
+            let target = ct.target_summary();
+            let opt = ct.compact_option_suffix();
+            let right_meta = match (ct.summary.as_deref(), ct.elapsed_display()) {
+                (Some(sum), Some(el)) if !sum.contains(&el) => format!("{sum} · {el}"),
+                (Some(sum), _) => sum.to_owned(),
+                (None, Some(el)) => {
+                    if ct.status == ToolStatus::Running {
+                        format!("running · {el}")
+                    } else {
+                        el
+                    }
+                }
+                (None, None) => ct.status.label().to_owned(),
+            };
+            let prefix = format!("  {icon} {num}. {} ", ct.tool);
+            let right_str = format!("  {right_meta}");
+            let target_full = format!("{target}{opt}");
+            let budget = w.saturating_sub(prefix.width() + right_str.width());
+            let fitted_target = if budget > 4 && target_full.width() > budget {
+                clip_preserving_tail(&target_full, budget)
+            } else if budget > 0 {
+                target_full
+            } else {
+                String::new()
+            };
+            let right_face = match ct.status {
+                ToolStatus::Done(false) | ToolStatus::Rejected | ToolStatus::Cancelled => {
+                    Face::DANGER
+                }
+                ToolStatus::Running => Face::ACCENT,
+                _ => Face::SUBTLE,
+            };
+            out.push(clip_line_spans(
+                &[
+                    ("  ", Face::MUTED),
+                    (icon, icon_face),
+                    (&format!(" {num}. "), Face::SUBTLE),
+                    (&ct.tool, Face::BOLD),
+                    (" ", Face::MUTED),
+                    (&fitted_target, Face::TEXT),
+                    (&right_str, right_face),
+                ],
+                w,
+            ));
+
+            // Live 3-line tail preview for running child with streamed output
+            if ct.status == ToolStatus::Running && !ct.live_chunks.is_empty() {
+                let mut tail_lines: Vec<(&str, OutputStream)> = Vec::new();
+                for (stream, chunk) in &ct.live_chunks {
+                    for line in chunk.lines() {
+                        let trimmed = line.trim_end();
+                        if !trimmed.is_empty() {
+                            tail_lines.push((trimmed, *stream));
+                        }
+                    }
+                }
+                let start = tail_lines.len().saturating_sub(3);
+                for (line, stream) in &tail_lines[start..] {
+                    let face = match stream {
+                        OutputStream::Stderr => Face::DANGER,
+                        OutputStream::Stdout => Face::MUTED,
+                    };
+                    out.push(clip_line_spans(
+                        &[("      │ ", Face::SUBTLE), (line, face)],
+                        w,
+                    ));
+                }
+            }
+        }
+    }
+
+    // Files Changed section
+    if let Some(files) = item
+        .subagent
+        .as_ref()
+        .map(|m| &m.files_changed)
+        .filter(|f| !f.is_empty())
+    {
+        out.push(Vec::new());
+        out.extend(markdown::literal(
+            &format!("Files Changed ({})", files.len()),
+            Face::HEADING,
+            w,
+        ));
+        for path in files {
+            out.push(clip_line_spans(
+                &[("  M ", Face::HIGHLIGHT_BOLD), (path, Face::TEXT)],
+                w,
+            ));
+        }
+    }
+
+    // Summary section (rendered as Markdown when present)
+    if let Some(output) = item.output.as_deref() {
+        if !output.trim().is_empty() {
+            out.push(Vec::new());
+            out.extend(markdown::literal("Summary", Face::HEADING, w));
+            let rendered = markdown::lines(output, w.saturating_sub(2).max(1));
+            for line in rendered {
+                let mut indented = vec![Span {
+                    text: "  ".into(),
+                    face: Face::TEXT,
+                }];
+                indented.extend(line);
+                out.push(clip_rendered_line(&indented, w));
+            }
+        }
+    } else if item.status == ToolStatus::Running {
+        out.push(Vec::new());
+        let phase_msg = item
+            .subagent
+            .as_ref()
+            .and_then(|m| match m.phase.as_str() {
+                "synthesizing" => Some("Synthesizing findings…"),
+                _ => m.detail.as_deref().filter(|d| !d.is_empty()),
+            })
+            .unwrap_or("Running subagent…");
+        out.extend(markdown::literal(phase_msg, Face::MUTED, w));
+    } else if matches!(
+        item.payload_state,
+        PayloadState::Pruned | PayloadState::PermanentlyPruned
+    ) {
+        out.push(Vec::new());
+        out.extend(markdown::literal(
+            "(summary pruned; child tool skeleton preserved above)",
+            Face::MUTED,
+            w,
+        ));
+    }
 }
 
 fn split_grep_content_line(raw_line: &str, allow_context: bool) -> Option<(&str, bool, &str)> {
@@ -5117,7 +6725,8 @@ mod tests {
             json!({"tool": "read_file", "args": {"path": "a.rs"}}),
             json!({"tool": "read_file", "args": {"path": "b.rs"}}),
         ];
-        let block_id = store.on_approval_requested("apr_1".into(), 1, &calls, &[0, 2], None, true);
+        let block_id =
+            store.on_approval_requested("apr_1".into(), 1, &calls, &[0, 2], None, None, true);
         assert_eq!(store.get(block_id).unwrap().items.len(), 2);
         assert_eq!(
             store.get(block_id).unwrap().items[0]
@@ -5153,8 +6762,30 @@ mod tests {
         assert_eq!(block.items[0].status(), ToolStatus::Running);
         assert_eq!(block.items[1].status(), ToolStatus::Running);
 
-        store.on_tool_finished(1, 2, "read_file", true, "b body".into(), false, 12);
-        store.on_tool_finished(1, 0, "read_file", true, "a body".into(), false, 8);
+        store.on_tool_finished(
+            1,
+            2,
+            "s1_c2",
+            None,
+            "read_file",
+            true,
+            "b body".into(),
+            false,
+            12,
+            None,
+        );
+        store.on_tool_finished(
+            1,
+            0,
+            "s1_c0",
+            None,
+            "read_file",
+            true,
+            "a body".into(),
+            false,
+            8,
+            None,
+        );
         let block = store.get(block_id).unwrap();
         assert_eq!(
             block.items[0].as_tool().unwrap().output.as_deref(),
@@ -5167,57 +6798,152 @@ mod tests {
     }
 
     #[test]
-    fn subagent_approval_transitions_immediately_to_done_or_rejected() {
+    fn subagent_child_approval_lives_under_parent_and_transitions_via_real_events() {
         let mut store = ToolBlockStore::default();
+        let block_id = store.on_tool_started_with_call_id(
+            1,
+            0,
+            Some("s1_c0".into()),
+            None,
+            "spawn_agent".into(),
+            json!({"label": "research", "task": "check", "mode": "verify"}),
+            true,
+        );
         let calls = vec![json!({"tool": "run_shell", "args": {"command": "echo hi"}})];
-        let block_id = store.on_approval_requested(
+        store.on_approval_requested(
             "sub_apr_ok".into(),
             1,
             &calls,
             &[0],
-            Some("worker: research".into()),
+            Some("subagent: research".into()),
+            Some("s1_c0"),
             true,
         );
+        {
+            let parent = store.get(block_id).unwrap().items[0].as_tool().unwrap();
+            assert_eq!(parent.children.len(), 1);
+            assert_eq!(parent.children[0].status(), ToolStatus::Pending);
+        }
+        // Approving keeps child Pending until actual child ToolStarted arrives (no fake Done!)
         store.on_approval_resolved("sub_apr_ok", true);
         assert_eq!(
-            store.get(block_id).unwrap().items[0].status(),
+            store.get(block_id).unwrap().items[0]
+                .as_tool()
+                .unwrap()
+                .children[0]
+                .status(),
+            ToolStatus::Pending
+        );
+        store.on_tool_started_with_call_id(
+            1,
+            0,
+            Some("s1_c0/s1_c0".into()),
+            Some("s1_c0"),
+            "run_shell".into(),
+            json!({"command": "echo hi"}),
+            true,
+        );
+        assert_eq!(
+            store.get(block_id).unwrap().items[0]
+                .as_tool()
+                .unwrap()
+                .children[0]
+                .status(),
+            ToolStatus::Running
+        );
+        store.on_tool_finished(
+            1,
+            0,
+            "s1_c0/s1_c0",
+            Some("s1_c0"),
+            "run_shell",
+            true,
+            "exit_code: 0\nhi".into(),
+            false,
+            15,
+            Some("exit 0 · 15ms".into()),
+        );
+        assert_eq!(
+            store.get(block_id).unwrap().items[0]
+                .as_tool()
+                .unwrap()
+                .children[0]
+                .status(),
             ToolStatus::Done(true)
         );
 
+        // Rejection marks child Rejected in-place
         store.on_approval_requested(
             "sub_apr_no".into(),
             2,
             &calls,
             &[0],
-            Some("worker: research".into()),
+            Some("subagent: research".into()),
+            Some("s1_c0"),
             true,
         );
         store.on_approval_resolved("sub_apr_no", false);
         assert_eq!(
-            store.get(block_id).unwrap().items[1].status(),
+            store.get(block_id).unwrap().items[0]
+                .as_tool()
+                .unwrap()
+                .children[1]
+                .status(),
             ToolStatus::Rejected
         );
     }
 
     #[test]
-    fn seal_cancels_incomplete_and_spawn_agent_binds_capped_logs() {
+    fn seal_cancels_incomplete_and_spawn_agent_tracks_status_and_children() {
         let mut store = ToolBlockStore::default();
-        let block_id = store.on_tool_started(
+        let block_id = store.on_tool_started_with_call_id(
             1,
             0,
+            Some("s1_c0".into()),
+            None,
             "spawn_agent".into(),
-            json!({"label": "audit", "task": "check files", "read_only": true}),
+            json!({"label": "audit", "task": "check files", "mode": "explore"}),
             true,
         );
-        store.on_subagent_started("sub_1", "audit");
-        for i in 0..80 {
-            store.on_subagent_progress("sub_1", &format!("step {i}"), "scanning");
+        store.on_subagent_status(&crate::rpc::pb::SubagentStatus {
+            run_id: "r1".into(),
+            parent_call_id: "s1_c0".into(),
+            subagent_id: "sub_1".into(),
+            mode: "explore".into(),
+            label: "audit".into(),
+            phase: crate::rpc::pb::SubagentPhase::Started as i32,
+            resolved_model: "gemini/flash".into(),
+            current_step: 1,
+            max_steps: 8,
+            detail: None,
+            usage: None,
+            elapsed_ms: 0,
+        });
+        for i in 0..6 {
+            store.on_tool_started_with_call_id(
+                1,
+                i,
+                Some(format!("s1_c0/s1_c{i}")),
+                Some("s1_c0"),
+                "read_file".into(),
+                json!({"path": format!("src/f{i}.rs")}),
+                true,
+            );
         }
-        store.on_subagent_finished("sub_1", true, 500);
         let item = store.get(block_id).unwrap().items[0].as_tool().unwrap();
-        assert_eq!(item.subagent_id.as_deref(), Some("sub_1"));
-        assert!(item.subagent_logs.len() <= MAX_SUBAGENT_LOGS);
-        assert!(item.subagent_log_bytes <= MAX_SUBAGENT_LOG_BYTES);
+        assert_eq!(
+            item.subagent.as_ref().map(|m| m.subagent_id.as_str()),
+            Some("sub_1")
+        );
+        assert!(item.is_tree_expanded());
+        // Live window shows latest 4 children + 2 hidden earlier
+        let (vis, hidden) = item.visible_child_indices(ThoughtsConfig::default(), false);
+        assert_eq!(vis, vec![2, 3, 4, 5]);
+        assert_eq!(hidden, 2);
+        // Zoom mode shows all 6 children with 0 hidden
+        let (vis_zoom, hidden_zoom) = item.visible_child_indices(ThoughtsConfig::default(), true);
+        assert_eq!(vis_zoom.len(), 6);
+        assert_eq!(hidden_zoom, 0);
 
         let sealed = store.seal_active_block(AfterTurnPolicy::Collapse, true);
         assert!(sealed.is_some());
@@ -5225,6 +6951,120 @@ mod tests {
         assert!(!block.active);
         assert!(block.is_collapsed());
         assert_eq!(block.items[0].status(), ToolStatus::Cancelled);
+        assert_eq!(
+            block.items[0].as_tool().unwrap().children[0].status(),
+            ToolStatus::Cancelled
+        );
+    }
+
+    #[test]
+    fn parallel_spawn_agents_with_identical_labels_isolate_children_by_parent_call_id() {
+        let mut store = ToolBlockStore::default();
+        let b1 = store.on_tool_started_with_call_id(
+            1,
+            0,
+            Some("s1_c0".into()),
+            None,
+            "spawn_agent".into(),
+            json!({"label": "worker", "task": "task A", "mode": "explore"}),
+            true,
+        );
+        let b2 = store.on_tool_started_with_call_id(
+            1,
+            1,
+            Some("s1_c1".into()),
+            None,
+            "spawn_agent".into(),
+            json!({"label": "worker", "task": "task B", "mode": "explore"}),
+            true,
+        );
+        assert_eq!(b1, b2);
+        store.on_tool_started_with_call_id(
+            1,
+            0,
+            Some("s1_c0/s1_c0".into()),
+            Some("s1_c0"),
+            "read_file".into(),
+            json!({"path": "a.rs"}),
+            true,
+        );
+        store.on_tool_started_with_call_id(
+            1,
+            0,
+            Some("s1_c1/s1_c0".into()),
+            Some("s1_c1"),
+            "read_file".into(),
+            json!({"path": "b.rs"}),
+            true,
+        );
+
+        let block = store.get(b1).unwrap();
+        let item_a = block.items[0].as_tool().unwrap();
+        let item_b = block.items[1].as_tool().unwrap();
+        assert_eq!(item_a.children.len(), 1);
+        assert_eq!(item_b.children.len(), 1);
+        assert_eq!(item_a.children[0].as_tool().unwrap().args["path"], "a.rs");
+        assert_eq!(item_b.children[0].as_tool().unwrap().args["path"], "b.rs");
+    }
+
+    #[test]
+    fn spawn_agent_approval_preview_inspector_and_retention_preserve_mode_and_scope() {
+        let verify_preview = crate::cli::describe_tool_approval_call(&json!({
+            "tool": "spawn_agent",
+            "args": {"label": "Run tests", "task": "cargo test", "mode": "verify"}
+        }));
+        assert_eq!(verify_preview.detail, ": [Run tests] (mode=verify)");
+        let scoped_edit_preview = crate::cli::describe_tool_approval_call(&json!({
+            "tool": "spawn_agent",
+            "args": {"label": "Frontend", "task": "patch", "mode": "edit", "scope": ["frontend/"]}
+        }));
+        assert_eq!(
+            scoped_edit_preview.detail,
+            ": [Frontend] (mode=edit, scope=[frontend/])"
+        );
+        let review_preview = crate::cli::describe_tool_approval_call(&json!({
+            "tool": "spawn_agent",
+            "args": {"label": "Audit", "task": "check", "mode": "review"}
+        }));
+        assert_eq!(review_preview.detail, ": [Audit] (mode=review)");
+        let invalid_preview = crate::cli::describe_tool_approval_call(&json!({
+            "tool": "spawn_agent",
+            "args": {"label": "Bad", "task": "x", "mode": "VERIFY"}
+        }));
+        assert_eq!(invalid_preview.detail, ": [Bad] (mode=invalid)");
+
+        // Inspector list suffix and detail header reflect mode + scope, and retention keeps both.
+        let mut store = ToolBlockStore::default();
+        let hl = HighlightCache::default();
+        let block_id = store.on_tool_started(
+            1,
+            0,
+            "spawn_agent".into(),
+            json!({"label": "Frontend", "task": "update ui", "mode": "edit", "scope": ["frontend/"]}),
+            true,
+        );
+        let item = store.get(block_id).unwrap().items[0].as_tool().unwrap();
+        assert_eq!(item.compact_option_suffix(), " (edit · frontend/)");
+        let detail_lines = store.detail_lines(block_id, 80, &hl);
+        let rendered: String = detail_lines
+            .iter()
+            .map(|l| l.iter().map(|s| s.text.as_str()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("worker [Frontend] · edit")
+                && rendered.contains("[scope: frontend/]"),
+            "{rendered}"
+        );
+
+        let retained = compact_args_for_retention(&json!({
+            "label": "Frontend",
+            "task": "very long prompt",
+            "mode": "edit",
+            "scope": ["frontend/"]
+        }));
+        assert_eq!(retained["mode"], json!("edit"));
+        assert_eq!(retained["scope"], json!(["frontend/"]));
     }
 
     #[test]
@@ -5244,7 +7084,7 @@ mod tests {
         assert_eq!(store.detail_cache_stats(), (1, 1));
 
         // Streaming chunk bumps rev -> invalidates cache
-        store.on_tool_output_chunk(1, 0, OutputStream::Stdout, "running tests\n");
+        store.on_tool_output_chunk(1, 0, "s1_c0", None, OutputStream::Stdout, "running tests\n");
         let c = store.detail_lines(block_id, 50, &hl);
         assert!(!Rc::ptr_eq(&a, &c));
         assert_eq!(store.detail_cache_stats(), (1, 2));
@@ -5262,11 +7102,33 @@ mod tests {
         store.set_max_payload_bytes_for_test(200);
 
         let b1 = store.on_tool_started(1, 0, "run_shell".into(), json!({"command": "cmd1"}), true);
-        store.on_tool_finished(1, 0, "run_shell", true, "x".repeat(150), false, 10);
+        store.on_tool_finished(
+            1,
+            0,
+            "s1_c0",
+            None,
+            "run_shell",
+            true,
+            "x".repeat(150),
+            false,
+            10,
+            None,
+        );
         store.seal_active_block(AfterTurnPolicy::Fit, false);
 
         let b2 = store.on_tool_started(1, 0, "run_shell".into(), json!({"command": "cmd2"}), true);
-        store.on_tool_finished(1, 0, "run_shell", true, "y".repeat(150), false, 20);
+        store.on_tool_finished(
+            1,
+            0,
+            "s1_c0",
+            None,
+            "run_shell",
+            true,
+            "y".repeat(150),
+            false,
+            20,
+            None,
+        );
         store.seal_active_block(AfterTurnPolicy::Fit, false);
 
         assert!(store.get(b1).unwrap().pruned);
@@ -5315,6 +7177,7 @@ mod tests {
                 output: "fn main() {}".into(),
                 artifacts: vec![],
                 elapsed_ms: 5,
+                subagent_trace: None,
             }],
             notes: vec![],
             thought: None,
@@ -5369,11 +7232,14 @@ mod tests {
         store.on_tool_finished(
             1,
             0,
+            "s1_c0",
+            None,
             "read_file",
             true,
             "File: src/very/deep/module/render.rs (lines 100..=102 of 644)\n 100 | fn alpha() {}\n 101 | fn beta() {}\n 102 | fn gamma() {}\n... [542 more line(s); call read_file with start_line=103]".into(),
             false,
             6,
+            None,
         );
         let block = store.get(b).unwrap();
         let hdr_after: String = inspector_header_line(block, 90, "⠋")
@@ -5422,11 +7288,14 @@ mod tests {
         store.on_tool_finished(
             2,
             0,
+            "s2_c0",
+            None,
             "read_file",
             true,
             "File: Cargo.toml (lines 1..=42 of 42)\n   1 | [package]".into(),
             false,
             3,
+            None,
         );
         let resolved_item = store.get(b2).unwrap().items[1].as_tool().unwrap();
         assert_eq!(resolved_item.compact_option_suffix(), ":1-42");
@@ -5465,7 +7334,18 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let b = store.on_tool_started(1, 0, "read_file".into(), json!({"path": "a.rs"}), true);
-        store.on_tool_finished(1, 0, "read_file", true, big_read, false, 5);
+        store.on_tool_finished(
+            1,
+            0,
+            "s1_c0",
+            None,
+            "read_file",
+            true,
+            big_read,
+            false,
+            5,
+            None,
+        );
         store.on_tool_started(
             2,
             0,
@@ -5492,7 +7372,14 @@ mod tests {
 
         // Streaming 5 live chunks into item #1 MUST NOT re-wrap completed item #0 (only +1 wrap per chunk)!
         for c in 1..=5 {
-            store.on_tool_output_chunk(2, 0, OutputStream::Stdout, &format!("chunk-{c}\n"));
+            store.on_tool_output_chunk(
+                2,
+                0,
+                "s2_c0",
+                None,
+                OutputStream::Stdout,
+                &format!("chunk-{c}\n"),
+            );
             let _ = store.detail_lines(b, 60, &hl);
         }
         assert_eq!(
@@ -5539,11 +7426,22 @@ mod tests {
             rev0,
             "active block tool start must not invalidate sealed transcript LineCache"
         );
-        store.on_tool_output_chunk(1, 0, OutputStream::Stdout, &"a".repeat(2048));
+        store.on_tool_output_chunk(1, 0, "s1_c0", None, OutputStream::Stdout, &"a".repeat(2048));
         let bytes_while_live = store.payload_bytes();
         assert!(bytes_while_live >= 2048);
 
-        store.on_tool_finished(1, 0, "run_shell", true, "done".into(), false, 12);
+        store.on_tool_finished(
+            1,
+            0,
+            "s1_c0",
+            None,
+            "run_shell",
+            true,
+            "done".into(),
+            false,
+            12,
+            None,
+        );
         let item = store.get(b).unwrap().items[0].as_tool().unwrap();
         assert!(
             item.live_chunks.is_empty() && item.live_bytes == 0,
@@ -5580,11 +7478,14 @@ mod tests {
         store.on_tool_finished(
             1,
             0,
+            "s1_c0",
+            None,
             "find_symbol",
             true,
             "Found 1 definition(s) of 'Grep::execute':\nsrc/lib.rs:40-42  Grep::execute  // Runs grep\n  40 | fn execute() {\n  41 |     run()\n  42 | }\n... [10 more line(s); call read_file with start_line=43]".into(),
             false,
             8,
+            None,
         );
         let hl = HighlightCache::default();
         let sym_lines = store.detail_lines(b, 90, &hl);
@@ -5619,11 +7520,14 @@ mod tests {
         store.on_tool_finished(
             1,
             1,
+            "s1_c1",
+            None,
             "code_outline",
             true,
             "src/lib.rs (rust, 120 lines, 2 definitions)\n10-30  pub struct App  // Main app\n  12-20  pub fn run(&self)".into(),
             false,
             5,
+            None,
         );
         store.select_item(b, 1);
         let outline_lines = store.detail_lines(b, 90, &hl);
@@ -5653,11 +7557,14 @@ mod tests {
         store.on_tool_finished(
             1,
             2,
+            "s1_c2",
+            None,
             "find_references",
             true,
             "Found 1 reference(s) to 'Grep::execute' in 1 file(s):\nsrc/main.rs\n  18 [fn main]  grep.execute()".into(),
             false,
             7,
+            None,
         );
         store.select_item(b, 2);
         let ref_lines = store.detail_lines(b, 90, &hl);
@@ -5707,11 +7614,14 @@ mod tests {
         store.on_tool_finished(
             1,
             0,
+            "s1_c0",
+            None,
             "read_file",
             true,
             "File: src/demo.rs (lines 10..=12 of 50)\n  10 | pub fn greet(name: &str) -> String {\n  11 |     // greeting\n  12 |     format!(\"hi {name}\")\n... [38 more line(s)]".into(),
             false,
             4,
+            None,
         );
         // 1: edit_file (Rust diff with old_text + new_text)
         store.on_tool_started(
@@ -5747,11 +7657,14 @@ mod tests {
         store.on_tool_finished(
             1,
             3,
+            "s1_c3",
+            None,
             "run_shell",
             true,
             "diff --git a/src/demo.rs b/src/demo.rs\n--- a/src/demo.rs\n+++ b/src/demo.rs\n@@ -1,2 +1,2 @@\n-let a = 1;\n+let a = \"hi\";".into(),
             false,
             9,
+            None,
         );
 
         // Capture immediate plain first-frame outputs (schedules all items in background).
@@ -5846,6 +7759,8 @@ mod tests {
         store.on_tool_finished(
             1,
             0,
+            "s1_c0",
+            None,
             "grep_search",
             true,
             concat!(
@@ -5860,6 +7775,7 @@ mod tests {
             .into(),
             false,
             6,
+            None,
         );
 
         // Attach async worker (real TUI flow): frame 1 STILL renders plain + Face::SEARCH_MATCH
@@ -5945,11 +7861,14 @@ mod tests {
         store.on_tool_finished(
             1,
             1,
+            "s1_c1",
+            None,
             "grep_search",
             true,
             "Found 1 match(es) in 1 file(s):\nnotes.txt\n3:value = Foo[0] and foo[0]".into(),
             false,
             2,
+            None,
         );
         store.select_item(b, 1);
         let fixed_lines = store.detail_lines(b, 80, &hl);
@@ -5976,9 +7895,10 @@ mod tests {
             1,
             0,
             "Checking lock order in store.rs\nStep 2: verify WAL",
+            None,
             true,
         );
-        store.on_thought_redacted(1, 1, 64, true);
+        store.on_thought_redacted(1, 1, 64, None, true);
         store.finish_active_thought(Some(320));
 
         assert!(!store.has_any_tools());
@@ -6167,13 +8087,35 @@ mod tests {
         let mut store = ToolBlockStore::default();
         // Block 1 (sealed mid-turn by steer/notice)
         let b1 = store.on_tool_started(1, 0, "read_file".into(), json!({"path": "first.rs"}), true);
-        store.on_tool_finished(1, 0, "read_file", true, "truncated_head".into(), true, 10);
+        store.on_tool_finished(
+            1,
+            0,
+            "s1_c0",
+            None,
+            "read_file",
+            true,
+            "truncated_head".into(),
+            true,
+            10,
+            None,
+        );
         store.seal_active_block(AfterTurnPolicy::Fit, false);
 
         // Block 2 (active)
         let b2 =
             store.on_tool_started(1, 1, "read_file".into(), json!({"path": "second.rs"}), true);
-        store.on_tool_finished(1, 1, "read_file", true, "second_body".into(), false, 12);
+        store.on_tool_finished(
+            1,
+            1,
+            "s1_c1",
+            None,
+            "read_file",
+            true,
+            "second_body".into(),
+            false,
+            12,
+            None,
+        );
 
         // Attach committed items using provider-native call_ids ("toolu_*") + call_index
         let exec1 = crate::rpc::pb::ToolExecutionItem {
@@ -6188,6 +8130,8 @@ mod tests {
             pruned: false,
             cancelled: false,
             call_index: 0,
+            subagent: None,
+            summary: None,
         };
         let exec2 = crate::rpc::pb::ToolExecutionItem {
             step: 1,
@@ -6201,6 +8145,8 @@ mod tests {
             pruned: false,
             cancelled: false,
             call_index: 1,
+            subagent: None,
+            summary: None,
         };
         assert!(store.attach_timeline_item("ti_1".into(), &exec1));
         assert!(store.attach_timeline_item("ti_2".into(), &exec2));
@@ -6224,7 +8170,18 @@ mod tests {
         store.set_max_payload_bytes_for_test(200);
 
         let b1 = store.on_tool_started(1, 0, "read_file".into(), json!({"path": "a.rs"}), true);
-        store.on_tool_finished(1, 0, "read_file", true, "a".repeat(180), false, 5);
+        store.on_tool_finished(
+            1,
+            0,
+            "s1_c0",
+            None,
+            "read_file",
+            true,
+            "a".repeat(180),
+            false,
+            5,
+            None,
+        );
         store.attach_timeline_item(
             "ti_b1".into(),
             &crate::rpc::pb::ToolExecutionItem {
@@ -6239,13 +8196,26 @@ mod tests {
                 pruned: false,
                 cancelled: false,
                 call_index: 0,
+                subagent: None,
+                summary: None,
             },
         );
         store.seal_active_block(AfterTurnPolicy::Fit, false);
 
         // Second block forces b1 to prune locally -> PayloadState::Pruned (reloadable)
         let _b2 = store.on_tool_started(1, 0, "read_file".into(), json!({"path": "b.rs"}), true);
-        store.on_tool_finished(1, 0, "read_file", true, "b".repeat(180), false, 5);
+        store.on_tool_finished(
+            1,
+            0,
+            "s1_c0",
+            None,
+            "read_file",
+            true,
+            "b".repeat(180),
+            false,
+            5,
+            None,
+        );
         store.seal_active_block(AfterTurnPolicy::Fit, false);
 
         assert!(store.get(b1).unwrap().pruned);
@@ -6290,6 +8260,8 @@ mod tests {
                     pruned: false,
                     cancelled: false,
                     call_index: 0,
+                    subagent: None,
+                    summary: None,
                 },
             )),
         };
@@ -6304,7 +8276,18 @@ mod tests {
 
         // Moving to a new block b3 must allow b1 to be pruned again (block.pruned invariant).
         let _b3 = store.on_tool_started(1, 0, "read_file".into(), json!({"path": "c.rs"}), true);
-        store.on_tool_finished(1, 0, "read_file", true, "c".repeat(180), false, 5);
+        store.on_tool_finished(
+            1,
+            0,
+            "s1_c0",
+            None,
+            "read_file",
+            true,
+            "c".repeat(180),
+            false,
+            5,
+            None,
+        );
         store.seal_active_block(AfterTurnPolicy::Fit, false);
         assert!(store.get(b1).unwrap().pruned);
         assert_eq!(
@@ -6328,7 +8311,18 @@ mod tests {
                 json!({"path": format!("file_{i:03}.rs")}),
                 true,
             );
-            store.on_tool_finished(1, i, "read_file", true, format!("content_{i:03}"), false, 1);
+            store.on_tool_finished(
+                1,
+                i,
+                &format!("s1_c{i}"),
+                None,
+                "read_file",
+                true,
+                format!("content_{i:03}"),
+                false,
+                1,
+                None,
+            );
         }
         let hl = HighlightCache::default();
         let lines = store.detail_lines(bid, 90, &hl);
@@ -6355,7 +8349,18 @@ mod tests {
             json!({"path": "file_135.rs"}),
             true,
         );
-        store.on_tool_finished(1, 135, "read_file", true, "content_135".into(), false, 1);
+        store.on_tool_finished(
+            1,
+            135,
+            "s1_c135",
+            None,
+            "read_file",
+            true,
+            "content_135".into(),
+            false,
+            1,
+            None,
+        );
         let _ = store.detail_lines(bid, 90, &hl);
         assert_eq!(
             store.item_wrap_count(),
@@ -6371,12 +8376,34 @@ mod tests {
 
         // Block 1 sealed mid-turn before timeline_item_id exists
         let b1 = store.on_tool_started(1, 0, "read_file".into(), json!({"path": "a.rs"}), true);
-        store.on_tool_finished(1, 0, "read_file", true, "a".repeat(180), false, 5);
+        store.on_tool_finished(
+            1,
+            0,
+            "s1_c0",
+            None,
+            "read_file",
+            true,
+            "a".repeat(180),
+            false,
+            5,
+            None,
+        );
         store.seal_active_block(AfterTurnPolicy::Fit, false);
 
         // Block 2 exceeds budget -> Block 1 is pruned while timeline_item_id is None
         let _b2 = store.on_tool_started(1, 1, "read_file".into(), json!({"path": "b.rs"}), true);
-        store.on_tool_finished(1, 1, "read_file", true, "b".repeat(180), false, 5);
+        store.on_tool_finished(
+            1,
+            1,
+            "s1_c1",
+            None,
+            "read_file",
+            true,
+            "b".repeat(180),
+            false,
+            5,
+            None,
+        );
         assert_eq!(
             store.get(b1).unwrap().items[0]
                 .as_tool()
@@ -6398,6 +8425,8 @@ mod tests {
             pruned: false,
             cancelled: false,
             call_index: 0,
+            subagent: None,
+            summary: None,
         };
         assert!(store.attach_timeline_item("ti_b1".into(), &exec1));
         let item1 = store.get(b1).unwrap().items[0].as_tool().unwrap();
@@ -6416,6 +8445,7 @@ mod tests {
             .build_from_activities(
                 &[crate::session_restore::RestoredActivity::Tool {
                     timeline_item_id: "ti_b0".into(),
+                    call_id: "s1_c0".into(),
                     step: 1,
                     index: 0,
                     tool: "run_shell".into(),
@@ -6425,6 +8455,8 @@ mod tests {
                     output: String::new(),
                     elapsed_ms: 0,
                     pruned: false,
+                    summary: None,
+                    subagent: None,
                 }],
                 AfterTurnPolicy::Fit,
                 false,
@@ -6437,6 +8469,7 @@ mod tests {
             .build_from_activities(
                 &[crate::session_restore::RestoredActivity::Tool {
                     timeline_item_id: "ti_b1".into(),
+                    call_id: "s1_c0".into(),
                     step: 1,
                     index: 0,
                     tool: "read_file".into(),
@@ -6446,6 +8479,8 @@ mod tests {
                     output: "a".repeat(200),
                     elapsed_ms: 5,
                     pruned: false,
+                    summary: None,
+                    subagent: None,
                 }],
                 AfterTurnPolicy::Fit,
                 false,
@@ -6458,6 +8493,7 @@ mod tests {
             .build_from_activities(
                 &[crate::session_restore::RestoredActivity::Tool {
                     timeline_item_id: "ti_b2".into(),
+                    call_id: "s1_c0".into(),
                     step: 1,
                     index: 0,
                     tool: "read_file".into(),
@@ -6467,6 +8503,8 @@ mod tests {
                     output: "b".repeat(200),
                     elapsed_ms: 5,
                     pruned: false,
+                    summary: None,
+                    subagent: None,
                 }],
                 AfterTurnPolicy::Fit,
                 false,
@@ -6505,6 +8543,8 @@ mod tests {
                     pruned: false,
                     cancelled: false,
                     call_index: 0,
+                    subagent: None,
+                    summary: None,
                 },
             )),
         };
@@ -6524,7 +8564,18 @@ mod tests {
         // Prior turn failed without committing ToolExecution -> timeline_item_id stays None
         let b_old =
             store.on_tool_started(1, 0, "read_file".into(), json!({"path": "old.rs"}), true);
-        store.on_tool_finished(1, 0, "read_file", true, "old".into(), false, 5);
+        store.on_tool_finished(
+            1,
+            0,
+            "s1_c0",
+            None,
+            "read_file",
+            true,
+            "old".into(),
+            false,
+            5,
+            None,
+        );
         store.seal_active_block(AfterTurnPolicy::Fit, false);
 
         // New turn starts
@@ -6541,6 +8592,8 @@ mod tests {
             pruned: false,
             cancelled: false,
             call_index: 0,
+            subagent: None,
+            summary: None,
         };
         assert!(!store.attach_timeline_item("ti_new".into(), &exec));
         assert_eq!(

@@ -148,6 +148,21 @@ impl RestoredTurn {
 }
 
 #[derive(Debug, Clone)]
+pub struct RestoredSubagentTrace {
+    pub subagent_id: String,
+    pub mode: String,
+    pub label: String,
+    pub resolved_model: String,
+    pub fallback_reason: Option<String>,
+    pub steps_used: u32,
+    pub max_steps: u32,
+    pub final_status: String,
+    pub usage: Option<TokenUsage>,
+    pub files_changed: Vec<String>,
+    pub children: Vec<RestoredActivity>,
+}
+
+#[derive(Debug, Clone)]
 pub enum RestoredActivity {
     Thought {
         step: usize,
@@ -156,6 +171,7 @@ pub enum RestoredActivity {
     },
     Tool {
         timeline_item_id: String,
+        call_id: String,
         step: usize,
         index: usize,
         tool: String,
@@ -165,7 +181,90 @@ pub enum RestoredActivity {
         output: String,
         elapsed_ms: u64,
         pruned: bool,
+        summary: Option<String>,
+        subagent: Option<Box<RestoredSubagentTrace>>,
     },
+}
+
+/// Reconstructs a `RestoredSubagentTrace` from a `pb::SubagentTrace`, interleaving
+/// thoughts and child tool executions in chronological `(step, is_tool, call_index)` order.
+pub fn reconstruct_subagent_trace(
+    trace: pb::SubagentTrace,
+    parent_timeline_item_id: &str,
+) -> RestoredSubagentTrace {
+    let mut keyed: Vec<((usize, u8, usize), RestoredActivity)> =
+        Vec::with_capacity(trace.thoughts.len() + trace.children.len());
+
+    for t in trace.thoughts {
+        let step = t.step.max(1) as usize;
+        let thinking_ms = t.timing.map_or(0, |tm| tm.thinking_ms);
+        if let Some(pb_thought) = t.thought {
+            if let Ok(thought) = codec::step_thought_from(pb_thought) {
+                keyed.push((
+                    (step, 0, 0),
+                    RestoredActivity::Thought {
+                        step,
+                        thought,
+                        thinking_ms,
+                    },
+                ));
+            }
+        }
+    }
+
+    for (pos, child) in trace.children.into_iter().enumerate() {
+        let suffix = child
+            .call_id
+            .rsplit_once('/')
+            .map_or(child.call_id.as_str(), |(_, s)| s);
+        let parsed = parse_call_id_opt(suffix);
+        let step = if child.step > 0 {
+            child.step as usize
+        } else {
+            parsed.map_or(1, |(s, _)| s.max(1))
+        };
+        let index = if child.call_index > 0 || parsed.is_none() {
+            child.call_index as usize
+        } else {
+            parsed.map_or(pos, |(_, i)| i)
+        };
+        let args = serde_json::from_str::<Value>(&child.args_json).unwrap_or_else(|_| json!({}));
+        keyed.push((
+            (step, 1, index),
+            RestoredActivity::Tool {
+                timeline_item_id: parent_timeline_item_id.to_owned(),
+                call_id: child.call_id,
+                step,
+                index,
+                tool: child.tool_name,
+                args,
+                ok: child.ok,
+                cancelled: child.cancelled,
+                output: child.output,
+                elapsed_ms: child.elapsed_ms,
+                pruned: child.pruned,
+                summary: child.summary,
+                subagent: None,
+            },
+        ));
+    }
+
+    keyed.sort_by_key(|(k, _)| *k);
+    let children = keyed.into_iter().map(|(_, a)| a).collect();
+
+    RestoredSubagentTrace {
+        subagent_id: trace.subagent_id,
+        mode: trace.mode,
+        label: trace.label,
+        resolved_model: trace.resolved_model,
+        fallback_reason: trace.fallback_reason,
+        steps_used: trace.steps_used,
+        max_steps: trace.max_steps,
+        final_status: trace.final_status,
+        usage: trace.usage.map(codec::token_usage_from),
+        files_changed: trace.files_changed,
+        children,
+    }
 }
 
 fn parse_call_id_opt(call_id: &str) -> Option<(usize, usize)> {
@@ -351,8 +450,12 @@ pub fn reconstruct_session(
                 });
                 let args =
                     serde_json::from_str::<Value>(&tool.args_json).unwrap_or_else(|_| json!({}));
+                let subagent = tool
+                    .subagent
+                    .map(|tr| Box::new(reconstruct_subagent_trace(tr, &item.id)));
                 turns[idx].activities.push(RestoredActivity::Tool {
                     timeline_item_id: item.id,
+                    call_id: tool.call_id,
                     step,
                     index: tool_index,
                     tool: tool.tool_name,
@@ -362,6 +465,8 @@ pub fn reconstruct_session(
                     output: tool.output,
                     elapsed_ms: tool.elapsed_ms,
                     pruned: tool.pruned,
+                    summary: tool.summary,
+                    subagent,
                 });
             }
             Some(pb::timeline_item::Body::AssistantMessage(a)) => {
@@ -432,9 +537,7 @@ pub fn reconstruct_session(
                     open_indices.retain(|&i| i != idx);
                 }
             }
-            Some(pb::timeline_item::Body::Interaction(_))
-            | Some(pb::timeline_item::Body::SubagentSummary(_))
-            | None => {}
+            Some(pb::timeline_item::Body::Interaction(_)) | None => {}
         }
     }
 
@@ -583,6 +686,8 @@ mod tests {
                         pruned: false,
                         cancelled: false,
                         call_index: 0,
+                        subagent: None,
+                        summary: None,
                     },
                 )),
             },
@@ -605,6 +710,8 @@ mod tests {
                         pruned: true,
                         cancelled: false,
                         call_index: 1,
+                        subagent: None,
+                        summary: None,
                     },
                 )),
             },
@@ -693,6 +800,8 @@ mod tests {
                         pruned: false,
                         cancelled: true,
                         call_index: 0,
+                        subagent: None,
+                        summary: None,
                     },
                 )),
             },
@@ -984,6 +1093,8 @@ mod tests {
                         pruned: false,
                         cancelled: false,
                         call_index: 0,
+                        subagent: None,
+                        summary: None,
                     },
                 )),
             },
@@ -1006,6 +1117,8 @@ mod tests {
                         pruned: false,
                         cancelled: false,
                         call_index: 0,
+                        subagent: None,
+                        summary: None,
                     },
                 )),
             },
@@ -1069,5 +1182,113 @@ mod tests {
         assert_eq!(restored.turns[1].final_response, "Second answer");
         assert_eq!(restored.turns[1].state, "completed");
         assert!(restored.turns[1].activities.is_empty());
+    }
+
+    #[test]
+    fn reconstructs_subagent_trace_chronologically_interleaving_thoughts_and_children() {
+        let trace = pb::SubagentTrace {
+            subagent_id: "sub_99".into(),
+            mode: "explore".into(),
+            label: "Trace auth".into(),
+            resolved_model: "gemini/flash (low)".into(),
+            fallback_reason: None,
+            steps_used: 2,
+            max_steps: 8,
+            final_status: "completed".into(),
+            usage: Some(pb::TokenUsage {
+                input_tokens: 1200,
+                output_tokens: 300,
+                cached_tokens: None,
+                reasoning_tokens: Some(150),
+            }),
+            files_changed: vec!["src/auth.rs".into()],
+            // Intentionally out of order to verify chronological merge
+            children: vec![
+                pb::ToolExecutionItem {
+                    step: 2,
+                    call_id: "s1_c0/s2_c0".into(),
+                    tool_name: "read_file".into(),
+                    args_json: json!({"path": "src/auth.rs"}).to_string(),
+                    ok: true,
+                    output: "fn auth() {}".into(),
+                    artifacts: vec![],
+                    elapsed_ms: 12,
+                    pruned: false,
+                    cancelled: false,
+                    call_index: 0,
+                    subagent: None,
+                    summary: Some("1 lines".into()),
+                },
+                pb::ToolExecutionItem {
+                    step: 1,
+                    call_id: "s1_c0/s1_c0".into(),
+                    tool_name: "grep_search".into(),
+                    args_json: json!({"pattern": "TokenExpired"}).to_string(),
+                    ok: true,
+                    output: "src/auth.rs:1:TokenExpired".into(),
+                    artifacts: vec![],
+                    elapsed_ms: 8,
+                    pruned: false,
+                    cancelled: false,
+                    call_index: 0,
+                    subagent: None,
+                    summary: Some("1 match".into()),
+                },
+            ],
+            thoughts: vec![
+                pb::ThoughtItem {
+                    step: 2,
+                    thought: Some(codec::step_thought_to(
+                        StepThought::from_blocks_and_tokens(
+                            vec![ThoughtBlock::plain("Reading auth.rs")],
+                            Some(80),
+                        )
+                        .unwrap(),
+                    )),
+                    timing: Some(pb::StepTiming {
+                        thinking_ms: 200,
+                        answer_ms: 0,
+                        tools_ms: 0,
+                    }),
+                },
+                pb::ThoughtItem {
+                    step: 1,
+                    thought: Some(codec::step_thought_to(
+                        StepThought::from_blocks_and_tokens(
+                            vec![ThoughtBlock::plain("Searching TokenExpired")],
+                            Some(70),
+                        )
+                        .unwrap(),
+                    )),
+                    timing: Some(pb::StepTiming {
+                        thinking_ms: 150,
+                        answer_ms: 0,
+                        tools_ms: 0,
+                    }),
+                },
+            ],
+        };
+
+        let restored = reconstruct_subagent_trace(trace, "ti_parent");
+        assert_eq!(restored.subagent_id, "sub_99");
+        assert_eq!(restored.children.len(), 4);
+        assert!(matches!(
+            &restored.children[0],
+            RestoredActivity::Thought { step: 1, .. }
+        ));
+        assert!(matches!(
+            &restored.children[1],
+            RestoredActivity::Tool { step: 1, tool, summary: Some(s), .. }
+                if tool == "grep_search" && s == "1 match"
+        ));
+        assert!(matches!(
+            &restored.children[2],
+            RestoredActivity::Thought { step: 2, .. }
+        ));
+        assert!(matches!(
+            &restored.children[3],
+            RestoredActivity::Tool { step: 2, tool, summary: Some(s), .. }
+                if tool == "read_file" && s == "1 lines"
+        ));
     }
 }

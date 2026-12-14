@@ -562,25 +562,49 @@ impl State {
         width: usize,
     ) -> Vec<(String, Face)> {
         let spinner = SPINNER_FRAMES[(sub.started.elapsed().as_millis() / 120 % 10) as usize];
-        let label_limit = if width < 80 { 16 } else { 28 };
-        let detail_limit = width.saturating_sub(42).max(12);
+        let label_limit = if width < 80 { 16 } else { 26 };
+        let detail_limit = width.saturating_sub(54).max(12);
         let elapsed = format!("{:.1}s", sub.started.elapsed().as_secs_f64());
         let mut parts = vec![
             ("  ↳ ".into(), Face::MUTED),
-            (
-                format!("{spinner} worker #{} ", index + 1),
-                Face::ACCENT_BOLD,
-            ),
+            (format!("{spinner} #{} ", index + 1), Face::ACCENT_BOLD),
             (
                 format!("[{}]", clip(&sub.label, label_limit)),
                 Face::HIGHLIGHT_BOLD,
             ),
-            (" · ".into(), Face::MUTED),
-            (clip(&sub.phase, 14), Face::ACCENT),
         ];
-        if !sub.detail.is_empty() {
+        if !sub.mode.is_empty() {
+            parts.push((" ".into(), Face::MUTED));
+            parts.push((sub.mode.clone(), Face::ACCENT));
+        }
+        if sub.max_steps > 0 && sub.current_step > 0 {
             parts.push((" · ".into(), Face::MUTED));
-            parts.push((clip(&sub.detail, detail_limit), Face::TEXT));
+            parts.push((
+                format!("{}/{}", sub.current_step, sub.max_steps),
+                Face::MUTED,
+            ));
+        }
+        if sub.tool_count > 0 {
+            parts.push((" · ".into(), Face::MUTED));
+            parts.push((
+                format!(
+                    "{} {}",
+                    sub.tool_count,
+                    if sub.tool_count == 1 { "tool" } else { "tools" }
+                ),
+                Face::MUTED,
+            ));
+        }
+        let activity_text = if !sub.current_tool.is_empty() {
+            sub.current_tool.as_str()
+        } else if !sub.detail.is_empty() {
+            sub.detail.as_str()
+        } else {
+            sub.phase.as_str()
+        };
+        if !activity_text.is_empty() {
+            parts.push((" · ".into(), Face::MUTED));
+            parts.push((clip(activity_text, detail_limit), Face::TEXT));
         }
         parts.push((" · ".into(), Face::MUTED));
         parts.push((elapsed, Face::MUTED));
@@ -1490,6 +1514,13 @@ impl State {
             return;
         }
         hit_map.push_click(rect, HitAction::FocusPane(PaneId::Subagents));
+        let count = usize::from(rect.h);
+        for idx in 0..self.turn.subagents.len().min(count) {
+            hit_map.push_click(
+                Rect::new(rect.x, rect.y + idx as u16, rect.w, 1),
+                HitAction::FocusSubagent(idx),
+            );
+        }
         hit_map.end_owner();
 
         canvas.clear(self.theme.text.into(), self.theme.background.into());

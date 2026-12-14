@@ -20,6 +20,26 @@ pub struct ToolCallRequest {
     pub args: Value,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SubagentTrace {
+    pub subagent_id: String,
+    pub mode: String,
+    pub label: String,
+    pub resolved_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    pub steps_used: u32,
+    pub max_steps: u32,
+    pub final_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::domain::TokenUsage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files_changed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<AgentStepRecord>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -31,6 +51,8 @@ pub struct ToolOutput {
     pub artifacts: Vec<String>,
     #[serde(default)]
     pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_trace: Option<Box<SubagentTrace>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -45,7 +67,7 @@ pub enum AgentStatus {
     Cancelled,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AgentStepRecord {
     pub step: usize,
@@ -132,6 +154,10 @@ pub enum AgentEvent {
     StepStarted {
         step: usize,
     },
+    /// Emitted when `synthesize_on_max_steps` begins its final tool-disabled synthesis turn.
+    Synthesizing {
+        step: usize,
+    },
     /// Incremental model output (only emitted by backends that stream).
     ModelChunk {
         step: usize,
@@ -189,26 +215,6 @@ pub enum AgentEvent {
         output: String,
         elapsed_ms: u64,
     },
-    /// A worker sub-agent was spawned via `spawn_agent`.
-    SubagentStarted {
-        id: String,
-        label: String,
-        task: String,
-    },
-    /// Live step or tool update emitted by an active worker sub-agent.
-    SubagentProgress {
-        id: String,
-        label: String,
-        phase: String,
-        detail: String,
-    },
-    /// A worker sub-agent completed or failed.
-    SubagentFinished {
-        id: String,
-        label: String,
-        ok: bool,
-        elapsed_ms: u64,
-    },
     /// A user message was injected into a running agent.
     Steered {
         message: String,
@@ -240,7 +246,7 @@ impl AgentEvent {
                 | Self::ThoughtDelta { .. }
                 | Self::ThoughtRedacted { .. }
                 | Self::BrowserStage { .. }
-                | Self::SubagentProgress { .. }
+                | Self::Synthesizing { .. }
                 | Self::RequestPayload { .. }
                 | Self::ModelInput { .. }
         )
@@ -370,6 +376,12 @@ pub struct AgentConfig {
     pub proxy_tcp_port: Option<u16>,
     /// Lazy-startable proxy handle for runs that switch to `Allowlist`/`AllowPublic` mid-turn.
     pub live_proxy: Option<super::sandbox::LiveNetworkProxy>,
+    /// Optional workspace-relative path prefixes restricting where file-editing tools may write
+    /// (enforced by `WorkspaceJail` for scoped `edit` subagents).
+    pub write_scope: Option<Vec<std::path::PathBuf>>,
+    /// When `true` (used by subagents), hitting `max_steps` triggers one final tool-disabled
+    /// synthesis turn so collected findings are compressed and returned instead of lost.
+    pub synthesize_on_max_steps: bool,
 }
 
 impl Default for AgentConfig {
@@ -399,6 +411,338 @@ impl Default for AgentConfig {
             proxy_uds_path: None,
             proxy_tcp_port: None,
             live_proxy: None,
+            write_scope: None,
+            synthesize_on_max_steps: false,
         }
     }
+}
+
+/// Format an elapsed duration concisely (`18ms`, `1.2s`).
+pub fn format_elapsed_short(elapsed_ms: u64) -> String {
+    if elapsed_ms < 1000 {
+        format!("{elapsed_ms}ms")
+    } else {
+        format!("{:.1}s", elapsed_ms as f64 / 1000.0)
+    }
+}
+
+fn format_bytes_short(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn extract_shell_exit_code(output: &str) -> Option<i32> {
+    let first_line = output.lines().next()?;
+    let rest = first_line.strip_prefix("exit_code:")?;
+    rest.split_whitespace().next()?.parse::<i32>().ok()
+}
+
+/// Deterministic, zero-LLM-token 1-line summary of a tool execution result.
+pub fn summarize_tool_result(
+    tool: &str,
+    args: &Value,
+    ok: bool,
+    output: &str,
+    elapsed_ms: u64,
+) -> String {
+    if !ok {
+        if matches!(tool, "run_shell" | "start_process") {
+            if let Some(code) = extract_shell_exit_code(output) {
+                return format!("exit {code} · {}", format_elapsed_short(elapsed_ms));
+            }
+        }
+        let first = output
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("failed");
+        let cleaned = first
+            .strip_prefix("error:")
+            .or_else(|| first.strip_prefix("Error:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(first);
+        let mut chars = cleaned.chars();
+        let taken: String = chars.by_ref().take(64).collect();
+        return if chars.next().is_some() {
+            format!("{taken}…")
+        } else {
+            taken
+        };
+    }
+
+    match tool {
+        "read_file" => {
+            if let Some(first) = output.lines().next() {
+                if first.contains("is empty (0 lines)") {
+                    return "0 lines".to_owned();
+                }
+                if let Some(rest) = first.split("(lines ").nth(1) {
+                    if let Some((range, tail)) = rest.split_once(" of ") {
+                        let total = tail.split(')').next().unwrap_or("").trim();
+                        let bounds = range.split_once("..=").or_else(|| range.split_once('-'));
+                        if let Some((a, b)) = bounds {
+                            if let (Ok(start), Ok(end)) = (a.parse::<usize>(), b.parse::<usize>()) {
+                                let shown = end.saturating_sub(start).saturating_add(1);
+                                if !total.is_empty() {
+                                    return format!("{shown} lines (of {total})");
+                                }
+                                return format!("{shown} lines");
+                            }
+                        }
+                    }
+                }
+            }
+            let lines = output.lines().count();
+            format!("{lines} lines")
+        }
+        "grep_search" => {
+            let trimmed = output.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("no matches")
+                || trimmed.lines().any(|l| l.starts_with("No matches"))
+            {
+                return "no matches".to_owned();
+            }
+            for line in trimmed.lines().take(3) {
+                let l = line.trim();
+                if let Some(rest) = l.strip_prefix("Found ") {
+                    if let Some((m_str, after)) = rest.split_once(" match(es) in ") {
+                        if let Some((f_str, _)) = after.split_once(" file(s)") {
+                            if let (Ok(m), Ok(f)) = (m_str.parse::<usize>(), f_str.parse::<usize>())
+                            {
+                                return if f <= 1 {
+                                    format!("{m} {}", if m == 1 { "match" } else { "matches" })
+                                } else {
+                                    format!("{m} matches in {f} files")
+                                };
+                            }
+                        }
+                    } else if let Some((f_str, _)) = rest.split_once(" file(s)") {
+                        if let Ok(f) = f_str.parse::<usize>() {
+                            return format!("{f} {}", if f == 1 { "file" } else { "files" });
+                        }
+                    }
+                }
+            }
+            let mut matches = 0usize;
+            let mut files = std::collections::BTreeSet::new();
+            for line in trimmed.lines() {
+                let l = line.trim();
+                if l.is_empty() || l.starts_with("... [") || l.starts_with('[') {
+                    continue;
+                }
+                if let Some((head, _)) = l.split_once(':') {
+                    if !head.is_empty() && !head.chars().all(|c| c.is_ascii_digit()) {
+                        matches += 1;
+                        files.insert(head);
+                    }
+                }
+            }
+            if matches == 0 {
+                let count = trimmed.lines().count();
+                format!("{count} lines")
+            } else if files.len() <= 1 {
+                format!(
+                    "{matches} {}",
+                    if matches == 1 { "match" } else { "matches" }
+                )
+            } else {
+                format!("{matches} matches in {} files", files.len())
+            }
+        }
+        "find_references" => {
+            let trimmed = output.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("No references")
+                || trimmed.starts_with("No matches")
+            {
+                return "no matches".to_owned();
+            }
+            if let Some(first) = trimmed.lines().next() {
+                if let Some(rest) = first.strip_prefix("Found ") {
+                    if let Some((m_str, after)) = rest.split_once(" reference(s)") {
+                        if let Ok(m) = m_str.parse::<usize>() {
+                            if let Some((_, tail)) = after.rsplit_once(" in ") {
+                                if let Some((f_str, _)) = tail.split_once(" file(s)") {
+                                    if let Ok(f) = f_str.parse::<usize>() {
+                                        return if f <= 1 {
+                                            format!(
+                                                "{m} {}",
+                                                if m == 1 { "match" } else { "matches" }
+                                            )
+                                        } else {
+                                            format!("{m} matches in {f} files")
+                                        };
+                                    }
+                                }
+                            }
+                            return format!("{m} {}", if m == 1 { "match" } else { "matches" });
+                        }
+                    }
+                }
+            }
+            let count = trimmed.lines().count();
+            format!("{count} lines")
+        }
+        "find_files" => {
+            let trimmed = output.trim();
+            if trimmed.is_empty() || trimmed.starts_with("No files matched") {
+                return "0 files".to_owned();
+            }
+            if let Some(first) = trimmed.lines().next() {
+                if let Some(rest) = first.strip_prefix("Found ") {
+                    if let Some((n_str, _)) = rest.split_once(" file(s)") {
+                        if let Ok(n) = n_str.parse::<usize>() {
+                            return format!("{n} {}", if n == 1 { "file" } else { "files" });
+                        }
+                    }
+                }
+            }
+            let count = trimmed
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with("... [") && !l.starts_with('['))
+                .count();
+            format!("{count} {}", if count == 1 { "file" } else { "files" })
+        }
+        "find_symbol" => {
+            let trimmed = output.trim();
+            if trimmed.is_empty() || trimmed.starts_with("No definitions") {
+                return "0 symbols".to_owned();
+            }
+            for line in trimmed.lines().take(3) {
+                if let Some(rest) = line.trim().strip_prefix("Found ") {
+                    if let Some((n_str, _)) = rest.split_once(" definition(s)") {
+                        if let Ok(n) = n_str.parse::<usize>() {
+                            return format!("{n} {}", if n == 1 { "symbol" } else { "symbols" });
+                        }
+                    }
+                }
+            }
+            let count = trimmed
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with("... [") && !l.starts_with('['))
+                .count();
+            format!("{count} {}", if count == 1 { "symbol" } else { "symbols" })
+        }
+        "code_outline" => {
+            let trimmed = output.trim();
+            if trimmed.is_empty() || trimmed.starts_with("No supported source files") {
+                return "0 symbols".to_owned();
+            }
+            if let Some(first) = trimmed.lines().next() {
+                if let Some((before_def, _)) = first.rsplit_once(" definition") {
+                    if let Some(n_str) = before_def.split([',', ' ', '(']).next_back() {
+                        if let Ok(n) = n_str.parse::<usize>() {
+                            return format!("{n} {}", if n == 1 { "symbol" } else { "symbols" });
+                        }
+                    }
+                }
+            }
+            let count = trimmed
+                .lines()
+                .map(str::trim)
+                .filter(|l| {
+                    !l.is_empty()
+                        && !l.starts_with("... [")
+                        && !l.starts_with('[')
+                        && !(l.ends_with(" lines)") && l.contains(" ("))
+                })
+                .count();
+            format!("{count} {}", if count == 1 { "symbol" } else { "symbols" })
+        }
+        "edit_file" => {
+            let old_s = args
+                .get("old_text")
+                .or_else(|| args.get("old_string"))
+                .and_then(Value::as_str);
+            let new_s = args
+                .get("new_text")
+                .or_else(|| args.get("new_string"))
+                .and_then(Value::as_str);
+            match (old_s, new_s) {
+                (Some(o), Some(n)) => {
+                    let old_n = if o.is_empty() { 0 } else { o.lines().count() };
+                    let new_n = if n.is_empty() { 0 } else { n.lines().count() };
+                    format!("-{old_n} +{new_n} lines")
+                }
+                _ => "edited".to_owned(),
+            }
+        }
+        "write_file" => {
+            if let Some(content) = args.get("content").and_then(Value::as_str) {
+                let n = if content.is_empty() {
+                    0
+                } else {
+                    content.lines().count()
+                };
+                format!("{n} lines")
+            } else {
+                "written".to_owned()
+            }
+        }
+        "run_shell" | "start_process" => {
+            if let Some(code) = extract_shell_exit_code(output) {
+                format!("exit {code} · {}", format_elapsed_short(elapsed_ms))
+            } else {
+                format!("ok · {}", format_elapsed_short(elapsed_ms))
+            }
+        }
+        "spawn_agent" => {
+            let mode = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("subagent");
+            format!("{mode} · {}", format_elapsed_short(elapsed_ms))
+        }
+        _ => format!("ok · {}", format_bytes_short(output.len())),
+    }
+}
+
+/// Deterministic 1-line summary for a completed `spawn_agent` using its `SubagentTrace`.
+pub fn summarize_subagent_trace(trace: &SubagentTrace, elapsed_ms: u64) -> String {
+    let mut tool_count = 0usize;
+    let mut err_count = 0usize;
+    for step in &trace.steps {
+        let n = step.tool_calls.len().max(step.observations.len());
+        for idx in 0..n {
+            let tc = step.tool_calls.get(idx).filter(|c| !c.tool.is_empty());
+            let obs = step.observations.get(idx).filter(|o| !o.tool.is_empty());
+            match (tc, obs) {
+                (_, Some(obs)) => {
+                    tool_count += 1;
+                    if !obs.ok {
+                        err_count += 1;
+                    }
+                }
+                (Some(_), None) => {
+                    tool_count += 1;
+                    err_count += 1;
+                }
+                (None, None) => {}
+            }
+        }
+    }
+    let mut parts = vec![
+        trace.mode.clone(),
+        format!(
+            "{tool_count} {}",
+            if tool_count == 1 { "tool" } else { "tools" }
+        ),
+    ];
+    if err_count > 0 {
+        parts.push(format!("{err_count} err"));
+    } else if !trace.files_changed.is_empty() {
+        let f = trace.files_changed.len();
+        parts.push(format!("{f} {}", if f == 1 { "file" } else { "files" }));
+    }
+    parts.push(format_elapsed_short(elapsed_ms));
+    parts.join(" · ")
 }

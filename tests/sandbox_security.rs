@@ -507,11 +507,23 @@ fn attenuation_remote_principal_guard_and_yolo_invariants() {
         .unwrap();
     assert!(!strict_ses.id.is_empty());
 
-    // 4. Subagent attenuation (`read_only=true`) blocks writes & network
-    let ro = ExecutionPolicy::default_coding().attenuate_for_subagent(true);
+    // 4. Subagent attenuation (`Explore` blocks writes/shell/network; `Verify` blocks fs_edit only)
+    let def_coding = ExecutionPolicy::default_coding();
+    let ro = def_coding.attenuate_for_subagent(volvoxcode::tools::SubagentMode::Explore);
     assert_eq!(ro.sandbox.mode, SandboxMode::ReadOnly);
     assert_eq!(ro.sandbox.network.shell_mode, NetworkMode::Off);
     assert!(!ro.sandbox.allow_escalation);
+    assert!(!ro.has_pack(volvoxcode::core::model::PACK_SHELL));
+    assert!(!ro.has_pack(volvoxcode::core::model::PACK_FS_EDIT));
+    assert!(!ro.has_pack(volvoxcode::core::model::PACK_DELEGATE));
+    assert!(!ro.widens_sandbox_compared_to(&def_coding));
+
+    let verify = def_coding.attenuate_for_subagent(volvoxcode::tools::SubagentMode::Verify);
+    assert_eq!(verify.sandbox.mode, SandboxMode::WorkspaceWrite);
+    assert!(verify.has_pack(volvoxcode::core::model::PACK_SHELL));
+    assert!(!verify.has_pack(volvoxcode::core::model::PACK_FS_EDIT));
+    assert!(!verify.has_pack(volvoxcode::core::model::PACK_DELEGATE));
+    assert!(!verify.widens_sandbox_compared_to(&def_coding));
 
     // 5. --yolo bypasses shell_rules.deny and network deny_cidrs
     let yolo = ExecutionPolicy::yolo();

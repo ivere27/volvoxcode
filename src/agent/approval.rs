@@ -52,6 +52,8 @@ pub enum ToolArgMatcher {
         field: String,
         value: Value,
     },
+    /// Matches `spawn_agent` calls whose `mode` is strictly read-only (`explore` or `review`).
+    SubagentReadOnly,
 }
 
 impl ToolArgMatcher {
@@ -84,6 +86,8 @@ impl ToolArgMatcher {
                 .and_then(|url| url.host_str().map(str::to_owned))
                 .is_some_and(|actual| actual.eq_ignore_ascii_case(host.trim())),
             Self::FieldEquals { field, value } => args.get(field) == Some(value),
+            Self::SubagentReadOnly => crate::tools::SubagentMode::parse_from_json(args)
+                .is_some_and(crate::tools::SubagentMode::is_read_only),
         }
     }
 }
@@ -213,6 +217,22 @@ impl ToolApprovalPolicy {
                     allow_tool(tool);
                 }
             }
+        }
+
+        // Read-only `spawn_agent` (`explore` / `review`) is strictly non-mutating
+        // (`SandboxMode::ReadOnly`, no fs_edit/shell, no browser_control/save_note).
+        // Auto-approve it whenever `delegate` is enabled and `fs_read` is auto-approved so parallel
+        // read-only workers do not trigger redundant double-approval prompts under AskAll.
+        let spawn_tool = crate::tools::catalog::SPAWN_AGENT.name;
+        if policy.has_pack(crate::core::model::PACK_DELEGATE)
+            && policy.is_pack_auto_approved(crate::core::model::PACK_FS_READ)
+            && !rules.iter().any(|r| r.tool == spawn_tool)
+        {
+            rules.push(ToolPermissionRule {
+                tool: spawn_tool.to_owned(),
+                matcher: ToolArgMatcher::SubagentReadOnly,
+                decision: PermissionDecision::Allow,
+            });
         }
 
         let default_decision = match policy.approval.mode {
@@ -806,5 +826,105 @@ mod tests {
             }),
             PermissionDecision::Allow
         );
+    }
+
+    #[test]
+    fn readonly_subagent_auto_approves_under_ask_all_while_verify_edit_prompt_and_disabled_denies()
+    {
+        let spawn = |args: Value| ToolCallRequest {
+            call_id: None,
+            tool: "spawn_agent".into(),
+            args,
+        };
+
+        // Under default_coding (AskAll, fs_read auto-approved), explore and review spawn_agent
+        // auto-approve without double prompting, while verify/edit still ask.
+        let def_pol = ToolApprovalPolicy::from_execution_policy(&ExecutionPolicy::default_coding());
+        assert_eq!(
+            def_pol.evaluate_call(&spawn(
+                json!({"mode": "explore", "label": "Inspect", "task": "Inspect"})
+            )),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            def_pol.evaluate_call(&spawn(
+                json!({"mode": "review", "label": "Audit", "task": "Review"})
+            )),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            def_pol.evaluate_call(&spawn(
+                json!({"mode": "verify", "label": "Test", "task": "Test"})
+            )),
+            PermissionDecision::Ask
+        );
+        assert_eq!(
+            def_pol.evaluate_call(&spawn(
+                json!({"mode": "edit", "label": "Edit", "task": "Edit"})
+            )),
+            PermissionDecision::Ask
+        );
+        // Missing, invalid, or unknown `mode` must fail-closed (never auto-approve).
+        assert_eq!(
+            def_pol.evaluate_call(&spawn(json!({"task": "Inspect"}))),
+            PermissionDecision::Ask
+        );
+        assert_eq!(
+            def_pol.evaluate_call(&spawn(json!({"task": "Inspect", "mode": "VERIFY"}))),
+            PermissionDecision::Ask
+        );
+        assert_eq!(
+            def_pol.evaluate_call(&spawn(json!({"task": "Inspect", "mode": 42}))),
+            PermissionDecision::Ask
+        );
+
+        // Removing fs_read from auto_approve_packs restores Ask even for explore/review subagents.
+        let mut manual_read = ExecutionPolicy::default_coding();
+        manual_read.set_pack_auto_approved(crate::core::model::PACK_FS_READ, false);
+        let manual_pol = ToolApprovalPolicy::from_execution_policy(&manual_read);
+        assert_eq!(
+            manual_pol.evaluate_call(&spawn(
+                json!({"mode": "explore", "label": "Inspect", "task": "Inspect"})
+            )),
+            PermissionDecision::Ask
+        );
+        assert_eq!(
+            manual_pol.evaluate_call(&spawn(
+                json!({"mode": "review", "label": "Review", "task": "Review"})
+            )),
+            PermissionDecision::Ask
+        );
+
+        // Disabling delegate pack strictly denies all spawn_agent modes.
+        let mut no_delegate = ExecutionPolicy::default_coding();
+        no_delegate.set_pack(crate::core::model::PACK_DELEGATE, false);
+        let no_del_pol = ToolApprovalPolicy::from_execution_policy(&no_delegate);
+        assert!(matches!(
+            no_del_pol.evaluate_call(&spawn(
+                json!({"mode": "explore", "label": "Inspect", "task": "Inspect"})
+            )),
+            PermissionDecision::Deny { .. }
+        ));
+
+        // Under ci_headless (NeverAsk), explore/review auto-approve while verify/edit are denied.
+        let ci_pol = ToolApprovalPolicy::from_execution_policy(&ExecutionPolicy::ci_headless());
+        assert_eq!(
+            ci_pol.evaluate_call(&spawn(
+                json!({"mode": "explore", "label": "Inspect", "task": "Inspect"})
+            )),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            ci_pol.evaluate_call(&spawn(
+                json!({"mode": "review", "label": "Review", "task": "Review"})
+            )),
+            PermissionDecision::Allow
+        );
+        assert!(matches!(
+            ci_pol.evaluate_call(&spawn(
+                json!({"mode": "verify", "label": "Test", "task": "Test"})
+            )),
+            PermissionDecision::Deny { .. }
+        ));
     }
 }

@@ -18,7 +18,15 @@ pub(in crate::tui) struct PendingToolApproval {
 #[derive(Clone, Debug)]
 pub(in crate::tui) struct SubagentView {
     pub id: String,
+    pub parent_call_id: String,
+    pub mode: String,
     pub label: String,
+    pub resolved_model: String,
+    pub current_step: u32,
+    pub max_steps: u32,
+    pub tool_count: usize,
+    pub current_tool: String,
+    pub current_tool_call_id: String,
     pub phase: String,
     pub detail: String,
     pub started: Instant,

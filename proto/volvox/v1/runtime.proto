@@ -22,6 +22,10 @@ service PlatformService {
   rpc ListPrincipals(Empty) returns (PrincipalList);
   rpc CreatePrincipal(CreatePrincipalRequest) returns (CreatePrincipalResponse);
   rpc RevokePrincipal(PrincipalRef) returns (Empty);
+
+  // Sub-agent per-mode provider/model routing (stored in settings.json)
+  rpc GetSubagentRoutes(Empty) returns (SubagentRoutes);
+  rpc SetSubagentRoutes(SubagentRoutes) returns (SubagentRoutes);
 }
 
 service ProviderService {
@@ -289,6 +293,17 @@ message CreatePrincipalRequest {
 message CreatePrincipalResponse {
   Principal principal = 1;
   string bearer_token = 2; // Returned only once on creation
+}
+
+message SubagentRouteEntry {
+  string account_id = 1;
+  optional string model = 2;
+  optional string thinking = 3;
+}
+
+message SubagentRoutes {
+  map<string, SubagentRouteEntry> routes = 1;
+  bool fallback_to_parent = 2;
 }
 
 // =============================================================================

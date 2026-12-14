@@ -711,9 +711,9 @@ fn spawn_agent_runs_parallel_workers_isolates_context_and_blocks_recursive_spawn
     // sequentially afterward and propagates files_changed into the parent run result.
     let batched_calls = json!({
         "tool_calls": [
-            {"tool": "spawn_agent", "args": {"label": "Trace auth", "task": "Inspect auth module", "read_only": true}},
-            {"tool": "spawn_agent", "args": {"label": "Trace rpc", "task": "Inspect rpc module", "read_only": true}},
-            {"tool": "spawn_agent", "args": {"label": "Patch config", "task": "Update config defaults", "read_only": false}}
+            {"tool": "spawn_agent", "args": {"mode": "explore", "label": "Trace auth", "task": "Inspect auth module"}},
+            {"tool": "spawn_agent", "args": {"mode": "review", "label": "Trace rpc", "task": "Inspect rpc module"}},
+            {"tool": "spawn_agent", "args": {"mode": "edit", "label": "Patch config", "task": "Update config defaults"}}
         ]
     });
     let (master_mock, master_prompts) = MockBackend::replies(vec![
@@ -731,7 +731,7 @@ fn spawn_agent_runs_parallel_workers_isolates_context_and_blocks_recursive_spawn
             peak_clone.fetch_max(cur, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(120));
             active_clone.fetch_sub(1, Ordering::SeqCst);
-            let files_changed = if req.read_only {
+            let files_changed = if req.mode.is_read_only() {
                 Vec::new()
             } else {
                 vec!["src/config.rs".to_string()]
@@ -739,9 +739,12 @@ fn spawn_agent_runs_parallel_workers_isolates_context_and_blocks_recursive_spawn
             Ok(crate::tools::SubagentOutcome {
                 summary: format!(
                     "[{}] summary for '{}' (read_only={})",
-                    req.label, req.task, req.read_only
+                    req.label,
+                    req.task,
+                    req.mode.is_read_only()
                 ),
                 files_changed,
+                trace: None,
             })
         },
     ));
@@ -1520,7 +1523,8 @@ fn omit_system_prompt_sends_only_user_task_and_digest_tracks_changes() {
     let chat_only = CodingAgent::with_registry(m5, ToolRegistry::new(), cfg(&ws));
     assert!(chat_only.system_prompt_digest().is_none());
 
-    // 2. When omit_system_prompt is enabled, step 1 sends only the user task.
+    // 2. When omit_system_prompt is enabled with tools, step 1 omits the full system preamble
+    //    but appends a compact [TOOL_REMINDER] so long web sessions never forget tool calling.
     let (mock, prompts) = MockBackend::replies(vec!["Sure, done.".into()]);
     let mut agent = CodingAgent::new(mock, cfg(&ws));
     agent.set_omit_system_prompt(true);
@@ -1531,9 +1535,1401 @@ fn omit_system_prompt_sends_only_user_task_and_digest_tracks_changes() {
     assert_eq!(res.status, AgentStatus::Completed);
     let sent = prompts.lock().unwrap();
     assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0], "Follow-up question");
+    assert!(sent[0].starts_with("Follow-up question\n\n[TOOL_REMINDER]"));
+    assert!(sent[0].contains("\"tool_calls\""));
+    assert!(!sent[0].contains("Active tools:"));
     assert!(!sent[0].contains("Workspace:"));
     assert!(!sent[0].contains("[TOOLS]"));
 
+    // 3. When no tools are registered (chat-only), omit_system_prompt sends only the user task.
+    let (chat_mock, chat_prompts) = MockBackend::replies(vec!["Hello!".into()]);
+    let mut chat_agent = CodingAgent::with_registry(chat_mock, ToolRegistry::new(), cfg(&ws));
+    chat_agent.set_omit_system_prompt(true);
+    let chat_res = chat_agent
+        .run("Just chatting", &RunControl::default())
+        .unwrap();
+    assert_eq!(chat_res.status, AgentStatus::Completed);
+    let chat_sent = chat_prompts.lock().unwrap();
+    assert_eq!(chat_sent.len(), 1);
+    assert_eq!(chat_sent[0], "Just chatting");
+    assert!(!chat_sent[0].contains("[TOOL_REMINDER]"));
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn core_subagent_runner_injects_instructions_and_enforces_mode_tools() {
+    use crate::agent::prompts::VERIFY_SUBAGENT_INSTRUCTIONS;
+    use crate::agent::sandbox::{ExecutionPolicy, SharedExecutionPolicy};
+    use crate::core::event_bus::{GlobalEventBus, SessionEventBus};
+    use crate::core::interaction_gate::InteractionGate;
+    use crate::core::subagent::CoreSubagentRunner;
+    use crate::rpc::pb;
+    use crate::store::Store;
+    use crate::tools::{SubagentMode, SubagentRequest, SubagentRunner};
+
+    let ws = temp_ws("core_subagent_instructions");
+    let store_dir = ws.join("store");
+    let home_dir = ws.join("home");
+    fs::create_dir_all(&store_dir).unwrap();
+    fs::create_dir_all(home_dir.join("prompts")).unwrap();
+
+    let store = Store::open(&store_dir).unwrap();
+    let workspace = store
+        .create_workspace(pb::CreateWorkspaceRequest {
+            name: "ws-sub".into(),
+            kind: pb::WorkspaceKind::Coding as i32,
+            ..Default::default()
+        })
+        .unwrap();
+    let session = store
+        .create_session(
+            pb::CreateSessionRequest {
+                workspace_id: workspace.id.clone(),
+                title: Some("sub-test".into()),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    let run = store
+        .create_run(&session.id, "user", &pb::InputOrigin::default())
+        .unwrap();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let session_bus = Arc::new(SessionEventBus::new(store.clone()));
+    let global_bus = Arc::new(GlobalEventBus::new());
+    let gate = Arc::new(InteractionGate::new(
+        store.clone(),
+        Arc::clone(&session_bus),
+        global_bus,
+    ));
+
+    let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_c = Arc::clone(&captured);
+    let backend_factory: crate::core::orchestrator::BackendFactory = Arc::new(move |_spec| {
+        struct CapturingBackend {
+            shared: Arc<Mutex<Vec<String>>>,
+        }
+        impl AgentBackend for CapturingBackend {
+            fn ask_step(
+                &mut self,
+                prompt: &str,
+                _is_first_step: bool,
+                _on_chunk: &mut dyn FnMut(&str),
+            ) -> Result<String, String> {
+                self.shared.lock().unwrap().push(prompt.to_owned());
+                Ok("Summary: ok".into())
+            }
+        }
+        Ok(Box::new(CapturingBackend {
+            shared: Arc::clone(&captured_c),
+        }))
+    });
+
+    let runner = CoreSubagentRunner {
+        store: store.clone(),
+        gate,
+        session_bus,
+        backend_factory,
+        bridges: None,
+        runtime: rt.handle().clone(),
+        workspace,
+        session,
+        profile: pb::AgentProfile::default(),
+        parent_model: None,
+        parent_policy: SharedExecutionPolicy::new(ExecutionPolicy::default_coding()),
+        workspace_root: ws.path.clone(),
+        volvoxcode_home: Some(home_dir.clone()),
+        session_tmp_dir: None,
+        proxy_uds_path: None,
+        proxy_tcp_port: None,
+        live_proxy: None,
+        environment: None,
+        run_id: run.id,
+    };
+
+    // Seed global AGENTS.md under volvoxcode_home to verify child subagents inherit it like parent.
+    fs::write(home_dir.join("AGENTS.md"), "Global home rule for workers.").unwrap();
+
+    // 1. Explore mode without custom subagent.md injects EXPLORE_SUBAGENT_INSTRUCTIONS,
+    // global AGENTS.md, exposes read_file, and excludes edit_file, run_shell, ask_user, and spawn_agent.
+    let explore_out = runner
+        .run(
+            SubagentRequest {
+                task: "Inspect workspace structure".into(),
+                label: "Explore".into(),
+                mode: SubagentMode::Explore,
+                max_steps: 8,
+                scope: None,
+                parent_call_id: Some("s1_c0".into()),
+            },
+            &CancelToken::default(),
+        )
+        .unwrap();
+    assert_eq!(explore_out.summary, "Summary: ok");
+    {
+        let prompts = captured.lock().unwrap();
+        let p = prompts.last().expect("explore prompt captured");
+        assert!(
+            p.contains("Global home rule for workers."),
+            "explore worker must inherit <volvoxcode_home>/AGENTS.md: {p}"
+        );
+        assert!(
+            p.contains("[PROJECT_INSTRUCTIONS source=\"subagent:explore\"]")
+                && p.contains(crate::agent::prompts::EXPLORE_SUBAGENT_INSTRUCTIONS),
+            "explore worker must receive EXPLORE_SUBAGENT_INSTRUCTIONS: {p}"
+        );
+        assert!(!p.contains("subagent:verify"));
+        assert!(p.contains("- read_file("));
+        assert!(p.contains("- web_fetch("));
+        assert!(p.contains("- browser_fetch("));
+        assert!(
+            !p.contains("- browser_control("),
+            "explore worker must exclude stateful browser_control: {p}"
+        );
+        assert!(!p.contains("- edit_file("));
+        assert!(!p.contains("- run_shell("));
+        assert!(!p.contains("- spawn_agent("));
+        assert!(!p.contains("- ask_user("));
+    }
+
+    // 2. Verify mode without custom subagent.md injects VERIFY_SUBAGENT_INSTRUCTIONS.
+    let verify_default_out = runner
+        .run(
+            SubagentRequest {
+                task: "Run tests without custom subagent.md".into(),
+                label: "VerifyDefault".into(),
+                mode: SubagentMode::Verify,
+                max_steps: 8,
+                scope: None,
+                parent_call_id: Some("s1_c1".into()),
+            },
+            &CancelToken::default(),
+        )
+        .unwrap();
+    assert_eq!(verify_default_out.summary, "Summary: ok");
+    {
+        let prompts = captured.lock().unwrap();
+        let p = prompts.last().expect("verify default prompt captured");
+        assert!(p.contains(VERIFY_SUBAGENT_INSTRUCTIONS));
+        assert!(!p.contains(crate::agent::prompts::EXPLORE_SUBAGENT_INSTRUCTIONS));
+    }
+
+    // 3. Verify mode with custom subagent.md injects both custom subagent.md and
+    // VERIFY_SUBAGENT_INSTRUCTIONS, exposes run_shell, and excludes edit_file/spawn_agent/ask_user.
+    fs::write(
+        home_dir.join("prompts/subagent.md"),
+        "Custom subagent summary directive.",
+    )
+    .unwrap();
+    let verify_out = runner
+        .run(
+            SubagentRequest {
+                task: "Run cargo test and summarize failures".into(),
+                label: "Verify".into(),
+                mode: SubagentMode::Verify,
+                max_steps: 8,
+                scope: None,
+                parent_call_id: Some("s1_c2".into()),
+            },
+            &CancelToken::default(),
+        )
+        .unwrap();
+    assert_eq!(verify_out.summary, "Summary: ok");
+    {
+        let prompts = captured.lock().unwrap();
+        let p = prompts.last().expect("verify prompt captured");
+        assert!(
+            p.contains("Custom subagent summary directive."),
+            "verify worker must receive custom subagent.md: {p}"
+        );
+        assert!(
+            p.contains("[PROJECT_INSTRUCTIONS source=\"subagent:verify\"]")
+                && p.contains(VERIFY_SUBAGENT_INSTRUCTIONS),
+            "verify worker must receive VERIFY_SUBAGENT_INSTRUCTIONS: {p}"
+        );
+        assert!(p.contains("- read_file("));
+        assert!(p.contains("- run_shell("));
+        assert!(!p.contains("- edit_file("));
+        assert!(!p.contains("- write_file("));
+        assert!(!p.contains("- spawn_agent("));
+        assert!(!p.contains("- ask_user("));
+    }
+}
+
+#[test]
+fn core_subagent_runner_routes_by_mode_prevents_model_leak_and_falls_back() {
+    use crate::agent::sandbox::{ExecutionPolicy, SharedExecutionPolicy};
+    use crate::core::event_bus::{GlobalEventBus, SessionEventBus};
+    use crate::core::interaction_gate::InteractionGate;
+    use crate::core::orchestrator::RunBackendSpec;
+    use crate::core::subagent::CoreSubagentRunner;
+    use crate::domain::ServiceError;
+    use crate::rpc::pb;
+    use crate::store::{Store, SubagentRouteEntry, SubagentRoutesConfig};
+    use crate::tools::{SubagentMode, SubagentRequest, SubagentRunner};
+
+    struct OkBackend;
+    impl AgentBackend for OkBackend {
+        fn ask_step(
+            &mut self,
+            _prompt: &str,
+            _is_first_step: bool,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<String, String> {
+            Ok("ok".into())
+        }
+    }
+
+    struct RuntimeFailBackend;
+    impl AgentBackend for RuntimeFailBackend {
+        fn ask_step(
+            &mut self,
+            _prompt: &str,
+            _is_first_step: bool,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<String, String> {
+            Err("429 quota exceeded on first turn".into())
+        }
+    }
+
+    let ws = temp_ws("subagent_routing_test");
+    let home_dir = ws.join(".volvox_home");
+    fs::create_dir_all(&home_dir).unwrap();
+    let store = Store::open(&home_dir).unwrap();
+    let workspace = store
+        .create_workspace(pb::CreateWorkspaceRequest {
+            name: "test-ws".into(),
+            kind: pb::WorkspaceKind::Coding as i32,
+            ..Default::default()
+        })
+        .unwrap();
+    let session = store
+        .create_session(
+            pb::CreateSessionRequest {
+                workspace_id: workspace.id.clone(),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    let run = store
+        .create_run(&session.id, "user", &pb::InputOrigin::default())
+        .unwrap();
+
+    // Seed saved default model for `gemini-saved` in settings.json.
+    store
+        .put(
+            "ui",
+            "model_selection",
+            "gemini-saved",
+            &serde_json::json!({"model": "gemini-2.5-flash", "thinking": "low"}),
+        )
+        .unwrap();
+
+    // Configure per-mode routes:
+    // - explore -> gemini-saved (model/thinking omitted -> must load saved preference, NEVER inherit Claude)
+    // - review  -> other-acct (no saved preference -> model=None, NEVER inherit Claude)
+    // - verify  -> broken-acct (simulated backend failure -> fallback_to_parent)
+    // - edit    -> omitted (inherit parent)
+    let mut cfg = SubagentRoutesConfig::default();
+    cfg.set_mode(
+        SubagentMode::Explore,
+        Some(SubagentRouteEntry {
+            account_id: "gemini-saved".into(),
+            model: None,
+            thinking: None,
+        }),
+    );
+    cfg.set_mode(
+        SubagentMode::Review,
+        Some(SubagentRouteEntry {
+            account_id: "other-acct".into(),
+            model: None,
+            thinking: None,
+        }),
+    );
+    cfg.set_mode(
+        SubagentMode::Verify,
+        Some(SubagentRouteEntry {
+            account_id: "broken-acct".into(),
+            model: Some("broken-model".into()),
+            thinking: None,
+        }),
+    );
+    store.set_subagent_routes(&cfg).unwrap();
+
+    let seen_specs: Arc<Mutex<Vec<pb::ModelSelection>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_specs);
+    let backend_factory: crate::core::orchestrator::BackendFactory =
+        Arc::new(move |spec: &RunBackendSpec| {
+            let sel = spec.model_selection.clone().unwrap_or_default();
+            seen_clone.lock().unwrap().push(sel.clone());
+            if sel.account_id == "broken-acct" {
+                return Err(ServiceError::invalid("account quota exhausted"));
+            }
+            if sel.account_id == "runtime-fail-acct" {
+                return Ok(Box::new(RuntimeFailBackend));
+            }
+            Ok(Box::new(OkBackend))
+        });
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _rt_guard = rt.enter();
+
+    let bus = Arc::new(SessionEventBus::new(store.clone()));
+    let global_bus = Arc::new(GlobalEventBus::new());
+    let gate = Arc::new(InteractionGate::new(
+        store.clone(),
+        Arc::clone(&bus),
+        global_bus,
+    ));
+    let mut sub_rx = bus
+        .subscribe(pb::SubscribeSessionRequest {
+            session_id: session.id.clone(),
+            include_ephemeral: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let parent_model = pb::ModelSelection {
+        account_id: "claude-main".into(),
+        model: Some("claude-opus-4".into()),
+        thinking: Some("high".into()),
+    };
+    let runner = CoreSubagentRunner {
+        store: store.clone(),
+        gate,
+        session_bus: Arc::clone(&bus),
+        backend_factory,
+        bridges: None,
+        runtime: rt.handle().clone(),
+        workspace,
+        session,
+        profile: pb::AgentProfile::default(),
+        parent_model: Some(parent_model.clone()),
+        parent_policy: SharedExecutionPolicy::new(ExecutionPolicy::default_coding()),
+        workspace_root: ws.clone(),
+        volvoxcode_home: Some(home_dir),
+        session_tmp_dir: None,
+        proxy_uds_path: None,
+        proxy_tcp_port: None,
+        live_proxy: None,
+        environment: None,
+        run_id: run.id,
+    };
+
+    // 1. Explore routes to gemini-saved, uses saved model/thinking, and NEVER inherits parent Claude model.
+    runner
+        .run(
+            SubagentRequest {
+                task: "Explore".into(),
+                label: "Explore".into(),
+                mode: SubagentMode::Explore,
+                max_steps: 4,
+                scope: None,
+                parent_call_id: Some("s1_c0".into()),
+            },
+            &CancelToken::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        seen_specs.lock().unwrap().last().unwrap(),
+        &pb::ModelSelection {
+            account_id: "gemini-saved".into(),
+            model: Some("gemini-2.5-flash".into()),
+            thinking: Some("low".into()),
+        }
+    );
+
+    // 2. Review routes to other-acct (no saved model) -> model=None (never leaks parent's claude-opus-4).
+    runner
+        .run(
+            SubagentRequest {
+                task: "Review".into(),
+                label: "Review".into(),
+                mode: SubagentMode::Review,
+                max_steps: 4,
+                scope: None,
+                parent_call_id: Some("s1_c1".into()),
+            },
+            &CancelToken::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        seen_specs.lock().unwrap().last().unwrap(),
+        &pb::ModelSelection {
+            account_id: "other-acct".into(),
+            model: None,
+            thinking: None,
+        }
+    );
+
+    // 3. Edit route is omitted -> inherits parent model cleanly.
+    runner
+        .run(
+            SubagentRequest {
+                task: "Edit".into(),
+                label: "Edit".into(),
+                mode: SubagentMode::Edit,
+                max_steps: 4,
+                scope: None,
+                parent_call_id: Some("s1_c2".into()),
+            },
+            &CancelToken::default(),
+        )
+        .unwrap();
+    assert_eq!(seen_specs.lock().unwrap().last().unwrap(), &parent_model);
+
+    // 4. Verify routes to broken-acct -> fails -> fallback_to_parent=true retries parent once
+    // and emits SubagentStatus with Fallback phase and exact `parent_call_id`.
+    runner
+        .run(
+            SubagentRequest {
+                task: "Verify".into(),
+                label: "Verify".into(),
+                mode: SubagentMode::Verify,
+                max_steps: 4,
+                scope: None,
+                parent_call_id: Some("s1_c3".into()),
+            },
+            &CancelToken::default(),
+        )
+        .unwrap();
+    {
+        let specs = seen_specs.lock().unwrap();
+        let n = specs.len();
+        assert_eq!(specs[n - 2].account_id, "broken-acct");
+        assert_eq!(specs[n - 1], parent_model);
+    }
+    let saw_fallback_progress = rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while let Ok(Some(Ok(ev))) = tokio::time::timeout_at(deadline, sub_rx.recv()).await {
+            if let Some(pb::session_event::Payload::SubagentStatus(s)) = ev.payload {
+                if s.phase == pb::SubagentPhase::Fallback as i32
+                    && s.parent_call_id == "s1_c3"
+                    && s.detail.as_deref().is_some_and(|d| !d.is_empty())
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    });
+    assert!(
+        saw_fallback_progress,
+        "fallback_to_parent must report Fallback phase and parent_call_id in SubagentStatus"
+    );
+
+    // 5. Runtime first-turn failure (factory returned Ok, ask_step failed before any tool call)
+    // also falls back to parent once and emits `phase="fallback"` with `fallback→parent`.
+    let mut rt_fail_routes = store.get_subagent_routes().unwrap();
+    rt_fail_routes.set_mode(
+        SubagentMode::Verify,
+        Some(SubagentRouteEntry {
+            account_id: "runtime-fail-acct".into(),
+            model: Some("remote-model".into()),
+            thinking: None,
+        }),
+    );
+    store.set_subagent_routes(&rt_fail_routes).unwrap();
+    runner
+        .run(
+            SubagentRequest {
+                task: "VerifyRuntimeFail".into(),
+                label: "VerifyRuntimeFail".into(),
+                mode: SubagentMode::Verify,
+                max_steps: 4,
+                scope: None,
+                parent_call_id: Some("s1_c4".into()),
+            },
+            &CancelToken::default(),
+        )
+        .unwrap();
+    {
+        let specs = seen_specs.lock().unwrap();
+        let n = specs.len();
+        assert_eq!(specs[n - 2].account_id, "runtime-fail-acct");
+        assert_eq!(specs[n - 1], parent_model);
+    }
+    let saw_runtime_fallback = rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while let Ok(Some(Ok(ev))) = tokio::time::timeout_at(deadline, sub_rx.recv()).await {
+            if let Some(pb::session_event::Payload::SubagentStatus(s)) = ev.payload {
+                if s.phase == pb::SubagentPhase::Fallback as i32
+                    && s.parent_call_id == "s1_c4"
+                    && s.detail
+                        .as_deref()
+                        .is_some_and(|d| d.contains("429 quota exceeded"))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    });
+    assert!(
+        saw_runtime_fallback,
+        "runtime first-turn failure must emit Fallback phase with failure reason in SubagentStatus"
+    );
+
+    // 6. With fallback_to_parent=false, broken-acct fails immediately without falling back.
+    let mut no_fb = store.get_subagent_routes().unwrap();
+    no_fb.set_mode(
+        SubagentMode::Verify,
+        Some(SubagentRouteEntry {
+            account_id: "broken-acct".into(),
+            model: Some("broken-model".into()),
+            thinking: None,
+        }),
+    );
+    no_fb.fallback_to_parent = false;
+    store.set_subagent_routes(&no_fb).unwrap();
+    let err = runner
+        .run(
+            SubagentRequest {
+                task: "VerifyStrict".into(),
+                label: "VerifyStrict".into(),
+                mode: SubagentMode::Verify,
+                max_steps: 4,
+                scope: None,
+                parent_call_id: Some("s1_c5".into()),
+            },
+            &CancelToken::default(),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("account quota exhausted"));
+}
+
+#[test]
+fn subagent_grace_synthesis_turn_and_write_scope_jail_enforced() {
+    use crate::agent::sandbox::{
+        ExecutionPolicy, PathAccessMode, PathAccessVerdict, SharedExecutionPolicy, WorkspaceJail,
+    };
+    use crate::core::event_bus::{GlobalEventBus, SessionEventBus};
+    use crate::core::interaction_gate::InteractionGate;
+    use crate::core::orchestrator::RunBackendSpec;
+    use crate::core::subagent::CoreSubagentRunner;
+    use crate::rpc::pb;
+    use crate::store::Store;
+    use crate::tools::{SubagentMode, SubagentRequest, SubagentRunner};
+
+    let ws = temp_ws("subagent_grace_scope_test");
+    fs::create_dir_all(ws.join("frontend")).unwrap();
+    fs::create_dir_all(ws.join("backend")).unwrap();
+    fs::write(ws.join("frontend/app.ts"), "export const x = 1;\n").unwrap();
+    fs::write(ws.join("backend/lib.rs"), "pub fn f() {}\n").unwrap();
+
+    // 1. WorkspaceJail enforces `write_scope` even under --yolo / WorkspaceWrite.
+    let jail = WorkspaceJail::new(
+        &ws,
+        SharedExecutionPolicy::new(ExecutionPolicy::default_coding()),
+        None,
+        None,
+    )
+    .unwrap()
+    .with_write_scope(Some(vec![PathBuf::from("frontend")]));
+    assert!(matches!(
+        jail.authorize_path("frontend/app.ts", PathAccessMode::Write),
+        PathAccessVerdict::Allowed(_)
+    ));
+    assert!(matches!(
+        jail.authorize_path("backend/lib.rs", PathAccessMode::Write),
+        PathAccessVerdict::DeniedHard { .. }
+    ));
+    assert!(matches!(
+        jail.authorize_path("backend/lib.rs", PathAccessMode::Read),
+        PathAccessVerdict::Allowed(_)
+    ));
+
+    // 2. Grace Synthesis Turn: when subagent uses tools through max_steps=1, engine executes
+    // one final tool-disabled synthesis turn and CoreSubagentRunner prepends the limit header.
+    struct AlwaysToolUntilSynthesisBackend {
+        calls: usize,
+    }
+    impl AgentBackend for AlwaysToolUntilSynthesisBackend {
+        fn ask_step(
+            &mut self,
+            prompt: &str,
+            _is_first_step: bool,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<String, String> {
+            self.calls += 1;
+            if prompt.contains("Step budget reached. Do not emit any tool calls.") {
+                Ok("Synthesized findings: frontend/app.ts:1 defines x = 1.".into())
+            } else {
+                Ok(r#"```json
+{"tool_calls": [{"tool": "read_file", "args": {"path": "frontend/app.ts"}}]}
+```"#
+                    .into())
+            }
+        }
+    }
+
+    let home_dir = ws.join(".volvox_home");
+    fs::create_dir_all(&home_dir).unwrap();
+    let store = Store::open(&home_dir).unwrap();
+    let workspace = store
+        .create_workspace(pb::CreateWorkspaceRequest {
+            name: "grace-ws".into(),
+            kind: pb::WorkspaceKind::Coding as i32,
+            ..Default::default()
+        })
+        .unwrap();
+    let session = store
+        .create_session(
+            pb::CreateSessionRequest {
+                workspace_id: workspace.id.clone(),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    let run = store
+        .create_run(&session.id, "user", &pb::InputOrigin::default())
+        .unwrap();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _rt_guard = rt.enter();
+    let bus = Arc::new(SessionEventBus::new(store.clone()));
+    let global_bus = Arc::new(GlobalEventBus::new());
+    let gate = Arc::new(InteractionGate::new(
+        store.clone(),
+        Arc::clone(&bus),
+        global_bus,
+    ));
+    let runner = CoreSubagentRunner {
+        store: store.clone(),
+        gate,
+        session_bus: Arc::clone(&bus),
+        backend_factory: Arc::new(|_spec: &RunBackendSpec| {
+            Ok(Box::new(AlwaysToolUntilSynthesisBackend { calls: 0 }))
+        }),
+        bridges: None,
+        runtime: rt.handle().clone(),
+        workspace,
+        session,
+        profile: pb::AgentProfile::default(),
+        parent_model: None,
+        parent_policy: SharedExecutionPolicy::new(ExecutionPolicy::default_coding()),
+        workspace_root: ws.clone(),
+        volvoxcode_home: Some(home_dir),
+        session_tmp_dir: None,
+        proxy_uds_path: None,
+        proxy_tcp_port: None,
+        live_proxy: None,
+        environment: None,
+        run_id: run.id,
+    };
+
+    let out = runner
+        .run(
+            SubagentRequest {
+                task: "Inspect frontend".into(),
+                label: "Grace".into(),
+                mode: SubagentMode::Explore,
+                max_steps: 1,
+                scope: None,
+                parent_call_id: Some("s1_c0".into()),
+            },
+            &CancelToken::default(),
+        )
+        .unwrap();
+    assert!(
+        out.summary
+            .starts_with("[subagent reached step limit (1); partial findings below]"),
+        "expected step limit header: {}",
+        out.summary
+    );
+    assert!(
+        out.summary
+            .contains("Synthesized findings: frontend/app.ts:1 defines x = 1."),
+        "expected synthesized findings: {}",
+        out.summary
+    );
+
+    // 3. Shell-side workspace mutation detection:
+    //    - `edit` detects files modified outside edit_file/write_file (e.g. via shell/codegen)
+    //      and reports them in `files_changed` so parent `read_file` cache invalidates.
+    //    - `verify` detects shell-mutated files, reports them in `files_changed`, AND prepends
+    //      `[WARNING: verify subagent modified workspace files via shell: ...]`.
+    let mut_ws = ws.clone();
+    struct MutatingBackend {
+        target: PathBuf,
+        content: String,
+    }
+    impl AgentBackend for MutatingBackend {
+        fn ask_step(
+            &mut self,
+            _prompt: &str,
+            _is_first_step: bool,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<String, String> {
+            fs::write(&self.target, &self.content).unwrap();
+            Ok("Finished shell check.".into())
+        }
+    }
+
+    let runner_mut = CoreSubagentRunner {
+        store: runner.store.clone(),
+        gate: Arc::clone(&runner.gate),
+        session_bus: Arc::clone(&runner.session_bus),
+        backend_factory: Arc::new(move |_spec: &RunBackendSpec| {
+            Ok(Box::new(MutatingBackend {
+                target: mut_ws.join("frontend/generated.txt"),
+                content: "generated by shell\n".into(),
+            }))
+        }),
+        bridges: None,
+        runtime: runner.runtime.clone(),
+        workspace: runner.workspace.clone(),
+        session: runner.session.clone(),
+        profile: runner.profile.clone(),
+        parent_model: None,
+        parent_policy: runner.parent_policy.clone(),
+        workspace_root: ws.clone(),
+        volvoxcode_home: runner.volvoxcode_home.clone(),
+        session_tmp_dir: None,
+        proxy_uds_path: None,
+        proxy_tcp_port: None,
+        live_proxy: None,
+        environment: None,
+        run_id: runner.run_id.clone(),
+    };
+
+    let edit_mut_out = runner_mut
+        .run(
+            SubagentRequest {
+                task: "Run codegen".into(),
+                label: "Codegen".into(),
+                mode: SubagentMode::Edit,
+                max_steps: 4,
+                scope: Some(vec![PathBuf::from("frontend")]),
+                parent_call_id: Some("s2_c0".into()),
+            },
+            &CancelToken::default(),
+        )
+        .unwrap();
+    assert!(
+        edit_mut_out
+            .files_changed
+            .contains(&"frontend/generated.txt".to_owned()),
+        "edit subagent must detect shell-created file in files_changed: {:?}",
+        edit_mut_out.files_changed
+    );
+
+    // Now test verify mode mutating a file via shell: must emit warning + files_changed.
+    let mut_ws2 = ws.clone();
+    let runner_verify_mut = CoreSubagentRunner {
+        backend_factory: Arc::new(move |_spec: &RunBackendSpec| {
+            Ok(Box::new(MutatingBackend {
+                target: mut_ws2.join("backend/touched.txt"),
+                content: "oops\n".into(),
+            }))
+        }),
+        ..runner_mut
+    };
+    let verify_mut_out = runner_verify_mut
+        .run(
+            SubagentRequest {
+                task: "Run verify".into(),
+                label: "VerifyMut".into(),
+                mode: SubagentMode::Verify,
+                max_steps: 4,
+                scope: None,
+                parent_call_id: Some("s2_c1".into()),
+            },
+            &CancelToken::default(),
+        )
+        .unwrap();
+    assert!(
+        verify_mut_out
+            .files_changed
+            .contains(&"backend/touched.txt".to_owned()),
+        "verify subagent must report shell-mutated file in files_changed: {:?}",
+        verify_mut_out.files_changed
+    );
+    assert!(
+        verify_mut_out.summary.contains(
+            "[WARNING: verify subagent modified workspace files via shell: backend/touched.txt]"
+        ),
+        "verify subagent must warn when shell mutates workspace files: {}",
+        verify_mut_out.summary
+    );
+
+    // 4. Out-of-scope shell mutation in `edit` is still reported in `files_changed` so parent
+    //    read_cache invalidates.
+    let mut_ws3 = ws.clone();
+    let runner_out_of_scope = CoreSubagentRunner {
+        backend_factory: Arc::new(move |_spec: &RunBackendSpec| {
+            Ok(Box::new(MutatingBackend {
+                target: mut_ws3.join("backend/shell_side_effect.txt"),
+                content: "side effect\n".into(),
+            }))
+        }),
+        ..runner_verify_mut
+    };
+    let oos_out = runner_out_of_scope
+        .run(
+            SubagentRequest {
+                task: "Run shell".into(),
+                label: "OosShell".into(),
+                mode: SubagentMode::Edit,
+                max_steps: 4,
+                scope: Some(vec![PathBuf::from("frontend")]),
+                parent_call_id: Some("s2_c2".into()),
+            },
+            &CancelToken::default(),
+        )
+        .unwrap();
+    assert!(
+        oos_out
+            .files_changed
+            .contains(&"backend/shell_side_effect.txt".to_owned()),
+        "out-of-scope shell mutations must still invalidate parent cache: {:?}",
+        oos_out.files_changed
+    );
+
+    // 5. `summarize_tool_result` produces deterministic 1-line summaries and
+    //    `strip_raw_tool_call_blocks` strips raw tool_calls JSON from grace synthesis output.
+    assert_eq!(
+        crate::agent::events::summarize_tool_result(
+            "grep_search",
+            &serde_json::json!({"pattern": "TokenExpired", "path": "src/"}),
+            true,
+            "src/auth.rs:10:TokenExpired\nsrc/rpc.rs:42:TokenExpired",
+            18
+        ),
+        "2 matches in 2 files"
+    );
+    assert_eq!(
+        crate::agent::engine::strip_raw_tool_call_blocks(
+            "Found auth flow in src/auth.rs:12.\n```json\n{\"tool_calls\":[{\"tool\":\"read_file\",\"args\":{\"path\":\"a\"}}]}\n```"
+        ),
+        "Found auth flow in src/auth.rs:12."
+    );
+    assert_eq!(
+        crate::agent::engine::strip_raw_tool_call_blocks(
+            "{\"tool_calls\":[{\"tool\":\"read_file\",\"args\":{\"path\":\"a\"}}]}"
+        ),
+        ""
+    );
+
+    // 6. Workspace-internal symlink scope prefix resolves canonically in WorkspaceJail.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(ws.join("frontend"), ws.join("fe_link")).unwrap();
+        let sym_jail = WorkspaceJail::new(
+            &ws,
+            SharedExecutionPolicy::new(ExecutionPolicy::default_coding()),
+            None,
+            None,
+        )
+        .unwrap()
+        .with_write_scope(Some(vec![PathBuf::from("fe_link")]));
+        assert!(matches!(
+            sym_jail.authorize_path("fe_link/app.ts", PathAccessMode::Write),
+            PathAccessVerdict::Allowed(_)
+        ));
+        assert!(matches!(
+            sym_jail.authorize_path("backend/lib.rs", PathAccessMode::Write),
+            PathAccessVerdict::DeniedHard { .. }
+        ));
+
+        // 7. Symlink pointing to workspace root (`.`) or protected `.git` must fail-closed
+        //    in both `WorkspaceJail::with_write_scope` and `resolve_and_validate_edit_scope`.
+        std::os::unix::fs::symlink(&ws, ws.join("root_link")).unwrap();
+        fs::create_dir_all(ws.join(".git")).unwrap();
+        std::os::unix::fs::symlink(ws.join(".git"), ws.join("git_link")).unwrap();
+        let root_link_jail = WorkspaceJail::new(
+            &ws,
+            SharedExecutionPolicy::new(ExecutionPolicy::default_coding()),
+            None,
+            None,
+        )
+        .unwrap()
+        .with_write_scope(Some(vec![PathBuf::from("root_link")]));
+        assert!(matches!(
+            root_link_jail.authorize_path("frontend/app.ts", PathAccessMode::Write),
+            PathAccessVerdict::DeniedHard { .. }
+        ));
+        assert!(matches!(
+            root_link_jail.authorize_path("backend/lib.rs", PathAccessMode::Write),
+            PathAccessVerdict::DeniedHard { .. }
+        ));
+        assert!(
+            crate::tools::builtin::delegate::resolve_and_validate_edit_scope(
+                &["root_link".to_owned()],
+                &ws,
+            )
+            .is_err()
+        );
+        assert!(
+            crate::tools::builtin::delegate::resolve_and_validate_edit_scope(
+                &["git_link".to_owned()],
+                &ws,
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn subagent_review_fixes_grace_native_tools_thinking_git_subdir_and_err_cache() {
+    use crate::agent::sandbox::{ExecutionPolicy, SharedExecutionPolicy};
+    use crate::core::event_bus::{GlobalEventBus, SessionEventBus};
+    use crate::core::interaction_gate::InteractionGate;
+    use crate::core::orchestrator::RunBackendSpec;
+    use crate::core::subagent::{
+        diff_workspace_snapshots, resolve_subagent_model, take_workspace_snapshot,
+        CoreSubagentRunner,
+    };
+    use crate::domain::{ToolCall, ToolChoice};
+    use crate::rpc::pb;
+    use crate::store::{Store, SubagentRouteEntry, SubagentRoutesConfig};
+    use crate::tools::{SubagentMode, SubagentRequest, SubagentRunner};
+
+    let ws = temp_ws("subagent_review_fixes");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(ws.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+
+    // 1. Grace Synthesis Turn with `native_tools == true`:
+    //    must keep `tools` non-empty and set `tool_choice == ToolChoice::None`.
+    struct NativeToolsGraceBackend {
+        saw_synth_tools_non_empty: Arc<Mutex<bool>>,
+        saw_synth_tool_choice_none: Arc<Mutex<bool>>,
+        fail_synthesis: bool,
+        calls: usize,
+    }
+    impl AgentBackend for NativeToolsGraceBackend {
+        fn supports_native_tools(&mut self) -> bool {
+            true
+        }
+        fn ask_step(
+            &mut self,
+            _prompt: &str,
+            _is_first_step: bool,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<String, String> {
+            unreachable!("native_tools uses ask_structured")
+        }
+        fn ask_structured(
+            &mut self,
+            req: &AgentStepRequest,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<AgentStepResponse, String> {
+            self.calls += 1;
+            if self.calls == 1 {
+                assert_eq!(req.tool_choice, ToolChoice::Auto);
+                assert!(!req.tools.is_empty());
+                Ok(AgentStepResponse {
+                    text: "```json\n{\"tool_calls\":[{\"tool\":\"read_file\",\"args\":{\"path\":\"src/a.rs\"}}]}\n```".into(),
+                    tool_calls: vec![ToolCall {
+                        kind: Default::default(),
+                        id: "tc_1".into(),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path": "src/a.rs"}),
+                    }],
+                    ..Default::default()
+                })
+            } else {
+                *self.saw_synth_tools_non_empty.lock().unwrap() = !req.tools.is_empty();
+                *self.saw_synth_tool_choice_none.lock().unwrap() =
+                    req.tool_choice == ToolChoice::None;
+                if self.fail_synthesis {
+                    Err("provider 500".into())
+                } else {
+                    Ok(AgentStepResponse {
+                        text: "Native synthesis complete.".into(),
+                        ..Default::default()
+                    })
+                }
+            }
+        }
+    }
+
+    let saw_tools = Arc::new(Mutex::new(false));
+    let saw_none = Arc::new(Mutex::new(false));
+    let mut agent_cfg = cfg(&ws);
+    agent_cfg.max_steps = 1;
+    agent_cfg.synthesize_on_max_steps = true;
+    let mut agent = CodingAgent::new(
+        NativeToolsGraceBackend {
+            saw_synth_tools_non_empty: Arc::clone(&saw_tools),
+            saw_synth_tool_choice_none: Arc::clone(&saw_none),
+            fail_synthesis: false,
+            calls: 0,
+        },
+        agent_cfg.clone(),
+    );
+    let res = agent.run("inspect", &RunControl::default()).unwrap();
+    assert_eq!(res.status, AgentStatus::MaxSteps);
+    assert!(
+        *saw_tools.lock().unwrap(),
+        "grace synthesis must keep tools non-empty for native_tools"
+    );
+    assert!(
+        *saw_none.lock().unwrap(),
+        "grace synthesis must pass ToolChoice::None for native_tools"
+    );
+    assert_eq!(res.final_response, "Native synthesis complete.");
+
+    // Grace synthesis `Err` branch must strip raw tool_calls JSON from `last_response`.
+    let mut agent_err = CodingAgent::new(
+        NativeToolsGraceBackend {
+            saw_synth_tools_non_empty: Arc::new(Mutex::new(false)),
+            saw_synth_tool_choice_none: Arc::new(Mutex::new(false)),
+            fail_synthesis: true,
+            calls: 0,
+        },
+        agent_cfg,
+    );
+    let res_err = agent_err.run("inspect", &RunControl::default()).unwrap();
+    assert!(
+        !res_err.final_response.contains("\"tool_calls\""),
+        "failed grace synthesis must strip raw tool_calls JSON: {}",
+        res_err.final_response
+    );
+
+    // 2. `resolve_subagent_model` must not leak parent/saved thinking when switching models.
+    let home_dir = ws.join(".volvox_home");
+    fs::create_dir_all(&home_dir).unwrap();
+    let store = Store::open(&home_dir).unwrap();
+    store
+        .put(
+            "ui",
+            "model_selection",
+            "other-acct",
+            &serde_json::json!({"model": "pro-model", "thinking": "high"}),
+        )
+        .unwrap();
+    let parent_sel = pb::ModelSelection {
+        account_id: "claude-api".into(),
+        model: Some("claude-opus-4-6".into()),
+        thinking: Some("high".into()),
+    };
+    let mut routes = SubagentRoutesConfig::default();
+    routes.routes.insert(
+        SubagentMode::Explore,
+        SubagentRouteEntry {
+            account_id: "claude-api".into(),
+            model: Some("claude-haiku-4-5".into()),
+            thinking: None,
+        },
+    );
+    let resolved_same_acct =
+        resolve_subagent_model(&store, Some(&parent_sel), &routes, SubagentMode::Explore);
+    assert_eq!(
+        resolved_same_acct.model.as_deref(),
+        Some("claude-haiku-4-5")
+    );
+    assert_eq!(
+        resolved_same_acct.thinking, None,
+        "switching model on same account must not inherit parent thinking"
+    );
+
+    routes.routes.insert(
+        SubagentMode::Review,
+        SubagentRouteEntry {
+            account_id: "other-acct".into(),
+            model: Some("fast-model".into()),
+            thinking: None,
+        },
+    );
+    let resolved_other_acct =
+        resolve_subagent_model(&store, Some(&parent_sel), &routes, SubagentMode::Review);
+    assert_eq!(resolved_other_acct.model.as_deref(), Some("fast-model"));
+    assert_eq!(
+        resolved_other_acct.thinking, None,
+        "switching model on another account must not inherit saved_model thinking"
+    );
+
+    // 3. Git subdirectory workspace snapshot strips `--show-prefix`, ignores sibling dirs,
+    //    and captures both old and new paths on `git mv`.
+    let repo = temp_ws("subagent_git_subdir");
+    let subpkg = repo.join("crates/tui");
+    let sibling = repo.join("crates/other");
+    fs::create_dir_all(&subpkg).unwrap();
+    fs::create_dir_all(&sibling).unwrap();
+    fs::write(subpkg.join("old.rs"), "pub fn old() {}\n").unwrap();
+    fs::write(sibling.join("sib.rs"), "pub fn sib() {}\n").unwrap();
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    let before = take_workspace_snapshot(&subpkg);
+    // Modify sibling outside workspace (must be ignored) and rename inside workspace.
+    fs::write(sibling.join("sib.rs"), "pub fn sib_changed() {}\n").unwrap();
+    run_git(&["mv", "crates/tui/old.rs", "crates/tui/new.rs"]);
+    let after = take_workspace_snapshot(&subpkg);
+    let diff = diff_workspace_snapshots(&before, &after);
+    assert!(
+        diff.contains(&"old.rs".to_owned()) && diff.contains(&"new.rs".to_owned()),
+        "git subdir rename must report workspace-relative old and new paths: {diff:?}"
+    );
+    assert!(
+        !diff
+            .iter()
+            .any(|p| p.contains("sib.rs") || p.starts_with("crates/")),
+        "git subdir diff must not include sibling paths or repo-root prefixes: {diff:?}"
+    );
+
+    // 4. Failed `edit` subagent still invokes `on_files_changed` so parent `read_cache` invalidates.
+    struct MutateThenFailBackend {
+        target: PathBuf,
+    }
+    impl AgentBackend for MutateThenFailBackend {
+        fn ask_step(
+            &mut self,
+            _prompt: &str,
+            _is_first_step: bool,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<String, String> {
+            fs::write(&self.target, "dirty before failure\n").unwrap();
+            Err("backend blew up after write".into())
+        }
+    }
+
+    let workspace = store
+        .create_workspace(pb::CreateWorkspaceRequest {
+            name: "err-cache-ws".into(),
+            kind: pb::WorkspaceKind::Coding as i32,
+            ..Default::default()
+        })
+        .unwrap();
+    let session = store
+        .create_session(
+            pb::CreateSessionRequest {
+                workspace_id: workspace.id.clone(),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    let run = store
+        .create_run(&session.id, "user", &pb::InputOrigin::default())
+        .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _rt_guard = rt.enter();
+    let bus = Arc::new(SessionEventBus::new(store.clone()));
+    let global_bus = Arc::new(GlobalEventBus::new());
+    let gate = Arc::new(InteractionGate::new(
+        store.clone(),
+        Arc::clone(&bus),
+        global_bus,
+    ));
+    let target_file = ws.join("src/a.rs");
+    let runner_err = CoreSubagentRunner {
+        store,
+        gate,
+        session_bus: bus,
+        backend_factory: Arc::new(move |_spec: &RunBackendSpec| {
+            Ok(Box::new(MutateThenFailBackend {
+                target: target_file.clone(),
+            }))
+        }),
+        bridges: None,
+        runtime: rt.handle().clone(),
+        workspace,
+        session,
+        profile: pb::AgentProfile::default(),
+        parent_model: None,
+        parent_policy: SharedExecutionPolicy::new(ExecutionPolicy::default_coding()),
+        workspace_root: ws.clone(),
+        volvoxcode_home: Some(home_dir),
+        session_tmp_dir: None,
+        proxy_uds_path: None,
+        proxy_tcp_port: None,
+        live_proxy: None,
+        environment: None,
+        run_id: run.id,
+    };
+    let notified = Arc::new(Mutex::new(Vec::<String>::new()));
+    let notified_cb = Arc::clone(&notified);
+    let err_res = runner_err.run_with_change_sink(
+        SubagentRequest {
+            task: "edit then fail".into(),
+            label: "FailEdit".into(),
+            mode: SubagentMode::Edit,
+            max_steps: 4,
+            scope: None,
+            parent_call_id: Some("s3_c0".into()),
+        },
+        &CancelToken::default(),
+        &move |files| {
+            notified_cb.lock().unwrap().extend(files.iter().cloned());
+        },
+    );
+    assert!(err_res.is_err());
+    assert!(
+        notified.lock().unwrap().contains(&"src/a.rs".to_owned()),
+        "failed edit subagent must still notify parent cache of mutated files: {:?}",
+        *notified.lock().unwrap()
+    );
+}
+
+#[test]
+fn subagent_wall_clock_timeout_returns_partial_findings_without_cancelling_parent() {
+    use crate::agent::sandbox::{ExecutionPolicy, SharedExecutionPolicy};
+    use crate::core::event_bus::{GlobalEventBus, SessionEventBus};
+    use crate::core::interaction_gate::InteractionGate;
+    use crate::core::orchestrator::RunBackendSpec;
+    use crate::core::subagent::CoreSubagentRunner;
+    use crate::rpc::pb;
+    use crate::store::Store;
+    use crate::tools::{SubagentMode, SubagentRequest};
+
+    struct SlowStep2Backend {
+        calls: usize,
+        cancel: Option<CancelToken>,
+    }
+    impl AgentBackend for SlowStep2Backend {
+        fn set_cancel(&mut self, cancel: CancelToken) {
+            self.cancel = Some(cancel);
+        }
+
+        fn ask_step(
+            &mut self,
+            _prompt: &str,
+            _is_first_step: bool,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<String, String> {
+            self.calls += 1;
+            if self.calls == 1 {
+                Ok(
+                    "Found partial clue in src/lib.rs\n```json\n{\"tool_calls\":[{\"tool\":\"read_file\",\"args\":{\"path\":\"src/lib.rs\"}}]}\n```"
+                        .into(),
+                )
+            } else {
+                // Deterministically wait until the wall-clock watchdog cancels `child_cancel`.
+                if let Some(cancel) = &self.cancel {
+                    let _ = cancel.sleep_or_cancelled(std::time::Duration::from_secs(5));
+                }
+                Err("cancelled".into())
+            }
+        }
+    }
+
+    let ws = temp_ws("subagent_timeout_test");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(ws.join("src/lib.rs"), "pub fn demo() {}\n").unwrap();
+    let home_dir = ws.join(".volvox_home");
+    fs::create_dir_all(&home_dir).unwrap();
+
+    let store = Store::open(&home_dir).unwrap();
+    let workspace = store
+        .create_workspace(pb::CreateWorkspaceRequest {
+            name: "timeout-ws".into(),
+            kind: pb::WorkspaceKind::Coding as i32,
+            ..Default::default()
+        })
+        .unwrap();
+    let session = store
+        .create_session(
+            pb::CreateSessionRequest {
+                workspace_id: workspace.id.clone(),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    let run = store
+        .create_run(&session.id, "user", &pb::InputOrigin::default())
+        .unwrap();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _rt_guard = rt.enter();
+    let bus = Arc::new(SessionEventBus::new(store.clone()));
+    let global_bus = Arc::new(GlobalEventBus::new());
+    let gate = Arc::new(InteractionGate::new(
+        store.clone(),
+        Arc::clone(&bus),
+        global_bus,
+    ));
+    let runner = CoreSubagentRunner {
+        store: store.clone(),
+        gate,
+        session_bus: Arc::clone(&bus),
+        backend_factory: Arc::new(|_spec: &RunBackendSpec| {
+            Ok(Box::new(SlowStep2Backend {
+                calls: 0,
+                cancel: None,
+            }))
+        }),
+        bridges: None,
+        runtime: rt.handle().clone(),
+        workspace,
+        session,
+        profile: pb::AgentProfile::default(),
+        parent_model: None,
+        parent_policy: SharedExecutionPolicy::new(ExecutionPolicy::default_coding()),
+        workspace_root: ws.clone(),
+        volvoxcode_home: Some(home_dir),
+        session_tmp_dir: None,
+        proxy_uds_path: None,
+        proxy_tcp_port: None,
+        live_proxy: None,
+        environment: None,
+        run_id: run.id,
+    };
+
+    let parent_cancel = CancelToken::new();
+    let out = runner
+        .run_with_timeout(
+            SubagentRequest {
+                task: "Inspect lib.rs".into(),
+                label: "Slow".into(),
+                mode: SubagentMode::Explore,
+                max_steps: 16,
+                scope: None,
+                parent_call_id: Some("s1_c0".into()),
+            },
+            &parent_cancel,
+            std::time::Duration::from_millis(120),
+            &|_| {},
+        )
+        .unwrap();
+
+    assert!(
+        !parent_cancel.is_cancelled(),
+        "subagent timeout must not cancel parent CancelToken"
+    );
+    assert!(
+        out.summary
+            .starts_with("[subagent timed out after 1s; partial findings below]"),
+        "expected timeout header, got: {}",
+        out.summary
+    );
+    assert!(
+        out.summary.contains("Found partial clue in src/lib.rs"),
+        "expected partial findings from completed step 1, got: {}",
+        out.summary
+    );
+    assert!(
+        !out.summary.contains("\"tool_calls\""),
+        "raw tool_calls JSON must be stripped from timeout summary, got: {}",
+        out.summary
+    );
+    let trace = out.trace.expect("subagent trace present");
+    assert_eq!(trace.final_status, "timed_out");
+    assert_eq!(trace.steps_used, 1);
     let _ = fs::remove_dir_all(&ws);
 }

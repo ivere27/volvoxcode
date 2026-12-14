@@ -380,10 +380,12 @@ pub fn build_chat_completion_body(
         if request.tool_choice != ToolChoice::Unspecified {
             body.insert("tool_choice".into(), request.tool_choice.to_wire_value());
         }
-        body.insert(
-            "parallel_tool_calls".into(),
-            json!(request.parallel_tool_calls),
-        );
+        if request.tool_choice != ToolChoice::None {
+            body.insert(
+                "parallel_tool_calls".into(),
+                json!(request.parallel_tool_calls),
+            );
+        }
     }
     if let Some(user) = user_field.map(str::trim).filter(|s| !s.is_empty()) {
         body.insert("user".into(), json!(user));
@@ -555,5 +557,53 @@ mod tests {
         )
         .unwrap();
         assert_eq!(body["messages"][0]["role"], "system");
+    }
+
+    #[test]
+    fn serializes_spawn_agent_mode_enum_schema_cleanly() {
+        let reg = crate::tools::ToolRegistry::builder()
+            .with_coding_tools()
+            .build();
+        let spawn_def = reg
+            .tool_definitions(&std::collections::BTreeMap::new())
+            .into_iter()
+            .find(|t| t.name == "spawn_agent")
+            .expect("spawn_agent tool definition");
+        let dialect = resolve_dialect(Some("openai"), None);
+        let session = Session {
+            id: "s1".into(),
+            provider: "openai".into(),
+            account_id: "openai".into(),
+            mode: SessionMode::Chat,
+            target_id: None,
+            remote_url: None,
+            remote_session_id: None,
+            history: vec![],
+            state: SessionState::Ready,
+            model: Some("gpt-5".into()),
+            thinking: None,
+            tool_digest: String::new(),
+            remote_turns: 0,
+            last_used: 0,
+            reuse_scope: None,
+            transport: ProviderTransport::Api,
+        };
+        let mut req = TurnRequest::text("explore");
+        req.tools = vec![spawn_def];
+        let body = build_chat_completion_body(
+            None,
+            "openai",
+            "gpt-5",
+            &session,
+            &req,
+            &dialect,
+            None,
+            None,
+            &ProviderCapabilities::default(),
+        )
+        .unwrap();
+        let mode = &body["tools"][0]["function"]["parameters"]["properties"]["mode"];
+        assert_eq!(mode["type"], "string");
+        assert_eq!(mode["enum"], json!(["explore", "review", "verify", "edit"]));
     }
 }

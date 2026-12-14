@@ -1,5 +1,7 @@
 //! Model transport contract for the agent loop.
-use crate::domain::{Message, StepTiming, ThoughtBlock, TokenUsage, ToolCall, ToolDefinition};
+use crate::domain::{
+    Message, StepTiming, ThoughtBlock, TokenUsage, ToolCall, ToolChoice, ToolDefinition,
+};
 
 /// Structured model step input carrying typed messages, JSON Schema tools, and a text fallback.
 #[derive(Debug, Clone)]
@@ -12,6 +14,8 @@ pub struct AgentStepRequest {
     pub compacted_messages: Option<Vec<Message>>,
     /// Declared tools in JSON Schema format (non-empty when native tools are active).
     pub tools: Vec<ToolDefinition>,
+    /// Explicit tool choice policy (`ToolChoice::None` keeps `tools` declared while forbidding tool calls).
+    pub tool_choice: ToolChoice,
     /// True on step 1 of an agent run.
     pub is_first_step: bool,
     /// Rendered plain-text fallback prompt for text-only / Web providers and mock backends.
