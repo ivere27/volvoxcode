@@ -1549,8 +1549,9 @@ fn scrolled_viewport_anchors_when_new_content_and_stream_arrive_below() {
         state.frame.transcript_start, anchored_start,
         "viewport start must stay fixed during streaming output below"
     );
-    assert_eq!(state.scroll.offset, 18);
-    assert_eq!(state.frame.effective_scroll, 18);
+    // 3 streamed prose lines + 1 leading blank separator line = 4 lines.
+    assert_eq!(state.scroll.offset, 19);
+    assert_eq!(state.frame.effective_scroll, 19);
 
     // 3. User jumps to bottom.
     state.scroll.offset = 0;
@@ -2268,7 +2269,7 @@ fn transient_stream_shrink_to_zero_scroll_preserves_anchor_when_response_commits
         .render_frame(&mut out, 80, 16)
         .expect("initial render");
 
-    // User scrolls up 3 lines (< 4 stream lines).
+    // User scrolls up 3 lines (< 5 rendered stream lines: leading blank + 4 lines).
     state.scroll_transcript(true, 3, 80, 16);
     state
         .render_frame(&mut out, 80, 16)
@@ -2282,7 +2283,7 @@ fn transient_stream_shrink_to_zero_scroll_preserves_anchor_when_response_commits
         .render_frame(&mut out, 80, 16)
         .expect("transient render");
     assert_eq!(state.scroll.offset, 0);
-    assert_eq!(state.scroll.anchor_deficit, Some(1));
+    assert_eq!(state.scroll.anchor_deficit, Some(2));
 
     // Final response commits 6 lines as the run finishes: anchor restores to the exact pre-shrink viewport.
     state.turn.active = None;
@@ -2292,8 +2293,8 @@ fn transient_stream_shrink_to_zero_scroll_preserves_anchor_when_response_commits
     state
         .render_frame(&mut out, 80, 16)
         .expect("post-commit render");
-    assert_eq!(state.scroll.offset, 5);
-    assert_eq!(state.frame.effective_scroll, 5);
+    assert_eq!(state.scroll.offset, 4);
+    assert_eq!(state.frame.effective_scroll, 4);
     assert_eq!(state.scroll.anchor_deficit, None);
     assert_eq!(state.frame.transcript_start, anchored_start);
 }
@@ -2645,7 +2646,7 @@ fn scroll_bottom_badge_handles_resize_hidden_tool_calls_and_equal_line_commits()
 
     // 4. Stream->commit replacement where total line count stays equal still marks unread via revision.
     state.reset_scroll();
-    state.turn.stream = "draft-1\ndraft-2".into();
+    state.turn.stream = "draft-1".into();
     state
         .render_frame(&mut out, 80, 16)
         .expect("stream draft render");
@@ -2655,7 +2656,7 @@ fn scroll_bottom_badge_handles_resize_hidden_tool_calls_and_equal_line_commits()
         .expect("scrolled with draft");
     assert!(!state.scroll.has_unread_below);
     let lines_before = state.scroll.anchor_total_lines;
-    // Replace 2-line stream with 2-line committed markdown (`\nfinal` produces leading blank + line).
+    // Replace 2-line stream (leading blank + `draft-1`) with 2-line committed markdown (`\ncommitted`).
     apply(&mut state, ev_assistant_msg(3, "run-tool", "committed"));
     let lines_after = state.transcript_lines(80).len();
     assert_eq!(lines_after, lines_before);

@@ -2348,3 +2348,98 @@ fn pruned_subagent_child_selection_hydrates_parent_and_children_in_one_rpc() {
         Some("RESTORED_CHILD_BODY")
     );
 }
+
+#[test]
+fn stream_resets_across_tool_and_step_boundaries_so_prose_prefix_is_not_swallowed() {
+    let mut state = State::new(PromptOptions::default());
+    apply(
+        &mut state,
+        Update::Started {
+            id: "run-multistep".into(),
+            conversation_id: "run-multistep".into(),
+        },
+    );
+
+    // Step 1: web provider streams a tool_calls fence with no trailing newline (due to `.trim()`).
+    apply(
+        &mut state,
+        ev(
+            1,
+            pb::session_event::Payload::TextDelta(pb::TextDelta {
+                run_id: "run-multistep".into(),
+                step: 1,
+                text: "```json\n{\"tool_calls\":[{\"tool\":\"read_file\",\"args\":{\"path\":\"a.rs\"}}]}\n```".into(),
+            }),
+        ),
+    );
+    apply(
+        &mut state,
+        ev_tool_started(
+            2,
+            "run-multistep",
+            1,
+            0,
+            "read_file",
+            json!({"path": "a.rs"}),
+        ),
+    );
+    assert!(
+        state.turn.stream.is_empty(),
+        "top-level ToolStarted must clear prior step's raw stream buffer"
+    );
+    apply(
+        &mut state,
+        ev_tool_finished(3, "run-multistep", 1, 0, true, "fn a() {}", 12),
+    );
+
+    // Step 2: long final response starting with a heading and containing a code fence.
+    apply(
+        &mut state,
+        ev(
+            4,
+            pb::session_event::Payload::TextDelta(pb::TextDelta {
+                run_id: "run-multistep".into(),
+                step: 2,
+                text: "# Intro Heading\nOpening paragraph before code.\n```rust\nfn main() {}\n```\nClosing paragraph.".into(),
+            }),
+        ),
+    );
+    let rendered_text: String = state
+        .transcript_lines(100)
+        .into_iter()
+        .map(|line| line.into_iter().map(|s| s.text).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered_text.contains("Intro Heading")
+            && rendered_text.contains("Opening paragraph before code.")
+            && rendered_text.contains("Closing paragraph."),
+        "step 2 prose prefix must stream immediately instead of being swallowed by step 1's tool fence:\n{rendered_text}"
+    );
+
+    // Direct step transition without ToolStarted (e.g. step 2 -> step 3) must also reset stream.
+    apply(
+        &mut state,
+        ev(
+            5,
+            pb::session_event::Payload::TextDelta(pb::TextDelta {
+                run_id: "run-multistep".into(),
+                step: 2,
+                text: "\n```json\n{\"tool_calls\":[{\"tool\":\"read_file\",\"args\":{}}]}\n```"
+                    .into(),
+            }),
+        ),
+    );
+    apply(
+        &mut state,
+        ev(
+            6,
+            pb::session_event::Payload::TextDelta(pb::TextDelta {
+                run_id: "run-multistep".into(),
+                step: 3,
+                text: "Step 3 opening line".into(),
+            }),
+        ),
+    );
+    assert_eq!(state.turn.stream, "Step 3 opening line");
+}
