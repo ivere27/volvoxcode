@@ -29,6 +29,7 @@ pub(crate) struct StreamWaitTracker {
     last_thinking_len: u64,
     reported_thinking: bool,
     last_thinking_emit: Option<Instant>,
+    last_text_change: Option<Instant>,
     reported_answering: bool,
 }
 
@@ -44,6 +45,7 @@ impl StreamWaitTracker {
             last_thinking_len: 0,
             reported_thinking: false,
             last_thinking_emit: None,
+            last_text_change: None,
             reported_answering: false,
         }
     }
@@ -99,7 +101,11 @@ impl StreamWaitTracker {
             }
         }
 
-        if !text.is_empty() {
+        if text_changed {
+            self.last_text_change = Some(now);
+        }
+
+        if !text.is_empty() && (!is_thinking || text_changed) {
             if !self.reported_answering {
                 self.reported_answering = true;
                 return Some(ObservedStreamUpdate::Answering {
@@ -110,6 +116,18 @@ impl StreamWaitTracker {
         }
 
         if is_thinking || has_stop || aria_busy || thinking_changed {
+            if self.reported_answering {
+                let text_stalled = self
+                    .last_text_change
+                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1));
+                if !(is_thinking && (thinking_changed || text_stalled)) {
+                    return None;
+                }
+            }
+            let resumed_thinking = self.reported_answering && is_thinking;
+            if resumed_thinking {
+                self.last_thinking_len = thinking_len;
+            }
             let throttled_change = thinking_changed
                 && self
                     .last_thinking_emit
@@ -117,8 +135,9 @@ impl StreamWaitTracker {
             let heartbeat = self
                 .last_thinking_emit
                 .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(10));
-            if !self.reported_thinking || throttled_change || heartbeat {
+            if !self.reported_thinking || resumed_thinking || throttled_change || heartbeat {
                 self.reported_thinking = true;
+                self.reported_answering = false;
                 self.last_thinking_emit = Some(now);
                 let elapsed_secs = now.saturating_duration_since(self.wait_start).as_secs();
                 let summary = if summary_text.is_empty() {
@@ -870,6 +889,139 @@ mod tests {
             Some(ObservedStreamUpdate::Thinking {
                 summary: "Checking src/main.rs".into(),
                 elapsed_secs: 0
+            })
+        );
+    }
+
+    #[test]
+    fn stream_wait_tracker_tracks_interleaved_thinking_after_text() {
+        let start = Instant::now();
+        let idle = Duration::from_secs(60);
+        let mut deadline = start + idle;
+        let mut tracker = StreamWaitTracker::new(idle, start);
+
+        // 1. Initial text streams out first.
+        let t1 = start + Duration::from_secs(1);
+        let u1 = tracker.observe(
+            &json!({"respCount": 1, "hasStop": true, "thinking": false, "thinkingText": "", "thinkingLen": 0, "text": "Reading patch..."}),
+            0,
+            true,
+            t1,
+            &mut deadline,
+        );
+        assert_eq!(u1, Some(ObservedStreamUpdate::Answering { chars: 16 }));
+
+        // 2. Interleaved thinking starts while prior text stays unchanged.
+        let t2 = start + Duration::from_secs(2);
+        let u2 = tracker.observe(
+            &json!({"respCount": 1, "hasStop": true, "thinking": true, "thinkingText": "Checking edge cases", "thinkingLen": 19, "text": "Reading patch..."}),
+            0,
+            false,
+            t2,
+            &mut deadline,
+        );
+        assert_eq!(
+            u2,
+            Some(ObservedStreamUpdate::Thinking {
+                summary: "Checking edge cases".into(),
+                elapsed_secs: 2
+            })
+        );
+
+        // 3. Thinking summary updates after 300ms throttle while text is still unchanged.
+        let t3 = start + Duration::from_millis(2500);
+        let u3 = tracker.observe(
+            &json!({"respCount": 1, "hasStop": true, "thinking": true, "thinkingText": "Verifying web trim", "thinkingLen": 37, "text": "Reading patch..."}),
+            0,
+            false,
+            t3,
+            &mut deadline,
+        );
+        assert_eq!(
+            u3,
+            Some(ObservedStreamUpdate::Thinking {
+                summary: "Verifying web trim".into(),
+                elapsed_secs: 2
+            })
+        );
+
+        // 4. Text resumes after interleaved thinking finishes -> emits Answering again.
+        let t4 = start + Duration::from_secs(4);
+        let u4 = tracker.observe(
+            &json!({"respCount": 1, "hasStop": true, "thinking": false, "thinkingText": "", "thinkingLen": 0, "text": "Reading patch...\nDone."}),
+            0,
+            true,
+            t4,
+            &mut deadline,
+        );
+        assert_eq!(u4, Some(ObservedStreamUpdate::Answering { chars: 22 }));
+    }
+
+    #[test]
+    fn stream_wait_tracker_avoids_answering_thinking_flicker_during_stale_thinking_overlap() {
+        let start = Instant::now();
+        let idle = Duration::from_secs(60);
+        let mut deadline = start + idle;
+        let mut tracker = StreamWaitTracker::new(idle, start);
+
+        // 1. Initial thinking.
+        let t1 = start + Duration::from_millis(200);
+        let u1 = tracker.observe(
+            &json!({"respCount": 1, "hasStop": true, "thinking": true, "thinkingText": "Planning", "thinkingLen": 8, "text": ""}),
+            0,
+            false,
+            t1,
+            &mut deadline,
+        );
+        assert!(matches!(u1, Some(ObservedStreamUpdate::Thinking { .. })));
+
+        // 2. First text chunk arrives while provider still reports stale `thinking: true`.
+        let t2 = start + Duration::from_millis(500);
+        let u2 = tracker.observe(
+            &json!({"respCount": 1, "hasStop": true, "thinking": true, "thinkingText": "Planning", "thinkingLen": 8, "text": "Hello"}),
+            0,
+            true,
+            t2,
+            &mut deadline,
+        );
+        assert_eq!(u2, Some(ObservedStreamUpdate::Answering { chars: 5 }));
+
+        // 3. Brief pause (300ms) with no new token and unchanged stale thinking must NOT flicker back to Thinking.
+        let t3 = start + Duration::from_millis(800);
+        let u3 = tracker.observe(
+            &json!({"respCount": 1, "hasStop": true, "thinking": true, "thinkingText": "Planning", "thinkingLen": 8, "text": "Hello"}),
+            0,
+            false,
+            t3,
+            &mut deadline,
+        );
+        assert_eq!(u3, None);
+
+        // 4. Next token arrives: still Answering, no duplicate Answering emit.
+        let t4 = start + Duration::from_millis(1000);
+        let u4 = tracker.observe(
+            &json!({"respCount": 1, "hasStop": true, "thinking": true, "thinkingText": "Planning", "thinkingLen": 8, "text": "Hello world"}),
+            0,
+            true,
+            t4,
+            &mut deadline,
+        );
+        assert_eq!(u4, None);
+
+        // 5. After text actually stalls for >= 1s while thinking stays active, resumes Thinking.
+        let t5 = start + Duration::from_millis(2100);
+        let u5 = tracker.observe(
+            &json!({"respCount": 1, "hasStop": true, "thinking": true, "thinkingText": "Planning", "thinkingLen": 8, "text": "Hello world"}),
+            0,
+            false,
+            t5,
+            &mut deadline,
+        );
+        assert_eq!(
+            u5,
+            Some(ObservedStreamUpdate::Thinking {
+                summary: "Planning".into(),
+                elapsed_secs: 2
             })
         );
     }

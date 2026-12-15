@@ -112,17 +112,29 @@
     } else if (!last.matches('[data-testid="assistant-message"], [data-cds="AssistantMessage"]')) {
       text = serializeNode(last).replace(/\n{3,}/g, '\n\n').trim();
     }
-    const ts = last.querySelector(turnStatusSel);
-    const tsActive = Boolean(ts && ts.getAttribute('data-state') !== 'done');
+    const turnStatuses = [...last.querySelectorAll(turnStatusSel)];
+    const activeTs = [...turnStatuses].reverse().find(el => el.getAttribute('data-state') !== 'done') || null;
+    const ts = activeTs || (turnStatuses.length ? turnStatuses[turnStatuses.length - 1] : null);
+    const tsActive = Boolean(activeTs);
     thinking = !hasActionBar && streaming && (!text || tsActive);
     if (ts && (thinking || !text)) {
       const raw = (ts.innerText || ts.textContent || '').trim();
       thinkingLen = raw.length;
-      const lines = raw
-        .split('\n')
-        .map(s => s.replace(/[\uE000-\uF8FF]/g, '').replace(/\s+/g, ' ').trim())
-        .filter(Boolean);
-      thinkingText = (lines[lines.length - 1] || '').slice(-120);
+      const visibleStatuses = [...ts.querySelectorAll('[role="status"]')].filter(visible);
+      const statusEl = visibleStatuses.length ? visibleStatuses[visibleStatuses.length - 1] : null;
+      const statusText = (statusEl ? (statusEl.innerText || statusEl.textContent || '') : '')
+        .replace(/[\uE000-\uF8FF]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (statusText) {
+        thinkingText = statusText.slice(-120);
+      } else {
+        const lines = raw
+          .split('\n')
+          .map(s => s.replace(/[\uE000-\uF8FF]/g, '').replace(/\s+/g, ' ').trim())
+          .filter(Boolean);
+        thinkingText = (lines[lines.length - 1] || '').slice(-120);
+      }
     }
   }
   const modePill = ([...document.querySelectorAll('button[data-testid="model-selector-dropdown"]')].find(visible) || document.querySelector('button[data-testid="model-selector-dropdown"]'))?.textContent?.trim() || null;

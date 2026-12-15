@@ -46,6 +46,7 @@ pub(in crate::tui) struct TurnState {
     pub last_response: String,
     pub copy_response: String,
     pub stream: String,
+    pub stream_step: Option<u32>,
     pub thinking_preview: String,
     pub subagents: Vec<SubagentView>,
     pub tool_approvals: VecDeque<PendingToolApproval>,
@@ -70,6 +71,7 @@ impl Default for TurnState {
             last_response: String::new(),
             copy_response: String::new(),
             stream: String::new(),
+            stream_step: None,
             thinking_preview: String::new(),
             subagents: Vec::new(),
             tool_approvals: VecDeque::new(),
@@ -86,6 +88,7 @@ impl TurnState {
     pub(in crate::tui) fn clear_in_flight(&mut self) {
         self.active_model = None;
         self.stream.clear();
+        self.stream_step = None;
         self.thinking_preview.clear();
         self.subagents.clear();
         self.tool_approvals.clear();

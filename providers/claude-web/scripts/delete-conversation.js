@@ -6,6 +6,7 @@
     trigger: 'button[aria-haspopup="menu"][data-row-action]',
     header: 'button[data-testid="chat-menu-trigger"],[data-testid="session-title-split"] button[aria-haspopup="menu"]',
     remove: '[data-testid="delete-chat-trigger"],[data-testid="delete-session-trigger"]',
+    dialog: '[role=dialog]:not([data-cds="CoachMark"]):not([data-ef-coachmark]),[role=alertdialog],dialog',
     confirm: 'button[data-testid="delete-chat-confirm"],button[data-cds="Button"]:has([data-cds-part="paint"].bg-fill-danger,[data-cds-part="paint"].bg-danger),button[data-cds="Button"].text-danger'
   };
   const visible = e => !!e && e.isConnected && e.getClientRects().length > 0
@@ -66,19 +67,26 @@
     if(menus.length!==1)return {state:'waiting',step:'scoped conversation menu'};
     const buttons=all(menus[0],spec.remove);
     if(buttons.length!==1)return {state:'error',error:'unambiguous conversation delete action unavailable'};
-    state.oldDialogs=all(document,'[role=dialog],[role=alertdialog],dialog');
+    state.oldDialogs=all(document,spec.dialog);
     state.phase='confirm';
     buttons[0].click();
     return {state:'waiting',step:'delete confirmation'};
   }
   const dialogs=state.phase==='confirm'
-    ? all(document,'[role=dialog],[role=alertdialog],dialog').filter(e=>!state.oldDialogs.includes(e))
+    ? all(document,spec.dialog).filter(e=>!state.oldDialogs.includes(e))
     : (visible(state.confirmation) ? [state.confirmation] : []);
   if(state.phase==='confirm' && dialogs.length){
-    if(dialogs.length!==1 || location.href!==state.page)return {state:'error',error:'ambiguous delete confirmation'};
-    const buttons=all(dialogs[0],spec.confirm);
+    if(location.href!==state.page)return {state:'error',error:'ambiguous delete confirmation'};
+    const candidates=dialogs.filter(d=>all(d,spec.confirm).length>0);
+    if(candidates.length>1)return {state:'error',error:'ambiguous delete confirmation'};
+    if(candidates.length===0){
+      const explicitConfirm=dialogs.some(d=>d.matches('[role=alertdialog],dialog,[data-cds="ConfirmationDialog"]'));
+      if(explicitConfirm)return {state:'error',error:'unambiguous delete confirmation unavailable'};
+      return {state:'waiting',step:'delete confirmation'};
+    }
+    const buttons=all(candidates[0],spec.confirm);
     if(buttons.length!==1)return {state:'error',error:'unambiguous delete confirmation unavailable'};
-    state.confirmation=dialogs[0];
+    state.confirmation=candidates[0];
     state.phase='verify';
     buttons[0].click();
     return {state:'waiting',step:'confirmed deletion'};

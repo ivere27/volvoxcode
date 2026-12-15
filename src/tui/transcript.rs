@@ -758,8 +758,10 @@ impl Transcript {
                     cache.stream_pending_highlight = false;
                 } else {
                     cache.visible_stream_len = prose.len();
-                    let (rendered_stream, needs_hl) =
-                        markdown::lines_with_highlights(&prose, w, Some(highlights), false);
+                    let body = prose.trim_start_matches(['\n', '\r']);
+                    let (mut rendered_stream, needs_hl) =
+                        markdown::lines_with_highlights(body, w, Some(highlights), false);
+                    rendered_stream.insert(0, Vec::new());
                     cache.stream = Rc::new(rendered_stream);
                     cache.stream_pending_highlight = needs_hl;
                 }
@@ -902,10 +904,11 @@ mod tests {
             }
         }
         if !stream.is_empty() {
-            lines.extend(markdown::lines(
-                &crate::tools::codec::visible_prose(stream),
-                w,
-            ));
+            let prose = crate::tools::codec::visible_prose(stream);
+            if !prose.trim().is_empty() {
+                lines.push(Vec::new());
+                lines.extend(markdown::lines(prose.trim_start_matches(['\n', '\r']), w));
+            }
         }
         lines
     }
@@ -1332,5 +1335,31 @@ mod tests {
                 crossterm::style::Color::White
             )
         );
+    }
+
+    #[test]
+    fn streaming_prose_matches_committed_markdown_leading_blank_line() {
+        let mut t = Transcript::default();
+        t.push(
+            "\n› hello",
+            Entry::Prompt {
+                text: "\nhello".into(),
+                literal_ranges: Vec::new(),
+            },
+            1 << 20,
+        );
+
+        let streaming = t.render_lines("Hello world\nSecond line", 80);
+        let streaming_with_leading_nl = t.render_lines("\nHello world\nSecond line", 80);
+
+        t.push(
+            "\nHello world\nSecond line",
+            Entry::Markdown("\nHello world\nSecond line".into()),
+            1 << 20,
+        );
+        let committed = t.render_lines("", 80);
+
+        assert_eq!(streaming, committed);
+        assert_eq!(streaming_with_leading_nl, committed);
     }
 }

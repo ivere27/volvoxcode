@@ -524,3 +524,56 @@ fn island_sidebar_deletion_ignores_closed_base_ui_menus_and_scopes_to_exact_row(
     page.eval("window.__volvoxcodeChatDeletion.absentSince=Date.now()-1600");
     assert_eq!(page.step()["state"], "deleted");
 }
+
+#[test]
+#[ignore = "requires local Chrome CDP; synthetic fixtures only"]
+fn claude_delete_ignores_coachmark_and_unrelated_popover_dialogs() {
+    let mut page = Page::new();
+    let url = "https://claude.ai/chat/11111111-1111-1111-1111-111111111111";
+    page.fixture(&format!(r#"
+      <div id="target"><a href="{url}">Test</a><button aria-haspopup="menu" data-row-action aria-controls="menu" onclick="actions.push('menu');document.getElementById('menu').hidden=false">Actions</button></div>
+      <div id="menu" role="menu" hidden><button role="menuitem" data-testid="delete-chat-trigger" onclick="actions.push('delete');this.parentElement.hidden=true;document.getElementById('coachmark').hidden=false">Delete</button></div>
+      <div id="coachmark" role="dialog" data-cds="CoachMark" data-ef-coachmark="" hidden><button data-cds="Button" onclick="actions.push('coachmark-close')">Close</button></div>
+      <div id="promo" role="dialog" hidden><button data-cds="Button" onclick="actions.push('promo-close')">Dismiss</button></div>
+      <div id="confirm" role="alertdialog" data-cds="ConfirmationDialog" hidden>
+        <button data-cds="Button" onclick="actions.push('cancel')">Cancel</button>
+        <button data-cds="Button" onclick="actions.push('confirm');this.parentElement.hidden=true;document.getElementById('target').remove()"><span data-cds-part="paint" class="bg-fill-danger"></span>Delete</button>
+      </div>
+    "#));
+    page.eval("window.fixtureLocation=new URL('https://claude.ai/new')");
+    assert_eq!(
+        page.provider_delete_step("claude-web", url)["step"],
+        "conversation actions menu"
+    );
+    assert_eq!(
+        page.provider_delete_step("claude-web", url)["step"],
+        "delete confirmation"
+    );
+    // CoachMark appears before the confirmation dialog mounts: must keep waiting, not error.
+    assert_eq!(
+        page.provider_delete_step("claude-web", url)["step"],
+        "delete confirmation"
+    );
+    // An unrelated popover dialog appears one tick before the real confirmation dialog: must keep waiting.
+    page.eval("document.getElementById('promo').hidden=false;");
+    assert_eq!(
+        page.provider_delete_step("claude-web", url)["step"],
+        "delete confirmation"
+    );
+    // Real confirmation dialog mounts alongside the unrelated popover dialog.
+    page.eval("document.getElementById('confirm').hidden=false;");
+    assert_eq!(
+        page.provider_delete_step("claude-web", url)["step"],
+        "confirmed deletion"
+    );
+    assert_eq!(page.eval("actions"), json!(["menu", "delete", "confirm"]));
+    assert_eq!(
+        page.provider_delete_step("claude-web", url)["state"],
+        "waiting"
+    );
+    page.eval("window.__volvoxcodeChatDeletion.absentSince=Date.now()-1600");
+    assert_eq!(
+        page.provider_delete_step("claude-web", url)["state"],
+        "deleted"
+    );
+}

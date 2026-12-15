@@ -256,6 +256,12 @@ impl State {
                 );
             }
             pb::session_event::Payload::TextDelta(d) => {
+                if d.step > 0 && self.turn.stream_step.is_some_and(|prev| prev != d.step) {
+                    self.turn.stream.clear();
+                }
+                if d.step > 0 {
+                    self.turn.stream_step = Some(d.step);
+                }
                 let was_empty = self.turn.stream.is_empty();
                 if !d.text.is_empty() {
                     self.turn.thinking_preview.clear();
@@ -430,6 +436,7 @@ impl State {
 
     fn handle_model_response(&mut self, response: &str, step: usize) {
         self.turn.stream.clear();
+        self.turn.stream_step = None;
         self.turn.thinking_preview.clear();
         self.tool_blocks.finish_active_thought(None);
         let parse_res = crate::tools::codec::parse(response);
@@ -665,6 +672,8 @@ impl State {
                 sub.current_tool_call_id = call_id.clone().unwrap_or_default();
             }
         } else {
+            self.turn.stream.clear();
+            self.turn.stream_step = None;
             self.activity = if self.debug.level >= 1 {
                 Activity::Tool(tool.clone())
             } else {

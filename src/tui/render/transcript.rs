@@ -24,6 +24,7 @@ impl State {
         self.tool_blocks.layout_rev().hash(&mut h);
         self.tool_blocks.content_rev().hash(&mut h);
         self.highlights.rev().hash(&mut h);
+        self.turn.stream_step.hash(&mut h);
         self.turn.stream.len().hash(&mut h);
         self.turn.stream.as_bytes().last().copied().hash(&mut h);
         self.scroll.offset.hash(&mut h);
