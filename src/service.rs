@@ -2279,9 +2279,11 @@ mod tests {
     async fn service_execute_preserves_unlimited_and_long_idle_timeouts_end_to_end() {
         use std::sync::Mutex;
 
+        type SeenTimeouts = Arc<Mutex<Vec<(u64, Option<u64>)>>>;
+
         struct CaptureTimeoutBackend {
             transport: ProviderTransport,
-            seen: Arc<Mutex<Vec<(u64, Option<u64>)>>>,
+            seen: SeenTimeouts,
         }
         impl Backend for CaptureTimeoutBackend {
             fn provider_transport(&self, _provider: &str) -> ProviderTransport {
