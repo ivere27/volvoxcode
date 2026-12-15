@@ -122,6 +122,20 @@ fn width(line: &Line) -> usize {
         .sum()
 }
 
+fn natural_width(line: &Line) -> usize {
+    let mut best = 0;
+    let mut current = 0;
+    for ch in line.iter().flat_map(|span| span.text.chars()) {
+        if ch == '\n' {
+            best = best.max(current);
+            current = 0;
+        } else {
+            current += ch.width().unwrap_or(0);
+        }
+    }
+    best.max(current)
+}
+
 fn append(to: &mut Line, from: &Line) {
     for span in from {
         push(to, &span.text, span.face);
@@ -136,7 +150,7 @@ fn columns(rows: &[Vec<Line>], available: usize) -> Option<Vec<usize>> {
     let natural: Vec<_> = (0..count)
         .map(|i| {
             rows.iter()
-                .map(|row| width(&row[i]))
+                .map(|row| natural_width(&row[i]))
                 .max()
                 .unwrap_or(0)
                 .max(1)
@@ -432,5 +446,25 @@ mod tests {
         );
         let partial = super::super::lines("A | B\n--- | ---\n| still typing", 80);
         assert!(plain(&partial).join("\n").contains("still typing"));
+    }
+
+    #[test]
+    fn table_cells_convert_br_to_newlines_and_size_columns_by_max_subline() {
+        let rendered = super::super::lines(
+            "| Plan | Limit |\n| --- | --- |\n| Google AI Pro ($19.99)<br>Gemini 4 Neon | ~$30<br/>(avg ~49M tokens) |",
+            80,
+        );
+        assert_eq!(
+            plain(&rendered),
+            [
+                "Plan                   | Limit",
+                "-----------------------+------------------",
+                "Google AI Pro ($19.99) | ~$30",
+                "Gemini 4 Neon          | (avg ~49M tokens)",
+            ]
+        );
+
+        let literal_code = super::super::lines("| Tag |\n| --- |\n| `<br>` |", 80);
+        assert_eq!(plain(&literal_code), ["Tag", "----", "<br>"]);
     }
 }

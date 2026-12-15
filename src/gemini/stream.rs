@@ -139,6 +139,23 @@ impl StreamWaitTracker {
 const ACTION_BAR_SETTLE_MS: u64 = 500;
 const IDLE_FALLBACK_SETTLE_SECS: u64 = 6;
 
+fn unclosed_cite_start(line: &str) -> Option<usize> {
+    let start = line.rfind('[')?;
+    let rest = &line[start + 1..];
+    if rest.len() < 5 {
+        return b"cite:"[..rest.len()]
+            .eq_ignore_ascii_case(rest.as_bytes())
+            .then_some(start);
+    }
+    if !rest.as_bytes()[..5].eq_ignore_ascii_case(b"cite:") {
+        return None;
+    }
+    rest[5..]
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b' ' | b',' | b'\t'))
+        .then_some(start)
+}
+
 /// Compute the safe byte end of `text` that can be streamed right now.
 ///
 /// Streams single paragraphs and in-progress lines immediately while holding back synthetic
@@ -146,6 +163,7 @@ const IDLE_FALLBACK_SETTLE_SECS: u64 = 6;
 /// - code block closing fence (`\n````)
 /// - incomplete trailing Markdown table row (`| ...`)
 /// - trailing inline link target (`](http://...)` / `](https://...)`)
+/// - incomplete trailing Gemini citation marker (`[cite: 7, `)
 /// - trailing inline formatting closers (`**`, `*`, `` ` ``)
 pub(crate) fn safe_stream_end(text: &str, finished: bool) -> usize {
     if finished {
@@ -176,6 +194,8 @@ pub(crate) fn safe_stream_end(text: &str, finished: bool) -> usize {
             let last_line = &slice[line_start..];
             if last_line.trim_start().starts_with('|') {
                 slice = &slice[..line_start];
+            } else if let Some(rel) = unclosed_cite_start(last_line) {
+                slice = &slice[..line_start + rel];
             }
         }
         if slice.len() == before {
@@ -1546,5 +1566,41 @@ mod tests {
         assert_eq!(read_calls.load(Ordering::SeqCst), 1);
         drop(tab);
         server.join();
+    }
+
+    #[test]
+    fn safe_stream_end_holds_back_incomplete_cite_marker_until_closed() {
+        for partial in [
+            "About 4 times per week[",
+            "About 4 times per week[c",
+            "About 4 times per week[ci",
+            "About 4 times per week[cit",
+            "About 4 times per week[cite",
+            "About 4 times per week[cite:",
+            "About 4 times per week[cite: 7, ",
+        ] {
+            assert_eq!(
+                &partial[..safe_stream_end(partial, false)],
+                "About 4 times per week",
+                "failed for {partial}"
+            );
+            assert_eq!(safe_stream_end(partial, true), partial.len());
+        }
+
+        let bare = "[cite:";
+        assert_eq!(safe_stream_end(bare, false), 0);
+
+        let closed = "About 4 times per week[7, 8]";
+        assert_eq!(safe_stream_end(closed, false), closed.len());
+
+        // End-to-end streaming transition: partial `[cite` held back, then normalized `[7] done` emitted cleanly.
+        let step1 = "About 4 times per week[cite";
+        let (s1, e1) = next_stream_delta("", step1, false).unwrap();
+        let emitted = &step1[s1..e1];
+        assert_eq!(emitted, "About 4 times per week");
+
+        let step2 = "About 4 times per week[7] done";
+        let (s2, e2) = next_stream_delta(emitted, step2, false).unwrap();
+        assert_eq!(&step2[s2..e2], "[7] done");
     }
 }

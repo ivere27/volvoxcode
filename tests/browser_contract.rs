@@ -1109,6 +1109,127 @@ fn island_ui_editor_menus_temp_chat_chips_and_response_contract() {
         json!("```\nplain text\n```\n\n```rust\nfn main() {}\n```")
     );
 
+    // 6c2. Island React fiber citations normalize `[cite: 1, 3]` -> `[1, 3]` outside code and append numbered `Sources:` once settled.
+    eval(
+        &mut cdp,
+        r#"document.getElementById('turns').innerHTML='<section data-test-id="model-response" data-turn-status="settled"><div data-model-response-turn-id="r_cite"><div>rendered</div></div><div data-testid="chat-response-action-bar" role="toolbar"></div></section>';
+           document.querySelector('[data-model-response-turn-id="r_cite"]')['__reactFiber$test'] = {
+               child: {
+                   memoizedProps: {
+                       modelResponse: {
+                           markdownResponse: 'Summary[cite: 1, 3] and `[cite: 2]`\n\n```txt\n[cite: 2]\n```',
+                           groundingMetadata: {
+                               groundingChunks: [
+                                   { web: { title: 'Doc One', uri: 'https://example.com/1' } },
+                                   { web: { title: 'Unused Two', uri: 'https://example.com/2' } },
+                                   { web: { title: 'Doc Three', uri: 'https://example.com/3' } }
+                               ]
+                           }
+                       }
+                   }
+               }
+           };"#,
+    );
+    let cited = eval(&mut cdp, &adapter::script("extract-response.js").unwrap());
+    assert_eq!(
+        cited["text"],
+        json!(
+            "Summary[1, 3] and `[cite: 2]`\n\n```txt\n[cite: 2]\n```\n\nSources:\n- [1] Doc One - https://example.com/1\n- [3] Doc Three - https://example.com/3"
+        )
+    );
+
+    // 6c3. Island React fiber citations fall back to DOM citation links when fiber has no source metadata,
+    // stripping icon ligatures and ignoring unrelated resource/source-code links.
+    eval(
+        &mut cdp,
+        r#"document.getElementById('turns').innerHTML='<section data-test-id="model-response" data-turn-status="settled"><div data-model-response-turn-id="r_cite_dom"><p>Note[cite: 7]</p><div data-testid="resource-card"><a href="https://example.org/ignored-resource">Ignored</a></div><div data-testid="source-code-viewer"><a href="https://example.org/ignored-code">Code Link</a></div><div data-testid="sources-panel"><a href="https://example.org/ref"><mat-icon>public</mat-icon><span aria-hidden="true">open_in_new</span><span>Example Ref</span></a></div></div><div data-testid="chat-response-action-bar" role="toolbar"></div></section>';
+           document.querySelector('[data-model-response-turn-id="r_cite_dom"]')['__reactFiber$test'] = {
+               child: {
+                   memoizedProps: {
+                       modelResponse: {
+                           markdownResponse: 'Note[cite: 7]'
+                       }
+                   }
+               }
+           };"#,
+    );
+    let cited_dom = eval(&mut cdp, &adapter::script("extract-response.js").unwrap());
+    assert_eq!(
+        cited_dom["text"],
+        json!("Note[7]\n\nSources:\n- Example Ref - https://example.org/ref")
+    );
+
+    // 6c4. Streaming turn must not append `Sources:` yet; 0-based indices, duplicate URLs across
+    // uncited/cited indices, and single-line triple-backtick inline code must all resolve cleanly.
+    eval(
+        &mut cdp,
+        r#"document.getElementById('turns').innerHTML='<section data-test-id="model-response" data-turn-status="streaming"><div data-model-response-turn-id="r_cite_stream"><div>streaming</div></div><div data-testid="chat-response-action-bar" role="toolbar"></div></section>';
+           document.querySelector('[data-model-response-turn-id="r_cite_stream"]')['__reactFiber$test'] = {
+               child: {
+                   memoizedProps: {
+                       modelResponse: {
+                           markdownResponse: '```code```[cite: 3] and `a ``b`[cite: 2]',
+                           sources: [
+                               { index: 0, title: 'Shared URL First', url: 'https://example.com/shared' },
+                               { index: 1, title: 'Second Doc', url: 'https://example.com/second' },
+                               { index: 2, title: 'Shared URL Cited', url: 'https://example.com/shared' }
+                           ],
+                           searchResults: [
+                               { title: 'Other Array', url: 'https://example.com/other' }
+                           ]
+                       }
+                   }
+               }
+           };"#,
+    );
+    let streaming_cited = eval(&mut cdp, &adapter::script("extract-response.js").unwrap());
+    assert_eq!(
+        streaming_cited["text"],
+        json!("```code```[3] and `a ``b`[2]")
+    );
+
+    eval(
+        &mut cdp,
+        r#"document.querySelector('[data-test-id="model-response"]').setAttribute('data-turn-status', 'settled');"#,
+    );
+    let settled_cited = eval(&mut cdp, &adapter::script("extract-response.js").unwrap());
+    assert_eq!(
+        settled_cited["text"],
+        json!(
+            "```code```[3] and `a ``b`[2]\n\nSources:\n- [2] Second Doc - https://example.com/second\n- [3] Shared URL Cited - https://example.com/shared"
+        )
+    );
+
+    // 6c5. Same URL cited under multiple indices merges numbers (`[1, 3]`) and group scoring counts unique matched indices.
+    eval(
+        &mut cdp,
+        r#"document.getElementById('turns').innerHTML='<section data-test-id="model-response" data-turn-status="settled"><div data-model-response-turn-id="r_cite_merge"><div>settled</div></div><div data-testid="chat-response-action-bar" role="toolbar"></div></section>';
+           document.querySelector('[data-model-response-turn-id="r_cite_merge"]')['__reactFiber$test'] = {
+               child: {
+                   memoizedProps: {
+                       modelResponse: {
+                           markdownResponse: 'Fact[cite: 1, 3]',
+                           searchResults: [
+                               { index: 1, title: 'Dup A', url: 'https://example.com/dup-a' },
+                               { index: 1, title: 'Dup B', url: 'https://example.com/dup-b' },
+                               { index: 1, title: 'Dup C', url: 'https://example.com/dup-c' }
+                           ],
+                           sources: [
+                               { index: 1, title: 'Pricing Page', url: 'https://example.com/pricing' },
+                               { index: 2, title: 'Other Page', url: 'https://example.com/other' },
+                               { index: 3, title: 'Pricing Page', url: 'https://example.com/pricing' }
+                           ]
+                       }
+                   }
+               }
+           };"#,
+    );
+    let merged_cited = eval(&mut cdp, &adapter::script("extract-response.js").unwrap());
+    assert_eq!(
+        merged_cited["text"],
+        json!("Fact[1, 3]\n\nSources:\n- [1, 3] Pricing Page - https://example.com/pricing")
+    );
+
     // 6d. Folder-only <input type="file" webkitdirectory> must not satisfy uploads_open / probe.uploads.
     eval(
         &mut cdp,
