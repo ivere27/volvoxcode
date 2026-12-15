@@ -59,14 +59,24 @@ pub trait Backend: Send + Sync + 'static {
             "backend cannot clear web history",
         ))
     }
-    fn provider_transport(&self, _provider_id: &str) -> ProviderTransport {
-        ProviderTransport::Web
-    }
-    fn provider_allows_anonymous(&self, _provider_id: &str) -> bool {
-        false
-    }
-    fn first_byte_timeout_secs(&self, _provider_id: &str) -> Option<u64> {
+    fn provider_info(&self, _provider_id: &str) -> Option<crate::provider::ProviderInfo> {
         None
+    }
+    fn list_providers(&self) -> Vec<crate::provider::ProviderInfo> {
+        Vec::new()
+    }
+    fn provider_transport(&self, provider_id: &str) -> ProviderTransport {
+        self.provider_info(provider_id)
+            .map(|info| info.transport)
+            .unwrap_or(ProviderTransport::Web)
+    }
+    fn provider_allows_anonymous(&self, provider_id: &str) -> bool {
+        self.provider_info(provider_id)
+            .is_some_and(|info| info.allow_anonymous)
+    }
+    fn first_byte_timeout_secs(&self, provider_id: &str) -> Option<u64> {
+        self.provider_info(provider_id)
+            .and_then(|info| info.first_byte_timeout_secs)
     }
     fn account_input_lock(&self, _account_id: &str) -> Option<Arc<Mutex<()>>> {
         None
@@ -150,24 +160,12 @@ impl ProviderBackend {
 }
 
 impl Backend for ProviderBackend {
-    fn provider_transport(&self, provider_id: &str) -> ProviderTransport {
-        self.providers
-            .resolve(provider_id)
-            .map(|p| p.info().transport)
-            .unwrap_or(ProviderTransport::Web)
+    fn provider_info(&self, provider_id: &str) -> Option<crate::provider::ProviderInfo> {
+        self.providers.resolve(provider_id).ok().map(|p| p.info())
     }
 
-    fn provider_allows_anonymous(&self, provider_id: &str) -> bool {
-        self.providers
-            .resolve(provider_id)
-            .is_ok_and(|p| p.info().allow_anonymous)
-    }
-
-    fn first_byte_timeout_secs(&self, provider_id: &str) -> Option<u64> {
-        self.providers
-            .resolve(provider_id)
-            .ok()
-            .and_then(|p| p.as_api().map(|api| api.first_byte_timeout_secs()))
+    fn list_providers(&self) -> Vec<crate::provider::ProviderInfo> {
+        self.providers.list()
     }
 
     fn account_input_lock(&self, account_id: &str) -> Option<Arc<Mutex<()>>> {
@@ -599,6 +597,25 @@ impl Service {
         self.shutdown.notify_waiters();
         self.shutdown.notify_one();
     }
+    pub fn provider_info(&self, provider_id: &str) -> Option<crate::provider::ProviderInfo> {
+        self.backend.provider_info(provider_id)
+    }
+
+    pub fn list_providers(&self) -> Vec<crate::provider::ProviderInfo> {
+        self.backend.list_providers()
+    }
+
+    pub fn provider_info_for_account(
+        &self,
+        account_id: &str,
+    ) -> Option<crate::provider::ProviderInfo> {
+        let account = self
+            .store
+            .get::<Account>("local", "account", account_id)
+            .ok()?;
+        self.provider_info(&account.provider)
+    }
+
     pub fn browser_manager(&self) -> Arc<BrowserManager> {
         self.browser_manager.clone()
     }
@@ -1367,21 +1384,38 @@ impl Service {
             .store
             .blocking(move |store| store.get("local", "session", &key))
             .await?;
-        let browser_permit = self
-            .browser_manager
-            .gate(&session.account_id)
-            .read_owned()
-            .await;
-        let permit = self
-            .account_gate(&session.account_id)
+        let transport = if session.transport == ProviderTransport::Api {
+            ProviderTransport::Api
+        } else {
+            self.backend.provider_transport(&session.provider)
+        };
+        let session_permit = self
+            .session_gate(&session.id)
             .acquire_owned()
             .await
             .map_err(ServiceError::storage)?;
+        let browser_permit = if transport == ProviderTransport::Api {
+            None
+        } else {
+            Some(
+                self.browser_manager
+                    .gate(&session.account_id)
+                    .read_owned()
+                    .await,
+            )
+        };
+        let account_permit = self
+            .account_gate(&session.account_id)
+            .lock
+            .clone()
+            .read_owned()
+            .await;
         let store = self.store.clone();
         let backend = self.backend.clone();
         tokio::task::spawn_blocking(move || {
+            let _session_permit = session_permit;
             let _browser_permit = browser_permit;
-            let _permit = permit;
+            let _account_permit = account_permit;
             let mut session: Session = store.get("local", "session", &session.id)?;
             let account: Account = store.get("local", "account", &session.account_id)?;
             backend.close(&account, &session)?;
@@ -2367,5 +2401,237 @@ mod tests {
                 assert_eq!(recorded[1].1, Some(1800));
             }
         }
+    }
+
+    #[test]
+    fn provider_backend_ssot_resolves_builtins_api_timeout_and_account_info() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let providers = ProviderRegistry::with_builtins();
+        let manifest = crate::provider::ProviderManifest {
+            id: "deepseek".into(),
+            name: "DeepSeek".into(),
+            version: "v1".into(),
+            kind: "openai_compat".into(),
+            default_model: Some("deepseek-chat".into()),
+            capabilities: crate::provider::ProviderCapabilities {
+                native_tools: true,
+                streaming: true,
+                ..Default::default()
+            },
+            openai_compat: Some(crate::provider::OpenAiCompatConfig {
+                base_url: "https://api.deepseek.com/v1".into(),
+                preset: Some("deepseek".into()),
+                auth_mode: AuthMode::ApiKey,
+                context_window: Some(128_000),
+                first_byte_timeout_secs: Some(45),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        providers.upsert_manifest(manifest).unwrap();
+
+        let backend = Arc::new(ProviderBackend::with_providers(
+            store.clone(),
+            Arc::clone(&providers),
+        ));
+        let service = Service::new(store.clone(), backend).unwrap();
+
+        // Empty provider ID normalizes to DEFAULT_PROVIDER_ID (`gemini-web`).
+        let default_info = service.provider_info("").expect("default provider info");
+        assert_eq!(default_info.id, crate::provider::DEFAULT_PROVIDER_ID);
+        assert_eq!(default_info.transport, ProviderTransport::Web);
+        assert_eq!(default_info.first_byte_timeout_secs, None);
+
+        // Runtime API provider carries custom first_byte_timeout_secs, native_tools, context_window.
+        let ds_info = service.provider_info("deepseek").expect("deepseek info");
+        assert_eq!(ds_info.transport, ProviderTransport::Api);
+        assert!(ds_info.capabilities.native_tools);
+        assert_eq!(ds_info.context_window, Some(128_000));
+        assert_eq!(ds_info.first_byte_timeout_secs, Some(45));
+        assert_eq!(
+            service.backend.first_byte_timeout_secs("deepseek"),
+            Some(45)
+        );
+        assert_eq!(
+            service.backend.provider_transport("deepseek"),
+            ProviderTransport::Api
+        );
+        assert!(service.list_providers().iter().any(|p| p.id == "deepseek"));
+
+        store
+            .put(
+                "local",
+                "account",
+                "ds-acct",
+                &Account {
+                    id: "ds-acct".into(),
+                    provider: "deepseek".into(),
+                    state: "ready".into(),
+                    identity: None,
+                    label: None,
+                    browser: None,
+                    api_key_env: None,
+                    user_field: None,
+                    header_names: vec![],
+                    credentials_configured: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(service.provider_info_for_account("ds-acct"), Some(ds_info));
+        assert!(service.provider_info_for_account("nonexistent").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_session_for_api_session_does_not_stall_sibling_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let account = Account {
+            id: "api-acct".into(),
+            provider: "deepseek".into(),
+            state: "ready".into(),
+            identity: None,
+            label: None,
+            browser: None,
+            api_key_env: None,
+            user_field: None,
+            header_names: vec![],
+            credentials_configured: true,
+        };
+        store
+            .put("local", "account", &account.id, &account)
+            .unwrap();
+
+        let close_started = Arc::new(tokio::sync::Notify::new());
+        let close_release = Arc::new(std::sync::Mutex::new(false));
+        let close_cvar = Arc::new(std::sync::Condvar::new());
+
+        struct SlowCloseApiBackend {
+            close_started: Arc<tokio::sync::Notify>,
+            close_release: Arc<std::sync::Mutex<bool>>,
+            close_cvar: Arc<std::sync::Condvar>,
+        }
+        impl Backend for SlowCloseApiBackend {
+            fn provider_info(&self, provider_id: &str) -> Option<crate::provider::ProviderInfo> {
+                (provider_id == "deepseek").then(|| crate::provider::ProviderInfo {
+                    id: "deepseek".into(),
+                    name: "DeepSeek".into(),
+                    version: "v1".into(),
+                    transport: ProviderTransport::Api,
+                    kind: "openai_compat".into(),
+                    source: "runtime".into(),
+                    endpoint: None,
+                    default_model: "deepseek-chat".into(),
+                    capabilities: crate::provider::ProviderCapabilities {
+                        native_tools: true,
+                        ..Default::default()
+                    },
+                    auth_mode: AuthMode::ApiKey,
+                    preset: Some("deepseek".into()),
+                    context_window: Some(128_000),
+                    warnings: vec![],
+                    inline_prompt_chars: crate::provider::DEFAULT_INLINE_PROMPT_CHARS,
+                    allow_anonymous: false,
+                    first_byte_timeout_secs: Some(45),
+                })
+            }
+            fn generate(
+                &self,
+                _: &Account,
+                session: &mut Session,
+                _: &TurnRequest,
+                _: CancelToken,
+                _: Emit<'_>,
+            ) -> Result<TurnResult> {
+                Ok(TurnResult {
+                    session_id: session.id.clone(),
+                    text: "sibling-ok".into(),
+                    thoughts: vec![],
+                    timing: StepTiming::default(),
+                    tool_calls: vec![],
+                    artifacts: vec![],
+                    elapsed_ms: 1,
+                    model: None,
+                    finish_reason: Some("stop".into()),
+                    usage: None,
+                })
+            }
+            fn close(&self, _: &Account, _: &Session) -> Result<()> {
+                self.close_started.notify_one();
+                let mut done = self.close_release.lock().unwrap();
+                while !*done {
+                    done = self.close_cvar.wait(done).unwrap();
+                }
+                Ok(())
+            }
+        }
+
+        let service = Service::new(
+            store.clone(),
+            Arc::new(SlowCloseApiBackend {
+                close_started: Arc::clone(&close_started),
+                close_release: Arc::clone(&close_release),
+                close_cvar: Arc::clone(&close_cvar),
+            }),
+        )
+        .unwrap();
+
+        // Seed two API sessions on the same account.
+        for sid in ["sess-closing", "sess-sibling"] {
+            store
+                .put(
+                    "local",
+                    "session",
+                    sid,
+                    &Session {
+                        id: sid.into(),
+                        provider: "deepseek".into(),
+                        account_id: account.id.clone(),
+                        transport: ProviderTransport::Api,
+                        mode: SessionMode::Temporary,
+                        target_id: None,
+                        remote_url: None,
+                        remote_session_id: None,
+                        history: vec![],
+                        state: SessionState::Ready,
+                        model: None,
+                        thinking: None,
+                        tool_digest: String::new(),
+                        remote_turns: 1,
+                        last_used: now_ms(),
+                        reuse_scope: None,
+                    },
+                )
+                .unwrap();
+        }
+
+        // Start closing `sess-closing` (which blocks inside backend.close).
+        let svc_close = Arc::clone(&service);
+        let close_task = tokio::spawn(async move { svc_close.close_session("sess-closing").await });
+        tokio::time::timeout(Duration::from_secs(2), close_started.notified())
+            .await
+            .expect("close_session should enter backend.close");
+
+        // While `sess-closing` is mid-close AND even if browser_manager write lock were held,
+        // a sibling turn on `sess-sibling` for the same API account must NOT stall!
+        let _browser_write = service
+            .browser_manager()
+            .gate(&account.id)
+            .write_owned()
+            .await;
+        let mut req = TurnRequest::text("sibling step");
+        req.account_id = account.id.clone();
+        req.session_id = Some("sess-sibling".into());
+        req.mode = SessionMode::Temporary;
+        let run_id = service.submit_async(req).await.unwrap();
+        let run = tokio::time::timeout(Duration::from_secs(2), service.wait(&run_id))
+            .await
+            .expect("sibling turn must not stall while another API session is closing")
+            .unwrap();
+        assert_eq!(run.state, "completed");
+
+        *close_release.lock().unwrap() = true;
+        close_cvar.notify_all();
+        close_task.await.unwrap().unwrap();
     }
 }

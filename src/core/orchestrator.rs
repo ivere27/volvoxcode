@@ -18,7 +18,6 @@ use crate::{
     domain::{
         digest, now_ms, Account, Block, Message, ProviderTransport, Result, Role, ServiceError,
     },
-    provider::ProviderRegistry,
     rpc::pb,
     secrets::SecretStore,
     service::Service,
@@ -83,7 +82,6 @@ pub type BackendFactory =
 #[derive(Clone)]
 pub struct RuntimeToolBridges {
     pub service: Arc<Service>,
-    pub providers: Arc<ProviderRegistry>,
     pub browser_control: Arc<crate::browser_control::BrowserControlRegistry>,
     pub secrets: SecretStore,
 }
@@ -99,11 +97,8 @@ impl RuntimeToolBridges {
 
     pub fn is_api_account(&self, account_id: &str) -> bool {
         self.service
-            .store
-            .get::<Account>("local", "account", account_id)
-            .ok()
-            .and_then(|acc| self.providers.resolve(&acc.provider).ok())
-            .is_some_and(|p| p.info().transport == ProviderTransport::Api)
+            .provider_info_for_account(account_id)
+            .is_some_and(|info| info.transport == ProviderTransport::Api)
     }
 
     /// Build a session-scoped [`BrowserRuntime`] port backed by live Chrome CDP bridges.
@@ -114,7 +109,6 @@ impl RuntimeToolBridges {
     ) -> Arc<dyn BrowserRuntime> {
         Arc::new(ScopedBrowserRuntime {
             service: Arc::clone(&self.service),
-            providers: Arc::clone(&self.providers),
             browser_control: Arc::clone(&self.browser_control),
             default_account_id,
             default_session,
@@ -124,7 +118,6 @@ impl RuntimeToolBridges {
 
 struct ScopedBrowserRuntime {
     service: Arc<Service>,
-    providers: Arc<ProviderRegistry>,
     browser_control: Arc<crate::browser_control::BrowserControlRegistry>,
     default_account_id: String,
     default_session: String,
@@ -156,11 +149,11 @@ impl ScopedBrowserRuntime {
         let account: Account = store
             .get("local", "account", acct_id)
             .map_err(|e| ToolError::exec(e.message))?;
-        let browser = if self
-            .providers
-            .resolve(&account.provider)
-            .is_ok_and(|p| p.as_web().is_some())
-        {
+        let is_web_provider = self
+            .service
+            .provider_info(&account.provider)
+            .is_some_and(|info| info.transport == ProviderTransport::Web);
+        let browser = if is_web_provider {
             crate::account::ensure_account_browser(store, &account.id)
                 .map_err(|e| ToolError::exec(e.message))?
         } else {
@@ -1634,7 +1627,7 @@ pub(crate) fn evaluate_tool_approval_decision(
         .iter()
         .any(|(_, _, kind)| *kind == pb::EscalationKind::UnsandboxedCommand as i32);
     let default_approved = is_allow(d.action) && (!has_unsandboxed || d.confirm_unsandboxed);
-    let mut per_call = HashMap::new();
+    let mut per_position = Vec::with_capacity(call_meta.len());
     let mut ses_allow_tools = Vec::new();
     let mut ws_allow_tools = Vec::new();
     let mut any_approved = false;
@@ -1644,7 +1637,7 @@ pub(crate) fn evaluate_tool_approval_decision(
         let eff = d.per_call_actions.get(cid).copied().unwrap_or(d.action);
         let requires_unsandboxed_confirm = *kind == pb::EscalationKind::UnsandboxedCommand as i32;
         let approved = is_allow(eff) && (!requires_unsandboxed_confirm || d.confirm_unsandboxed);
-        per_call.insert(cid.clone(), approved);
+        per_position.push(approved);
         if approved {
             any_approved = true;
             if eff == pb::ApprovalAction::AllowSession as i32 {
@@ -1660,7 +1653,7 @@ pub(crate) fn evaluate_tool_approval_decision(
         return EvaluatedApprovalDecision {
             outcome: ApprovalOutcome {
                 default_approved: false,
-                per_call,
+                per_position,
             },
             remember_shell_allow: Vec::new(),
             session_tools: Vec::new(),
@@ -1676,7 +1669,7 @@ pub(crate) fn evaluate_tool_approval_decision(
     EvaluatedApprovalDecision {
         outcome: ApprovalOutcome {
             default_approved,
-            per_call,
+            per_position,
         },
         remember_shell_allow: d.remember_shell_allow.clone(),
         session_tools: ses_allow_tools,
@@ -2161,7 +2154,7 @@ mod approval_bridge_tests {
             confirm_unsandboxed: false,
         };
         let eval_rejected = evaluate_tool_approval_decision(&call_meta, &unconfirmed);
-        assert!(!eval_rejected.outcome.is_call_approved(Some("call_1"), 0));
+        assert!(!eval_rejected.outcome.is_position_approved(0));
         assert!(eval_rejected.grant_read_paths.is_empty());
         assert!(eval_rejected.grant_network_domains.is_empty());
 
@@ -2169,7 +2162,7 @@ mod approval_bridge_tests {
         let mut confirmed = unconfirmed;
         confirmed.confirm_unsandboxed = true;
         let eval_ok = evaluate_tool_approval_decision(&call_meta, &confirmed);
-        assert!(eval_ok.outcome.is_call_approved(Some("call_1"), 0));
+        assert!(eval_ok.outcome.is_position_approved(0));
 
         let exec_pol =
             sandbox::SharedExecutionPolicy::new(sandbox::ExecutionPolicy::default_coding());
@@ -2255,5 +2248,41 @@ mod approval_bridge_tests {
         assert!(out.len() >= TOOL_FINISHED_MAX_BYTES - 3);
         assert!(out.is_char_boundary(out.len()));
         assert!(big_korean.starts_with(&out));
+    }
+
+    #[test]
+    fn subagent_selective_approval_maps_parent_prefixed_ids_to_prompt_positions() {
+        // Simulates `spawn_approval_bridge` with `parent_call_id = Some("s1_c0")` where
+        // ProposedToolCall.call_id is `"s1_c0/s2_c0"` / `"s1_c0/s2_c1"`, even though the
+        // native API provider emitted `"call_abc"` / `"toolu_xyz"` on ToolCallRequest.
+        let call_meta = vec![
+            (
+                "s1_c0/s2_c0".to_string(),
+                "edit_file".to_string(),
+                pb::EscalationKind::ToolExecution as i32,
+            ),
+            (
+                "s1_c0/s2_c1".to_string(),
+                "run_shell".to_string(),
+                pb::EscalationKind::ToolExecution as i32,
+            ),
+        ];
+        let mut per_call_actions = HashMap::new();
+        per_call_actions.insert(
+            "s1_c0/s2_c0".to_string(),
+            pb::ApprovalAction::AllowOnce as i32,
+        );
+        per_call_actions.insert("s1_c0/s2_c1".to_string(), pb::ApprovalAction::Deny as i32);
+        let decision = pb::ToolApprovalDecision {
+            action: pb::ApprovalAction::Deny as i32,
+            per_call_actions,
+            ..Default::default()
+        };
+
+        let eval = evaluate_tool_approval_decision(&call_meta, &decision);
+        assert!(eval.outcome.any_approved());
+        assert_eq!(eval.outcome.per_position, vec![true, false]);
+        assert!(eval.outcome.is_position_approved(0));
+        assert!(!eval.outcome.is_position_approved(1));
     }
 }

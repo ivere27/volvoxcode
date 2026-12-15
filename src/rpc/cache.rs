@@ -45,7 +45,7 @@ impl Host {
         };
         options.validate()?;
         let mut local = pb::CacheStoreReport {
-            role: self.role.clone(),
+            role: self.role_name().into(),
             server_id: self.server_id.clone(),
             ..Default::default()
         };
@@ -59,7 +59,7 @@ impl Host {
             Err(error) => local.error = error.to_string(),
         }
         let mut stores = vec![local];
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             let result = async {
                 let info = remote.get_info(pb::Empty {}).await?;
                 if info.role != "provider"

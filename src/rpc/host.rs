@@ -11,21 +11,52 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use std::{fmt::Write as _, fs, io::Read as _, path::Path, sync::Arc};
 
+pub struct ProviderHostState {
+    pub providers: Arc<ProviderRegistry>,
+    pub(crate) logins: Arc<crate::account::login::Monitors>,
+    pub usage_gates:
+        std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>,
+}
+
+impl ProviderHostState {
+    fn new(providers: Arc<ProviderRegistry>) -> Self {
+        Self {
+            providers,
+            logins: Arc::new(crate::account::login::Monitors::default()),
+            usage_gates: Default::default(),
+        }
+    }
+
+    fn usage_gate(&self, id: &str) -> Arc<tokio::sync::Semaphore> {
+        self.usage_gates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id.into())
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1)))
+            .clone()
+    }
+}
+
+pub struct WorkspaceHostState {
+    pub remote: Option<RpcClient>,
+    pub provider_connection: Option<pb::ProviderConnection>,
+    pub session_leases: Arc<super::session_leases::WorkspaceLeaseAggregator>,
+}
+
+pub enum HostRole {
+    Provider(ProviderHostState),
+    Workspace(WorkspaceHostState),
+}
+
 pub struct Host {
     pub service: Arc<Service>,
     pub core: Arc<crate::core::VolvoxCore>,
-    pub providers: Arc<ProviderRegistry>,
     pub secrets: SecretStore,
-    pub remote: Option<RpcClient>,
-    provider_connection: Option<pb::ProviderConnection>,
-    logins: Arc<crate::account::login::Monitors>,
     browser_control: Arc<crate::browser_control::BrowserControlRegistry>,
-    usage_gates: std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>,
     pub server_id: String,
-    pub role: String,
+    pub role: HostRole,
     pub _lease: Option<fs::File>,
     pub(super) cache_cancel: crate::agent::CancelToken,
-    pub(super) session_leases: Arc<super::session_leases::WorkspaceLeaseAggregator>,
     connected_clients: std::sync::OnceLock<Arc<std::sync::atomic::AtomicUsize>>,
 }
 impl Host {
@@ -52,7 +83,7 @@ impl Host {
             Arc::clone(&tab_pool),
         ));
         let service = Service::with_tab_pool(store, backend, tab_pool)?;
-        Self::with_service_and_providers(service, None, "provider", Some(lease), providers)
+        Self::provider_with_service(service, providers, Some(lease))
     }
     pub fn lease(root: &Path) -> Result<fs::File> {
         let file = fs::OpenOptions::new()
@@ -68,38 +99,35 @@ impl Host {
             )))?;
         Ok(file)
     }
-    pub fn with_service(
+    pub fn provider_with_service(
         service: Arc<Service>,
-        remote: Option<RpcClient>,
-        role: &str,
+        providers: Arc<ProviderRegistry>,
         lease: Option<fs::File>,
     ) -> Result<Arc<Self>> {
-        Self::with_service_and_providers(
+        Self::build(
             service,
-            remote,
-            role,
+            HostRole::Provider(ProviderHostState::new(providers)),
             lease,
-            ProviderRegistry::with_builtins(),
         )
     }
-    pub fn with_service_and_providers(
+    pub fn workspace_with_service(
         service: Arc<Service>,
         remote: Option<RpcClient>,
-        role: &str,
-        lease: Option<fs::File>,
-        providers: Arc<ProviderRegistry>,
-    ) -> Result<Arc<Self>> {
-        Self::with_connection(service, remote, role, lease, None, providers)
-    }
-    pub(super) fn with_connection(
-        service: Arc<Service>,
-        remote: Option<RpcClient>,
-        role: &str,
         lease: Option<fs::File>,
         provider_connection: Option<pb::ProviderConnection>,
-        providers: Arc<ProviderRegistry>,
     ) -> Result<Arc<Self>> {
-        if role == "provider" {
+        Self::build(
+            service,
+            HostRole::Workspace(WorkspaceHostState {
+                remote,
+                provider_connection,
+                session_leases: Arc::new(super::session_leases::WorkspaceLeaseAggregator::new()),
+            }),
+            lease,
+        )
+    }
+    fn build(service: Arc<Service>, role: HostRole, lease: Option<fs::File>) -> Result<Arc<Self>> {
+        if matches!(role, HostRole::Provider(_)) {
             crate::account::login::Monitors::recover(&service.store)?;
         }
         let server_id = match service.store.get::<String>("local", "host", "identity") {
@@ -112,9 +140,7 @@ impl Host {
             Err(error) => return Err(error),
         };
         let secrets = SecretStore::for_home(service.store.root());
-        let logins = Arc::new(crate::account::login::Monitors::default());
         let browser_control = Arc::new(crate::browser_control::BrowserControlRegistry::default());
-        let session_leases = Arc::new(super::session_leases::WorkspaceLeaseAggregator::new());
         struct HostLeaseBridge {
             leases: Arc<super::session_leases::WorkspaceLeaseAggregator>,
             store: Store,
@@ -142,20 +168,22 @@ impl Host {
                     .release_ephemeral_provider_session(&self.store, lease_id);
             }
         }
-        let lease_bridge: Arc<dyn crate::core::service_backend::ProviderSessionLeaseBridge> =
-            Arc::new(HostLeaseBridge {
-                leases: Arc::clone(&session_leases),
+        let lease_bridge: Option<
+            Arc<dyn crate::core::service_backend::ProviderSessionLeaseBridge>,
+        > = match &role {
+            HostRole::Workspace(ws) => Some(Arc::new(HostLeaseBridge {
+                leases: Arc::clone(&ws.session_leases),
                 store: service.store.clone(),
-            });
+            })),
+            HostRole::Provider(_) => None,
+        };
         let backend_factory =
             crate::core::service_backend::service_backend_factory_with_lease_bridge(
                 Arc::clone(&service),
-                Arc::clone(&providers),
-                Some(lease_bridge),
+                lease_bridge,
             );
         let bridges = Arc::new(crate::core::orchestrator::RuntimeToolBridges {
             service: Arc::clone(&service),
-            providers: Arc::clone(&providers),
             browser_control: Arc::clone(&browser_control),
             secrets: secrets.clone(),
         });
@@ -165,62 +193,81 @@ impl Host {
             Some(bridges),
         );
         let host = Arc::new(Self {
-            logins,
             browser_control,
-            usage_gates: Default::default(),
             service,
             core,
-            providers,
             secrets,
-            remote,
-            provider_connection,
             server_id,
-            role: role.into(),
+            role,
             _lease: lease,
             cache_cancel: crate::agent::CancelToken::new(),
-            session_leases,
             connected_clients: std::sync::OnceLock::new(),
         });
         host.core.start_background_tasks();
-        if role == "workspace" {
-            host.service.start_chat_cleanup();
-        }
-        if role == "provider" {
-            host.service.start_tab_reaper();
-        }
-        if host.remote.is_some() {
-            super::session_leases::spawn_provider_lease_sync(&host);
+        match &host.role {
+            HostRole::Workspace(ws) => {
+                host.service.start_chat_cleanup();
+                if ws.remote.is_some() {
+                    super::session_leases::spawn_provider_lease_sync(&host);
+                }
+            }
+            HostRole::Provider(_) => {
+                host.service.start_tab_reaper();
+            }
         }
         if host._lease.is_some() {
             host.start_cache_maintenance();
         }
         Ok(host)
     }
+    pub fn role_name(&self) -> &'static str {
+        match &self.role {
+            HostRole::Provider(_) => "provider",
+            HostRole::Workspace(_) => "workspace",
+        }
+    }
+    pub fn is_provider(&self) -> bool {
+        matches!(self.role, HostRole::Provider(_))
+    }
+    pub fn is_workspace(&self) -> bool {
+        matches!(self.role, HostRole::Workspace(_))
+    }
+    pub fn remote(&self) -> Option<&RpcClient> {
+        self.workspace_state().and_then(|ws| ws.remote.as_ref())
+    }
+    pub fn provider_state(&self) -> Result<&ProviderHostState> {
+        match &self.role {
+            HostRole::Provider(state) => Ok(state),
+            HostRole::Workspace(_) => Err(ServiceError::invalid(
+                "provider-host operation is not supported on a workspace host",
+            )),
+        }
+    }
+    pub fn workspace_state(&self) -> Option<&WorkspaceHostState> {
+        match &self.role {
+            HostRole::Workspace(state) => Some(state),
+            HostRole::Provider(_) => None,
+        }
+    }
     pub(super) fn attach_active_clients(&self, active: Arc<std::sync::atomic::AtomicUsize>) {
         let _ = self.connected_clients.set(active);
     }
     pub(super) fn expected_provider_server_id(&self) -> Option<&str> {
-        self.provider_connection
-            .as_ref()
+        self.workspace_state()
+            .and_then(|ws| ws.provider_connection.as_ref())
             .map(|c| c.server_id.as_str())
-    }
-    fn usage_gate(&self, id: &str) -> Arc<tokio::sync::Semaphore> {
-        self.usage_gates
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(id.into())
-            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1)))
-            .clone()
     }
     pub fn shutdown(&self) {
         self.cache_cancel.cancel();
         self.core.shutdown();
-        self.logins.cancel_all(&self.service.store);
+        if let HostRole::Provider(provider) = &self.role {
+            provider.logins.cancel_all(&self.service.store);
+        }
         self.browser_control.close_all();
         self.service.begin_shutdown();
     }
     pub fn shutdown_managed_browsers(&self) {
-        if self.role != "provider" {
+        if !self.is_provider() {
             return;
         }
         let accounts = self
@@ -259,16 +306,17 @@ impl Host {
                 .collect(),
             max_artifact_bytes: MAX_ARTIFACT as u32,
             max_message_bytes: MAX_MESSAGE as u32,
-            role: self.role.clone(),
+            role: self.role_name().into(),
         }
     }
     async fn provider_connection_status(
         &self,
         host_status: &mut pb::HostStatus,
     ) -> Option<pb::ProviderConnection> {
-        let mut status = self.provider_connection.clone()?;
+        let ws = self.workspace_state()?;
+        let mut status = ws.provider_connection.clone()?;
         status.connected = false;
-        let Some(remote) = &self.remote else {
+        let Some(remote) = &ws.remote else {
             status.error = "Provider daemon connection is unavailable".into();
             return Some(status);
         };
@@ -392,7 +440,7 @@ impl Host {
                     .map_err(|e| ServiceError::invalid(format!("invalid protobuf: {e}")))?
             };
         }
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             if let Some(value) = host_sync::dispatch_remote(self, remote, path, &bytes).await? {
                 return Ok(value);
             }
@@ -403,9 +451,10 @@ impl Host {
                 .await?
                 .encode_to_vec()),
             "/volvox.v1.AccountService/ClearWebHistory" => {
+                let provider_state = self.provider_state()?;
                 let account_id = self.resolve_account_id(&decode!(pb::AccountRef).account_id)?;
                 let account: Account = self.service.store.get("local", "account", &account_id)?;
-                if self
+                if provider_state
                     .providers
                     .resolve(&account.provider)?
                     .as_web()
@@ -476,16 +525,20 @@ impl Host {
                 Ok(pb::ArtifactList { artifacts }.encode_to_vec())
             }
             "/volvox.v1.AccountService/GetAccountUsage" => {
+                let provider_state = self.provider_state()?;
                 let account_id = self.resolve_account_id(&decode!(pb::AccountRef).account_id)?;
                 let account: Account = self.service.store.get("local", "account", &account_id)?;
-                let provider = self.providers.resolve(&account.provider)?;
+                let provider = provider_state.providers.resolve(&account.provider)?;
                 if provider.as_api().is_some() {
                     let host = self.clone();
                     let account_for_task = account_id.clone();
                     return tokio::task::spawn_blocking(move || {
                         let store = &host.service.store;
                         let account: Account = store.get("local", "account", &account_for_task)?;
-                        let provider = host.providers.resolve(&account.provider)?;
+                        let provider = host
+                            .provider_state()?
+                            .providers
+                            .resolve(&account.provider)?;
                         let api = provider.as_api().ok_or_else(|| {
                             ServiceError::new(
                                 ErrorCode::UnsupportedCapability,
@@ -524,7 +577,7 @@ impl Host {
                     .map_err(ServiceError::storage)?;
                 }
                 let account: Account = self.service.store.get("local", "account", &account_id)?;
-                if self
+                if provider_state
                     .providers
                     .resolve(&account.provider)?
                     .as_web()
@@ -565,7 +618,7 @@ impl Host {
                         "browser is busy; wait for the current browser operation to finish, then try /usage again",
                     )
                 })?;
-                let usage_gate = self.usage_gate(&account_id);
+                let usage_gate = provider_state.usage_gate(&account_id);
                 let usage_permit = tokio::time::timeout(
                     std::time::Duration::from_secs(15),
                     usage_gate.acquire_owned(),
@@ -593,6 +646,7 @@ impl Host {
                 .map_err(ServiceError::storage)?
             }
             "/volvox.v1.BrowserService/BrowserFetch" => {
+                let _ = self.provider_state()?;
                 let req = decode!(pb::BrowserFetchRequest);
                 let account_id = self.resolve_account_id(&req.account_id)?;
                 let browser_gate = self.service.browser_manager().gate(&account_id);
@@ -616,6 +670,7 @@ impl Host {
                 .map_err(ServiceError::storage)?
             }
             "/volvox.v1.BrowserService/BrowserControl" => {
+                let _ = self.provider_state()?;
                 let req = decode!(pb::BrowserControlRequest);
                 let account_id = self.resolve_account_id(&req.account_id)?;
                 let browser_gate = self.service.browser_manager().gate(&account_id);
@@ -639,15 +694,18 @@ impl Host {
                 .map_err(ServiceError::storage)?
             }
             "/volvox.v1.ModelService/RefreshCatalog" => {
+                let provider_state = self.provider_state()?;
                 let account_id = self.resolve_account_id(&decode!(pb::AccountRef).account_id)?;
                 let account: Account = self.service.store.get("local", "account", &account_id)?;
-                let is_web = self
+                let is_web = provider_state
                     .providers
                     .resolve(&account.provider)?
                     .as_web()
                     .is_some();
                 if is_web {
-                    let _ = self.logins.cancel(&self.service.store, &account_id)?;
+                    let _ = provider_state
+                        .logins
+                        .cancel(&self.service.store, &account_id)?;
                 }
                 let browser_permit = if is_web {
                     let browser_gate = self.service.browser_manager().gate(&account_id);
@@ -673,7 +731,7 @@ impl Host {
                         .ok_or_else(|| {
                             ServiceError::new(ErrorCode::QueueFull, "account", "account is busy")
                         })?;
-                let usage_gate = self.usage_gate(&account_id);
+                let usage_gate = provider_state.usage_gate(&account_id);
                 let usage_permit = tokio::time::timeout(
                     std::time::Duration::from_secs(15),
                     usage_gate.acquire_owned(),
@@ -702,12 +760,13 @@ impl Host {
                 .map_err(ServiceError::storage)?
             }
             "/volvox.v1.AccountService/PauseAccount" => {
+                let provider_state = self.provider_state()?;
                 let account_id = self.resolve_account_id(&decode!(pb::AccountRef).account_id)?;
                 let gate = self.service.account_gate(&account_id);
                 let permit = gate.try_acquire_owned().map_err(|_| {
                     ServiceError::new(ErrorCode::QueueFull, "account", "account is busy")
                 })?;
-                let usage_gate = self.usage_gate(&account_id);
+                let usage_gate = provider_state.usage_gate(&account_id);
                 let usage_permit = tokio::time::timeout(
                     std::time::Duration::from_secs(15),
                     usage_gate.acquire_owned(),
@@ -733,11 +792,12 @@ impl Host {
                 .map_err(ServiceError::storage)?
             }
             "/volvox.v1.AccountService/SetAccountView" => {
+                let provider_state = self.provider_state()?;
                 let req = decode!(pb::SetAccountViewRequest);
                 let headless = codec::account_view_mode_to_headless(req.mode)?;
                 let account_id = self.resolve_account_id(&req.account_id)?;
                 let account: Account = self.service.store.get("local", "account", &account_id)?;
-                if self
+                if provider_state
                     .providers
                     .resolve(&account.provider)?
                     .as_web()
@@ -781,12 +841,16 @@ impl Host {
                 // Slow path: Chrome must be launched or restarted; acquire exclusive write lock.
                 let browser_permit = match browser_gate.try_write_owned() {
                     Ok(permit) => {
-                        let _ = self.logins.cancel(&self.service.store, &account_id)?;
+                        let _ = provider_state
+                            .logins
+                            .cancel(&self.service.store, &account_id)?;
                         permit
                     }
                     Err(_) => {
-                        let wait = if self.logins.has_active(&account_id) {
-                            let _ = self.logins.cancel(&self.service.store, &account_id)?;
+                        let wait = if provider_state.logins.has_active(&account_id) {
+                            let _ = provider_state
+                                .logins
+                                .cancel(&self.service.store, &account_id)?;
                             std::time::Duration::from_secs(15)
                         } else {
                             std::time::Duration::from_secs(5)
@@ -815,6 +879,7 @@ impl Host {
             "/volvox.v1.AccountService/OpenLogin"
             | "/volvox.v1.AccountService/AttachBrowser"
             | "/volvox.v1.AccountService/DetachBrowser" => {
+                let provider_state = self.provider_state()?;
                 let raw_id = if path.ends_with("/AttachBrowser") {
                     decode!(pb::AttachBrowserRequest).account_id
                 } else {
@@ -822,7 +887,7 @@ impl Host {
                 };
                 let account_id = self.resolve_account_id(&raw_id)?;
                 let account: Account = self.service.store.get("local", "account", &account_id)?;
-                if self
+                if provider_state
                     .providers
                     .resolve(&account.provider)?
                     .as_web()
@@ -841,11 +906,15 @@ impl Host {
                 let browser_gate = self.service.browser_manager().gate(&account_id);
                 let browser_permit = match browser_gate.try_write_owned() {
                     Ok(permit) => {
-                        let _ = self.logins.cancel(&self.service.store, &account_id)?;
+                        let _ = provider_state
+                            .logins
+                            .cancel(&self.service.store, &account_id)?;
                         permit
                     }
-                    Err(_) if self.logins.has_active(&account_id) => {
-                        let _ = self.logins.cancel(&self.service.store, &account_id)?;
+                    Err(_) if provider_state.logins.has_active(&account_id) => {
+                        let _ = provider_state
+                            .logins
+                            .cancel(&self.service.store, &account_id)?;
                         tokio::time::timeout(
                             std::time::Duration::from_secs(15),
                             browser_gate.write_owned(),
@@ -874,6 +943,7 @@ impl Host {
                 .map_err(ServiceError::storage)?
             }
             "/volvox.v1.AccountService/DeleteAccount" => {
+                let provider_state = self.provider_state()?;
                 let req = decode!(pb::AccountRef);
                 let account_id = req.account_id.trim().to_owned();
                 // Verify account exists before cancelling login monitors or acquiring gates.
@@ -889,7 +959,9 @@ impl Host {
                 .ok_or_else(|| {
                     ServiceError::new(ErrorCode::QueueFull, "account", "account is busy")
                 })?;
-                let _ = self.logins.cancel(&self.service.store, &account_id)?;
+                let _ = provider_state
+                    .logins
+                    .cancel(&self.service.store, &account_id)?;
                 let browser_gate = self.service.browser_manager().gate(&account_id);
                 let browser_permit = tokio::time::timeout(
                     std::time::Duration::from_secs(15),
@@ -912,6 +984,7 @@ impl Host {
                 Ok(pb::Empty {}.encode_to_vec())
             }
             "/volvox.v1.ProviderService/DeleteProvider" => {
+                let provider_state = self.provider_state()?;
                 let req = decode!(pb::DeleteProviderRequest);
                 let linked_accounts = self.service.store.accounts_for_provider(&req.id)?;
                 let mut account_permits = Vec::new();
@@ -930,7 +1003,9 @@ impl Host {
                         .ok_or_else(|| {
                             ServiceError::new(ErrorCode::QueueFull, "provider", "account is busy")
                         })?;
-                        let _ = self.logins.cancel(&self.service.store, &acct.id)?;
+                        let _ = provider_state
+                            .logins
+                            .cancel(&self.service.store, &acct.id)?;
                         let gate = self.service.browser_manager().gate(&acct.id);
                         let permit = tokio::time::timeout(
                             std::time::Duration::from_secs(15),
@@ -974,7 +1049,7 @@ impl Host {
                             linked_accounts.len()
                         )));
                     }
-                    host.providers.unregister(&req.id)?;
+                    host.provider_state()?.providers.unregister(&req.id)?;
                     store.delete(
                         "local",
                         crate::provider::registry::PROVIDER_STORE_KIND,
@@ -1020,10 +1095,11 @@ impl Host {
     }
     fn account_action(&self, path: &str, id: &str, bytes: &[u8]) -> Result<Vec<u8>> {
         let store = &self.service.store;
+        let provider_state = self.provider_state()?;
         match path {
             "/volvox.v1.AccountService/GetAccountUsage" => {
                 let account: Account = store.get("local", "account", id)?;
-                let provider = self.providers.resolve(&account.provider)?;
+                let provider = provider_state.providers.resolve(&account.provider)?;
                 let mut usage = crate::account::web_usage_with_store_and_tab_pool(
                     Some(store),
                     Some(&self.service.tab_pool),
@@ -1053,7 +1129,7 @@ impl Host {
                 let req = pb::BrowserFetchRequest::decode(bytes)
                     .map_err(|e| ServiceError::invalid(format!("invalid protobuf: {e}")))?;
                 let account: Account = store.get("local", "account", id)?;
-                let browser = if self
+                let browser = if provider_state
                     .providers
                     .resolve(&account.provider)
                     .is_ok_and(|p| p.as_web().is_some())
@@ -1080,7 +1156,7 @@ impl Host {
                 let req = pb::BrowserControlRequest::decode(bytes)
                     .map_err(|e| ServiceError::invalid(format!("invalid protobuf: {e}")))?;
                 let account: Account = store.get("local", "account", id)?;
-                let browser = if self
+                let browser = if provider_state
                     .providers
                     .resolve(&account.provider)
                     .is_ok_and(|p| p.as_web().is_some())
@@ -1106,7 +1182,7 @@ impl Host {
             }
             "/volvox.v1.ModelService/RefreshCatalog" => {
                 let mut account: Account = store.get("local", "account", id)?;
-                let provider = self.providers.resolve(&account.provider)?;
+                let provider = provider_state.providers.resolve(&account.provider)?;
                 let input_lock = self.service.input_lock(id);
                 let catalog = crate::account::probe_with_context(
                     store,
@@ -1137,8 +1213,9 @@ impl Host {
         headless: bool,
     ) -> Result<Option<Vec<u8>>> {
         let store = &self.service.store;
+        let provider_state = self.provider_state()?;
         let account: Account = store.get("local", "account", account_id)?;
-        let provider = self.providers.resolve(&account.provider)?;
+        let provider = provider_state.providers.resolve(&account.provider)?;
         let Some(mut status) = crate::account::try_set_browser_mode_in_place(
             store,
             account_id,
@@ -1152,7 +1229,7 @@ impl Host {
         if !headless {
             let fresh: Account = store.get("local", "account", account_id)?;
             if !matches!(fresh.state.as_str(), "ready" | "disabled") {
-                self.logins.start(
+                provider_state.logins.start(
                     store.clone(),
                     account_id.to_owned(),
                     browser,
@@ -1170,13 +1247,14 @@ impl Host {
 
     fn browser_action(&self, path: &str, account_id: &str, bytes: &[u8]) -> Result<Vec<u8>> {
         let store = &self.service.store;
+        let provider_state = self.provider_state()?;
         let account: Account = store.get("local", "account", account_id)?;
-        let provider = self.providers.resolve(&account.provider)?;
+        let provider = provider_state.providers.resolve(&account.provider)?;
         match path {
             "/volvox.v1.AccountService/OpenLogin" => {
                 crate::account::login(store, account_id, provider.as_ref())?;
                 let browser = crate::account::ensure_account_browser(store, account_id)?;
-                self.logins.start(
+                provider_state.logins.start(
                     store.clone(),
                     account_id.to_owned(),
                     browser,
@@ -1200,7 +1278,7 @@ impl Host {
                 if !headless {
                     let fresh: Account = store.get("local", "account", account_id)?;
                     if !matches!(fresh.state.as_str(), "ready" | "disabled") {
-                        self.logins.start(
+                        provider_state.logins.start(
                             store.clone(),
                             account_id.to_owned(),
                             browser,
@@ -1312,12 +1390,13 @@ impl Host {
                     usage: Some(codec::usage_to(store.usage_record()?)),
                     accounts,
                     active_account_id,
-                    providers: self
-                        .providers
-                        .list()
-                        .into_iter()
-                        .map(codec::provider_info_to)
-                        .collect(),
+                    providers: match &self.role {
+                        HostRole::Provider(provider) => provider.providers.list(),
+                        HostRole::Workspace(_) => self.service.list_providers(),
+                    }
+                    .into_iter()
+                    .map(codec::provider_info_to)
+                    .collect(),
                     provider_connection: None,
                     chat_cleanup: Some(codec::chat_cleanup_to(crate::service::cleanup::status(
                         store
@@ -1331,6 +1410,7 @@ impl Host {
             }
             "/volvox.v1.ProviderService/ListProviders" => reply!(pb::ProviderList {
                 providers: self
+                    .provider_state()?
                     .providers
                     .list()
                     .into_iter()
@@ -1339,10 +1419,11 @@ impl Host {
             }),
             "/volvox.v1.ProviderService/GetProvider" => {
                 let r = decode!(pb::ProviderRef);
-                let provider = self.providers.resolve(&r.id)?;
+                let provider = self.provider_state()?.providers.resolve(&r.id)?;
                 reply!(codec::provider_info_to(provider.info()))
             }
             "/volvox.v1.ProviderService/UpsertProvider" => {
+                let provider_state = self.provider_state()?;
                 let req = decode!(pb::UpsertProviderRequest);
                 let reg = req
                     .provider
@@ -1470,16 +1551,17 @@ impl Host {
                         }
                     }
                 }
-                let info = self
-                    .providers
-                    .upsert_manifest_with_persist(manifest.clone(), |m| {
+                let info = provider_state.providers.upsert_manifest_with_persist(
+                    manifest.clone(),
+                    |m| {
                         store.put(
                             "local",
                             crate::provider::registry::PROVIDER_STORE_KIND,
                             &m.id,
                             m,
                         )
-                    })?;
+                    },
+                )?;
                 if req.ensure_default_account || req.initial_credentials.is_some() || req.set_active
                 {
                     let creds = req.initial_credentials.map(codec::account_credentials_from);
@@ -1493,7 +1575,7 @@ impl Host {
                     crate::account::upsert_account(
                         store,
                         &self.secrets,
-                        &self.providers,
+                        &provider_state.providers,
                         &manifest.id,
                         existing_id.as_deref(),
                         None,
@@ -1507,12 +1589,13 @@ impl Host {
                 reply!(codec::provider_info_to(info))
             }
             "/volvox.v1.ProviderService/TestProvider" => {
+                let provider_state = self.provider_state()?;
                 let req = decode!(pb::TestProviderRequest);
                 let mut inline_secret: Option<crate::secrets::AccountSecret> = None;
                 let (provider, account): (std::sync::Arc<dyn crate::provider::Provider>, Account) =
                     match req.target {
                         Some(pb::test_provider_request::Target::ProviderId(id)) => {
-                            let provider = self.providers.resolve(&id)?;
+                            let provider = provider_state.providers.resolve(&id)?;
                             let account = if let Some(aid) = req.account_id.as_deref() {
                                 store.get("local", "account", aid)?
                             } else {
@@ -1645,12 +1728,17 @@ impl Host {
                     .collect()
             }),
             "/volvox.v1.AccountService/EnsureProviderAccount" => {
+                let provider_state = self.provider_state()?;
                 let r = decode!(pb::ProviderRef);
-                let account =
-                    crate::account::ensure_provider_account(store, &self.providers, &r.id)?;
+                let account = crate::account::ensure_provider_account(
+                    store,
+                    &provider_state.providers,
+                    &r.id,
+                )?;
                 reply!(codec::account_to(account))
             }
             "/volvox.v1.AccountService/UpsertAccount" => {
+                let provider_state = self.provider_state()?;
                 let r = decode!(pb::UpsertAccountRequest);
                 let creds = r.credentials.map(codec::account_credentials_from);
                 let api_key_env = creds.as_ref().and_then(|c| c.api_key_env.clone());
@@ -1658,7 +1746,7 @@ impl Host {
                 let account = crate::account::upsert_account(
                     store,
                     &self.secrets,
-                    &self.providers,
+                    &provider_state.providers,
                     &r.provider,
                     r.id.as_deref(),
                     r.label.as_deref(),
@@ -2129,6 +2217,8 @@ async fn forward_remaining_events(
 }
 impl Drop for Host {
     fn drop(&mut self) {
-        self.logins.cancel_all(&self.service.store);
+        if let HostRole::Provider(provider) = &self.role {
+            provider.logins.cancel_all(&self.service.store);
+        }
     }
 }

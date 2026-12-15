@@ -929,6 +929,7 @@ impl ManifestWebProvider {
             warnings: Vec::new(),
             inline_prompt_chars: self.manifest.resolved_inline_prompt_chars(),
             allow_anonymous: self.manifest.allow_anonymous,
+            first_byte_timeout_secs: None,
         }
     }
 }

@@ -1008,7 +1008,7 @@ impl Workspaces {
             return;
         };
         workspace.host.shutdown();
-        let browser_host = match &workspace.host.remote {
+        let browser_host = match workspace.host.remote() {
             Some(remote) => remote.embedded_host().await,
             None => None,
         };
@@ -1268,7 +1268,7 @@ pub(crate) async fn run(managed: bool, browser: Option<Arc<Host>>) -> Result<()>
             runtimes
                 .values()
                 .filter(|workspace| workspace.connection == Connection::Local)
-                .filter_map(|workspace| workspace.host.remote.clone())
+                .filter_map(|workspace| workspace.host.remote().cloned())
                 .collect()
         };
         for remote in remotes {
@@ -1413,8 +1413,9 @@ mod tests {
         let store = crate::store::Store::open(dir).unwrap();
         let backend = Arc::new(crate::service::WebBackend::new(store.clone()));
         let service = crate::service::Service::new(store, backend).unwrap();
-        let host = Host::with_service(service, None, "workspace", Some(Host::lease(dir).unwrap()))
-            .unwrap();
+        let host =
+            Host::workspace_with_service(service, None, Some(Host::lease(dir).unwrap()), None)
+                .unwrap();
         let client = RpcClient::embedded(host.clone(), tokio::runtime::Handle::current()).unwrap();
         (host, client)
     }

@@ -177,7 +177,7 @@ impl RpcClient {
                 host: tokio::sync::Mutex::new(Some(host.clone())),
             }),
         };
-        if host.role == "workspace" {
+        if host.is_workspace() {
             super::workspace_client::register(host.service.store.root(), &client, runtime)?;
         }
         Ok(client)
@@ -337,7 +337,7 @@ impl RpcClient {
                 host.shutdown();
             }
             let result = module.close().await.map_err(codec::from_module);
-            if let Some(browser) = slot.as_ref().and_then(|host| host.remote.as_ref()) {
+            if let Some(browser) = slot.as_ref().and_then(|host| host.remote()) {
                 // Only embedded modules are stopped; a remote daemon remains available.
                 Box::pin(browser.close()).await?;
             }

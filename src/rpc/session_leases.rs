@@ -196,6 +196,9 @@ pub(crate) fn resolve_local_provider_session_to_remote(
     let local_session = store
         .get::<Session>("local", "session", local_provider_sid)
         .ok()?;
+    if local_session.transport == crate::domain::ProviderTransport::Api {
+        return None;
+    }
     local_session
         .remote_session_id
         .filter(|s| !s.trim().is_empty())
@@ -222,7 +225,7 @@ pub(crate) fn resolve_remote_provider_session_id(
 /// Uses `Weak<Host>` + `CancelToken` (`host.cache_cancel`) so it never prevents `Host` from
 /// being reclaimed when local workspaces shut down.
 pub(super) fn spawn_provider_lease_sync(host: &Arc<Host>) {
-    if host.remote.is_none() {
+    if host.remote().is_none() {
         return;
     }
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
@@ -239,10 +242,13 @@ pub(super) fn spawn_provider_lease_sync(host: &Arc<Host>) {
             let Some(host) = weak.upgrade() else {
                 break;
             };
-            let Some(remote) = host.remote.clone() else {
+            let Some(ws) = host.workspace_state() else {
                 break;
             };
-            let mut rx = host.session_leases.subscribe();
+            let Some(remote) = ws.remote.clone() else {
+                break;
+            };
+            let mut rx = ws.session_leases.subscribe();
             // Drop the strong Arc<Host> before awaiting the long-lived RPC stream.
             drop(host);
 
@@ -346,7 +352,12 @@ mod tests {
         let prov_dir = tempfile::tempdir().unwrap();
         let prov_store = Store::open(prov_dir.path()).unwrap();
         let prov_svc = Service::new(prov_store, Arc::new(NoopBackend)).unwrap();
-        let provider_host = Host::with_service(prov_svc, None, "provider", None).unwrap();
+        let provider_host = Host::provider_with_service(
+            prov_svc,
+            crate::provider::ProviderRegistry::with_builtins(),
+            None,
+        )
+        .unwrap();
 
         let ws_dir = tempfile::tempdir().unwrap();
         let ws_store = Store::open(ws_dir.path()).unwrap();
@@ -356,7 +367,7 @@ mod tests {
             tokio::runtime::Handle::current(),
         )
         .unwrap();
-        let ws_host = Host::with_service(ws_svc, Some(remote), "workspace", None).unwrap();
+        let ws_host = Host::workspace_with_service(ws_svc, Some(remote), None, None).unwrap();
 
         // Create Workspace + Volvox Session (stage 1) -> local provider_session_id (stage 2)
         // -> local Session.remote_session_id (stage 3).
@@ -441,7 +452,11 @@ mod tests {
             "remote provider session ID should be leased in Provider Host TabPool"
         );
         assert_eq!(
-            ws_host.session_leases.current_remote_ids(),
+            ws_host
+                .workspace_state()
+                .unwrap()
+                .session_leases
+                .current_remote_ids(),
             vec!["remote-ps-999".to_string()]
         );
 
@@ -473,7 +488,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         let svc = Service::new(store, Arc::new(NoopBackend)).unwrap();
-        let host = Host::with_service(svc, None, "workspace", None).unwrap();
+        let host = Host::workspace_with_service(svc, None, None, None).unwrap();
 
         let ws_a = host
             .core
@@ -541,7 +556,12 @@ mod tests {
         let prov_dir = tempfile::tempdir().unwrap();
         let prov_store = Store::open(prov_dir.path()).unwrap();
         let prov_svc = Service::new(prov_store, Arc::new(NoopBackend)).unwrap();
-        let provider_host = Host::with_service(prov_svc, None, "provider", None).unwrap();
+        let provider_host = Host::provider_with_service(
+            prov_svc,
+            crate::provider::ProviderRegistry::with_builtins(),
+            None,
+        )
+        .unwrap();
 
         let token = "test-lease-reconnect-token-32chars!!";
         let options = crate::rpc::server_cmd::Options {
@@ -612,7 +632,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let ws_host = Host::with_service(ws_svc, Some(remote), "workspace", None).unwrap();
+        let ws_host = Host::workspace_with_service(ws_svc, Some(remote), None, None).unwrap();
 
         let ws = ws_host
             .core
@@ -720,7 +740,12 @@ mod tests {
         let prov_dir = tempfile::tempdir().unwrap();
         let prov_store = Store::open(prov_dir.path()).unwrap();
         let prov_svc = Service::new(prov_store, Arc::new(NoopBackend)).unwrap();
-        let provider_host = Host::with_service(prov_svc, None, "provider", None).unwrap();
+        let provider_host = Host::provider_with_service(
+            prov_svc,
+            crate::provider::ProviderRegistry::with_builtins(),
+            None,
+        )
+        .unwrap();
 
         let ws_dir = tempfile::tempdir().unwrap();
         let ws_store = Store::open(ws_dir.path()).unwrap();
@@ -730,7 +755,7 @@ mod tests {
             tokio::runtime::Handle::current(),
         )
         .unwrap();
-        let ws_host = Host::with_service(ws_svc, Some(remote), "workspace", None).unwrap();
+        let ws_host = Host::workspace_with_service(ws_svc, Some(remote), None, None).unwrap();
 
         // Simulate a OneShotSubagent local Session (never stored in Core DB sessions.provider_session_id).
         let local_ps = Session {
@@ -755,12 +780,9 @@ mod tests {
             .put("local", "session", &local_ps.id, &local_ps)
             .unwrap();
 
-        let lease_id = ws_host.session_leases.register_ephemeral();
-        ws_host.session_leases.set_ephemeral_provider_session(
-            &ws_store,
-            lease_id,
-            Some(local_ps.id.clone()),
-        );
+        let ws_leases = &ws_host.workspace_state().unwrap().session_leases;
+        let lease_id = ws_leases.register_ephemeral();
+        ws_leases.set_ephemeral_provider_session(&ws_store, lease_id, Some(local_ps.id.clone()));
 
         let mut propagated = false;
         for _ in 0..40 {
@@ -779,9 +801,7 @@ mod tests {
             "ephemeral subagent provider session must be leased in Provider Host TabPool"
         );
 
-        ws_host
-            .session_leases
-            .release_ephemeral_provider_session(&ws_store, lease_id);
+        ws_leases.release_ephemeral_provider_session(&ws_store, lease_id);
 
         let mut released = false;
         for _ in 0..40 {
@@ -870,7 +890,12 @@ mod tests {
             .put("local", "account", &account.id, &account)
             .unwrap();
         let prov_svc = Service::new(prov_store, Arc::new(EchoBackend)).unwrap();
-        let provider_host = Host::with_service(prov_svc, None, "provider", None).unwrap();
+        let provider_host = Host::provider_with_service(
+            prov_svc,
+            crate::provider::ProviderRegistry::with_builtins(),
+            None,
+        )
+        .unwrap();
 
         let ws_dir = tempfile::tempdir().unwrap();
         let ws_host = relay::workspace_with_provider(
@@ -911,9 +936,8 @@ mod tests {
 
         let factory = crate::core::service_backend::service_backend_factory_with_lease_bridge(
             Arc::clone(&ws_host.service),
-            Arc::clone(&ws_host.providers),
             Some(Arc::new(TestLeaseBridge {
-                leases: Arc::clone(&ws_host.session_leases),
+                leases: Arc::clone(&ws_host.workspace_state().unwrap().session_leases),
                 store: ws_host.service.store.clone(),
             })),
         );

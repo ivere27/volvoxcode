@@ -3920,3 +3920,401 @@ fn subagent_watchdog_survives_past_idle_timeout_when_stream_alive_and_thoughts_a
     assert!(out.summary.contains("survived-past-idle-timeout"));
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn native_to_non_native_resume_preserves_findings_and_injects_tools_protocol() {
+    let ws = temp_ws("resume-native-to-web");
+    fs::write(ws.join("alpha.txt"), "ALPHA_SECRET_42").unwrap();
+
+    // Run 1: Native tool backend (`supports_native_tools() == true`) reads alpha.txt and summarizes.
+    struct NativeRun1Backend(usize);
+    impl AgentBackend for NativeRun1Backend {
+        fn supports_native_tools(&mut self) -> bool {
+            true
+        }
+        fn ask_step(
+            &mut self,
+            _prompt: &str,
+            _is_first_step: bool,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<String, String> {
+            unreachable!()
+        }
+        fn ask_structured(
+            &mut self,
+            _req: &crate::agent::AgentStepRequest,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<crate::agent::AgentStepResponse, String> {
+            self.0 += 1;
+            if self.0 == 1 {
+                Ok(crate::agent::AgentStepResponse {
+                    text: "Checking alpha.txt".into(),
+                    tool_calls: vec![crate::domain::ToolCall {
+                        id: "call_native_read_1".into(),
+                        kind: crate::domain::ToolKind::Function,
+                        name: "read_file".into(),
+                        arguments: json!({"path": "alpha.txt"}),
+                    }],
+                    ..Default::default()
+                })
+            } else {
+                Ok(crate::agent::AgentStepResponse {
+                    text: "Run 1 found ALPHA_SECRET_42 in alpha.txt.".into(),
+                    ..Default::default()
+                })
+            }
+        }
+    }
+
+    let mut c1 = cfg(&ws);
+    c1.max_steps = 4;
+    let mut agent1 = CodingAgent::new(NativeRun1Backend(0), c1);
+    let res1 = agent1
+        .run("Inspect alpha.txt", &RunControl::default())
+        .unwrap();
+    assert_eq!(res1.status, AgentStatus::Completed);
+    let saved = res1
+        .final_state
+        .expect("native run must snapshot final_state");
+    assert!(saved.msg_history.is_some());
+
+    // Run 2: Resume on a non-native backend (`supports_native_tools() == false`).
+    let (web_backend, captured_prompts) = MockBackend::replies(vec!["Web resumed ok".into()]);
+    let mut c2 = cfg(&ws);
+    c2.max_steps = 4;
+    c2.initial_state = Some(saved);
+    let mut agent2 = CodingAgent::new(web_backend, c2);
+    let res2 = agent2
+        .run("Verify the secret value", &RunControl::default())
+        .unwrap();
+    assert_eq!(res2.status, AgentStatus::Completed);
+
+    let prompts = captured_prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    let p = &prompts[0];
+    assert!(
+        p.contains("[PRIOR_CONVERSATION]"),
+        "missing prior conversation block: {p}"
+    );
+    assert!(
+        p.contains("ALPHA_SECRET_42"),
+        "missing prior tool result finding: {p}"
+    );
+    assert!(p.contains("read_file"), "missing prior tool call: {p}");
+    assert!(p.contains("[TOOLS]"), "missing [TOOLS] declarations: {p}");
+    assert!(
+        p.contains("Tool Protocol:"),
+        "missing text-mode tool protocol: {p}"
+    );
+    assert!(
+        p.contains("[RESUME_TASK]\nVerify the secret value"),
+        "missing [RESUME_TASK]: {p}"
+    );
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn non_native_to_native_resume_preserves_prior_transcript_and_system_prompt() {
+    let ws = temp_ws("resume-web-to-native");
+    fs::write(ws.join("beta.txt"), "BETA_TOKEN_99").unwrap();
+
+    // Run 1: Non-native backend (`supports_native_tools() == false`).
+    let (web_backend, _) = MockBackend::replies(vec![
+        tool_block("read_file", json!({"path": "beta.txt"})),
+        "Run 1 web discovered BETA_TOKEN_99.".into(),
+    ]);
+    let mut c1 = cfg(&ws);
+    c1.max_steps = 4;
+    let mut agent1 = CodingAgent::new(web_backend, c1);
+    let res1 = agent1.run("Read beta.txt", &RunControl::default()).unwrap();
+    assert_eq!(res1.status, AgentStatus::Completed);
+    let saved = res1
+        .final_state
+        .expect("non-native run must snapshot final_state");
+    assert!(saved.msg_history.is_none());
+    assert!(saved.transcript.is_some());
+
+    // Run 2: Resume on a native backend (`supports_native_tools() == true`).
+    let captured_reqs = Arc::new(Mutex::new(Vec::<crate::agent::AgentStepRequest>::new()));
+    struct CaptureNativeBackend {
+        reqs: Arc<Mutex<Vec<crate::agent::AgentStepRequest>>>,
+    }
+    impl AgentBackend for CaptureNativeBackend {
+        fn supports_native_tools(&mut self) -> bool {
+            true
+        }
+        fn ask_step(
+            &mut self,
+            _prompt: &str,
+            _is_first_step: bool,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<String, String> {
+            unreachable!()
+        }
+        fn ask_structured(
+            &mut self,
+            req: &crate::agent::AgentStepRequest,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<crate::agent::AgentStepResponse, String> {
+            self.reqs.lock().unwrap().push(req.clone());
+            Ok(crate::agent::AgentStepResponse {
+                text: "Native resumed with context".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let mut c2 = cfg(&ws);
+    c2.max_steps = 4;
+    c2.initial_state = Some(saved);
+    let mut agent2 = CodingAgent::new(
+        CaptureNativeBackend {
+            reqs: Arc::clone(&captured_reqs),
+        },
+        c2,
+    );
+    let res2 = agent2
+        .run("Confirm beta token", &RunControl::default())
+        .unwrap();
+    assert_eq!(res2.status, AgentStatus::Completed);
+
+    let reqs = captured_reqs.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    let msgs = reqs[0]
+        .compacted_messages
+        .as_ref()
+        .expect("cross-transport native resume must send full compacted_messages on step 1");
+    assert!(!reqs[0].tools.is_empty(), "native tools must be declared");
+    assert_eq!(reqs[0].tool_choice, crate::domain::ToolChoice::Auto);
+    assert_eq!(msgs[0].role, crate::domain::Role::System);
+    assert_eq!(
+        msgs.len(),
+        2,
+        "Non-native -> Native resume must combine prior context and [RESUME_TASK] into a single User message (no consecutive Role::User): {msgs:?}"
+    );
+    assert_eq!(msgs[1].role, crate::domain::Role::User);
+    let sys_text = match &msgs[0].blocks[0] {
+        crate::domain::Block::Text { text } => text.as_str(),
+        _ => "",
+    };
+    assert!(
+        sys_text.contains("spawn_agent with mode=\"explore\"/\"review\""),
+        "native system prompt must guide parallel subagent batching: {sys_text}"
+    );
+    let joined_user_texts: String = msgs[1..]
+        .iter()
+        .filter(|m| m.role == crate::domain::Role::User)
+        .flat_map(|m| m.blocks.iter())
+        .filter_map(|b| match b {
+            crate::domain::Block::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n---\n");
+    assert!(
+        joined_user_texts.contains("BETA_TOKEN_99"),
+        "native resume must carry Run 1 transcript context: {joined_user_texts}"
+    );
+    assert!(
+        joined_user_texts.contains("[RESUME_TASK]\nConfirm beta token"),
+        "native resume must carry follow-up task: {joined_user_texts}"
+    );
+    assert!(
+        !joined_user_texts.contains("Tool Protocol:"),
+        "native resume should strip conflicting web Tool Protocol preamble: {joined_user_texts}"
+    );
+    assert!(
+        !joined_user_texts.contains("Next: output a ```json code block"),
+        "native resume should strip conflicting text-mode tool footer: {joined_user_texts}"
+    );
+    // Verify `[RESUME_TASK]` stays pinned in prefix[1] even when later turns trigger compaction.
+    let mut resume_hist = res2
+        .final_state
+        .expect("completed native run must produce final_state")
+        .msg_history
+        .expect("native run must persist msg_history");
+    for i in 0..8 {
+        resume_hist.push(crate::domain::Message::user(format!("follow-up {i}")));
+        resume_hist.push(crate::domain::Message {
+            role: crate::domain::Role::Assistant,
+            blocks: vec![crate::domain::Block::Text {
+                text: "z".repeat(400),
+            }],
+        });
+    }
+    assert!(resume_hist.compact(1_200));
+    let pinned_user = match &resume_hist.messages()[1].blocks[0] {
+        crate::domain::Block::Text { text } => text.as_str(),
+        _ => "",
+    };
+    assert!(
+        pinned_user.contains("[RESUME_TASK]\nConfirm beta token"),
+        "[RESUME_TASK] must stay pinned in initial user message during compaction: {pinned_user}"
+    );
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn chat_agent_resumes_initial_state_in_structured_mode_without_prior_history() {
+    let ws = temp_ws("chat-structured-resume");
+
+    struct CaptureStructuredChatBackend {
+        reqs: Arc<Mutex<Vec<crate::agent::AgentStepRequest>>>,
+    }
+    impl AgentBackend for CaptureStructuredChatBackend {
+        fn supports_native_tools(&mut self) -> bool {
+            true
+        }
+        fn ask_step(
+            &mut self,
+            _prompt: &str,
+            _is_first_step: bool,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<String, String> {
+            unreachable!("structured chat must use ask_structured")
+        }
+        fn ask_structured(
+            &mut self,
+            req: &crate::agent::AgentStepRequest,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<crate::agent::AgentStepResponse, String> {
+            self.reqs.lock().unwrap().push(req.clone());
+            Ok(crate::agent::AgentStepResponse {
+                text: "Resumed chat reply".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let mut saved_hist = crate::agent::transcript::MessageHistory::new(
+        None,
+        crate::domain::Message::user("Earlier chat question"),
+    );
+    saved_hist.push(crate::domain::Message {
+        role: crate::domain::Role::Assistant,
+        blocks: vec![crate::domain::Block::Text {
+            text: "Earlier chat answer".into(),
+        }],
+    });
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let mut config = cfg(&ws);
+    config.prior_history.clear();
+    config.extra_instructions.clear();
+    config.initial_state = Some(crate::agent::events::AgentResumeState {
+        msg_history: Some(saved_hist),
+        transcript: None,
+    });
+
+    let mut agent = CodingAgent::with_registry(
+        CaptureStructuredChatBackend {
+            reqs: Arc::clone(&captured),
+        },
+        crate::tools::ToolRegistry::new(),
+        config,
+    );
+    let res = agent
+        .run("Follow-up chat question", &RunControl::default())
+        .unwrap();
+    assert_eq!(res.status, AgentStatus::Completed);
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].tools.is_empty(), "chat agent declares no tools");
+    let compacted = reqs[0]
+        .compacted_messages
+        .as_ref()
+        .expect("chat agent resuming initial_state must send structured compacted_messages");
+    assert_eq!(compacted.len(), 3);
+    assert_eq!(compacted[0].role, crate::domain::Role::User);
+    assert_eq!(compacted[1].role, crate::domain::Role::Assistant);
+    assert_eq!(compacted[2].role, crate::domain::Role::User);
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn native_selective_approval_by_position_ignores_mismatched_call_ids() {
+    let ws = temp_ws("native-pos-approval");
+    fs::write(ws.join("keep.txt"), "before").unwrap();
+    fs::write(ws.join("skip.txt"), "before").unwrap();
+
+    struct TwoEditNativeBackend(usize);
+    impl AgentBackend for TwoEditNativeBackend {
+        fn supports_native_tools(&mut self) -> bool {
+            true
+        }
+        fn ask_step(
+            &mut self,
+            _prompt: &str,
+            _is_first_step: bool,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<String, String> {
+            unreachable!()
+        }
+        fn ask_structured(
+            &mut self,
+            _req: &crate::agent::AgentStepRequest,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<crate::agent::AgentStepResponse, String> {
+            self.0 += 1;
+            if self.0 == 1 {
+                Ok(crate::agent::AgentStepResponse {
+                    text: String::new(),
+                    tool_calls: vec![
+                        crate::domain::ToolCall {
+                            id: "call_provider_native_0".into(),
+                            kind: crate::domain::ToolKind::Function,
+                            name: "write_file".into(),
+                            arguments: json!({"path": "keep.txt", "content": "APPROVED"}),
+                        },
+                        crate::domain::ToolCall {
+                            id: "toolu_provider_native_1".into(),
+                            kind: crate::domain::ToolKind::Function,
+                            name: "write_file".into(),
+                            arguments: json!({"path": "skip.txt", "content": "DENIED"}),
+                        },
+                    ],
+                    ..Default::default()
+                })
+            } else {
+                Ok(crate::agent::AgentStepResponse {
+                    text: "Done".into(),
+                    ..Default::default()
+                })
+            }
+        }
+    }
+
+    let mut config = cfg(&ws);
+    config.approval_policy = SharedApprovalPolicy::new(ToolApprovalPolicy::from_execution_policy(
+        &test_execution_policy(),
+    ));
+    let gate = ToolApprovalGate::default();
+    let gate_cb = gate.clone();
+    let events = EventSink::new(move |ev| {
+        if let AgentEvent::ToolApprovalRequested { id, calls, .. } = ev {
+            assert_eq!(calls.len(), 2);
+            // Approve position 0 and deny position 1 via position-indexed ApprovalOutcome
+            // (matching how subagent approval bridge resolves parent-prefixed IDs).
+            gate_cb.resolve_outcome_with(
+                &id,
+                ApprovalOutcome {
+                    default_approved: false,
+                    per_position: vec![true, false],
+                },
+                || {},
+            );
+        }
+    });
+    let control = RunControl {
+        approvals: gate,
+        events,
+        ..RunControl::default()
+    };
+    let mut agent = CodingAgent::new(TwoEditNativeBackend(0), config);
+    let res = agent.run("Update both files", &control).unwrap();
+    assert_eq!(res.status, AgentStatus::Completed);
+    assert_eq!(fs::read_to_string(ws.join("keep.txt")).unwrap(), "APPROVED");
+    assert_eq!(fs::read_to_string(ws.join("skip.txt")).unwrap(), "before");
+    let _ = fs::remove_dir_all(&ws);
+}

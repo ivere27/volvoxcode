@@ -54,6 +54,7 @@ impl GeminiWebProvider {
             warnings: Vec::new(),
             inline_prompt_chars: self.inline_prompt_chars,
             allow_anonymous: self.allow_anonymous,
+            first_byte_timeout_secs: None,
             capabilities: ProviderCapabilities {
                 browser_auth: true,
                 temporary_sessions: true,

@@ -172,6 +172,8 @@ pub struct ProviderInfo {
     pub inline_prompt_chars: u32,
     #[serde(default)]
     pub allow_anonymous: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_byte_timeout_secs: Option<u64>,
 }
 
 impl ProviderInfo {

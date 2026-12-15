@@ -207,6 +207,7 @@ impl Provider for OpenAiCompatProvider {
             warnings: self.warnings(),
             inline_prompt_chars: super::super::DEFAULT_INLINE_PROMPT_CHARS,
             allow_anonymous: false,
+            first_byte_timeout_secs: Some(self.first_byte_timeout_secs),
         }
     }
 

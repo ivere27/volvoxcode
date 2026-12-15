@@ -488,36 +488,35 @@ impl SharedApprovalPolicy {
 }
 
 /// Resolution outcome for a pending tool approval batch, supporting both uniform
-/// batch approval and per-`call_id` selective approval.
+/// batch approval and per-position selective approval in `BatchApprovalPlan::prompt_indices` order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalOutcome {
     pub default_approved: bool,
-    pub per_call: HashMap<String, bool>,
+    /// Per-call decisions in exact `BatchApprovalPlan::prompt_indices` order.
+    pub per_position: Vec<bool>,
 }
 
 impl ApprovalOutcome {
     pub fn uniform(approved: bool) -> Self {
         Self {
             default_approved: approved,
-            per_call: HashMap::new(),
+            per_position: Vec::new(),
         }
     }
 
-    pub fn is_call_approved(&self, call_id: Option<&str>, prompt_position: usize) -> bool {
-        if let Some(cid) = call_id {
-            if let Some(&v) = self.per_call.get(cid) {
-                return v;
-            }
-        }
-        let fallback_id = format!("call_{prompt_position}");
-        if let Some(&v) = self.per_call.get(&fallback_id) {
-            return v;
-        }
-        self.default_approved
+    pub fn is_position_approved(&self, prompt_position: usize) -> bool {
+        self.per_position
+            .get(prompt_position)
+            .copied()
+            .unwrap_or(self.default_approved)
     }
 
     pub fn any_approved(&self) -> bool {
-        self.default_approved || self.per_call.values().any(|&v| v)
+        if self.per_position.is_empty() {
+            self.default_approved
+        } else {
+            self.per_position.iter().any(|&v| v)
+        }
     }
 }
 
@@ -984,5 +983,35 @@ mod tests {
             )),
             PermissionDecision::Deny { .. }
         ));
+    }
+
+    #[test]
+    fn approval_outcome_resolves_by_prompt_position_and_fallback() {
+        let selective = ApprovalOutcome {
+            default_approved: false,
+            per_position: vec![true, false, true],
+        };
+        assert!(selective.any_approved());
+        assert!(selective.is_position_approved(0));
+        assert!(!selective.is_position_approved(1));
+        assert!(selective.is_position_approved(2));
+        assert!(!selective.is_position_approved(3));
+
+        let uniform_allow = ApprovalOutcome::uniform(true);
+        assert!(uniform_allow.any_approved());
+        assert!(uniform_allow.is_position_approved(0));
+        assert!(uniform_allow.is_position_approved(99));
+
+        let uniform_deny = ApprovalOutcome::uniform(false);
+        assert!(!uniform_deny.any_approved());
+        assert!(!uniform_deny.is_position_approved(0));
+
+        let all_denied_despite_default = ApprovalOutcome {
+            default_approved: true,
+            per_position: vec![false, false],
+        };
+        assert!(!all_denied_despite_default.any_approved());
+        assert!(!all_denied_despite_default.is_position_approved(0));
+        assert!(!all_denied_despite_default.is_position_approved(1));
     }
 }

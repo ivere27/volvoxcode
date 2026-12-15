@@ -1015,6 +1015,7 @@ pub fn provider_info_to(info: ProviderInfo) -> pb::ProviderInfo {
         warnings: info.warnings,
         inline_prompt_chars: Some(info.inline_prompt_chars),
         allow_anonymous: info.allow_anonymous,
+        first_byte_timeout_secs: info.first_byte_timeout_secs,
     }
 }
 pub fn provider_info_from(info: pb::ProviderInfo) -> ProviderInfo {
@@ -1039,6 +1040,7 @@ pub fn provider_info_from(info: pb::ProviderInfo) -> ProviderInfo {
             .inline_prompt_chars
             .unwrap_or(crate::provider::DEFAULT_INLINE_PROMPT_CHARS),
         allow_anonymous: info.allow_anonymous,
+        first_byte_timeout_secs: info.first_byte_timeout_secs,
     }
 }
 pub fn provider_spec_to(m: ProviderManifest) -> pb::ProviderSpec {
@@ -1701,5 +1703,41 @@ mod tests {
         assert_eq!(json["view_mode"], "visible");
         assert_eq!(json["account_id"], "default");
         assert!(json.get("headless").is_none());
+    }
+
+    #[test]
+    fn provider_info_roundtrip_preserves_native_tools_context_window_and_first_byte_timeout() {
+        let original = ProviderInfo {
+            id: "deepseek".into(),
+            name: "DeepSeek".into(),
+            version: "v1".into(),
+            transport: d::ProviderTransport::Api,
+            kind: "openai_compat".into(),
+            source: "runtime".into(),
+            endpoint: Some("https://api.deepseek.com/v1".into()),
+            default_model: "deepseek-chat".into(),
+            capabilities: crate::provider::ProviderCapabilities {
+                native_tools: true,
+                streaming: true,
+                reasoning: true,
+                ..Default::default()
+            },
+            auth_mode: d::AuthMode::ApiKey,
+            preset: Some("deepseek".into()),
+            context_window: Some(128_000),
+            warnings: vec!["env key missing".into()],
+            inline_prompt_chars: 4096,
+            allow_anonymous: true,
+            first_byte_timeout_secs: Some(45),
+        };
+        let wire = provider_info_to(original.clone());
+        assert_eq!(wire.first_byte_timeout_secs, Some(45));
+        assert_eq!(wire.context_window, Some(128_000));
+        assert_eq!(wire.inline_prompt_chars, Some(4096));
+        assert!(wire.allow_anonymous);
+        assert!(wire.capabilities.as_ref().unwrap().native_tools);
+
+        let decoded = provider_info_from(wire);
+        assert_eq!(decoded, original);
     }
 }

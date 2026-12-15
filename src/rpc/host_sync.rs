@@ -86,7 +86,8 @@ pub(super) async fn dispatch_remote(
                 .put("local", "account", &a.id, &codec::account_from(a.clone())?)?;
             if set_active {
                 let _ = host.service.store.set_active_account_id(&a.id);
-            } else if let Ok(status) = remote.get_status(pb::Empty {}).await {
+            }
+            if let Ok(status) = remote.get_status(pb::Empty {}).await {
                 let _ = sync_provider_host_cache(&host.service.store, &status);
             }
             Some(a.encode_to_vec())
@@ -131,16 +132,25 @@ pub(super) async fn dispatch_remote(
             host.service
                 .store
                 .put("local", "account", &a.id, &codec::account_from(a.clone())?)?;
+            if let Ok(status) = remote.get_status(pb::Empty {}).await {
+                let _ = sync_provider_host_cache(&host.service.store, &status);
+            }
             Some(a.encode_to_vec())
         }
         "/volvox.v1.AccountService/SetActiveAccount" => {
             let a = remote
                 .set_active_account(decode_proto::<pb::AccountRef>(bytes)?)
                 .await?;
+            let provider_id = a.provider.clone();
             host.service
                 .store
                 .put("local", "account", &a.id, &codec::account_from(a.clone())?)?;
             host.service.store.set_active_account_id(&a.id)?;
+            if host.service.provider_info(&provider_id).is_none() {
+                if let Ok(status) = remote.get_status(pb::Empty {}).await {
+                    let _ = sync_provider_host_cache(&host.service.store, &status);
+                }
+            }
             Some(a.encode_to_vec())
         }
         "/volvox.v1.AccountService/AttachBrowser" => {
@@ -455,9 +465,7 @@ pub(super) fn sync_provider_cache(store: &Store, providers: &[pb::ProviderInfo])
 }
 
 pub(super) fn sync_provider_host_cache(store: &Store, status: &pb::HostStatus) -> Result<()> {
-    if !status.providers.is_empty() {
-        sync_provider_cache(store, &status.providers);
-    }
+    sync_provider_cache(store, &status.providers);
     let incoming_ids: std::collections::HashSet<&str> =
         status.accounts.iter().map(|a| a.id.as_str()).collect();
     for existing in store.list::<Account>("local", "account")? {
@@ -608,5 +616,138 @@ mod login_cache_tests {
         cleared.accounts[0].login = None;
         sync_provider_host_cache(&store, &cleared).unwrap();
         assert!(crate::account::account_login_status(&store, &account.id).is_none());
+    }
+
+    #[test]
+    fn sync_provider_host_cache_unconditionally_prunes_stale_providers() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let stale = crate::provider::ProviderInfo {
+            id: "stale-api".into(),
+            name: "Stale API".into(),
+            version: "v1".into(),
+            transport: ProviderTransport::Api,
+            kind: "openai_compat".into(),
+            source: "runtime".into(),
+            endpoint: None,
+            default_model: "stale-1".into(),
+            capabilities: crate::provider::ProviderCapabilities::default(),
+            auth_mode: AuthMode::ApiKey,
+            preset: None,
+            context_window: None,
+            warnings: vec![],
+            inline_prompt_chars: crate::provider::DEFAULT_INLINE_PROMPT_CHARS,
+            allow_anonymous: false,
+            first_byte_timeout_secs: Some(30),
+        };
+        store
+            .put(
+                "local",
+                super::super::relay::PROVIDER_CACHE_KIND,
+                &stale.id,
+                &stale,
+            )
+            .unwrap();
+
+        // Syncing an authoritative status with an empty providers list must prune stale entries.
+        let empty_status = pb::HostStatus {
+            server_id: "srv-1".into(),
+            providers: Vec::new(),
+            accounts: Vec::new(),
+            ..Default::default()
+        };
+        sync_provider_host_cache(&store, &empty_status).unwrap();
+        assert!(store
+            .get::<crate::provider::ProviderInfo>(
+                "local",
+                super::super::relay::PROVIDER_CACHE_KIND,
+                "stale-api",
+            )
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn set_active_account_syncs_missing_provider_into_workspace_cache() {
+        let prov_dir = tempfile::tempdir().unwrap();
+        let prov_empty = prov_dir.path().join("providers");
+        let provider_host = super::super::host::Host::provider_with_providers_dir(
+            prov_dir.path(),
+            Some(&prov_empty),
+        )
+        .unwrap();
+
+        let ws_dir = tempfile::tempdir().unwrap();
+        let ws_host = super::super::relay::workspace_with_provider(
+            ws_dir.path(),
+            super::super::client::Connection::Local,
+            Some(std::sync::Arc::clone(&provider_host)),
+        )
+        .await
+        .unwrap();
+
+        // Another client adds a new API provider + account directly on the Provider Host.
+        let prov_client = RpcClient::embedded(
+            std::sync::Arc::clone(&provider_host),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        prov_client
+            .upsert_provider(pb::UpsertProviderRequest {
+                provider: Some(pb::ProviderSpec {
+                    id: "late-api".into(),
+                    name: "Late API".into(),
+                    version: "v1".into(),
+                    default_model: Some("late-model".into()),
+                    capabilities: Some(pb::ProviderCapabilities {
+                        native_tools: true,
+                        streaming: true,
+                        ..Default::default()
+                    }),
+                    config: Some(pb::provider_spec::Config::OpenaiCompat(
+                        pb::OpenAiCompatConfig {
+                            base_url: "http://127.0.0.1:9/v1".into(),
+                            auth_mode: pb::AuthMode::ApiKey as i32,
+                            ..Default::default()
+                        },
+                    )),
+                }),
+                ensure_default_account: true,
+                initial_credentials: Some(pb::AccountCredentials {
+                    api_key: Some("sk-late".into()),
+                    ..Default::default()
+                }),
+                set_active: false,
+            })
+            .await
+            .unwrap();
+
+        assert!(
+            ws_host.service.provider_info("late-api").is_none(),
+            "workspace cache should not yet know about out-of-band provider"
+        );
+
+        let ws_client = RpcClient::embedded(
+            std::sync::Arc::clone(&ws_host),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        ws_client
+            .set_active_account(pb::AccountRef {
+                account_id: "late-api".into(),
+            })
+            .await
+            .unwrap();
+
+        let synced = ws_host
+            .service
+            .provider_info("late-api")
+            .expect("SetActiveAccount must backfill missing provider into workspace cache");
+        assert_eq!(synced.transport, ProviderTransport::Api);
+        assert!(synced.capabilities.native_tools);
+
+        ws_client.close().await.unwrap();
+        ws_host.shutdown();
+        prov_client.close().await.unwrap();
+        provider_host.shutdown();
     }
 }
