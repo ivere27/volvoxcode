@@ -178,8 +178,8 @@ impl Default for FilesystemPolicy {
 impl Default for NetworkPolicy {
     fn default() -> Self {
         Self {
-            shell_mode: NetworkMode::Off,
-            web_fetch_mode: NetworkMode::Allowlist,
+            shell_mode: NetworkMode::AllowPublic,
+            web_fetch_mode: NetworkMode::AllowPublic,
             private_network: PrivateNetworkPolicy::Ask,
             builtin_web_allowlist: BuiltinWebAllowlistMode::SearchAndDevDocs,
             deny_domains: Vec::new(),
@@ -233,7 +233,7 @@ impl Default for ExecutionPolicy {
 impl ExecutionPolicy {
     /// Default coding preset:
     /// `WORKSPACE_WRITE` + `HOST_EXCEPT_DENIED` + `AUTO_READ_ONLY` +
-    /// `shell_mode=OFF` + `web_fetch_mode=ALLOWLIST` + `private_network=ASK` +
+    /// `shell_mode=ALLOW_PUBLIC` + `web_fetch_mode=ALLOW_PUBLIC` + `private_network=ASK` +
     /// `SEARCH_AND_DEV_DOCS` + `SCRUBBED` + `ASK_ALL` (with `fs_read`/`interact` auto-approved) +
     /// `FAIL_CLOSED` + `allow_escalation=true`.
     pub fn default_coding() -> Self {
@@ -863,10 +863,10 @@ impl ExecutionPolicy {
                     .network
                     .as_ref()
                     .map(|n| NetworkPolicy {
-                        shell_mode: net_mode_from_proto(n.shell_mode, NetworkMode::Off),
+                        shell_mode: net_mode_from_proto(n.shell_mode, NetworkMode::AllowPublic),
                         web_fetch_mode: net_mode_from_proto(
                             n.web_fetch_mode,
-                            NetworkMode::Allowlist,
+                            NetworkMode::AllowPublic,
                         ),
                         private_network: match pb::PrivateNetworkPolicy::try_from(n.private_network)
                             .unwrap_or(pb::PrivateNetworkPolicy::Unspecified)
@@ -1083,6 +1083,30 @@ fn removes_entry(candidate: &[String], baseline: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_coding_allows_public_internet_for_shell_and_web_fetch() {
+        let def = ExecutionPolicy::default_coding();
+        assert_eq!(def.sandbox.network.shell_mode, NetworkMode::AllowPublic);
+        assert_eq!(def.sandbox.network.web_fetch_mode, NetworkMode::AllowPublic);
+        assert_eq!(
+            def.sandbox.network.private_network,
+            PrivateNetworkPolicy::Ask
+        );
+
+        // Unspecified network modes in proto decode to AllowPublic as well.
+        let mut pb_pol = def.to_proto();
+        if let Some(net) = pb_pol.sandbox.as_mut().and_then(|s| s.network.as_mut()) {
+            net.shell_mode = pb::NetworkMode::Unspecified as i32;
+            net.web_fetch_mode = pb::NetworkMode::Unspecified as i32;
+        }
+        let decoded = ExecutionPolicy::from_proto(&pb_pol);
+        assert_eq!(decoded.sandbox.network.shell_mode, NetworkMode::AllowPublic);
+        assert_eq!(
+            decoded.sandbox.network.web_fetch_mode,
+            NetworkMode::AllowPublic
+        );
+    }
 
     #[test]
     fn proto_roundtrip_preserves_all_presets() {

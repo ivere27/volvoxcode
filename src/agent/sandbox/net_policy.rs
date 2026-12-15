@@ -627,6 +627,7 @@ mod tests {
     fn builtin_web_allowlist_applies_only_to_web_fetch_get_and_never_shell() {
         let mut policy = ExecutionPolicy::default_coding();
         policy.sandbox.network.shell_mode = NetworkMode::Allowlist;
+        policy.sandbox.network.web_fetch_mode = NetworkMode::Allowlist;
 
         // web_fetch GET docs.rs -> Allowed
         assert!(matches!(
@@ -694,7 +695,8 @@ mod tests {
 
     #[test]
     fn builtin_web_allowlist_includes_api_github_and_broad_dev_domains() {
-        let policy = ExecutionPolicy::default_coding();
+        let mut policy = ExecutionPolicy::default_coding();
+        policy.sandbox.network.web_fetch_mode = NetworkMode::Allowlist;
         for host in [
             "api.github.com",
             "gitlab.com",

@@ -20,10 +20,10 @@ flowchart TD
 
 | Preset / CLI | `SandboxMode` | `ReadBoundary` | `shell_mode` | `web_fetch_mode` | `private_network` | `builtin_web_allowlist` | `EnvIsolation` | `ApprovalMode` | `allow_escalation` |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :---: |
-| **`default`** *(coding)* | `WORKSPACE_WRITE` | `HOST_EXCEPT_DENIED` | `OFF` | `ALLOWLIST` | `ASK` | `SEARCH_AND_DEV_DOCS` | `SCRUBBED` | `ASK_ALL` | `true` |
-| **`read-only`** | `READ_ONLY` | `HOST_EXCEPT_DENIED` | `OFF` | `ALLOWLIST` | `ASK` | `SEARCH_AND_DEV_DOCS` | `SCRUBBED` | `ASK_ALL` | `true` |
+| **`default`** *(coding)* | `WORKSPACE_WRITE` | `HOST_EXCEPT_DENIED` | `ALLOW_PUBLIC` | `ALLOW_PUBLIC` | `ASK` | `SEARCH_AND_DEV_DOCS` | `SCRUBBED` | `ASK_ALL` | `true` |
+| **`read-only`** | `READ_ONLY` | `HOST_EXCEPT_DENIED` | `ALLOW_PUBLIC` | `ALLOW_PUBLIC` | `ASK` | `SEARCH_AND_DEV_DOCS` | `SCRUBBED` | `ASK_ALL` | `true` |
 | **`strict`** | `WORKSPACE_WRITE` | `WORKSPACE_ONLY` | `OFF` | `OFF` | `DENY` | `DISABLED` | `SCRUBBED` | `ASK_ALL` | `false` |
-| **`ci-headless`** | `WORKSPACE_WRITE` | `HOST_EXCEPT_DENIED` | `OFF` | `ALLOWLIST` | `DENY` | `SEARCH_AND_DEV_DOCS` | `SCRUBBED` | `NEVER_ASK` | `false` |
+| **`ci-headless`** | `WORKSPACE_WRITE` | `HOST_EXCEPT_DENIED` | `ALLOW_PUBLIC` | `ALLOW_PUBLIC` | `DENY` | `SEARCH_AND_DEV_DOCS` | `SCRUBBED` | `NEVER_ASK` | `false` |
 | **`--yolo`** | `UNRESTRICTED` | *(bypassed)* | `UNRESTRICTED` | `UNRESTRICTED` | `ALLOW` | *(bypassed)* | `INHERIT_ALL` | `BYPASS_ALL` | `true` |
 
 ### `--yolo` vs `--approval never-ask`
@@ -82,7 +82,7 @@ Default is **`FAIL_CLOSED`**: if OS process sandboxing is required (`READ_ONLY` 
   1. **Cloud metadata hard-deny** (`169.254.169.254/32`, `169.254.170.2/32`, `fd00:ec2::254/128`, `100.100.100.200/32`, `metadata.google.internal`, `metadata.goog`, `instance-data`)
   2. **`deny_domains` & `deny_cidrs`** (checked on hostname and every DNS-resolved IP)
   3. **`private_network` policy** (`ASK` by default, `DENY`, or `ALLOW`; explicit `allow_cidrs` and `allowed_loopback_ports` bypass prompts; public→private HTTP redirects are blocked unless `ALLOW`)
-  4. **Channel mode (`shell_mode` / `web_fetch_mode`)**: `OFF` (default for shell), `ALLOWLIST` (default for `web_fetch`), `ALLOW_PUBLIC`, `UNRESTRICTED`
+  4. **Channel mode (`shell_mode` / `web_fetch_mode`)**: `OFF`, `ALLOWLIST`, `ALLOW_PUBLIC` (default for both `shell_mode` and `web_fetch_mode`), `UNRESTRICTED`
 - **Built-In Preapproved Web Domains (`SEARCH_AND_DEV_DOCS`)**: Auto-allows read-only `GET`/`HEAD` requests in `web_fetch`/`browser_fetch` to search engines (`google.com`, `duckduckgo.com`, `search.brave.com`, `bing.com`) and a broad developer set of code hosts/APIs (`github.com`, `api.github.com`, `raw.githubusercontent.com`, `gitlab.com`, `bitbucket.org`, `codeberg.org`), language/package docs & registries (`docs.rs`, `crates.io`, `developer.mozilla.org`, `npmjs.com`, `registry.npmjs.org`, `docs.python.org`, `pypi.org`, `pkg.go.dev`, `cppreference.com`, `learn.microsoft.com`, etc.), database/infra/cloud docs (`postgresql.org`, `kubernetes.io`, `docs.docker.com`, `docs.aws.amazon.com`, `cloud.google.com`, `developers.cloudflare.com`), AI API docs (`docs.anthropic.com`, `docs.claude.com`, `ai.google.dev`), and standards/advisories (`w3.org`, `rfc-editor.org`, `protobuf.dev`, `grpc.io`, `osv.dev`, `*.wikipedia.org`). Excludes dashboard/mail consoles, is never inherited by `run_shell`/`start_process` or `browser_control`, never auto-allows `POST`/`PUT`/`DELETE`, is always overridden by `deny_domains`, and is disabled under `--strict`.
 - **DNS Rebinding Protection (IP Pinning)**: Both `web_fetch` and `SandboxNetworkProxy` resolve DNS once, validate every returned IP, and connect upstream strictly via `TcpStream::connect(pinned_addr)`.
 - **Lazy Host Proxy (`LiveNetworkProxy`)**: Runs that start with `shell_mode = OFF` or `--yolo` do not spawn a proxy upfront; if a mid-turn live policy update switches `shell_mode` to `ALLOWLIST` or `ALLOW_PUBLIC`, `LiveNetworkProxy` starts the host UDS/TCP proxy lazily on the next `run_shell`, `start_process`, or write-enabled subagent call.
