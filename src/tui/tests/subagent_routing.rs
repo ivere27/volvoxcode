@@ -574,3 +574,115 @@ fn subagent_overlay_displays_human_label_for_gemini_web_opaque_mode_id() {
         "raw hex mode_id must not leak into master row: {row}"
     );
 }
+
+#[test]
+fn subagent_master_rows_align_steps_idle_and_badges_across_modes() {
+    let (mut state, _dir) = state_with_accounts();
+    let mut cfg = SubagentConfig::default();
+    cfg.set_mode_route(
+        SubagentMode::Explore,
+        Some("gemini-work".into()),
+        Some("gemini-2.5-flash".into()),
+        Some("low".into()),
+    );
+    cfg.set_mode_route(
+        SubagentMode::Review,
+        Some("missing-acct".into()),
+        None,
+        None,
+    );
+    cfg.modes.insert(
+        SubagentMode::Verify,
+        SubagentModeConfig {
+            max_steps: Some(100),
+            idle_timeout_secs: Some(0),
+            ..Default::default()
+        },
+    );
+    state.open_subagent_config(cfg);
+    let modal = state.subagent_config_overlay().unwrap();
+
+    let rows: Vec<String> = SubagentMode::ALL
+        .iter()
+        .map(|&m| modal.master_row_label_for_width(m, 110))
+        .collect();
+    let steps_cols: Vec<usize> = rows
+        .iter()
+        .map(|r| r.find("steps:").expect("steps column"))
+        .collect();
+    let idle_cols: Vec<usize> = rows
+        .iter()
+        .map(|r| r.find("idle:").expect("idle column"))
+        .collect();
+    let badge_cols: Vec<usize> = rows
+        .iter()
+        .map(|r| r.find('[').expect("badge column"))
+        .collect();
+
+    assert!(
+        steps_cols.iter().all(|&c| c == steps_cols[0]),
+        "steps columns must align across all modes: {steps_cols:?}\n{}",
+        rows.join("\n")
+    );
+    assert!(
+        idle_cols.iter().all(|&c| c == idle_cols[0]),
+        "idle columns must align across all modes: {idle_cols:?}\n{}",
+        rows.join("\n")
+    );
+    assert!(
+        badge_cols.iter().all(|&c| c == badge_cols[0]),
+        "badge columns must align across all modes: {badge_cols:?}\n{}",
+        rows.join("\n")
+    );
+}
+
+#[test]
+fn subagent_edit_limits_displays_right_side_help_for_mode_and_defaults() {
+    let (mut state, _dir) = state_with_accounts();
+    let (mut tx, _rx) = mpsc::sync_channel(16);
+    state.open_subagent_config(SubagentConfig::default());
+
+    // Mode limits (`l`)
+    overlay_key(&mut state, KeyCode::Char('l'), &mut tx);
+    let entries = state
+        .subagent_config_overlay()
+        .unwrap()
+        .edit_limits_entries(LimitsTarget::Mode(SubagentMode::Explore), 0, None);
+    assert_eq!(entries.len(), 5);
+    assert!(entries.iter().all(|(_, _, help)| !help.is_empty()));
+
+    let mut out = Vec::new();
+    state
+        .render_frame(&mut out, 100, 26)
+        .expect("render mode limits");
+    let rendered = String::from_utf8_lossy(&out);
+    for (_, _, help) in &entries {
+        assert!(
+            rendered.contains(help),
+            "expected help '{help}' in rendered EditLimits frame"
+        );
+    }
+
+    // Global defaults (`g`) on a fresh frame so cell-diffing doesn't split matching cells.
+    let (mut def_state, _def_dir) = state_with_accounts();
+    def_state.open_subagent_config(SubagentConfig::default());
+    overlay_key(&mut def_state, KeyCode::Char('g'), &mut tx);
+    let def_entries = def_state
+        .subagent_config_overlay()
+        .unwrap()
+        .edit_limits_entries(LimitsTarget::Defaults, 0, None);
+    assert_eq!(def_entries.len(), 5);
+    assert!(def_entries.iter().all(|(_, _, help)| !help.is_empty()));
+
+    let mut out = Vec::new();
+    def_state
+        .render_frame(&mut out, 100, 26)
+        .expect("render global defaults");
+    let rendered = String::from_utf8_lossy(&out);
+    for (_, _, help) in &def_entries {
+        assert!(
+            rendered.contains(help),
+            "expected help '{help}' in rendered Defaults frame"
+        );
+    }
+}

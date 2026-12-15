@@ -26,6 +26,17 @@ use crate::{
     },
 };
 use crossterm::event::{self, KeyCode, KeyModifiers};
+use unicode_width::UnicodeWidthStr;
+
+fn pad_display_width(text: &str, width: usize) -> String {
+    let clipped = clip(text, width);
+    let used = UnicodeWidthStr::width(clipped.as_str());
+    if used >= width {
+        clipped
+    } else {
+        format!("{clipped}{}", " ".repeat(width - used))
+    }
+}
 
 pub(super) const SPEC: CommandSpec = CommandSpec {
     name: "/subagent",
@@ -310,6 +321,34 @@ impl SubagentConfigOverlay {
         }
     }
 
+    fn master_column_widths(&self, avail_w: usize) -> (usize, usize, usize, usize) {
+        let mut steps_w = 3usize;
+        let mut idle_w = 4usize;
+        let mut tail_w = 0usize;
+        for m in SUBAGENT_MODES {
+            let resolved = self.config.resolve_limits(m);
+            steps_w = steps_w.max(resolved.max_steps.to_string().len());
+            idle_w = idle_w.max(format_duration_compact(resolved.idle_timeout_secs).len());
+            let badge_w = UnicodeWidthStr::width(Self::mode_badge(m));
+            let warn_w = self
+                .config
+                .mode_config(m)
+                .filter(|c| c.has_route())
+                .and_then(|entry| self.account_warning(entry.account_id.as_deref().unwrap_or("")))
+                .map(|w| 1 + UnicodeWidthStr::width(w))
+                .unwrap_or(0);
+            tail_w = tail_w.max(badge_w + warn_w);
+        }
+        // "steps:" (6) + steps_w + " idle:" (6) + idle_w
+        let limits_w = 6 + steps_w + 6 + idle_w;
+        // name(7) + 4 two-space gaps(8) + limits_w + tail_w
+        let fixed_w = 7 + 8 + limits_w + tail_w;
+        let flex = avail_w.saturating_sub(fixed_w);
+        let acct_w = ((flex * 38) / 100).clamp(7, 14);
+        let model_w = flex.saturating_sub(acct_w).max(8);
+        (acct_w, model_w, steps_w, idle_w)
+    }
+
     pub(in crate::tui) fn master_row_label_for_width(
         &self,
         mode: SubagentMode,
@@ -317,11 +356,12 @@ impl SubagentConfigOverlay {
     ) -> String {
         let badge = Self::mode_badge(mode);
         let name = format!("{:<7}", mode.as_str());
+        let (acct_w, model_w, steps_w, idle_w) = self.master_column_widths(avail_w);
         let resolved = self.config.resolve_limits(mode);
         let limits_col = format!(
-            "steps:{:<3} idle:{:<4}",
+            "steps:{:<steps_w$} idle:{:<idle_w$}",
             resolved.max_steps,
-            format_duration_compact(resolved.idle_timeout_secs)
+            format_duration_compact(resolved.idle_timeout_secs),
         );
         let entry_opt = self.config.mode_config(mode).filter(|c| c.has_route());
         let (acct_raw, model_raw, warn) = match entry_opt {
@@ -359,19 +399,8 @@ impl SubagentConfigOverlay {
                 (acct_id.to_owned(), model_part, warn)
             }
         };
-        let fixed_w = 7
-            + 2
-            + 2
-            + 2
-            + limits_col.chars().count()
-            + 2
-            + badge.chars().count()
-            + warn.chars().count();
-        let flex = avail_w.saturating_sub(fixed_w);
-        let acct_w = ((flex * 38) / 100).clamp(7, 14);
-        let model_w = flex.saturating_sub(acct_w).max(8);
-        let acct_col = format!("{:<width$}", clip(&acct_raw, acct_w), width = acct_w);
-        let model_col = format!("{:<width$}", clip(&model_raw, model_w), width = model_w);
+        let acct_col = pad_display_width(&acct_raw, acct_w);
+        let model_col = pad_display_width(&model_raw, model_w);
         format!("{name}  {acct_col}  {model_col}  {limits_col}  {badge}{warn}")
     }
 
@@ -408,12 +437,12 @@ impl SubagentConfigOverlay {
         rows
     }
 
-    fn edit_limits_rows(
+    pub(in crate::tui) fn edit_limits_entries(
         &self,
         target: LimitsTarget,
         selected: usize,
         editing: Option<&str>,
-    ) -> Vec<String> {
+    ) -> Vec<(&'static str, String, &'static str)> {
         let fmt_opt_dur = |ov: Option<u64>, eff: u64| match ov {
             Some(v) => format_duration_compact(v),
             None => format!("inherit ({})", format_duration_compact(eff)),
@@ -422,7 +451,7 @@ impl SubagentConfigOverlay {
             Some(v) => format_limit_u32(v),
             None => format!("inherit ({})", format_limit_u32(eff)),
         };
-        let mut items: Vec<(&'static str, String)> = match target {
+        let mut items: Vec<(&'static str, String, &'static str)> = match target {
             LimitsTarget::Mode(mode) => {
                 let m = self.config.mode_config(mode);
                 let eff = self.config.resolve_limits(mode);
@@ -433,22 +462,27 @@ impl SubagentConfigOverlay {
                             Some(v) => v.to_string(),
                             None => format!("inherit ({})", eff.max_steps),
                         },
+                        "Max LLM/tool steps per run (1-200)",
                     ),
                     (
                         "Idle timeout",
                         fmt_opt_dur(m.and_then(|c| c.idle_timeout_secs), eff.idle_timeout_secs),
+                        "Abort after this much idle time (0=off)",
                     ),
                     (
                         "Grace timeout",
                         fmt_opt_dur(m.and_then(|c| c.grace_timeout_secs), eff.grace_timeout_secs),
+                        "Extra time to summarize on stop (0=off)",
                     ),
                     (
                         "Stuck repeat",
                         fmt_opt_u32(m.and_then(|c| c.stuck_repeat_limit), eff.stuck_repeat_limit),
+                        "Stop after N identical tool calls (0=off)",
                     ),
                     (
                         "Stuck errors",
                         fmt_opt_u32(m.and_then(|c| c.stuck_error_limit), eff.stuck_error_limit),
+                        "Stop after N consecutive errors (0=off)",
                     ),
                 ]
             }
@@ -462,6 +496,7 @@ impl SubagentConfigOverlay {
                             d.idle_timeout_secs
                                 .unwrap_or(DEFAULT_SUBAGENT_IDLE_TIMEOUT_SECS),
                         ),
+                        "Abort after this much idle time (0=off)",
                     ),
                     (
                         "Grace timeout",
@@ -470,6 +505,7 @@ impl SubagentConfigOverlay {
                             d.grace_timeout_secs
                                 .unwrap_or(DEFAULT_SUBAGENT_GRACE_TIMEOUT_SECS),
                         ),
+                        "Extra time to summarize on stop (0=off)",
                     ),
                     (
                         "Stuck repeat",
@@ -478,6 +514,7 @@ impl SubagentConfigOverlay {
                             d.stuck_repeat_limit
                                 .unwrap_or(DEFAULT_SUBAGENT_STUCK_REPEAT_LIMIT),
                         ),
+                        "Stop after N identical tool calls (0=off)",
                     ),
                     (
                         "Stuck errors",
@@ -486,6 +523,7 @@ impl SubagentConfigOverlay {
                             d.stuck_error_limit
                                 .unwrap_or(DEFAULT_SUBAGENT_STUCK_ERROR_LIMIT),
                         ),
+                        "Stop after N consecutive errors (0=off)",
                     ),
                     (
                         "Retention",
@@ -493,19 +531,17 @@ impl SubagentConfigOverlay {
                             d.retention_secs,
                             d.retention_secs.unwrap_or(DEFAULT_SUBAGENT_RETENTION_SECS),
                         ),
+                        "Keep finished subagent for resume (0=off)",
                     ),
                 ]
             }
         };
         if let Some(buf) = editing {
-            if let Some((_, val)) = items.get_mut(selected) {
+            if let Some((_, val, _)) = items.get_mut(selected) {
                 *val = format!("[{buf}▏] (Enter save · Esc cancel)");
             }
         }
         items
-            .into_iter()
-            .map(|(k, v)| format!("{k:<16}  {v}"))
-            .collect()
     }
 
     pub(in crate::tui) fn render(
@@ -645,17 +681,55 @@ impl SubagentConfigOverlay {
                 selected,
                 editing,
             } => {
+                let w = usize::from(rect.w);
+                canvas.clear(theme.text.into(), theme.background.into());
                 let label = match target {
                     LimitsTarget::Mode(m) => format!("Subagent [{}] limits", m.as_str()),
                     LimitsTarget::Defaults => "Subagent global defaults".to_owned(),
                 };
                 let title =
-                    format!("{label} · ↑↓ move · ←→ preset · Enter type · d inherit · Esc back");
-                let owned = self.edit_limits_rows(*target, *selected, editing.as_deref());
-                let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-                render_simple_list(
-                    &title, false, &refs, *selected, canvas, rect, hit_map, theme,
-                )
+                    format!(" {label} · ↑↓ move · ←→ preset · Enter type · d inherit · Esc back");
+                canvas.draw_str(
+                    0,
+                    0,
+                    &clip(&title, w),
+                    theme.accent.into(),
+                    theme.background.into(),
+                    StyleBits::NONE,
+                );
+                const KEY_W: usize = 14;
+                const VAL_W: usize = 16;
+                let entries = self.edit_limits_entries(*target, *selected, editing.as_deref());
+                for (idx, (key, val, help)) in entries.iter().enumerate() {
+                    let y = 1 + idx as u16;
+                    if y >= rect.h {
+                        break;
+                    }
+                    let is_selected = idx == *selected;
+                    let marker = if is_selected { "›" } else { " " };
+                    let (fg, bg) = if is_selected {
+                        (theme.selected_text.into(), theme.selected_background.into())
+                    } else {
+                        (theme.text.into(), theme.background.into())
+                    };
+                    let val_col = if UnicodeWidthStr::width(val.as_str()) > VAL_W {
+                        val.clone()
+                    } else {
+                        pad_display_width(val, VAL_W)
+                    };
+                    let left = format!(" {marker} {}  {val_col}", pad_display_width(key, KEY_W));
+                    let left_clipped = clip(&left, w);
+                    let left_used = UnicodeWidthStr::width(left_clipped.as_str());
+                    canvas.draw_str(0, y, &left_clipped, fg, bg, StyleBits::NONE);
+                    let help_x = left_used + 2;
+                    if help_x < w {
+                        canvas.draw_str(left_used as u16, y, "  ", fg, bg, StyleBits::NONE);
+                        let help_fg = if is_selected { fg } else { theme.muted.into() };
+                        let help_text = clip(help, w - help_x);
+                        canvas.draw_str(help_x as u16, y, &help_text, help_fg, bg, StyleBits::NONE);
+                    }
+                }
+                None
             }
         }
     }
