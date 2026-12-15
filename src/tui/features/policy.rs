@@ -233,8 +233,8 @@ fn run_sandbox(state: &mut State, arg: &str, sink: &mut dyn EffectSink) -> bool 
             state.log_heading("Sandbox Help");
             state.log("/sandbox                 Open interactive sandbox & shell-network picker");
             state.log("/sandbox status          Show OS driver capabilities and active policy");
-            state.log("/sandbox default         Workspace write, shell net off, Y/N for edit & shell");
-            state.log("/sandbox auto            Workspace write, shell net off, auto-approve inside sandbox");
+            state.log("/sandbox default         Workspace write, public net, Y/N for edit & shell");
+            state.log("/sandbox auto            Workspace write, public net, auto-approve inside sandbox");
             state.log("/sandbox read-only       No file writes, safe codebase inspection");
             state.log("/sandbox strict          Workspace-only read, no web_fetch, no escalation, Y/N");
             state.log("/sandbox net off         Block shell network (web_fetch uses built-in dev/docs allowlist)");
@@ -664,17 +664,17 @@ impl State {
         let entries = [
             (
                 is_default,
-                "default          Workspace write · host read · shell net off · Y/N for edit & shell",
+                "default          Workspace write · host read · public net · Y/N for edit & shell",
                 default_pol,
             ),
             (
                 is_auto,
-                "auto-in-sandbox  Workspace write · host read · shell net off · auto-approve in sandbox",
+                "auto-in-sandbox  Workspace write · host read · public net · auto-approve in sandbox",
                 auto_pol,
             ),
             (
                 is_ro,
-                "read-only        No file writes · host read · shell net off · safe inspection",
+                "read-only        No file writes · host read · public net · safe inspection",
                 ro_pol,
             ),
             (

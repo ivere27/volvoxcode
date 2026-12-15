@@ -257,7 +257,9 @@ mod tests {
 
     #[test]
     fn sbpl_host_except_denied_protects_vcs_and_blocks_network_off() {
-        let spec = sample_spec(ExecutionPolicy::default_coding());
+        let mut pol = ExecutionPolicy::default_coding();
+        pol.sandbox.network.shell_mode = NetworkMode::Off;
+        let spec = sample_spec(pol);
         let sbpl = generate_sbpl_profile(&spec);
         assert!(sbpl.contains("(version 1)"));
         assert!(sbpl.contains("(deny default)"));
