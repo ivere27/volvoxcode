@@ -43,6 +43,11 @@ pub struct WorkspaceHostState {
     pub session_leases: Arc<super::session_leases::WorkspaceLeaseAggregator>,
 }
 
+struct FetchedProviderStatus {
+    connection: pb::ProviderConnection,
+    remote_status: Option<pb::HostStatus>,
+}
+
 pub enum HostRole {
     Provider(ProviderHostState),
     Workspace(WorkspaceHostState),
@@ -309,18 +314,19 @@ impl Host {
             role: self.role_name().into(),
         }
     }
-    async fn provider_connection_status(
-        &self,
-        host_status: &mut pb::HostStatus,
-    ) -> Option<pb::ProviderConnection> {
+    async fn fetch_provider_status(&self) -> Option<FetchedProviderStatus> {
         let ws = self.workspace_state()?;
         let mut status = ws.provider_connection.clone()?;
         status.connected = false;
-        let Some(remote) = &ws.remote else {
+        let Some(remote) = ws.remote.clone() else {
             status.error = "Provider daemon connection is unavailable".into();
-            return Some(status);
+            return Some(FetchedProviderStatus {
+                connection: status,
+                remote_status: None,
+            });
         };
-        match tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let timeout_secs = if status.transport == "local" { 5 } else { 4 };
+        match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
             tokio::try_join!(
                 remote.get_info(pb::Empty {}),
                 remote.get_status(pb::Empty {})
@@ -333,47 +339,80 @@ impl Host {
                     && info.server_id == status.server_id
                     && cached.server_id == status.server_id =>
             {
-                // This only copies the daemon's stored catalog and login state.
-                // Polling status never opens Chrome or discovers models.
-                let sync = cached.clone();
-                match self
-                    .service
-                    .store
-                    .blocking(move |store| host_sync::sync_provider_host_cache(&store, &sync))
-                    .await
-                {
-                    Ok(()) => {
-                        host_status.accounts = cached.accounts;
-                        host_status.active_account_id = cached.active_account_id;
-                        host_status.providers = cached.providers;
-                        status.connected = true;
-                        status.connected_clients =
-                            cached.runtime.as_ref().map(|r| r.connected_clients);
-                        status.error.clear();
-                    }
-                    Err(_) => {
-                        status.error =
-                            "Provider daemon is reachable, but its cached status could not be saved"
-                                .into()
-                    }
-                }
+                Some(FetchedProviderStatus {
+                    connection: status,
+                    remote_status: Some(cached),
+                })
             }
             Ok(Ok(_)) => {
                 status.error =
                     "Provider daemon identity changed; reconnect the workspace host".into();
+                Some(FetchedProviderStatus {
+                    connection: status,
+                    remote_status: None,
+                })
             }
             Ok(Err(error)) if error.code == ErrorCode::AuthRequired => {
                 status.error =
                     "Provider daemon authentication failed; check the connection token".into();
+                Some(FetchedProviderStatus {
+                    connection: status,
+                    remote_status: None,
+                })
             }
             Ok(Err(_)) => {
                 status.error = "Provider daemon connection failed".into();
+                Some(FetchedProviderStatus {
+                    connection: status,
+                    remote_status: None,
+                })
             }
             Err(_) => {
-                status.error = "Provider daemon did not respond within 2 seconds".into();
+                status.error =
+                    format!("Provider daemon did not respond within {timeout_secs} seconds");
+                Some(FetchedProviderStatus {
+                    connection: status,
+                    remote_status: None,
+                })
             }
         }
-        Some(status)
+    }
+
+    async fn apply_provider_status(
+        &self,
+        host_status: &mut pb::HostStatus,
+        fetched: Option<FetchedProviderStatus>,
+    ) -> Option<pb::ProviderConnection> {
+        let FetchedProviderStatus {
+            mut connection,
+            remote_status,
+        } = fetched?;
+        let Some(cached) = remote_status else {
+            return Some(connection);
+        };
+        // This only copies the daemon's stored catalog and login state.
+        // Polling status never opens Chrome or discovers models.
+        let sync = cached.clone();
+        match self
+            .service
+            .store
+            .blocking(move |store| host_sync::sync_provider_host_cache(&store, &sync))
+            .await
+        {
+            Ok(()) => {
+                host_status.accounts = cached.accounts;
+                host_status.active_account_id = cached.active_account_id;
+                host_status.providers = cached.providers;
+                connection.connected = true;
+                connection.connected_clients = cached.runtime.as_ref().map(|r| r.connected_clients);
+                connection.error.clear();
+            }
+            Err(_) => {
+                connection.error =
+                    "Provider daemon is reachable, but its cached status could not be saved".into();
+            }
+        }
+        Some(connection)
     }
     fn resolve_account_id(&self, raw: &str) -> Result<String> {
         if raw.trim().is_empty() {
@@ -1075,13 +1114,16 @@ impl Host {
                 let host = self.clone();
                 let path = path.to_owned();
                 let bytes = bytes.to_vec();
-                let response =
-                    tokio::task::spawn_blocking(move || host.dispatch_sync(&path, &bytes))
-                        .await
-                        .map_err(ServiceError::storage)??;
+                let local_fut =
+                    tokio::task::spawn_blocking(move || host.dispatch_sync(&path, &bytes));
+                let (local_res, fetched_provider) =
+                    tokio::join!(local_fut, self.fetch_provider_status());
+                let response = local_res.map_err(ServiceError::storage)??;
                 let mut status =
                     pb::HostStatus::decode(response.as_slice()).map_err(ServiceError::storage)?;
-                status.provider_connection = self.provider_connection_status(&mut status).await;
+                status.provider_connection = self
+                    .apply_provider_status(&mut status, fetched_provider)
+                    .await;
                 Ok(status.encode_to_vec())
             }
             _ => {
@@ -1328,13 +1370,20 @@ impl Host {
             }
             "/volvox.v1.PlatformService/GetStatus" => {
                 let active_account_id = store.resolve_active_account_id().ok();
-                let accounts = store
-                    .list::<Account>("local", "account")?
+                let account_list = store.list::<Account>("local", "account")?;
+                let mut db_snapshot = store.status_db_snapshot(self.is_workspace())?;
+                // Only provider hosts (or standalone workspace hosts without a provider)
+                // own local Chrome CDP instances; connected workspace hosts immediately
+                // receive authoritative `browser_active` from the provider host.
+                let probe_local_browsers = !self.is_workspace() || self.remote().is_none();
+                let accounts = account_list
                     .into_iter()
                     .map(|a| {
-                        let catalog = store.model_catalog_record(&a.id)?;
-                        let observed: RuntimeSelection =
-                            store.get(&a.id, "runtime", "selection").unwrap_or_default();
+                        let catalog = db_snapshot.catalogs.remove(&a.id).unwrap_or_default();
+                        let observed = db_snapshot
+                            .runtime_selections
+                            .remove(&a.id)
+                            .unwrap_or_default();
                         let selected_model = observed.model.or_else(|| {
                             catalog
                                 .models
@@ -1343,11 +1392,14 @@ impl Host {
                                 .map(|m| m.display_name().to_owned())
                         });
                         let active = active_account_id.as_deref() == Some(a.id.as_str());
-                        let browser_active = a
-                            .browser
-                            .as_ref()
-                            .is_some_and(crate::browser_host::is_browser_active_fast);
-                        let login = crate::account::account_login_status(store, &a.id)
+                        let browser_active = probe_local_browsers
+                            && a.browser
+                                .as_ref()
+                                .is_some_and(crate::browser_host::is_browser_active_fast);
+                        let login = db_snapshot
+                            .account_logins
+                            .remove(&a.id)
+                            .flatten()
                             .map(codec::login_status_to);
                         Ok(pb::AccountStatus {
                             id: a.id.clone(),
@@ -1377,30 +1429,31 @@ impl Host {
                             .unwrap_or(u32::MAX),
                         ..Default::default()
                     });
+                let providers = match &self.role {
+                    HostRole::Provider(provider) => provider.providers.list(),
+                    HostRole::Workspace(_) => {
+                        if db_snapshot.cached_providers.is_empty() {
+                            self.service.list_providers()
+                        } else {
+                            db_snapshot.cached_providers
+                        }
+                    }
+                };
                 reply!(pb::HostStatus {
                     runtime,
                     active_runs: self.core.orchestrator.active_run_count(),
-                    pending_interactions: self
-                        .core
-                        .interactions
-                        .list_pending(None, None)
-                        .map(|v| v.len() as u32)
-                        .unwrap_or(0),
+                    pending_interactions: db_snapshot.pending_interactions,
                     server_id: self.server_id.clone(),
-                    usage: Some(codec::usage_to(store.usage_record()?)),
+                    usage: Some(codec::usage_to(db_snapshot.usage)),
                     accounts,
                     active_account_id,
-                    providers: match &self.role {
-                        HostRole::Provider(provider) => provider.providers.list(),
-                        HostRole::Workspace(_) => self.service.list_providers(),
-                    }
-                    .into_iter()
-                    .map(codec::provider_info_to)
-                    .collect(),
+                    providers: providers.into_iter().map(codec::provider_info_to).collect(),
                     provider_connection: None,
-                    chat_cleanup: Some(codec::chat_cleanup_to(crate::service::cleanup::status(
-                        store
-                    )?)),
+                    chat_cleanup: Some(codec::chat_cleanup_to(
+                        crate::service::cleanup::summarize_payloads(
+                            &db_snapshot.chat_cleanup_payloads,
+                        )?
+                    )),
                     sandbox: Some(crate::agent::sandbox::probe_host_sandbox()),
                 })
             }
@@ -1808,8 +1861,9 @@ impl Host {
                 let r = decode!(pb::TurnEventCursor);
                 self.service.snapshot(&r.turn_id)?;
                 reply!(pb::TurnEventPage {
-                    events: store
-                        .events(&r.turn_id, r.after)?
+                    events: self
+                        .service
+                        .read_events(&r.turn_id, r.after)?
                         .into_iter()
                         .map(codec::event_to)
                         .collect()
@@ -2164,18 +2218,24 @@ impl Host {
                 if !forward_remaining_events(&service, &cursor.turn_id, &mut after, &tx).await {
                     break;
                 }
-                match service.snapshot_async(&cursor.turn_id).await {
-                    Ok(run) if !run.is_active() => {
-                        let _ =
-                            forward_remaining_events(&service, &cursor.turn_id, &mut after, &tx)
-                                .await;
-                        break;
+                if service.is_run_active_fast(&cursor.turn_id) != Some(true) {
+                    match service.snapshot_async(&cursor.turn_id).await {
+                        Ok(run) if !run.is_active() => {
+                            let _ = forward_remaining_events(
+                                &service,
+                                &cursor.turn_id,
+                                &mut after,
+                                &tx,
+                            )
+                            .await;
+                            break;
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e)).await;
+                            break;
+                        }
+                        _ => {}
                     }
-                    Err(e) => {
-                        let _ = tx.send(Err(e)).await;
-                        break;
-                    }
-                    _ => {}
                 }
                 tokio::select! {
                     _ = tx.closed() => break,

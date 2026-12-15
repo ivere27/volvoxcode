@@ -2,11 +2,56 @@
 use crate::{cli::Client, rpc::pb};
 use tokio::time::Duration;
 
+/// Timeout for TUI `GetStatus` healthcheck polls. Kept strictly above the host's
+/// provider-status probe timeout (5s local / 4s remote) so transient host stalls
+/// don't race the client timeout.
+pub(super) const RUNTIME_STATUS_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Consecutive pure-timeout polls required before marking a previously healthy
+/// daemon disconnected. Direct RPC/transport errors disconnect immediately.
+pub(super) const CONSECUTIVE_TIMEOUT_DISCONNECT_THRESHOLD: u8 = 2;
+
+pub(super) enum StatusPollOutcome {
+    Ok(pb::HostStatus),
+    TimedOut,
+    Failed,
+}
+
+pub(super) async fn poll_runtime_status(client: &Client) -> StatusPollOutcome {
+    match tokio::time::timeout(RUNTIME_STATUS_TIMEOUT, client.rpc.get_status(pb::Empty {})).await {
+        Ok(Ok(status)) => StatusPollOutcome::Ok(status),
+        Ok(Err(_)) => StatusPollOutcome::Failed,
+        Err(_) => StatusPollOutcome::TimedOut,
+    }
+}
+
 pub(super) async fn runtime_status(client: &Client) -> Option<pb::HostStatus> {
-    tokio::time::timeout(Duration::from_secs(3), client.rpc.get_status(pb::Empty {}))
-        .await
-        .ok()?
-        .ok()
+    match poll_runtime_status(client).await {
+        StatusPollOutcome::Ok(status) => Some(status),
+        StatusPollOutcome::TimedOut | StatusPollOutcome::Failed => None,
+    }
+}
+
+/// Decides whether a failed status poll should emit `Update::StatusDisconnected`.
+pub(super) fn should_emit_status_disconnected(
+    outcome: &StatusPollOutcome,
+    had_status: bool,
+    consecutive_timeouts: &mut u8,
+) -> bool {
+    match outcome {
+        StatusPollOutcome::Ok(_) => {
+            *consecutive_timeouts = 0;
+            false
+        }
+        StatusPollOutcome::Failed => {
+            *consecutive_timeouts = 0;
+            true
+        }
+        StatusPollOutcome::TimedOut => {
+            *consecutive_timeouts = consecutive_timeouts.saturating_add(1);
+            !had_status || *consecutive_timeouts >= CONSECUTIVE_TIMEOUT_DISCONNECT_THRESHOLD
+        }
+    }
 }
 
 pub(super) fn status_needs_fast_poll(status: &pb::HostStatus) -> bool {

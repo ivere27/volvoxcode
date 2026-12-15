@@ -616,23 +616,47 @@ impl AgentBackend for ServiceAgentBackend {
                 return Err("cancelled".into());
             }
             sub.mark_seen();
-            let events = self
-                .service
-                .store
-                .events(&turn_id, after_seq)
-                .map_err(|e| e.message)?;
-            for ev in events {
-                after_seq = ev.sequence;
-                self.forward_event(req.step.max(1), &ev, &mut emitted, on_chunk);
+            loop {
+                let events = self
+                    .service
+                    .read_events(&turn_id, after_seq)
+                    .map_err(|e| e.message)?;
+                let count = events.len();
+                for ev in events {
+                    after_seq = ev.sequence;
+                    self.forward_event(req.step.max(1), &ev, &mut emitted, on_chunk);
+                }
+                if count < 256 {
+                    break;
+                }
+            }
+
+            if self.service.is_run_active_fast(&turn_id) == Some(true) {
+                let cancel = self.cancel.clone();
+                rt.block_on(async {
+                    tokio::select! {
+                        _ = cancel.cancelled() => {}
+                        _ = sub.wait() => {}
+                    }
+                });
+                continue;
             }
 
             let run = self.service.snapshot(&turn_id).map_err(|e| e.message)?;
             match run.state.as_str() {
                 "completed" => {
                     // Drain any final events written right before completion.
-                    if let Ok(tail) = self.service.store.events(&turn_id, after_seq) {
+                    loop {
+                        let Ok(tail) = self.service.read_events(&turn_id, after_seq) else {
+                            break;
+                        };
+                        let count = tail.len();
                         for ev in tail {
+                            after_seq = ev.sequence;
                             self.forward_event(req.step.max(1), &ev, &mut emitted, on_chunk);
+                        }
+                        if count < 256 {
+                            break;
                         }
                     }
                     let result = run

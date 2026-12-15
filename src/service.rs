@@ -268,9 +268,54 @@ impl Backend for ProviderBackend {
     }
 }
 
+const MAX_RETAINED_COMPLETED_EVENT_RUNS: usize = 128;
+const MAX_RETAINED_COMPLETED_EVENT_BYTES: usize = 16 * 1024 * 1024;
+const EVENT_PAGE_LIMIT: usize = 256;
+
+fn is_ephemeral_stream_event(kind: &str) -> bool {
+    matches!(
+        kind,
+        "text_delta" | "thought_delta" | "thought_redacted" | "stream_alive"
+    )
+}
+
+fn approx_json_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(_) => 5,
+        Value::Number(_) => 16,
+        Value::String(s) => s.len() + 2,
+        Value::Array(items) => 2 + items.iter().map(approx_json_bytes).sum::<usize>(),
+        Value::Object(map) => {
+            2 + map
+                .iter()
+                .map(|(k, v)| k.len() + 4 + approx_json_bytes(v))
+                .sum::<usize>()
+        }
+    }
+}
+
+fn approx_event_bytes(event: &Event) -> usize {
+    event.kind.len() + event.run_id.len() + approx_json_bytes(&event.data) + 64
+}
+
+struct RunEventBuffer {
+    events: Vec<Event>,
+    approx_bytes: usize,
+    terminal: bool,
+}
+
+#[derive(Default)]
+struct RunEventLog {
+    runs: HashMap<String, RunEventBuffer>,
+    completed_order: std::collections::VecDeque<String>,
+    completed_bytes: usize,
+}
+
 #[derive(Default)]
 struct RunEventBus {
     channels: Mutex<HashMap<String, tokio::sync::watch::Sender<u64>>>,
+    log: Mutex<RunEventLog>,
 }
 
 pub(crate) struct RunSubscription {
@@ -312,6 +357,131 @@ impl RunEventBus {
             rx: Some(tx.subscribe()),
             bus: Arc::clone(self),
         }
+    }
+
+    fn start(&self, run_id: &str) {
+        let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        log.runs.insert(
+            run_id.to_owned(),
+            RunEventBuffer {
+                events: Vec::new(),
+                approx_bytes: 0,
+                terminal: false,
+            },
+        );
+    }
+
+    fn discard(&self, run_id: &str) {
+        let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(removed) = log.runs.remove(run_id) {
+            if removed.terminal {
+                log.completed_bytes = log.completed_bytes.saturating_sub(removed.approx_bytes);
+                log.completed_order.retain(|id| id != run_id);
+            }
+        }
+    }
+
+    fn is_tracked(&self, run_id: &str) -> bool {
+        self.log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .runs
+            .contains_key(run_id)
+    }
+
+    fn is_active(&self, run_id: &str) -> Option<bool> {
+        self.log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .runs
+            .get(run_id)
+            .map(|buf| !buf.terminal)
+    }
+
+    fn insert_sorted(events: &mut Vec<Event>, event: Event) {
+        if events
+            .last()
+            .is_none_or(|last| last.sequence < event.sequence)
+        {
+            events.push(event);
+        } else {
+            let pos = events.partition_point(|e| e.sequence < event.sequence);
+            events.insert(pos, event);
+        }
+    }
+
+    fn push(&self, run_id: &str, event: Event) {
+        {
+            let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(buf) = log.runs.get_mut(run_id) {
+                let bytes = approx_event_bytes(&event);
+                Self::insert_sorted(&mut buf.events, event);
+                buf.approx_bytes = buf.approx_bytes.saturating_add(bytes);
+                if buf.terminal {
+                    log.completed_bytes = log.completed_bytes.saturating_add(bytes);
+                }
+            }
+        }
+        self.notify(run_id);
+    }
+
+    fn finish(&self, run_id: &str, terminal_event: Option<Event>) {
+        {
+            let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(buf) = log.runs.get_mut(run_id) {
+                if let Some(event) = terminal_event {
+                    let bytes = approx_event_bytes(&event);
+                    Self::insert_sorted(&mut buf.events, event);
+                    buf.approx_bytes = buf.approx_bytes.saturating_add(bytes);
+                }
+                if !buf.terminal {
+                    buf.terminal = true;
+                    let bytes = buf.approx_bytes;
+                    log.completed_bytes = log.completed_bytes.saturating_add(bytes);
+                    log.completed_order.push_back(run_id.to_owned());
+                    while log.completed_order.len() > 1
+                        && (log.completed_order.len() > MAX_RETAINED_COMPLETED_EVENT_RUNS
+                            || log.completed_bytes > MAX_RETAINED_COMPLETED_EVENT_BYTES)
+                    {
+                        let Some(oldest) = log.completed_order.pop_front() else {
+                            break;
+                        };
+                        if let Some(evicted) = log.runs.remove(&oldest) {
+                            log.completed_bytes =
+                                log.completed_bytes.saturating_sub(evicted.approx_bytes);
+                        }
+                    }
+                }
+            }
+        }
+        self.close(run_id);
+    }
+
+    fn page_if_tracked(
+        &self,
+        run_id: &str,
+        after: i64,
+        limit: usize,
+    ) -> Option<(Vec<Event>, bool)> {
+        let log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        let buf = log.runs.get(run_id)?;
+        let start = buf.events.partition_point(|e| e.sequence <= after);
+        let remaining = &buf.events[start..];
+        let take = remaining.len().min(limit);
+        let has_more = remaining.len() > take;
+        Some((remaining[..take].to_vec(), has_more))
+    }
+
+    fn events_by_kinds_if_tracked(&self, run_id: &str, kinds: &[&str]) -> Option<Vec<Event>> {
+        let log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        let buf = log.runs.get(run_id)?;
+        Some(
+            buf.events
+                .iter()
+                .filter(|e| kinds.contains(&e.kind.as_str()))
+                .cloned()
+                .collect(),
+        )
     }
 
     fn notify(&self, run_id: &str) {
@@ -546,9 +716,37 @@ impl Service {
         self.run_bus.subscribe(run_id)
     }
     fn record_run_event(&self, run_id: &str, kind: &str, data: Value) -> Result<Event> {
-        let event = self.store.event(run_id, kind, data)?;
-        self.run_bus.notify(run_id);
+        let event = if is_ephemeral_stream_event(kind) && self.run_bus.is_tracked(run_id) {
+            Event {
+                sequence: self.store.next_ephemeral_event_seq(),
+                run_id: run_id.into(),
+                kind: kind.into(),
+                data,
+                at: now_ms(),
+            }
+        } else {
+            self.store.event(run_id, kind, data)?
+        };
+        self.run_bus.push(run_id, event.clone());
         Ok(event)
+    }
+    pub(crate) fn is_run_active_fast(&self, run_id: &str) -> Option<bool> {
+        self.run_bus.is_active(run_id)
+    }
+    pub fn read_events(&self, run_id: &str, after: i64) -> Result<Vec<Event>> {
+        if let Some((events, _)) = self
+            .run_bus
+            .page_if_tracked(run_id, after, EVENT_PAGE_LIMIT)
+        {
+            return Ok(events);
+        }
+        self.store.events(run_id, after)
+    }
+    pub fn events_by_kinds(&self, run_id: &str, kinds: &[&str]) -> Result<Vec<Event>> {
+        if let Some(events) = self.run_bus.events_by_kinds_if_tracked(run_id, kinds) {
+            return Ok(events);
+        }
+        self.store.events_by_kinds(run_id, kinds)
     }
     pub(crate) async fn snapshot_async(&self, id: &str) -> Result<Run> {
         if let Some(run) = self
@@ -570,6 +768,15 @@ impl Service {
         run_id: &str,
         after: &mut i64,
     ) -> Result<(Vec<Event>, bool)> {
+        if let Some((events, has_more)) =
+            self.run_bus
+                .page_if_tracked(run_id, *after, EVENT_PAGE_LIMIT)
+        {
+            if let Some(last) = events.last() {
+                *after = last.sequence;
+            }
+            return Ok((events, has_more));
+        }
         let key = run_id.to_owned();
         let cursor = *after;
         let events = self
@@ -579,7 +786,7 @@ impl Service {
         if let Some(last) = events.last() {
             *after = last.sequence;
         }
-        let has_more = events.len() == 256;
+        let has_more = events.len() == EVENT_PAGE_LIMIT;
         Ok((events, has_more))
     }
     pub fn begin_shutdown(&self) {
@@ -732,10 +939,15 @@ impl Service {
         if let Some(existing) = self.store.accept(&run)? {
             return Ok(existing);
         }
+        self.run_bus.start(&run.id);
         let cancel = CancelToken::new();
         controls.insert(run.id.clone(), cancel.clone());
         drop(controls);
-        self.record_run_event(&run.id, "queued", json!({}))?;
+        if let Err(err) = self.record_run_event(&run.id, "queued", json!({})) {
+            self.controls.lock().unwrap().remove(&run.id);
+            self.run_bus.discard(&run.id);
+            return Err(err);
+        }
         let service = self.clone();
         let run_id = run.id.clone();
         tokio::spawn(async move {
@@ -1302,13 +1514,16 @@ impl Service {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(run.id.clone(), run.clone());
         }
-        let _ = self.store.event(
-            &run.id,
-            &run.state,
-            json!({"result":run.result,"error":run.error}),
-        );
+        let terminal_event = self
+            .store
+            .event(
+                &run.id,
+                &run.state,
+                json!({"result":run.result,"error":run.error}),
+            )
+            .ok();
         self.controls.lock().unwrap().remove(&run.id);
-        self.run_bus.close(&run.id);
+        self.run_bus.finish(&run.id, terminal_event);
     }
     pub fn cancel(&self, id: &str) -> Result<()> {
         let _: Run = self.store.get("local", "run", id)?;
@@ -2633,5 +2848,201 @@ mod tests {
         *close_release.lock().unwrap() = true;
         close_cvar.notify_all();
         close_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ephemeral_streaming_deltas_stay_in_memory_with_monotonic_sequences_and_post_completion_reads(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let account = Account {
+            id: "deepseek".into(),
+            provider: "deepseek".into(),
+            state: "ready".into(),
+            identity: None,
+            label: None,
+            browser: None,
+            api_key_env: None,
+            user_field: None,
+            header_names: vec![],
+            credentials_configured: true,
+        };
+        store
+            .put("local", "account", &account.id, &account)
+            .unwrap();
+
+        struct BurstStreamingBackend;
+        impl Backend for BurstStreamingBackend {
+            fn provider_info(&self, provider_id: &str) -> Option<crate::provider::ProviderInfo> {
+                Some(crate::provider::ProviderInfo {
+                    id: provider_id.into(),
+                    name: "DeepSeek".into(),
+                    version: "v1".into(),
+                    transport: ProviderTransport::Api,
+                    kind: "openai_compat".into(),
+                    source: "runtime".into(),
+                    endpoint: None,
+                    default_model: "deepseek-chat".into(),
+                    capabilities: crate::provider::ProviderCapabilities {
+                        native_tools: true,
+                        streaming: true,
+                        ..Default::default()
+                    },
+                    auth_mode: AuthMode::ApiKey,
+                    preset: None,
+                    context_window: None,
+                    warnings: vec![],
+                    inline_prompt_chars: crate::provider::DEFAULT_INLINE_PROMPT_CHARS,
+                    allow_anonymous: false,
+                    first_byte_timeout_secs: None,
+                })
+            }
+            fn generate(
+                &self,
+                _: &Account,
+                session: &mut Session,
+                _: &TurnRequest,
+                _: CancelToken,
+                emit: Emit<'_>,
+            ) -> Result<TurnResult> {
+                emit("model_info", json!({"model": "deepseek-chat"}))?;
+                emit("submitted", json!({"chars": 12}))?;
+                for i in 0..300 {
+                    emit(
+                        "thought_delta",
+                        json!({"index": 0, "text": format!("t{i} ")}),
+                    )?;
+                    emit("text_delta", json!({"text": format!("w{i} ")}))?;
+                }
+                emit("stream_alive", json!({}))?;
+                Ok(TurnResult {
+                    session_id: session.id.clone(),
+                    text: "done".into(),
+                    thoughts: vec![],
+                    timing: StepTiming::default(),
+                    tool_calls: vec![],
+                    artifacts: vec![],
+                    elapsed_ms: 5,
+                    model: Some("deepseek-chat".into()),
+                    finish_reason: Some("stop".into()),
+                    usage: None,
+                })
+            }
+            fn close(&self, _: &Account, _: &Session) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let service = Service::new(store.clone(), Arc::new(BurstStreamingBackend)).unwrap();
+        let mut req = TurnRequest::text("burst test");
+        req.account_id = account.id.clone();
+        let run_id = service.submit_async(req).await.unwrap();
+        let run = service.wait(&run_id).await.unwrap();
+        assert_eq!(run.state, "completed");
+
+        // Paginated service.read_events returns all durable + ephemeral events in strict order.
+        let mut all_events = Vec::new();
+        let mut cursor = 0i64;
+        loop {
+            let page = service.read_events(&run_id, cursor).unwrap();
+            if page.is_empty() {
+                break;
+            }
+            for ev in page {
+                assert!(
+                    ev.sequence > cursor,
+                    "event sequence {} must be > previous {}",
+                    ev.sequence,
+                    cursor
+                );
+                cursor = ev.sequence;
+                all_events.push(ev);
+            }
+        }
+        assert_eq!(
+            all_events.iter().filter(|e| e.kind == "text_delta").count(),
+            300
+        );
+        assert_eq!(
+            all_events
+                .iter()
+                .filter(|e| e.kind == "thought_delta")
+                .count(),
+            300
+        );
+        assert_eq!(
+            all_events
+                .iter()
+                .filter(|e| e.kind == "stream_alive")
+                .count(),
+            1
+        );
+        assert_eq!(all_events.first().unwrap().kind, "queued");
+        assert_eq!(all_events.last().unwrap().kind, "completed");
+
+        // events_by_kinds finds ephemeral streaming events post-completion.
+        assert_eq!(
+            service
+                .events_by_kinds(&run_id, &["text_delta"])
+                .unwrap()
+                .len(),
+            300
+        );
+
+        // SQLite `events` table must have ZERO ephemeral delta rows, only durable lifecycle rows.
+        let persisted = store.events(&run_id, 0).unwrap();
+        assert!(
+            persisted
+                .iter()
+                .all(|e| !is_ephemeral_stream_event(&e.kind)),
+            "SQLite must not persist per-token streaming deltas: {:?}",
+            persisted.iter().map(|e| &e.kind).collect::<Vec<_>>()
+        );
+        let persisted_kinds: Vec<&str> = persisted.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(
+            persisted_kinds,
+            vec!["queued", "session", "model_info", "submitted", "completed"]
+        );
+        assert!(
+            persisted.last().unwrap().sequence > 600,
+            "terminal persisted sequence must stay strictly greater than ephemeral delta sequences"
+        );
+    }
+
+    #[test]
+    fn completed_run_event_cache_evicts_oldest_beyond_limit() {
+        let bus = RunEventBus::default();
+        for idx in 0..(MAX_RETAINED_COMPLETED_EVENT_RUNS + 5) {
+            let run_id = format!("run_{idx}");
+            bus.start(&run_id);
+            bus.push(
+                &run_id,
+                Event {
+                    sequence: (idx as i64) * 2 + 1,
+                    run_id: run_id.clone(),
+                    kind: "text_delta".into(),
+                    data: json!({"text": "x"}),
+                    at: 1,
+                },
+            );
+            bus.finish(
+                &run_id,
+                Some(Event {
+                    sequence: (idx as i64) * 2 + 2,
+                    run_id: run_id.clone(),
+                    kind: "completed".into(),
+                    data: json!({}),
+                    at: 2,
+                }),
+            );
+        }
+        assert!(
+            bus.page_if_tracked("run_0", 0, 16).is_none(),
+            "oldest completed runs past retention cap must be evicted"
+        );
+        let latest = format!("run_{}", MAX_RETAINED_COMPLETED_EVENT_RUNS + 4);
+        let (events, _) = bus.page_if_tracked(&latest, 0, 16).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(bus.is_active(&latest), Some(false));
     }
 }

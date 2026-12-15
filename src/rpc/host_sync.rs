@@ -436,45 +436,52 @@ async fn dispatch_clear_web_history(
 }
 
 pub(super) fn sync_provider_cache(store: &Store, providers: &[pb::ProviderInfo]) {
+    let existing: std::collections::HashMap<String, crate::provider::ProviderInfo> = store
+        .list::<crate::provider::ProviderInfo>("local", super::relay::PROVIDER_CACHE_KIND)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|info| (info.id.clone(), info))
+        .collect();
+    sync_provider_cache_with_existing(store, providers, &existing);
+}
+
+fn sync_provider_cache_with_existing(
+    store: &Store,
+    providers: &[pb::ProviderInfo],
+    existing: &std::collections::HashMap<String, crate::provider::ProviderInfo>,
+) {
     let incoming_ids: std::collections::HashSet<&str> =
         providers.iter().map(|p| p.id.as_str()).collect();
-    if let Ok(existing) =
-        store.list::<crate::provider::ProviderInfo>("local", super::relay::PROVIDER_CACHE_KIND)
-    {
-        for item in existing {
-            if !incoming_ids.contains(item.id.as_str()) {
-                let _ = store.delete("local", super::relay::PROVIDER_CACHE_KIND, &item.id);
-            }
+    for id in existing.keys() {
+        if !incoming_ids.contains(id.as_str()) {
+            let _ = store.delete("local", super::relay::PROVIDER_CACHE_KIND, id);
         }
     }
     for p in providers {
         let info = codec::provider_info_from(p.clone());
-        if store
-            .get::<crate::provider::ProviderInfo>(
-                "local",
-                super::relay::PROVIDER_CACHE_KIND,
-                &info.id,
-            )
-            .ok()
-            .as_ref()
-            != Some(&info)
-        {
+        if existing.get(&info.id) != Some(&info) {
             let _ = store.put("local", super::relay::PROVIDER_CACHE_KIND, &info.id, &info);
         }
     }
 }
 
 pub(super) fn sync_provider_host_cache(store: &Store, status: &pb::HostStatus) -> Result<()> {
-    sync_provider_cache(store, &status.providers);
+    let db_snapshot = store.provider_sync_db_snapshot()?;
+    sync_provider_cache_with_existing(store, &status.providers, &db_snapshot.providers);
     let incoming_ids: std::collections::HashSet<&str> =
         status.accounts.iter().map(|a| a.id.as_str()).collect();
-    for existing in store.list::<Account>("local", "account")? {
-        if !incoming_ids.contains(existing.id.as_str()) {
-            let _ = store.delete("local", "account", &existing.id);
+    let existing_accounts: std::collections::HashMap<String, Account> = store
+        .list::<Account>("local", "account")?
+        .into_iter()
+        .map(|a| (a.id.clone(), a))
+        .collect();
+    for id in existing_accounts.keys() {
+        if !incoming_ids.contains(id.as_str()) {
+            let _ = store.delete("local", "account", id);
         }
     }
     for account in &status.accounts {
-        let existing_account = store.get::<Account>("local", "account", &account.id).ok();
+        let existing_account = existing_accounts.get(&account.id);
         let browser = account
             .browser
             .clone()
@@ -492,23 +499,25 @@ pub(super) fn sync_provider_host_cache(store: &Store, status: &pb::HostStatus) -
             label: account.label.clone().filter(|s| !s.trim().is_empty()),
             browser,
             api_key_env: account.api_key_env.clone().filter(|s| !s.trim().is_empty()),
-            user_field: existing_account
-                .as_ref()
-                .and_then(|existing| existing.user_field.clone()),
+            user_field: existing_account.and_then(|existing| existing.user_field.clone()),
             header_names: account.header_names.clone(),
             credentials_configured: account.credentials_configured,
         };
-        if existing_account.as_ref() != Some(&incoming) {
+        if existing_account != Some(&incoming) {
             store.put("local", "account", &account.id, &incoming)?;
         }
         if let Some(catalog) = &account.catalog {
             let record = codec::catalog_from(catalog.clone());
-            if store.model_catalog_record(&account.id)? != record {
+            let existing_catalog = db_snapshot.catalogs.get(&account.id);
+            if existing_catalog.map_or(record != ModelCatalogRecord::default(), |c| *c != record) {
                 store.put(&account.id, "catalog", "models", &record)?;
             }
         }
         let login = account.login.clone().map(codec::login_status_from);
-        let saved = crate::account::account_login_status(store, &incoming.id);
+        let saved = db_snapshot
+            .account_logins
+            .get(&incoming.id)
+            .and_then(|v| v.clone());
         if saved != login {
             store.put("local", "account_login", &incoming.id, &login)?;
         }
@@ -518,9 +527,7 @@ pub(super) fn sync_provider_host_cache(store: &Store, status: &pb::HostStatus) -
         .as_deref()
         .filter(|s| !s.trim().is_empty())
     {
-        if store.active_account_id()?.as_deref() != Some(active)
-            && store.get::<Account>("local", "account", active).is_ok()
-        {
+        if incoming_ids.contains(active) && store.active_account_id()?.as_deref() != Some(active) {
             store.set_active_account_id(active)?;
         }
     }

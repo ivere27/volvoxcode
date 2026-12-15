@@ -387,16 +387,18 @@ async fn complete(
                     break;
                 }
             }
-            let Ok(run) = s.service.snapshot_async(&id).await else {
-                return;
-            };
-            if let Some(error) = run.error {
-                let _ = send_frames(&tx, vec![sse.fail(&error)]).await;
-                return;
-            }
-            if let Some(result) = run.result {
-                let _ = send_frames(&tx, sse.finish(&result, input_estimate)).await;
-                return;
+            if s.service.is_run_active_fast(&id) != Some(true) {
+                let Ok(run) = s.service.snapshot_async(&id).await else {
+                    return;
+                };
+                if let Some(error) = run.error {
+                    let _ = send_frames(&tx, vec![sse.fail(&error)]).await;
+                    return;
+                }
+                if let Some(result) = run.result {
+                    let _ = send_frames(&tx, sse.finish(&result, input_estimate)).await;
+                    return;
+                }
             }
             tokio::select! {
                 _ = tx.closed() => {
