@@ -530,7 +530,8 @@ impl Store {
                 if matches!(
                     session.state,
                     SessionState::Running | SessionState::AwaitingHuman
-                ) {
+                ) || (busy && session.state == SessionState::Ready)
+                {
                     continue;
                 }
                 let referenced = referenced_provider_sessions.contains(&id)
@@ -624,7 +625,10 @@ impl Store {
                                 continue;
                             }
                         }
-                    } else if r_kind == "remote" && pruned_session_ids.contains(&r_scope) {
+                    } else if r_kind == "remote"
+                        && r_id == "turn"
+                        && pruned_session_ids.contains(&r_scope)
+                    {
                         continue;
                     }
                     still_referenced = true;
@@ -2229,5 +2233,175 @@ mod tests {
         // Explicit account deletion still wipes run_stats for that account.
         store.delete_account_state("deepseek").unwrap();
         assert_eq!(store.usage_record().unwrap().completed, 0);
+    }
+
+    #[test]
+    fn busy_protects_ready_sessions_and_remote_ref_matches_turn_id_only() {
+        use crate::rpc::pb;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let now = now_ms();
+        let old_ts = now - 10 * 86_400_000;
+        let mid_ts = now - 2 * 86_400_000;
+
+        let make_session = |id: &str,
+                            transport: ProviderTransport,
+                            mode: SessionMode,
+                            state: SessionState,
+                            last_used: i64| Session {
+            id: id.into(),
+            provider: "deepseek".into(),
+            account_id: "deepseek".into(),
+            mode,
+            target_id: None,
+            remote_url: None,
+            remote_session_id: None,
+            history: vec![Message::user("in-flight context")],
+            state,
+            model: None,
+            thinking: None,
+            tool_digest: String::new(),
+            remote_turns: 1,
+            last_used,
+            reuse_scope: None,
+            transport,
+        };
+
+        // Ready sessions (old temp & mid API) must be shielded while busy == true.
+        let ready_temp = make_session(
+            "sess_ready_temp",
+            ProviderTransport::Web,
+            SessionMode::Temporary,
+            SessionState::Ready,
+            old_ts,
+        );
+        let ready_api = make_session(
+            "sess_ready_api",
+            ProviderTransport::Api,
+            SessionMode::Chat,
+            SessionState::Ready,
+            mid_ts,
+        );
+        let closed_api = make_session(
+            "sess_closed_api",
+            ProviderTransport::Api,
+            SessionMode::Temporary,
+            SessionState::Closed,
+            old_ts,
+        );
+        for s in [&ready_temp, &ready_api, &closed_api] {
+            store.put("local", "session", &s.id, s).unwrap();
+        }
+
+        // Start an active Core run so busy == true.
+        let core_ses = store
+            .create_session(
+                pb::CreateSessionRequest {
+                    workspace_id: crate::core::model::PERSONAL_WORKSPACE_ID.into(),
+                    title: Some("Active".into()),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let active_run = store
+            .create_run(&core_ses.id, "user_input", &pb::InputOrigin::default())
+            .unwrap();
+
+        let busy_stats = store
+            .cache_at(
+                Options {
+                    days: 7,
+                    prune: true,
+                    dry_run: false,
+                },
+                now,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(busy_stats.busy);
+        assert_eq!(busy_stats.pruned_provider_sessions, 1);
+        assert_eq!(busy_stats.compacted_provider_sessions, 0);
+        // Closed expired session was pruned, while Ready sessions remain intact with history.
+        assert!(store
+            .get::<Session>("local", "session", "sess_closed_api")
+            .is_err());
+        assert_eq!(
+            store
+                .get::<Session>("local", "session", "sess_ready_temp")
+                .unwrap()
+                .history
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .get::<Session>("local", "session", "sess_ready_api")
+                .unwrap()
+                .history
+                .len(),
+            1
+        );
+
+        // Attach two remote objects under sess_ready_temp's scope: id='turn' and id='other'.
+        let turn_art = artifact(&store, "turn.png", b"turn-bytes", old_ts);
+        let other_art = artifact(&store, "other.png", b"other-bytes", old_ts);
+        store
+            .put(
+                "sess_ready_temp",
+                "remote",
+                "turn",
+                &json!({"artifact": turn_art.id}),
+            )
+            .unwrap();
+        store
+            .put(
+                "sess_ready_temp",
+                "remote",
+                "other",
+                &json!({"artifact": other_art.id}),
+            )
+            .unwrap();
+
+        // Finish active run -> busy == false: leaked Ready sessions are now reclaimed,
+        // `remote/turn` and its artifact are freed, while `remote/other` and its artifact stay intact.
+        store
+            .finish_run(&active_run.id, "completed", None, None, None, 10)
+            .unwrap();
+        let idle_stats = store
+            .cache_at(
+                Options {
+                    days: 7,
+                    prune: true,
+                    dry_run: false,
+                },
+                now,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!idle_stats.busy);
+        assert_eq!(idle_stats.pruned_provider_sessions, 1);
+        assert_eq!(idle_stats.compacted_provider_sessions, 1);
+        assert_eq!(idle_stats.eligible_artifacts, 1);
+        assert!(store
+            .get::<Session>("local", "session", "sess_ready_temp")
+            .is_err());
+        assert!(store
+            .get::<Session>("local", "session", "sess_ready_api")
+            .unwrap()
+            .history
+            .is_empty());
+        assert!(store
+            .get::<serde_json::Value>("sess_ready_temp", "remote", "turn")
+            .is_err());
+        assert!(store
+            .get::<serde_json::Value>("sess_ready_temp", "remote", "other")
+            .is_ok());
+        assert!(store.artifact_path("default", &turn_art.id).is_err());
+        assert!(store.artifact_path("default", &other_art.id).is_ok());
     }
 }

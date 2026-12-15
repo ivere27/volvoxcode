@@ -106,5 +106,35 @@ fn stats_to(stats: CacheStats) -> pb::CacheStats {
         pruned_thoughts: stats.pruned_thoughts,
         thoughts_retention_days: stats.thoughts_retention_days,
         pruned_worktrees: stats.pruned_worktrees,
+        pruned_provider_runs: stats.pruned_provider_runs,
+        compacted_provider_runs: stats.compacted_provider_runs,
+        pruned_provider_sessions: stats.pruned_provider_sessions,
+        compacted_provider_sessions: stats.compacted_provider_sessions,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stats_to_forwards_provider_retention_counters() {
+        let stats = CacheStats {
+            retention_days: 7,
+            pruned_events: 5,
+            compacted_turns: 3,
+            pruned_provider_runs: 11,
+            compacted_provider_runs: 13,
+            pruned_provider_sessions: 17,
+            compacted_provider_sessions: 19,
+            ..Default::default()
+        };
+        let pb = stats_to(stats);
+        assert_eq!(pb.pruned_events, 5);
+        assert_eq!(pb.compacted_turns, 3);
+        assert_eq!(pb.pruned_provider_runs, 11);
+        assert_eq!(pb.compacted_provider_runs, 13);
+        assert_eq!(pb.pruned_provider_sessions, 17);
+        assert_eq!(pb.compacted_provider_sessions, 19);
     }
 }
