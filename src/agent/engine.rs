@@ -230,7 +230,8 @@ impl<B: AgentBackend> CodingAgent<B> {
         let use_structured_chat = self.registry.is_empty()
             && supports_structured
             && (!self.config.prior_history.is_empty()
-                || !self.config.extra_instructions.is_empty());
+                || !self.config.extra_instructions.is_empty()
+                || self.config.initial_state.is_some());
         let context_window = self.backend.context_window();
         let loaded_prompts =
             (native_tools || use_structured_chat).then(|| self.load_prompts().clone());
@@ -243,21 +244,44 @@ impl<B: AgentBackend> CodingAgent<B> {
             Vec::new()
         };
 
+        let saved_state = self.config.initial_state.as_ref();
+        let saved_hist = saved_state.and_then(|s| s.msg_history.as_ref());
+        let saved_tr = saved_state.and_then(|s| s.transcript.as_ref());
+
         let mut resumed_structured = false;
-        let (mut transcript, mut outgoing) = if let Some(saved_tr) = self
-            .config
-            .initial_state
-            .as_ref()
-            .and_then(|s| s.transcript.as_ref())
-        {
-            let mut tr = saved_tr.clone();
-            let resume_part = format!("[RESUME_TASK]\n{task}");
-            tr.push_user(resume_part, false);
-            let rendered = tr.render(self.config.context_budget_chars);
-            (tr, vec![rendered])
-        } else {
-            let initial = if native_tools || use_structured_chat {
-                task.to_string()
+        let (mut transcript, mut outgoing) = if !native_tools && !use_structured_chat {
+            if let Some(saved_hist) = saved_hist {
+                // Cross-transport resume: Native (msg_history) -> Non-native (prompt transcript).
+                let resume_task = format!("[RESUME_TASK]\n{task}");
+                let base = if self.config.omit_system_prompt {
+                    if self.registry.is_empty() {
+                        resume_task
+                    } else {
+                        format!("{resume_task}\n\n{}", self.build_tool_reminder())
+                    }
+                } else {
+                    self.build_initial_prompt(&resume_task)
+                };
+                let prior_budget = self
+                    .config
+                    .context_budget_chars
+                    .saturating_sub(base.chars().count())
+                    .saturating_sub(256)
+                    .max(1024);
+                let prior = saved_hist.render_as_prior_conversation(prior_budget);
+                let initial = if prior.trim().is_empty() {
+                    base
+                } else {
+                    format!("[PRIOR_CONVERSATION]\n{prior}\n[/PRIOR_CONVERSATION]\n\n{base}")
+                };
+                (Transcript::new(initial.clone()), vec![initial])
+            } else if let Some(saved_tr) = saved_tr {
+                // Same-transport resume: Non-native -> Non-native.
+                let mut tr = saved_tr.clone();
+                let resume_part = format!("[RESUME_TASK]\n{task}");
+                tr.push_user(resume_part, false);
+                let rendered = tr.render(self.config.context_budget_chars);
+                (tr, vec![rendered])
             } else {
                 let base = if self.config.omit_system_prompt {
                     if self.registry.is_empty() {
@@ -268,7 +292,7 @@ impl<B: AgentBackend> CodingAgent<B> {
                 } else {
                     self.build_initial_prompt(task)
                 };
-                if self.config.prior_history.is_empty() {
+                let initial = if self.config.prior_history.is_empty() {
                     base
                 } else {
                     let mut prefix = String::from("[PRIOR_CONVERSATION]\n");
@@ -295,17 +319,21 @@ impl<B: AgentBackend> CodingAgent<B> {
                     prefix.push_str("[/PRIOR_CONVERSATION]\n\n");
                     prefix.push_str(&base);
                     prefix
-                }
-            };
+                };
+                (Transcript::new(initial.clone()), vec![initial])
+            }
+        } else if let Some(saved_tr) = saved_tr {
+            let mut tr = saved_tr.clone();
+            let resume_part = format!("[RESUME_TASK]\n{task}");
+            tr.push_user(resume_part, false);
+            let rendered = tr.render(self.config.context_budget_chars);
+            (tr, vec![rendered])
+        } else {
+            let initial = task.to_string();
             (Transcript::new(initial.clone()), vec![initial])
         };
         let mut msg_history = if native_tools || use_structured_chat {
-            if let Some(saved_hist) = self
-                .config
-                .initial_state
-                .as_ref()
-                .and_then(|s| s.msg_history.as_ref())
-            {
+            if let Some(saved_hist) = saved_hist {
                 resumed_structured = true;
                 let mut h = saved_hist.clone();
                 h.push(Message::user(task));
@@ -326,7 +354,23 @@ impl<B: AgentBackend> CodingAgent<B> {
                         blocks: vec![Block::Text { text: injected }],
                     })
                 };
-                let mut h = if let Some(first_prior) = self.config.prior_history.first() {
+                let mut h = if let Some(saved_tr) = saved_tr {
+                    // Cross-transport resume: Non-native (transcript) -> Native (MessageHistory).
+                    // Combine prior context and `[RESUME_TASK]` into a single User message so
+                    // strict alternating-role OpenAI-compat endpoints never see consecutive user
+                    // turns and `MessageHistory::compact` keeps `[RESUME_TASK]` pinned.
+                    resumed_structured = true;
+                    let prior_budget = (self.config.context_budget_chars * 3) / 4;
+                    let prior_ctx = saved_tr.render_prior_context(prior_budget.max(1024));
+                    let resume_user = if prior_ctx.trim().is_empty() {
+                        format!("[RESUME_TASK]\n{task}")
+                    } else {
+                        format!(
+                            "[PRIOR_CONVERSATION]\n{prior_ctx}\n[/PRIOR_CONVERSATION]\n\n[RESUME_TASK]\n{task}"
+                        )
+                    };
+                    MessageHistory::new(sys, Message::user(resume_user))
+                } else if let Some(first_prior) = self.config.prior_history.first() {
                     let mut h = MessageHistory::new(sys, first_prior.clone());
                     for msg in self.config.prior_history.iter().skip(1) {
                         h.push(msg.clone());
@@ -393,7 +437,7 @@ impl<B: AgentBackend> CodingAgent<B> {
                 let part = format!("[USER_MESSAGE]\n{msg}");
                 transcript.push_user(part.clone(), false);
                 outgoing.push(part);
-                if native_tools {
+                if native_tools || use_structured_chat {
                     let user_msg = Message::user(msg);
                     msg_history.push(user_msg.clone());
                     outgoing_msgs.push(user_msg);
@@ -418,7 +462,7 @@ impl<B: AgentBackend> CodingAgent<B> {
             let compacted_messages =
                 if (native_tools || use_structured_chat) && step == 1 && resumed_structured {
                     Some(msg_history.messages().to_vec())
-                } else if native_tools && step > 1 {
+                } else if (native_tools || use_structured_chat) && step > 1 {
                     let compacted = msg_history
                         .compact_for_window(context_window, self.config.context_budget_chars);
                     if compacted {
@@ -533,7 +577,7 @@ impl<B: AgentBackend> CodingAgent<B> {
             outgoing_msgs.clear();
             if let Some(u) = &step_response.usage {
                 merge_usage(&mut total_usage, u);
-                if native_tools {
+                if native_tools || use_structured_chat {
                     msg_history.record_input_tokens(u.input_tokens);
                 }
             }
@@ -767,10 +811,7 @@ impl<B: AgentBackend> CodingAgent<B> {
                             .prompt_indices
                             .iter()
                             .enumerate()
-                            .filter(|(pos, &idx)| {
-                                !approval_outcome
-                                    .is_call_approved(calls[idx].call_id.as_deref(), *pos)
-                            })
+                            .filter(|(pos, _)| !approval_outcome.is_position_approved(*pos))
                             .count();
                         if rejected_count > 0 {
                             notes.push(format!(
@@ -807,8 +848,12 @@ impl<B: AgentBackend> CodingAgent<B> {
                 prompt_pos_by_idx.insert(idx, pos);
             }
             let call_approved = |i: usize| -> bool {
-                let pos = prompt_pos_by_idx.get(&i).copied().unwrap_or(i);
-                approval_outcome.is_call_approved(calls[i].call_id.as_deref(), pos)
+                prompt_pos_by_idx
+                    .get(&i)
+                    .copied()
+                    .map_or(approval_outcome.default_approved, |pos| {
+                        approval_outcome.is_position_approved(pos)
+                    })
             };
 
             let exec_indices: Vec<usize> = plan
@@ -963,9 +1008,7 @@ impl<B: AgentBackend> CodingAgent<B> {
                     "\n\n[WARNING] You are repeating the same tool call(s) with the same arguments. Change your approach (re-read the error, inspect other files) or give your final answer.",
                 );
             }
-            feedback.push_str(
-                "\n\nNext: output a ```json code block with {\"tool_calls\": [{\"tool\": \"<name>\", \"args\": {...}}]} or give your final answer:",
-            );
+            feedback.push_str(super::transcript::TEXT_TOOL_NEXT_FOOTER);
             transcript.push_user(feedback.clone(), true);
             outgoing.push(feedback);
 

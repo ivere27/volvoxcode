@@ -11,7 +11,10 @@ use crate::{
     },
 };
 use futures_util::StreamExt;
-use poller::{runtime_status, status_needs_fast_poll, status_poll_interval};
+use poller::{
+    poll_runtime_status, runtime_status, should_emit_status_disconnected, status_needs_fast_poll,
+    status_poll_interval, StatusPollOutcome,
+};
 use std::path::PathBuf;
 use stream::{
     finish_if_terminal, next_reconnect_delay, open_agent_stream, open_global_stream, RunTracker,
@@ -380,6 +383,8 @@ pub(in crate::tui) async fn worker(
     let mut history_poll = None::<String>;
     let mut history_error = String::new();
     let mut status_fast = true;
+    let mut had_status = false;
+    let mut consecutive_status_timeouts: u8 = 0;
     let mut next_status_at = Instant::now();
     let mut refresh_task = None::<tokio::task::JoinHandle<()>>;
     let mut usage_task = None::<tokio::task::JoinHandle<()>>;
@@ -440,6 +445,8 @@ pub(in crate::tui) async fn worker(
                                     let dispatch_res = if matches!(tag, RpcTag::StatusReport) {
                                         match runtime_status(&client).await {
                                             Some(status) => {
+                                                had_status = true;
+                                                consecutive_status_timeouts = 0;
                                                 status_fast = status_needs_fast_poll(&status);
                                                 next_status_at = Instant::now()
                                                     + status_poll_interval(
@@ -1204,17 +1211,27 @@ pub(in crate::tui) async fn worker(
                 }
             }
             _ = tokio::time::sleep_until(next_status_at) => {
-                let update = match runtime_status(&client).await {
-                    Some(status) => {
+                let outcome = poll_runtime_status(&client).await;
+                let maybe_update = match outcome {
+                    StatusPollOutcome::Ok(status) => {
+                        had_status = true;
+                        consecutive_status_timeouts = 0;
                         status_fast = status_needs_fast_poll(&status);
-                        Update::Status(status)
+                        Some(Update::Status(*status))
                     }
-                    None => {
+                    other => {
                         status_fast = true;
-                        Update::StatusDisconnected
+                        should_emit_status_disconnected(
+                            &other,
+                            had_status,
+                            &mut consecutive_status_timeouts,
+                        )
+                        .then_some(Update::StatusDisconnected)
                     }
                 };
-                let _ = tx.try_send(update);
+                if let Some(update) = maybe_update {
+                    let _ = tx.try_send(update);
+                }
                 if let Some(account_id) = history_poll.clone() {
                     match client
                         .rpc
@@ -1736,5 +1753,54 @@ mod tests {
             account_usage_skip_reason(&with_creds, Some(&api_provider)),
             None
         );
+    }
+
+    #[test]
+    fn status_disconnect_debounces_single_timeout_but_reports_errors_immediately() {
+        let mut timeouts = 0u8;
+
+        // Direct RPC/transport failure always disconnects immediately.
+        assert!(should_emit_status_disconnected(
+            &StatusPollOutcome::Failed,
+            true,
+            &mut timeouts
+        ));
+        assert_eq!(timeouts, 0);
+
+        // Initial timeout before any healthy status disconnects immediately.
+        assert!(should_emit_status_disconnected(
+            &StatusPollOutcome::TimedOut,
+            false,
+            &mut timeouts
+        ));
+
+        // After a healthy status, a single timeout is debounced; two consecutive timeouts disconnect.
+        timeouts = 0;
+        assert!(!should_emit_status_disconnected(
+            &StatusPollOutcome::TimedOut,
+            true,
+            &mut timeouts
+        ));
+        assert_eq!(timeouts, 1);
+        assert!(should_emit_status_disconnected(
+            &StatusPollOutcome::TimedOut,
+            true,
+            &mut timeouts
+        ));
+        assert_eq!(timeouts, 2);
+
+        // A successful poll resets the timeout streak.
+        assert!(!should_emit_status_disconnected(
+            &StatusPollOutcome::Ok(Box::default()),
+            true,
+            &mut timeouts
+        ));
+        assert_eq!(timeouts, 0);
+        assert!(!should_emit_status_disconnected(
+            &StatusPollOutcome::TimedOut,
+            true,
+            &mut timeouts
+        ));
+        assert_eq!(timeouts, 1);
     }
 }

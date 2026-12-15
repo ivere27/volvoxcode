@@ -59,14 +59,24 @@ pub trait Backend: Send + Sync + 'static {
             "backend cannot clear web history",
         ))
     }
-    fn provider_transport(&self, _provider_id: &str) -> ProviderTransport {
-        ProviderTransport::Web
-    }
-    fn provider_allows_anonymous(&self, _provider_id: &str) -> bool {
-        false
-    }
-    fn first_byte_timeout_secs(&self, _provider_id: &str) -> Option<u64> {
+    fn provider_info(&self, _provider_id: &str) -> Option<crate::provider::ProviderInfo> {
         None
+    }
+    fn list_providers(&self) -> Vec<crate::provider::ProviderInfo> {
+        Vec::new()
+    }
+    fn provider_transport(&self, provider_id: &str) -> ProviderTransport {
+        self.provider_info(provider_id)
+            .map(|info| info.transport)
+            .unwrap_or(ProviderTransport::Web)
+    }
+    fn provider_allows_anonymous(&self, provider_id: &str) -> bool {
+        self.provider_info(provider_id)
+            .is_some_and(|info| info.allow_anonymous)
+    }
+    fn first_byte_timeout_secs(&self, provider_id: &str) -> Option<u64> {
+        self.provider_info(provider_id)
+            .and_then(|info| info.first_byte_timeout_secs)
     }
     fn account_input_lock(&self, _account_id: &str) -> Option<Arc<Mutex<()>>> {
         None
@@ -150,24 +160,12 @@ impl ProviderBackend {
 }
 
 impl Backend for ProviderBackend {
-    fn provider_transport(&self, provider_id: &str) -> ProviderTransport {
-        self.providers
-            .resolve(provider_id)
-            .map(|p| p.info().transport)
-            .unwrap_or(ProviderTransport::Web)
+    fn provider_info(&self, provider_id: &str) -> Option<crate::provider::ProviderInfo> {
+        self.providers.resolve(provider_id).ok().map(|p| p.info())
     }
 
-    fn provider_allows_anonymous(&self, provider_id: &str) -> bool {
-        self.providers
-            .resolve(provider_id)
-            .is_ok_and(|p| p.info().allow_anonymous)
-    }
-
-    fn first_byte_timeout_secs(&self, provider_id: &str) -> Option<u64> {
-        self.providers
-            .resolve(provider_id)
-            .ok()
-            .and_then(|p| p.as_api().map(|api| api.first_byte_timeout_secs()))
+    fn list_providers(&self) -> Vec<crate::provider::ProviderInfo> {
+        self.providers.list()
     }
 
     fn account_input_lock(&self, account_id: &str) -> Option<Arc<Mutex<()>>> {
@@ -270,9 +268,60 @@ impl Backend for ProviderBackend {
     }
 }
 
+const MAX_RETAINED_COMPLETED_EVENT_RUNS: usize = 128;
+const MAX_RETAINED_COMPLETED_EVENT_BYTES: usize = 16 * 1024 * 1024;
+const EVENT_PAGE_LIMIT: usize = 256;
+
+fn is_ephemeral_stream_event(kind: &str) -> bool {
+    matches!(
+        kind,
+        "text_delta" | "thought_delta" | "thought_redacted" | "stream_alive"
+    )
+}
+
+fn approx_json_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(_) => 5,
+        Value::Number(_) => 16,
+        Value::String(s) => s.len() + 2,
+        Value::Array(items) => 2 + items.iter().map(approx_json_bytes).sum::<usize>(),
+        Value::Object(map) => {
+            2 + map
+                .iter()
+                .map(|(k, v)| k.len() + 4 + approx_json_bytes(v))
+                .sum::<usize>()
+        }
+    }
+}
+
+fn approx_event_bytes(event: &Event) -> usize {
+    event.kind.len() + event.run_id.len() + approx_json_bytes(&event.data) + 64
+}
+
+struct RunEventBuffer {
+    events: Vec<Event>,
+    approx_bytes: usize,
+    terminal: bool,
+}
+
+#[derive(Default)]
+struct RunEventLog {
+    runs: HashMap<String, RunEventBuffer>,
+    completed_order: std::collections::VecDeque<String>,
+    completed_bytes: usize,
+}
+
+pub(crate) fn clear_unneeded_session_history(session: &mut Session) {
+    if !session.is_continuable() || session.transport != ProviderTransport::Api {
+        session.history.clear();
+    }
+}
+
 #[derive(Default)]
 struct RunEventBus {
     channels: Mutex<HashMap<String, tokio::sync::watch::Sender<u64>>>,
+    log: Mutex<RunEventLog>,
 }
 
 pub(crate) struct RunSubscription {
@@ -314,6 +363,131 @@ impl RunEventBus {
             rx: Some(tx.subscribe()),
             bus: Arc::clone(self),
         }
+    }
+
+    fn start(&self, run_id: &str) {
+        let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        log.runs.insert(
+            run_id.to_owned(),
+            RunEventBuffer {
+                events: Vec::new(),
+                approx_bytes: 0,
+                terminal: false,
+            },
+        );
+    }
+
+    fn discard(&self, run_id: &str) {
+        let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(removed) = log.runs.remove(run_id) {
+            if removed.terminal {
+                log.completed_bytes = log.completed_bytes.saturating_sub(removed.approx_bytes);
+                log.completed_order.retain(|id| id != run_id);
+            }
+        }
+    }
+
+    fn is_tracked(&self, run_id: &str) -> bool {
+        self.log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .runs
+            .contains_key(run_id)
+    }
+
+    fn is_active(&self, run_id: &str) -> Option<bool> {
+        self.log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .runs
+            .get(run_id)
+            .map(|buf| !buf.terminal)
+    }
+
+    fn insert_sorted(events: &mut Vec<Event>, event: Event) {
+        if events
+            .last()
+            .is_none_or(|last| last.sequence < event.sequence)
+        {
+            events.push(event);
+        } else {
+            let pos = events.partition_point(|e| e.sequence < event.sequence);
+            events.insert(pos, event);
+        }
+    }
+
+    fn push(&self, run_id: &str, event: Event) {
+        {
+            let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(buf) = log.runs.get_mut(run_id) {
+                let bytes = approx_event_bytes(&event);
+                Self::insert_sorted(&mut buf.events, event);
+                buf.approx_bytes = buf.approx_bytes.saturating_add(bytes);
+                if buf.terminal {
+                    log.completed_bytes = log.completed_bytes.saturating_add(bytes);
+                }
+            }
+        }
+        self.notify(run_id);
+    }
+
+    fn finish(&self, run_id: &str, terminal_event: Option<Event>) {
+        {
+            let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(buf) = log.runs.get_mut(run_id) {
+                if let Some(event) = terminal_event {
+                    let bytes = approx_event_bytes(&event);
+                    Self::insert_sorted(&mut buf.events, event);
+                    buf.approx_bytes = buf.approx_bytes.saturating_add(bytes);
+                }
+                if !buf.terminal {
+                    buf.terminal = true;
+                    let bytes = buf.approx_bytes;
+                    log.completed_bytes = log.completed_bytes.saturating_add(bytes);
+                    log.completed_order.push_back(run_id.to_owned());
+                    while log.completed_order.len() > 1
+                        && (log.completed_order.len() > MAX_RETAINED_COMPLETED_EVENT_RUNS
+                            || log.completed_bytes > MAX_RETAINED_COMPLETED_EVENT_BYTES)
+                    {
+                        let Some(oldest) = log.completed_order.pop_front() else {
+                            break;
+                        };
+                        if let Some(evicted) = log.runs.remove(&oldest) {
+                            log.completed_bytes =
+                                log.completed_bytes.saturating_sub(evicted.approx_bytes);
+                        }
+                    }
+                }
+            }
+        }
+        self.close(run_id);
+    }
+
+    fn page_if_tracked(
+        &self,
+        run_id: &str,
+        after: i64,
+        limit: usize,
+    ) -> Option<(Vec<Event>, bool)> {
+        let log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        let buf = log.runs.get(run_id)?;
+        let start = buf.events.partition_point(|e| e.sequence <= after);
+        let remaining = &buf.events[start..];
+        let take = remaining.len().min(limit);
+        let has_more = remaining.len() > take;
+        Some((remaining[..take].to_vec(), has_more))
+    }
+
+    fn events_by_kinds_if_tracked(&self, run_id: &str, kinds: &[&str]) -> Option<Vec<Event>> {
+        let log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        let buf = log.runs.get(run_id)?;
+        Some(
+            buf.events
+                .iter()
+                .filter(|e| kinds.contains(&e.kind.as_str()))
+                .cloned()
+                .collect(),
+        )
     }
 
     fn notify(&self, run_id: &str) {
@@ -548,9 +722,37 @@ impl Service {
         self.run_bus.subscribe(run_id)
     }
     fn record_run_event(&self, run_id: &str, kind: &str, data: Value) -> Result<Event> {
-        let event = self.store.event(run_id, kind, data)?;
-        self.run_bus.notify(run_id);
+        let event = if is_ephemeral_stream_event(kind) && self.run_bus.is_tracked(run_id) {
+            Event {
+                sequence: self.store.next_ephemeral_event_seq(),
+                run_id: run_id.into(),
+                kind: kind.into(),
+                data,
+                at: now_ms(),
+            }
+        } else {
+            self.store.event(run_id, kind, data)?
+        };
+        self.run_bus.push(run_id, event.clone());
         Ok(event)
+    }
+    pub(crate) fn is_run_active_fast(&self, run_id: &str) -> Option<bool> {
+        self.run_bus.is_active(run_id)
+    }
+    pub fn read_events(&self, run_id: &str, after: i64) -> Result<Vec<Event>> {
+        if let Some((events, _)) = self
+            .run_bus
+            .page_if_tracked(run_id, after, EVENT_PAGE_LIMIT)
+        {
+            return Ok(events);
+        }
+        self.store.events(run_id, after)
+    }
+    pub fn events_by_kinds(&self, run_id: &str, kinds: &[&str]) -> Result<Vec<Event>> {
+        if let Some(events) = self.run_bus.events_by_kinds_if_tracked(run_id, kinds) {
+            return Ok(events);
+        }
+        self.store.events_by_kinds(run_id, kinds)
     }
     pub(crate) async fn snapshot_async(&self, id: &str) -> Result<Run> {
         if let Some(run) = self
@@ -572,6 +774,15 @@ impl Service {
         run_id: &str,
         after: &mut i64,
     ) -> Result<(Vec<Event>, bool)> {
+        if let Some((events, has_more)) =
+            self.run_bus
+                .page_if_tracked(run_id, *after, EVENT_PAGE_LIMIT)
+        {
+            if let Some(last) = events.last() {
+                *after = last.sequence;
+            }
+            return Ok((events, has_more));
+        }
         let key = run_id.to_owned();
         let cursor = *after;
         let events = self
@@ -581,7 +792,7 @@ impl Service {
         if let Some(last) = events.last() {
             *after = last.sequence;
         }
-        let has_more = events.len() == 256;
+        let has_more = events.len() == EVENT_PAGE_LIMIT;
         Ok((events, has_more))
     }
     pub fn begin_shutdown(&self) {
@@ -599,6 +810,25 @@ impl Service {
         self.shutdown.notify_waiters();
         self.shutdown.notify_one();
     }
+    pub fn provider_info(&self, provider_id: &str) -> Option<crate::provider::ProviderInfo> {
+        self.backend.provider_info(provider_id)
+    }
+
+    pub fn list_providers(&self) -> Vec<crate::provider::ProviderInfo> {
+        self.backend.list_providers()
+    }
+
+    pub fn provider_info_for_account(
+        &self,
+        account_id: &str,
+    ) -> Option<crate::provider::ProviderInfo> {
+        let account = self
+            .store
+            .get::<Account>("local", "account", account_id)
+            .ok()?;
+        self.provider_info(&account.provider)
+    }
+
     pub fn browser_manager(&self) -> Arc<BrowserManager> {
         self.browser_manager.clone()
     }
@@ -715,10 +945,15 @@ impl Service {
         if let Some(existing) = self.store.accept(&run)? {
             return Ok(existing);
         }
+        self.run_bus.start(&run.id);
         let cancel = CancelToken::new();
         controls.insert(run.id.clone(), cancel.clone());
         drop(controls);
-        self.record_run_event(&run.id, "queued", json!({}))?;
+        if let Err(err) = self.record_run_event(&run.id, "queued", json!({})) {
+            self.controls.lock().unwrap().remove(&run.id);
+            self.run_bus.discard(&run.id);
+            return Err(err);
+        }
         let service = self.clone();
         let run_id = run.id.clone();
         tokio::spawn(async move {
@@ -904,6 +1139,7 @@ impl Service {
                         self.backend.close(account, old)?;
                         old.target_id = None;
                         old.state = SessionState::Closed;
+                        clear_unneeded_session_history(old);
                         self.store.put("local", "session", &old.id, old)?;
                     } else {
                         // Both retained cache conversations are in use. Run this
@@ -958,7 +1194,7 @@ impl Service {
         // retained contract before omitting it, just as for prefix reuse.
         if request.session_id.is_some()
             && session.tool_digest == tools
-            && !session.history.is_empty()
+            && (session.remote_turns > 0 || !session.history.is_empty())
         {
             request.omit_tool_contract = true;
         }
@@ -1057,6 +1293,7 @@ impl Service {
             {
                 session.state = SessionState::Invalidated;
                 session.target_id = None;
+                clear_unneeded_session_history(session);
             } else {
                 let unsubmitted_existing = session.remote_turns > 0
                     && worker_run.state != "submitted"
@@ -1108,6 +1345,7 @@ impl Service {
                 Ok(()) => {
                     session.target_id = None;
                     session.state = SessionState::Closed;
+                    clear_unneeded_session_history(session);
                 }
                 Err(e) => {
                     session.state = SessionState::CleanupPending;
@@ -1285,13 +1523,20 @@ impl Service {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(run.id.clone(), run.clone());
         }
-        let _ = self.store.event(
-            &run.id,
-            &run.state,
-            json!({"result":run.result,"error":run.error}),
-        );
+        let terminal_data = match (&run.result, &run.error) {
+            (Some(res), None) => json!({
+                "session_id": res.session_id,
+                "model": res.model,
+                "usage": res.usage,
+                "text_chars": res.text.len(),
+                "tool_calls": res.tool_calls.len(),
+            }),
+            (_, Some(err)) => json!({"error": err}),
+            (None, None) => json!({}),
+        };
+        let terminal_event = self.store.event(&run.id, &run.state, terminal_data).ok();
         self.controls.lock().unwrap().remove(&run.id);
-        self.run_bus.close(&run.id);
+        self.run_bus.finish(&run.id, terminal_event);
     }
     pub fn cancel(&self, id: &str) -> Result<()> {
         let _: Run = self.store.get("local", "run", id)?;
@@ -1367,21 +1612,38 @@ impl Service {
             .store
             .blocking(move |store| store.get("local", "session", &key))
             .await?;
-        let browser_permit = self
-            .browser_manager
-            .gate(&session.account_id)
-            .read_owned()
-            .await;
-        let permit = self
-            .account_gate(&session.account_id)
+        let transport = if session.transport == ProviderTransport::Api {
+            ProviderTransport::Api
+        } else {
+            self.backend.provider_transport(&session.provider)
+        };
+        let session_permit = self
+            .session_gate(&session.id)
             .acquire_owned()
             .await
             .map_err(ServiceError::storage)?;
+        let browser_permit = if transport == ProviderTransport::Api {
+            None
+        } else {
+            Some(
+                self.browser_manager
+                    .gate(&session.account_id)
+                    .read_owned()
+                    .await,
+            )
+        };
+        let account_permit = self
+            .account_gate(&session.account_id)
+            .lock
+            .clone()
+            .read_owned()
+            .await;
         let store = self.store.clone();
         let backend = self.backend.clone();
         tokio::task::spawn_blocking(move || {
+            let _session_permit = session_permit;
             let _browser_permit = browser_permit;
-            let _permit = permit;
+            let _account_permit = account_permit;
             let mut session: Session = store.get("local", "session", &session.id)?;
             let account: Account = store.get("local", "account", &session.account_id)?;
             backend.close(&account, &session)?;
@@ -1389,6 +1651,7 @@ impl Service {
             if session.state != SessionState::Deleted {
                 session.state = SessionState::Closed;
             }
+            clear_unneeded_session_history(&mut session);
             store.put("local", "session", &session.id, &session)
         })
         .await
@@ -2367,5 +2630,612 @@ mod tests {
                 assert_eq!(recorded[1].1, Some(1800));
             }
         }
+    }
+
+    #[test]
+    fn provider_backend_ssot_resolves_builtins_api_timeout_and_account_info() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let providers = ProviderRegistry::with_builtins();
+        let manifest = crate::provider::ProviderManifest {
+            id: "deepseek".into(),
+            name: "DeepSeek".into(),
+            version: "v1".into(),
+            kind: "openai_compat".into(),
+            default_model: Some("deepseek-chat".into()),
+            capabilities: crate::provider::ProviderCapabilities {
+                native_tools: true,
+                streaming: true,
+                ..Default::default()
+            },
+            openai_compat: Some(crate::provider::OpenAiCompatConfig {
+                base_url: "https://api.deepseek.com/v1".into(),
+                preset: Some("deepseek".into()),
+                auth_mode: AuthMode::ApiKey,
+                context_window: Some(128_000),
+                first_byte_timeout_secs: Some(45),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        providers.upsert_manifest(manifest).unwrap();
+
+        let backend = Arc::new(ProviderBackend::with_providers(
+            store.clone(),
+            Arc::clone(&providers),
+        ));
+        let service = Service::new(store.clone(), backend).unwrap();
+
+        // Empty provider ID normalizes to DEFAULT_PROVIDER_ID (`gemini-web`).
+        let default_info = service.provider_info("").expect("default provider info");
+        assert_eq!(default_info.id, crate::provider::DEFAULT_PROVIDER_ID);
+        assert_eq!(default_info.transport, ProviderTransport::Web);
+        assert_eq!(default_info.first_byte_timeout_secs, None);
+
+        // Runtime API provider carries custom first_byte_timeout_secs, native_tools, context_window.
+        let ds_info = service.provider_info("deepseek").expect("deepseek info");
+        assert_eq!(ds_info.transport, ProviderTransport::Api);
+        assert!(ds_info.capabilities.native_tools);
+        assert_eq!(ds_info.context_window, Some(128_000));
+        assert_eq!(ds_info.first_byte_timeout_secs, Some(45));
+        assert_eq!(
+            service.backend.first_byte_timeout_secs("deepseek"),
+            Some(45)
+        );
+        assert_eq!(
+            service.backend.provider_transport("deepseek"),
+            ProviderTransport::Api
+        );
+        assert!(service.list_providers().iter().any(|p| p.id == "deepseek"));
+
+        store
+            .put(
+                "local",
+                "account",
+                "ds-acct",
+                &Account {
+                    id: "ds-acct".into(),
+                    provider: "deepseek".into(),
+                    state: "ready".into(),
+                    identity: None,
+                    label: None,
+                    browser: None,
+                    api_key_env: None,
+                    user_field: None,
+                    header_names: vec![],
+                    credentials_configured: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(service.provider_info_for_account("ds-acct"), Some(ds_info));
+        assert!(service.provider_info_for_account("nonexistent").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_session_for_api_session_does_not_stall_sibling_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let account = Account {
+            id: "api-acct".into(),
+            provider: "deepseek".into(),
+            state: "ready".into(),
+            identity: None,
+            label: None,
+            browser: None,
+            api_key_env: None,
+            user_field: None,
+            header_names: vec![],
+            credentials_configured: true,
+        };
+        store
+            .put("local", "account", &account.id, &account)
+            .unwrap();
+
+        let close_started = Arc::new(tokio::sync::Notify::new());
+        let close_release = Arc::new(std::sync::Mutex::new(false));
+        let close_cvar = Arc::new(std::sync::Condvar::new());
+
+        struct SlowCloseApiBackend {
+            close_started: Arc<tokio::sync::Notify>,
+            close_release: Arc<std::sync::Mutex<bool>>,
+            close_cvar: Arc<std::sync::Condvar>,
+        }
+        impl Backend for SlowCloseApiBackend {
+            fn provider_info(&self, provider_id: &str) -> Option<crate::provider::ProviderInfo> {
+                (provider_id == "deepseek").then(|| crate::provider::ProviderInfo {
+                    id: "deepseek".into(),
+                    name: "DeepSeek".into(),
+                    version: "v1".into(),
+                    transport: ProviderTransport::Api,
+                    kind: "openai_compat".into(),
+                    source: "runtime".into(),
+                    endpoint: None,
+                    default_model: "deepseek-chat".into(),
+                    capabilities: crate::provider::ProviderCapabilities {
+                        native_tools: true,
+                        ..Default::default()
+                    },
+                    auth_mode: AuthMode::ApiKey,
+                    preset: Some("deepseek".into()),
+                    context_window: Some(128_000),
+                    warnings: vec![],
+                    inline_prompt_chars: crate::provider::DEFAULT_INLINE_PROMPT_CHARS,
+                    allow_anonymous: false,
+                    first_byte_timeout_secs: Some(45),
+                })
+            }
+            fn generate(
+                &self,
+                _: &Account,
+                session: &mut Session,
+                _: &TurnRequest,
+                _: CancelToken,
+                _: Emit<'_>,
+            ) -> Result<TurnResult> {
+                Ok(TurnResult {
+                    session_id: session.id.clone(),
+                    text: "sibling-ok".into(),
+                    thoughts: vec![],
+                    timing: StepTiming::default(),
+                    tool_calls: vec![],
+                    artifacts: vec![],
+                    elapsed_ms: 1,
+                    model: None,
+                    finish_reason: Some("stop".into()),
+                    usage: None,
+                })
+            }
+            fn close(&self, _: &Account, _: &Session) -> Result<()> {
+                self.close_started.notify_one();
+                let mut done = self.close_release.lock().unwrap();
+                while !*done {
+                    done = self.close_cvar.wait(done).unwrap();
+                }
+                Ok(())
+            }
+        }
+
+        let service = Service::new(
+            store.clone(),
+            Arc::new(SlowCloseApiBackend {
+                close_started: Arc::clone(&close_started),
+                close_release: Arc::clone(&close_release),
+                close_cvar: Arc::clone(&close_cvar),
+            }),
+        )
+        .unwrap();
+
+        // Seed two API sessions on the same account.
+        for sid in ["sess-closing", "sess-sibling"] {
+            store
+                .put(
+                    "local",
+                    "session",
+                    sid,
+                    &Session {
+                        id: sid.into(),
+                        provider: "deepseek".into(),
+                        account_id: account.id.clone(),
+                        transport: ProviderTransport::Api,
+                        mode: SessionMode::Temporary,
+                        target_id: None,
+                        remote_url: None,
+                        remote_session_id: None,
+                        history: vec![],
+                        state: SessionState::Ready,
+                        model: None,
+                        thinking: None,
+                        tool_digest: String::new(),
+                        remote_turns: 1,
+                        last_used: now_ms(),
+                        reuse_scope: None,
+                    },
+                )
+                .unwrap();
+        }
+
+        // Start closing `sess-closing` (which blocks inside backend.close).
+        let svc_close = Arc::clone(&service);
+        let close_task = tokio::spawn(async move { svc_close.close_session("sess-closing").await });
+        tokio::time::timeout(Duration::from_secs(2), close_started.notified())
+            .await
+            .expect("close_session should enter backend.close");
+
+        // While `sess-closing` is mid-close AND even if browser_manager write lock were held,
+        // a sibling turn on `sess-sibling` for the same API account must NOT stall!
+        let _browser_write = service
+            .browser_manager()
+            .gate(&account.id)
+            .write_owned()
+            .await;
+        let mut req = TurnRequest::text("sibling step");
+        req.account_id = account.id.clone();
+        req.session_id = Some("sess-sibling".into());
+        req.mode = SessionMode::Temporary;
+        let run_id = service.submit_async(req).await.unwrap();
+        let run = tokio::time::timeout(Duration::from_secs(2), service.wait(&run_id))
+            .await
+            .expect("sibling turn must not stall while another API session is closing")
+            .unwrap();
+        assert_eq!(run.state, "completed");
+
+        *close_release.lock().unwrap() = true;
+        close_cvar.notify_all();
+        close_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ephemeral_streaming_deltas_stay_in_memory_with_monotonic_sequences_and_post_completion_reads(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let account = Account {
+            id: "deepseek".into(),
+            provider: "deepseek".into(),
+            state: "ready".into(),
+            identity: None,
+            label: None,
+            browser: None,
+            api_key_env: None,
+            user_field: None,
+            header_names: vec![],
+            credentials_configured: true,
+        };
+        store
+            .put("local", "account", &account.id, &account)
+            .unwrap();
+
+        struct BurstStreamingBackend;
+        impl Backend for BurstStreamingBackend {
+            fn provider_info(&self, provider_id: &str) -> Option<crate::provider::ProviderInfo> {
+                Some(crate::provider::ProviderInfo {
+                    id: provider_id.into(),
+                    name: "DeepSeek".into(),
+                    version: "v1".into(),
+                    transport: ProviderTransport::Api,
+                    kind: "openai_compat".into(),
+                    source: "runtime".into(),
+                    endpoint: None,
+                    default_model: "deepseek-chat".into(),
+                    capabilities: crate::provider::ProviderCapabilities {
+                        native_tools: true,
+                        streaming: true,
+                        ..Default::default()
+                    },
+                    auth_mode: AuthMode::ApiKey,
+                    preset: None,
+                    context_window: None,
+                    warnings: vec![],
+                    inline_prompt_chars: crate::provider::DEFAULT_INLINE_PROMPT_CHARS,
+                    allow_anonymous: false,
+                    first_byte_timeout_secs: None,
+                })
+            }
+            fn generate(
+                &self,
+                _: &Account,
+                session: &mut Session,
+                _: &TurnRequest,
+                _: CancelToken,
+                emit: Emit<'_>,
+            ) -> Result<TurnResult> {
+                emit("model_info", json!({"model": "deepseek-chat"}))?;
+                emit("submitted", json!({"chars": 12}))?;
+                for i in 0..300 {
+                    emit(
+                        "thought_delta",
+                        json!({"index": 0, "text": format!("t{i} ")}),
+                    )?;
+                    emit("text_delta", json!({"text": format!("w{i} ")}))?;
+                }
+                emit("stream_alive", json!({}))?;
+                Ok(TurnResult {
+                    session_id: session.id.clone(),
+                    text: "done".into(),
+                    thoughts: vec![],
+                    timing: StepTiming::default(),
+                    tool_calls: vec![],
+                    artifacts: vec![],
+                    elapsed_ms: 5,
+                    model: Some("deepseek-chat".into()),
+                    finish_reason: Some("stop".into()),
+                    usage: None,
+                })
+            }
+            fn close(&self, _: &Account, _: &Session) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let service = Service::new(store.clone(), Arc::new(BurstStreamingBackend)).unwrap();
+        let mut req = TurnRequest::text("burst test");
+        req.account_id = account.id.clone();
+        let run_id = service.submit_async(req).await.unwrap();
+        let run = service.wait(&run_id).await.unwrap();
+        assert_eq!(run.state, "completed");
+
+        // Paginated service.read_events returns all durable + ephemeral events in strict order.
+        let mut all_events = Vec::new();
+        let mut cursor = 0i64;
+        loop {
+            let page = service.read_events(&run_id, cursor).unwrap();
+            if page.is_empty() {
+                break;
+            }
+            for ev in page {
+                assert!(
+                    ev.sequence > cursor,
+                    "event sequence {} must be > previous {}",
+                    ev.sequence,
+                    cursor
+                );
+                cursor = ev.sequence;
+                all_events.push(ev);
+            }
+        }
+        assert_eq!(
+            all_events.iter().filter(|e| e.kind == "text_delta").count(),
+            300
+        );
+        assert_eq!(
+            all_events
+                .iter()
+                .filter(|e| e.kind == "thought_delta")
+                .count(),
+            300
+        );
+        assert_eq!(
+            all_events
+                .iter()
+                .filter(|e| e.kind == "stream_alive")
+                .count(),
+            1
+        );
+        assert_eq!(all_events.first().unwrap().kind, "queued");
+        assert_eq!(all_events.last().unwrap().kind, "completed");
+
+        // events_by_kinds finds ephemeral streaming events post-completion.
+        assert_eq!(
+            service
+                .events_by_kinds(&run_id, &["text_delta"])
+                .unwrap()
+                .len(),
+            300
+        );
+
+        // SQLite `events` table must have ZERO ephemeral delta rows, only durable lifecycle rows.
+        let persisted = store.events(&run_id, 0).unwrap();
+        assert!(
+            persisted
+                .iter()
+                .all(|e| !is_ephemeral_stream_event(&e.kind)),
+            "SQLite must not persist per-token streaming deltas: {:?}",
+            persisted.iter().map(|e| &e.kind).collect::<Vec<_>>()
+        );
+        let persisted_kinds: Vec<&str> = persisted.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(
+            persisted_kinds,
+            vec!["queued", "session", "model_info", "submitted", "completed"]
+        );
+        assert!(
+            persisted.last().unwrap().sequence > 600,
+            "terminal persisted sequence must stay strictly greater than ephemeral delta sequences"
+        );
+    }
+
+    #[test]
+    fn completed_run_event_cache_evicts_oldest_beyond_limit() {
+        let bus = RunEventBus::default();
+        for idx in 0..(MAX_RETAINED_COMPLETED_EVENT_RUNS + 5) {
+            let run_id = format!("run_{idx}");
+            bus.start(&run_id);
+            bus.push(
+                &run_id,
+                Event {
+                    sequence: (idx as i64) * 2 + 1,
+                    run_id: run_id.clone(),
+                    kind: "text_delta".into(),
+                    data: json!({"text": "x"}),
+                    at: 1,
+                },
+            );
+            bus.finish(
+                &run_id,
+                Some(Event {
+                    sequence: (idx as i64) * 2 + 2,
+                    run_id: run_id.clone(),
+                    kind: "completed".into(),
+                    data: json!({}),
+                    at: 2,
+                }),
+            );
+        }
+        assert!(
+            bus.page_if_tracked("run_0", 0, 16).is_none(),
+            "oldest completed runs past retention cap must be evicted"
+        );
+        let latest = format!("run_{}", MAX_RETAINED_COMPLETED_EVENT_RUNS + 4);
+        let (events, _) = bus.page_if_tracked(&latest, 0, 16).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(bus.is_active(&latest), Some(false));
+    }
+
+    #[tokio::test]
+    async fn close_session_clears_unneeded_history_and_terminal_event_is_compact() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        for (id, provider) in [("api-acc", "deepseek"), ("web-acc", "gemini-web")] {
+            store
+                .put(
+                    "local",
+                    "account",
+                    id,
+                    &Account {
+                        id: id.into(),
+                        provider: provider.into(),
+                        state: "ready".into(),
+                        identity: None,
+                        label: None,
+                        browser: None,
+                        api_key_env: None,
+                        user_field: None,
+                        header_names: vec![],
+                        credentials_configured: true,
+                    },
+                )
+                .unwrap();
+        }
+
+        struct DualBackend {
+            last_omit_contract: Mutex<Vec<bool>>,
+        }
+        impl Backend for DualBackend {
+            fn provider_info(&self, provider_id: &str) -> Option<crate::provider::ProviderInfo> {
+                let is_api = provider_id == "deepseek";
+                Some(crate::provider::ProviderInfo {
+                    id: provider_id.into(),
+                    name: provider_id.into(),
+                    version: "v1".into(),
+                    transport: if is_api {
+                        ProviderTransport::Api
+                    } else {
+                        ProviderTransport::Web
+                    },
+                    kind: if is_api {
+                        "openai_compat".into()
+                    } else {
+                        "web_provider".into()
+                    },
+                    source: "runtime".into(),
+                    endpoint: None,
+                    default_model: "default".into(),
+                    capabilities: crate::provider::ProviderCapabilities::default(),
+                    auth_mode: if is_api {
+                        AuthMode::ApiKey
+                    } else {
+                        AuthMode::Browser
+                    },
+                    preset: None,
+                    context_window: None,
+                    warnings: vec![],
+                    inline_prompt_chars: crate::provider::DEFAULT_INLINE_PROMPT_CHARS,
+                    allow_anonymous: false,
+                    first_byte_timeout_secs: None,
+                })
+            }
+            fn generate(
+                &self,
+                _: &Account,
+                session: &mut Session,
+                request: &TurnRequest,
+                _: CancelToken,
+                _: Emit<'_>,
+            ) -> Result<TurnResult> {
+                self.last_omit_contract
+                    .lock()
+                    .unwrap()
+                    .push(request.omit_tool_contract);
+                session.remote_turns += 1;
+                if session.transport == ProviderTransport::Web {
+                    session.remote_url = Some("https://gemini.google.com/app/test123".into());
+                }
+                Ok(TurnResult {
+                    session_id: session.id.clone(),
+                    text: "LARGE_UNIQUE_SECRET_ANSWER_BODY".into(),
+                    thoughts: vec![],
+                    timing: StepTiming::default(),
+                    tool_calls: vec![],
+                    artifacts: vec![],
+                    elapsed_ms: 5,
+                    model: Some("default".into()),
+                    finish_reason: Some("stop".into()),
+                    usage: None,
+                })
+            }
+            fn close(&self, _: &Account, _: &Session) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let backend = Arc::new(DualBackend {
+            last_omit_contract: Mutex::new(Vec::new()),
+        });
+        let service = Service::new(store.clone(), backend.clone()).unwrap();
+
+        // 1. Temporary API session: history is cleared on close_session, and terminal event does not duplicate text.
+        let mut temp_api = TurnRequest::text("temp api turn");
+        temp_api.account_id = "api-acc".into();
+        temp_api.mode = SessionMode::Temporary;
+        temp_api.retention = SessionRetention::Retain;
+        let run_id = service.submit(temp_api).unwrap();
+        let finished = service.wait(&run_id).await.unwrap();
+        let temp_sid = finished.result.unwrap().session_id;
+        let terminal = store
+            .events(&run_id, 0)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.kind == "completed")
+            .unwrap();
+        assert!(
+            !terminal
+                .data
+                .to_string()
+                .contains("LARGE_UNIQUE_SECRET_ANSWER_BODY"),
+            "terminal event must not duplicate full result text: {}",
+            terminal.data
+        );
+        assert_eq!(
+            terminal.data["text_chars"],
+            "LARGE_UNIQUE_SECRET_ANSWER_BODY".len()
+        );
+        service.close_session(&temp_sid).await.unwrap();
+        let temp_after: Session = store.get("local", "session", &temp_sid).unwrap();
+        assert_eq!(temp_after.state, SessionState::Closed);
+        assert!(temp_after.history.is_empty());
+
+        // 2. Chat API session: history preserved on close_session so can_reopen_closed() stays true.
+        let mut chat_api = TurnRequest::text("chat api turn");
+        chat_api.account_id = "api-acc".into();
+        chat_api.mode = SessionMode::Chat;
+        chat_api.retention = SessionRetention::Retain;
+        let chat_api_run = service.submit(chat_api).unwrap();
+        let chat_api_sid = service
+            .wait(&chat_api_run)
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .session_id;
+        service.close_session(&chat_api_sid).await.unwrap();
+        let chat_api_after: Session = store.get("local", "session", &chat_api_sid).unwrap();
+        assert!(!chat_api_after.history.is_empty());
+        assert!(chat_api_after.can_reopen_closed());
+
+        // 3. Chat Web session: history cleared on close_session, still reopenable, and reopening omits tool contract.
+        let mut chat_web = TurnRequest::text("chat web turn 1");
+        chat_web.account_id = "web-acc".into();
+        chat_web.mode = SessionMode::Chat;
+        chat_web.retention = SessionRetention::Retain;
+        let web_run1 = service.submit(chat_web).unwrap();
+        let web_sid = service
+            .wait(&web_run1)
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .session_id;
+        service.close_session(&web_sid).await.unwrap();
+        let web_closed: Session = store.get("local", "session", &web_sid).unwrap();
+        assert!(web_closed.history.is_empty());
+        assert!(web_closed.can_reopen_closed());
+
+        let mut chat_web2 = TurnRequest::text("chat web turn 2");
+        chat_web2.account_id = "web-acc".into();
+        chat_web2.mode = SessionMode::Chat;
+        chat_web2.retention = SessionRetention::Retain;
+        chat_web2.session_id = Some(web_sid);
+        let web_run2 = service.submit(chat_web2).unwrap();
+        assert_eq!(service.wait(&web_run2).await.unwrap().state, "completed");
+        assert!(*backend.last_omit_contract.lock().unwrap().last().unwrap());
     }
 }

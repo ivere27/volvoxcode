@@ -562,7 +562,7 @@ async fn sdk_mcp_negotiates_lists_and_calls_the_same_service() {
     let address = listener.local_addr().unwrap();
     let http = tokio::spawn(async move {
         let host =
-            volvoxcode::rpc::host::Host::with_service(service, None, "workspace", None).unwrap();
+            volvoxcode::rpc::host::Host::workspace_with_service(service, None, None, None).unwrap();
         volvoxcode::rpc::server::serve(
             host,
             Some("secret".into()),
@@ -824,6 +824,7 @@ async fn web_backend_routes_turns_by_account_provider_and_rejects_unregistered_p
                 warnings: Vec::new(),
                 inline_prompt_chars: volvoxcode::provider::DEFAULT_INLINE_PROMPT_CHARS,
                 allow_anonymous: false,
+                first_byte_timeout_secs: None,
             }
         }
         fn discover_models(

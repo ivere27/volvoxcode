@@ -966,11 +966,11 @@ mod lifecycle_tests {
         let directory = tempfile::tempdir().unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let store = Store::open(directory.path()).unwrap();
-        let host = Host::with_service(
+        let host = Host::workspace_with_service(
             Service::new(store.clone(), Arc::new(WebBackend::new(store))).unwrap(),
             None,
-            "workspace",
             Some(Host::lease(directory.path()).unwrap()),
+            None,
         )
         .unwrap();
         let rpc = runtime

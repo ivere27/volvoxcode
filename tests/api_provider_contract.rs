@@ -1112,3 +1112,336 @@ async fn unified_get_usage_fetches_api_quota_on_remote_provider_host_and_merges_
     provider_host.shutdown();
     let _ = server_task.await.unwrap();
 }
+
+fn live_tests_enabled() -> bool {
+    std::env::var("VOLVOX_LIVE_TESTS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn load_deepseek_api_key() -> Option<String> {
+    if let Ok(val) = std::env::var("DEEPSEEK_API_KEY") {
+        let trimmed = val.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    let env_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".env.local");
+    let content = std::fs::read_to_string(env_path).ok()?;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
+        if let Some((key, value)) = line.split_once('=') {
+            if key.trim() == "DEEPSEEK_API_KEY" {
+                let cleaned = value.trim().trim_matches('"').trim_matches('\'').trim();
+                if !cleaned.is_empty() {
+                    return Some(cleaned.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_deepseek_relay_native_tools_and_parallel_subagents() {
+    if !live_tests_enabled() {
+        eprintln!(
+            "skipping live_deepseek_relay_native_tools_and_parallel_subagents: set VOLVOX_LIVE_TESTS=1 to run live API tests"
+        );
+        return;
+    }
+    let Some(api_key) = load_deepseek_api_key() else {
+        eprintln!(
+            "skipping live_deepseek_relay_native_tools_and_parallel_subagents: DEEPSEEK_API_KEY not set in env or .env.local"
+        );
+        return;
+    };
+
+    let provider_dir = tempfile::tempdir().unwrap();
+    let providers_empty = provider_dir.path().join("providers");
+    let workspace_dir = tempfile::tempdir().unwrap();
+    let project_dir = tempfile::tempdir().unwrap();
+    std::fs::write(project_dir.path().join("alpha.txt"), "ALPHA_LIVE_42\n").unwrap();
+    std::fs::write(project_dir.path().join("beta.txt"), "BETA_LIVE_99\n").unwrap();
+
+    let provider_host =
+        Host::provider_with_providers_dir(provider_dir.path(), Some(&providers_empty)).unwrap();
+    let tls_opts = volvoxcode::rpc::server_cmd::Options {
+        root: provider_dir.path().into(),
+        listen: "127.0.0.1:0".into(),
+        self_signed: true,
+        names: vec!["127.0.0.1".into()],
+        ..Default::default()
+    };
+    let tls = tls_opts.identity().unwrap();
+    let ca_cert = provider_dir.path().join("tls/ca-certificate.pem");
+    let pin =
+        volvoxcode::rpc::server_cmd::certificate_fingerprint(&std::fs::read(&ca_cert).unwrap())
+            .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("https://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(volvoxcode::rpc::server::serve(
+        provider_host.clone(),
+        Some("live-deepseek-token".into()),
+        tokio_stream::wrappers::TcpListenerStream::new(listener),
+        tls,
+    ));
+
+    let workspace_host = volvoxcode::rpc::relay::workspace(
+        workspace_dir.path(),
+        volvoxcode::rpc::client::Connection::Grpc {
+            endpoint,
+            token: "live-deepseek-token".into(),
+            ca_file: None,
+            server_name: None,
+            tls_pin: Some(pin),
+        },
+    )
+    .await
+    .unwrap();
+    let client =
+        RpcClient::embedded(workspace_host.clone(), tokio::runtime::Handle::current()).unwrap();
+
+    client
+        .upsert_provider(pb::UpsertProviderRequest {
+            provider: Some(pb::ProviderSpec {
+                id: "deepseek".into(),
+                name: "DeepSeek".into(),
+                version: "v1".into(),
+                default_model: Some("deepseek-chat".into()),
+                capabilities: Some(pb::ProviderCapabilities {
+                    native_tools: true,
+                    streaming: true,
+                    ..Default::default()
+                }),
+                config: Some(pb::provider_spec::Config::OpenaiCompat(
+                    pb::OpenAiCompatConfig {
+                        base_url: "https://api.deepseek.com/v1".into(),
+                        preset: Some("deepseek".into()),
+                        auth_mode: pb::AuthMode::ApiKey as i32,
+                        context_window: Some(128_000),
+                        ..Default::default()
+                    },
+                )),
+            }),
+            ensure_default_account: true,
+            initial_credentials: Some(pb::AccountCredentials {
+                api_key: Some(api_key),
+                ..Default::default()
+            }),
+            set_active: true,
+        })
+        .await
+        .unwrap();
+
+    let ds_info = workspace_host
+        .service
+        .provider_info("deepseek")
+        .expect("deepseek synced into workspace cache");
+    assert_eq!(ds_info.transport, ProviderTransport::Api);
+    assert!(ds_info.capabilities.native_tools);
+
+    let ws = workspace_host
+        .core
+        .create_workspace(
+            &volvoxcode::core::auth::CallerIdentity::LocalOwner,
+            pb::CreateWorkspaceRequest {
+                name: "live-deepseek-ws".into(),
+                root_path: Some(project_dir.path().to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let session = workspace_host
+        .core
+        .create_session(
+            &volvoxcode::core::auth::CallerIdentity::LocalOwner,
+            pb::CreateSessionRequest {
+                workspace_id: ws.id.clone(),
+                title: Some("Live DeepSeek Native Tools".into()),
+                profile_id: Some("coding".into()),
+                model: Some(pb::ModelSelection {
+                    account_id: "deepseek".into(),
+                    model: Some("deepseek-chat".into()),
+                    thinking: None,
+                }),
+                isolation: pb::SessionIsolation::SharedDir as i32,
+                policy_override: None,
+                temporary: false,
+            },
+        )
+        .unwrap();
+
+    let resp = workspace_host
+        .core
+        .orchestrator
+        .send_input(
+            pb::SendInputRequest {
+                session_id: session.id.clone(),
+                idempotency_key: "live-deepseek-parallel-explore".into(),
+                origin: None,
+                parts: vec![pb::ContentPart {
+                    kind: Some(pb::content_part::Kind::Text(
+                        "Use spawn_agent with mode=\"explore\" in parallel (2 calls in one step): \
+                         worker 1 reads alpha.txt and worker 2 reads beta.txt. \
+                         Then reply with both exact file contents."
+                            .into(),
+                    )),
+                }],
+                busy_policy: pb::BusyPolicy::Reject as i32,
+                model_override: None,
+            },
+            "user_input",
+        )
+        .unwrap();
+
+    let mut sub = workspace_host
+        .core
+        .session_bus
+        .subscribe(pb::SubscribeSessionRequest {
+            session_id: session.id.clone(),
+            start_from: Some(pb::subscribe_session_request::StartFrom::AfterSeq(resp.seq)),
+            include_ephemeral: false,
+            run_id: resp.run_id.clone(),
+        })
+        .unwrap();
+
+    let completed = tokio::time::timeout(Duration::from_secs(90), async {
+        while let Some(Ok(ev)) = sub.recv().await {
+            if let Some(pb::session_event::Payload::RunChanged(r)) = ev.payload {
+                if r.state == pb::RunState::Completed as i32 {
+                    return true;
+                }
+                if r.state == pb::RunState::Failed as i32 {
+                    panic!("live DeepSeek run failed: {:?}", r.error);
+                }
+            }
+        }
+        false
+    })
+    .await
+    .expect("live DeepSeek run timed out after 90s");
+    assert!(completed);
+
+    // Inspect persisted runs in Provider Host SQLite store (equivalent to ~/.volvoxcode/server/state.sqlite3).
+    let runs: Vec<Run> = provider_host.service.store.list("local", "run").unwrap();
+    assert!(
+        runs.len() >= 2,
+        "expected multiple native tool-calling runs (parent + subagents), got {}",
+        runs.len()
+    );
+    let mut saw_native_tool_calls = false;
+    let mut saw_system_role = false;
+    let mut saw_tool_role = false;
+    for run in &runs {
+        assert_eq!(
+            run.state, "completed",
+            "run {} error: {:?}",
+            run.id, run.error
+        );
+        assert!(
+            !run.request.tools.is_empty(),
+            "run {} dispatched with tools_count=0 (native tools broken!)",
+            run.id
+        );
+        assert_eq!(
+            run.request.tool_choice,
+            ToolChoice::Auto,
+            "run {} must set tool_choice=Auto",
+            run.id
+        );
+        if run.request.messages.iter().any(|m| m.role == Role::System) {
+            saw_system_role = true;
+        }
+        if run.request.messages.iter().any(|m| m.role == Role::Tool) {
+            saw_tool_role = true;
+        }
+        let res = run.result.as_ref().expect("completed run has result");
+        if !res.tool_calls.is_empty() {
+            saw_native_tool_calls = true;
+        }
+        assert!(
+            !res.text.contains("DSML"),
+            "run {} leaked raw DSML markup in text: {}",
+            run.id,
+            res.text
+        );
+    }
+    assert!(
+        saw_native_tool_calls,
+        "expected native JSON tool_calls from DeepSeek"
+    );
+    assert!(
+        saw_system_role,
+        "expected Role::System messages in DeepSeek requests"
+    );
+    assert!(
+        saw_tool_role,
+        "expected structured Role::Tool results in DeepSeek requests"
+    );
+
+    // Verify final assistant timeline message includes both real file contents.
+    let page = workspace_host
+        .core
+        .store
+        .get_timeline(&pb::GetTimelineRequest {
+            session_id: session.id.clone(),
+            before_seq: None,
+            after_seq: None,
+            limit: 50,
+        })
+        .unwrap();
+    let final_reply = page
+        .items
+        .iter()
+        .rev()
+        .find_map(|item| match &item.body {
+            Some(pb::timeline_item::Body::AssistantMessage(a)) => Some(
+                a.parts
+                    .iter()
+                    .filter_map(|p| match &p.kind {
+                        Some(pb::content_part::Kind::Text(t)) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default();
+    assert!(
+        final_reply.contains("ALPHA_LIVE_42") && final_reply.contains("BETA_LIVE_99"),
+        "expected final DeepSeek reply to include both tokens, got: {final_reply}"
+    );
+    assert!(
+        !final_reply.contains("DSML"),
+        "final reply must not leak DSML markup: {final_reply}"
+    );
+
+    // Verify zero API sessions were leased in Provider Host TabPool.
+    for ps in provider_host
+        .service
+        .store
+        .list::<Session>("local", "session")
+        .unwrap()
+    {
+        assert!(
+            !provider_host.service.tab_pool.is_session_leased(&ps.id),
+            "API session {} must not be leased in TabPool",
+            ps.id
+        );
+    }
+
+    eprintln!(
+        "LIVE DEEPSEEK VERIFIED: {} runs completed over Relay with native tools, tool_choice=auto, Role::System + Role::Tool, zero DSML leaks! Reply: {}",
+        runs.len(),
+        final_reply.replace('\n', " ")
+    );
+
+    client.close().await.unwrap();
+    workspace_host.shutdown();
+    provider_host.shutdown();
+    let _ = server_task.await.unwrap();
+}

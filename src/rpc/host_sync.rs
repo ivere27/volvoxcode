@@ -86,7 +86,8 @@ pub(super) async fn dispatch_remote(
                 .put("local", "account", &a.id, &codec::account_from(a.clone())?)?;
             if set_active {
                 let _ = host.service.store.set_active_account_id(&a.id);
-            } else if let Ok(status) = remote.get_status(pb::Empty {}).await {
+            }
+            if let Ok(status) = remote.get_status(pb::Empty {}).await {
                 let _ = sync_provider_host_cache(&host.service.store, &status);
             }
             Some(a.encode_to_vec())
@@ -131,16 +132,25 @@ pub(super) async fn dispatch_remote(
             host.service
                 .store
                 .put("local", "account", &a.id, &codec::account_from(a.clone())?)?;
+            if let Ok(status) = remote.get_status(pb::Empty {}).await {
+                let _ = sync_provider_host_cache(&host.service.store, &status);
+            }
             Some(a.encode_to_vec())
         }
         "/volvox.v1.AccountService/SetActiveAccount" => {
             let a = remote
                 .set_active_account(decode_proto::<pb::AccountRef>(bytes)?)
                 .await?;
+            let provider_id = a.provider.clone();
             host.service
                 .store
                 .put("local", "account", &a.id, &codec::account_from(a.clone())?)?;
             host.service.store.set_active_account_id(&a.id)?;
+            if host.service.provider_info(&provider_id).is_none() {
+                if let Ok(status) = remote.get_status(pb::Empty {}).await {
+                    let _ = sync_provider_host_cache(&host.service.store, &status);
+                }
+            }
             Some(a.encode_to_vec())
         }
         "/volvox.v1.AccountService/AttachBrowser" => {
@@ -426,47 +436,52 @@ async fn dispatch_clear_web_history(
 }
 
 pub(super) fn sync_provider_cache(store: &Store, providers: &[pb::ProviderInfo]) {
+    let existing: std::collections::HashMap<String, crate::provider::ProviderInfo> = store
+        .list::<crate::provider::ProviderInfo>("local", super::relay::PROVIDER_CACHE_KIND)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|info| (info.id.clone(), info))
+        .collect();
+    sync_provider_cache_with_existing(store, providers, &existing);
+}
+
+fn sync_provider_cache_with_existing(
+    store: &Store,
+    providers: &[pb::ProviderInfo],
+    existing: &std::collections::HashMap<String, crate::provider::ProviderInfo>,
+) {
     let incoming_ids: std::collections::HashSet<&str> =
         providers.iter().map(|p| p.id.as_str()).collect();
-    if let Ok(existing) =
-        store.list::<crate::provider::ProviderInfo>("local", super::relay::PROVIDER_CACHE_KIND)
-    {
-        for item in existing {
-            if !incoming_ids.contains(item.id.as_str()) {
-                let _ = store.delete("local", super::relay::PROVIDER_CACHE_KIND, &item.id);
-            }
+    for id in existing.keys() {
+        if !incoming_ids.contains(id.as_str()) {
+            let _ = store.delete("local", super::relay::PROVIDER_CACHE_KIND, id);
         }
     }
     for p in providers {
         let info = codec::provider_info_from(p.clone());
-        if store
-            .get::<crate::provider::ProviderInfo>(
-                "local",
-                super::relay::PROVIDER_CACHE_KIND,
-                &info.id,
-            )
-            .ok()
-            .as_ref()
-            != Some(&info)
-        {
+        if existing.get(&info.id) != Some(&info) {
             let _ = store.put("local", super::relay::PROVIDER_CACHE_KIND, &info.id, &info);
         }
     }
 }
 
 pub(super) fn sync_provider_host_cache(store: &Store, status: &pb::HostStatus) -> Result<()> {
-    if !status.providers.is_empty() {
-        sync_provider_cache(store, &status.providers);
-    }
+    let db_snapshot = store.provider_sync_db_snapshot()?;
+    sync_provider_cache_with_existing(store, &status.providers, &db_snapshot.providers);
     let incoming_ids: std::collections::HashSet<&str> =
         status.accounts.iter().map(|a| a.id.as_str()).collect();
-    for existing in store.list::<Account>("local", "account")? {
-        if !incoming_ids.contains(existing.id.as_str()) {
-            let _ = store.delete("local", "account", &existing.id);
+    let existing_accounts: std::collections::HashMap<String, Account> = store
+        .list::<Account>("local", "account")?
+        .into_iter()
+        .map(|a| (a.id.clone(), a))
+        .collect();
+    for id in existing_accounts.keys() {
+        if !incoming_ids.contains(id.as_str()) {
+            let _ = store.delete("local", "account", id);
         }
     }
     for account in &status.accounts {
-        let existing_account = store.get::<Account>("local", "account", &account.id).ok();
+        let existing_account = existing_accounts.get(&account.id);
         let browser = account
             .browser
             .clone()
@@ -484,23 +499,25 @@ pub(super) fn sync_provider_host_cache(store: &Store, status: &pb::HostStatus) -
             label: account.label.clone().filter(|s| !s.trim().is_empty()),
             browser,
             api_key_env: account.api_key_env.clone().filter(|s| !s.trim().is_empty()),
-            user_field: existing_account
-                .as_ref()
-                .and_then(|existing| existing.user_field.clone()),
+            user_field: existing_account.and_then(|existing| existing.user_field.clone()),
             header_names: account.header_names.clone(),
             credentials_configured: account.credentials_configured,
         };
-        if existing_account.as_ref() != Some(&incoming) {
+        if existing_account != Some(&incoming) {
             store.put("local", "account", &account.id, &incoming)?;
         }
         if let Some(catalog) = &account.catalog {
             let record = codec::catalog_from(catalog.clone());
-            if store.model_catalog_record(&account.id)? != record {
+            let existing_catalog = db_snapshot.catalogs.get(&account.id);
+            if existing_catalog.map_or(record != ModelCatalogRecord::default(), |c| *c != record) {
                 store.put(&account.id, "catalog", "models", &record)?;
             }
         }
         let login = account.login.clone().map(codec::login_status_from);
-        let saved = crate::account::account_login_status(store, &incoming.id);
+        let saved = db_snapshot
+            .account_logins
+            .get(&incoming.id)
+            .and_then(|v| v.clone());
         if saved != login {
             store.put("local", "account_login", &incoming.id, &login)?;
         }
@@ -510,9 +527,7 @@ pub(super) fn sync_provider_host_cache(store: &Store, status: &pb::HostStatus) -
         .as_deref()
         .filter(|s| !s.trim().is_empty())
     {
-        if store.active_account_id()?.as_deref() != Some(active)
-            && store.get::<Account>("local", "account", active).is_ok()
-        {
+        if incoming_ids.contains(active) && store.active_account_id()?.as_deref() != Some(active) {
             store.set_active_account_id(active)?;
         }
     }
@@ -608,5 +623,138 @@ mod login_cache_tests {
         cleared.accounts[0].login = None;
         sync_provider_host_cache(&store, &cleared).unwrap();
         assert!(crate::account::account_login_status(&store, &account.id).is_none());
+    }
+
+    #[test]
+    fn sync_provider_host_cache_unconditionally_prunes_stale_providers() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let stale = crate::provider::ProviderInfo {
+            id: "stale-api".into(),
+            name: "Stale API".into(),
+            version: "v1".into(),
+            transport: ProviderTransport::Api,
+            kind: "openai_compat".into(),
+            source: "runtime".into(),
+            endpoint: None,
+            default_model: "stale-1".into(),
+            capabilities: crate::provider::ProviderCapabilities::default(),
+            auth_mode: AuthMode::ApiKey,
+            preset: None,
+            context_window: None,
+            warnings: vec![],
+            inline_prompt_chars: crate::provider::DEFAULT_INLINE_PROMPT_CHARS,
+            allow_anonymous: false,
+            first_byte_timeout_secs: Some(30),
+        };
+        store
+            .put(
+                "local",
+                super::super::relay::PROVIDER_CACHE_KIND,
+                &stale.id,
+                &stale,
+            )
+            .unwrap();
+
+        // Syncing an authoritative status with an empty providers list must prune stale entries.
+        let empty_status = pb::HostStatus {
+            server_id: "srv-1".into(),
+            providers: Vec::new(),
+            accounts: Vec::new(),
+            ..Default::default()
+        };
+        sync_provider_host_cache(&store, &empty_status).unwrap();
+        assert!(store
+            .get::<crate::provider::ProviderInfo>(
+                "local",
+                super::super::relay::PROVIDER_CACHE_KIND,
+                "stale-api",
+            )
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn set_active_account_syncs_missing_provider_into_workspace_cache() {
+        let prov_dir = tempfile::tempdir().unwrap();
+        let prov_empty = prov_dir.path().join("providers");
+        let provider_host = super::super::host::Host::provider_with_providers_dir(
+            prov_dir.path(),
+            Some(&prov_empty),
+        )
+        .unwrap();
+
+        let ws_dir = tempfile::tempdir().unwrap();
+        let ws_host = super::super::relay::workspace_with_provider(
+            ws_dir.path(),
+            super::super::client::Connection::Local,
+            Some(std::sync::Arc::clone(&provider_host)),
+        )
+        .await
+        .unwrap();
+
+        // Another client adds a new API provider + account directly on the Provider Host.
+        let prov_client = RpcClient::embedded(
+            std::sync::Arc::clone(&provider_host),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        prov_client
+            .upsert_provider(pb::UpsertProviderRequest {
+                provider: Some(pb::ProviderSpec {
+                    id: "late-api".into(),
+                    name: "Late API".into(),
+                    version: "v1".into(),
+                    default_model: Some("late-model".into()),
+                    capabilities: Some(pb::ProviderCapabilities {
+                        native_tools: true,
+                        streaming: true,
+                        ..Default::default()
+                    }),
+                    config: Some(pb::provider_spec::Config::OpenaiCompat(
+                        pb::OpenAiCompatConfig {
+                            base_url: "http://127.0.0.1:9/v1".into(),
+                            auth_mode: pb::AuthMode::ApiKey as i32,
+                            ..Default::default()
+                        },
+                    )),
+                }),
+                ensure_default_account: true,
+                initial_credentials: Some(pb::AccountCredentials {
+                    api_key: Some("sk-late".into()),
+                    ..Default::default()
+                }),
+                set_active: false,
+            })
+            .await
+            .unwrap();
+
+        assert!(
+            ws_host.service.provider_info("late-api").is_none(),
+            "workspace cache should not yet know about out-of-band provider"
+        );
+
+        let ws_client = RpcClient::embedded(
+            std::sync::Arc::clone(&ws_host),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        ws_client
+            .set_active_account(pb::AccountRef {
+                account_id: "late-api".into(),
+            })
+            .await
+            .unwrap();
+
+        let synced = ws_host
+            .service
+            .provider_info("late-api")
+            .expect("SetActiveAccount must backfill missing provider into workspace cache");
+        assert_eq!(synced.transport, ProviderTransport::Api);
+        assert!(synced.capabilities.native_tools);
+
+        ws_client.close().await.unwrap();
+        ws_host.shutdown();
+        prov_client.close().await.unwrap();
+        provider_host.shutdown();
     }
 }

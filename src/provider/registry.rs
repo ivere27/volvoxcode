@@ -293,6 +293,7 @@ mod tests {
                 warnings: Vec::new(),
                 inline_prompt_chars: super::super::DEFAULT_INLINE_PROMPT_CHARS,
                 allow_anonymous: false,
+                first_byte_timeout_secs: None,
             }
         }
 

@@ -38,9 +38,12 @@ impl Host {
                 self.leases.unregister(&self.store, self.lease_id);
             }
         }
-        let lease_id = self.session_leases.register();
+        let ws = self.workspace_state().ok_or_else(|| {
+            ServiceError::invalid("HoldSessions is only supported on a workspace host")
+        })?;
+        let lease_id = ws.session_leases.register();
         let _guard = ClientLeaseGuard {
-            leases: Arc::clone(&self.session_leases),
+            leases: Arc::clone(&ws.session_leases),
             store: self.service.store.clone(),
             lease_id,
         };
@@ -70,7 +73,7 @@ impl Host {
                             Err(err) => return Err(err),
                         }
                     }
-                    self.session_leases
+                    ws.session_leases
                         .update(&self.service.store, lease_id, allowed);
                 }
             }

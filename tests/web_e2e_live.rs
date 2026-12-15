@@ -103,7 +103,8 @@ async fn run_turn(
     if let Some(err) = run.error {
         return Err(err);
     }
-    let deltas = store
+    let _ = store;
+    let deltas = service
         .events_by_kinds(&run_id, &["text_delta"])
         .unwrap_or_default();
     if deltas.is_empty() {

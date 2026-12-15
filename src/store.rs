@@ -10,7 +10,10 @@ use std::{
     fs,
     io::{BufWriter, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicI64, Ordering},
+        Arc, Mutex,
+    },
 };
 
 pub mod cache;
@@ -407,6 +410,26 @@ impl SubagentConfig {
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
     root: PathBuf,
+    next_event_seq: Arc<AtomicI64>,
+}
+
+/// Batched single-lock SQLite snapshot used by `GetStatus` to avoid ~15 sequential
+/// mutex acquisitions under high concurrent load.
+pub(crate) struct StatusDbSnapshot {
+    pub catalogs: std::collections::HashMap<String, ModelCatalogRecord>,
+    pub runtime_selections: std::collections::HashMap<String, RuntimeSelection>,
+    pub account_logins: std::collections::HashMap<String, Option<LoginStatus>>,
+    pub usage: UsageSummary,
+    pub pending_interactions: u32,
+    pub chat_cleanup_payloads: Vec<String>,
+    pub cached_providers: Vec<crate::provider::ProviderInfo>,
+}
+
+/// Batched single-lock SQLite snapshot used by `sync_provider_host_cache`.
+pub(crate) struct ProviderSyncDbSnapshot {
+    pub providers: std::collections::HashMap<String, crate::provider::ProviderInfo>,
+    pub catalogs: std::collections::HashMap<String, ModelCatalogRecord>,
+    pub account_logins: std::collections::HashMap<String, Option<LoginStatus>>,
 }
 
 impl Store {
@@ -475,6 +498,7 @@ impl Store {
         conn.execute_batch(
             "PRAGMA auto_vacuum=INCREMENTAL;
             PRAGMA journal_mode=WAL;
+            PRAGMA synchronous=NORMAL;
             PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS objects(
               scope TEXT NOT NULL,
@@ -545,15 +569,15 @@ impl Store {
               ON CONFLICT(id) DO UPDATE SET
                 provider=excluded.provider,
                 account=excluded.account,
-                model=excluded.model,
+                model=coalesce(excluded.model, run_stats.model),
                 mode=excluded.mode,
                 state=excluded.state,
-                input_chars=excluded.input_chars,
-                output_chars=excluded.output_chars,
-                input_tokens=excluded.input_tokens,
-                output_tokens=excluded.output_tokens,
-                cached_tokens=excluded.cached_tokens,
-                reasoning_tokens=excluded.reasoning_tokens,
+                input_chars=CASE WHEN excluded.input_chars > 0 THEN excluded.input_chars ELSE run_stats.input_chars END,
+                output_chars=CASE WHEN excluded.output_chars > 0 THEN excluded.output_chars ELSE run_stats.output_chars END,
+                input_tokens=CASE WHEN excluded.input_tokens > 0 THEN excluded.input_tokens ELSE run_stats.input_tokens END,
+                output_tokens=CASE WHEN excluded.output_tokens > 0 THEN excluded.output_tokens ELSE run_stats.output_tokens END,
+                cached_tokens=CASE WHEN excluded.cached_tokens > 0 THEN excluded.cached_tokens ELSE run_stats.cached_tokens END,
+                reasoning_tokens=CASE WHEN excluded.reasoning_tokens > 0 THEN excluded.reasoning_tokens ELSE run_stats.reasoning_tokens END,
                 updated_at=excluded.updated_at;
             END;
             CREATE TRIGGER IF NOT EXISTS run_stats_update AFTER UPDATE ON objects WHEN NEW.kind='run' BEGIN
@@ -575,19 +599,16 @@ impl Store {
               ON CONFLICT(id) DO UPDATE SET
                 provider=excluded.provider,
                 account=excluded.account,
-                model=excluded.model,
+                model=coalesce(excluded.model, run_stats.model),
                 mode=excluded.mode,
                 state=excluded.state,
-                input_chars=excluded.input_chars,
-                output_chars=excluded.output_chars,
-                input_tokens=excluded.input_tokens,
-                output_tokens=excluded.output_tokens,
-                cached_tokens=excluded.cached_tokens,
-                reasoning_tokens=excluded.reasoning_tokens,
+                input_chars=CASE WHEN excluded.input_chars > 0 THEN excluded.input_chars ELSE run_stats.input_chars END,
+                output_chars=CASE WHEN excluded.output_chars > 0 THEN excluded.output_chars ELSE run_stats.output_chars END,
+                input_tokens=CASE WHEN excluded.input_tokens > 0 THEN excluded.input_tokens ELSE run_stats.input_tokens END,
+                output_tokens=CASE WHEN excluded.output_tokens > 0 THEN excluded.output_tokens ELSE run_stats.output_tokens END,
+                cached_tokens=CASE WHEN excluded.cached_tokens > 0 THEN excluded.cached_tokens ELSE run_stats.cached_tokens END,
+                reasoning_tokens=CASE WHEN excluded.reasoning_tokens > 0 THEN excluded.reasoning_tokens ELSE run_stats.reasoning_tokens END,
                 updated_at=excluded.updated_at;
-            END;
-            CREATE TRIGGER IF NOT EXISTS run_stats_delete AFTER DELETE ON objects WHEN OLD.kind='run' BEGIN
-              DELETE FROM run_stats WHERE id=OLD.id;
             END;
             CREATE TABLE IF NOT EXISTS session_stats(
               id TEXT PRIMARY KEY,
@@ -676,12 +697,30 @@ impl Store {
         conn.execute_batch(crate::core::store::CORE_SCHEMA_SQL)
             .map_err(ServiceError::storage)?;
         Self::migrate_sessions(&conn)?;
+        let max_event_seq = Self::query_max_event_seq(&conn);
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
             root: root.into(),
+            next_event_seq: Arc::new(AtomicI64::new(max_event_seq)),
         };
         store.seed_builtin_core_data()?;
         Ok(store)
+    }
+    fn query_max_event_seq(conn: &Connection) -> i64 {
+        conn.query_row(
+            "SELECT max(
+                coalesce((SELECT max(sequence) FROM events), 0),
+                coalesce((SELECT seq FROM sqlite_sequence WHERE name='events'), 0)
+            )",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    }
+    /// Allocates the next strictly monotonic sequence number for an ephemeral
+    /// in-memory streaming event without touching SQLite.
+    pub(crate) fn next_ephemeral_event_seq(&self) -> i64 {
+        self.next_event_seq.fetch_add(1, Ordering::AcqRel) + 1
     }
     fn migrate_sessions(conn: &Connection) -> Result<()> {
         let mut stmt = conn
@@ -734,10 +773,19 @@ impl Store {
                 altered = true;
             }
         }
-        if altered {
+        let needs_trigger_upgrade: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='run_stats_delete')
+                 OR NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='run_stats_update' AND instr(sql, 'CASE WHEN excluded.input_chars') > 0)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(ServiceError::storage)?;
+        if altered || needs_trigger_upgrade {
             conn.execute_batch(
                 "DROP TRIGGER IF EXISTS run_stats_insert;
                 DROP TRIGGER IF EXISTS run_stats_update;
+                DROP TRIGGER IF EXISTS run_stats_delete;
                 CREATE TRIGGER run_stats_insert AFTER INSERT ON objects WHEN NEW.kind='run' BEGIN
                   INSERT INTO run_stats(id,provider,account,model,mode,state,input_chars,output_chars,input_tokens,output_tokens,cached_tokens,reasoning_tokens,updated_at) VALUES(
                     NEW.id,
@@ -757,15 +805,15 @@ impl Store {
                   ON CONFLICT(id) DO UPDATE SET
                     provider=excluded.provider,
                     account=excluded.account,
-                    model=excluded.model,
+                    model=coalesce(excluded.model, run_stats.model),
                     mode=excluded.mode,
                     state=excluded.state,
-                    input_chars=excluded.input_chars,
-                    output_chars=excluded.output_chars,
-                    input_tokens=excluded.input_tokens,
-                    output_tokens=excluded.output_tokens,
-                    cached_tokens=excluded.cached_tokens,
-                    reasoning_tokens=excluded.reasoning_tokens,
+                    input_chars=CASE WHEN excluded.input_chars > 0 THEN excluded.input_chars ELSE run_stats.input_chars END,
+                    output_chars=CASE WHEN excluded.output_chars > 0 THEN excluded.output_chars ELSE run_stats.output_chars END,
+                    input_tokens=CASE WHEN excluded.input_tokens > 0 THEN excluded.input_tokens ELSE run_stats.input_tokens END,
+                    output_tokens=CASE WHEN excluded.output_tokens > 0 THEN excluded.output_tokens ELSE run_stats.output_tokens END,
+                    cached_tokens=CASE WHEN excluded.cached_tokens > 0 THEN excluded.cached_tokens ELSE run_stats.cached_tokens END,
+                    reasoning_tokens=CASE WHEN excluded.reasoning_tokens > 0 THEN excluded.reasoning_tokens ELSE run_stats.reasoning_tokens END,
                     updated_at=excluded.updated_at;
                 END;
                 CREATE TRIGGER run_stats_update AFTER UPDATE ON objects WHEN NEW.kind='run' BEGIN
@@ -787,18 +835,23 @@ impl Store {
                   ON CONFLICT(id) DO UPDATE SET
                     provider=excluded.provider,
                     account=excluded.account,
-                    model=excluded.model,
+                    model=coalesce(excluded.model, run_stats.model),
                     mode=excluded.mode,
                     state=excluded.state,
-                    input_chars=excluded.input_chars,
-                    output_chars=excluded.output_chars,
-                    input_tokens=excluded.input_tokens,
-                    output_tokens=excluded.output_tokens,
-                    cached_tokens=excluded.cached_tokens,
-                    reasoning_tokens=excluded.reasoning_tokens,
+                    input_chars=CASE WHEN excluded.input_chars > 0 THEN excluded.input_chars ELSE run_stats.input_chars END,
+                    output_chars=CASE WHEN excluded.output_chars > 0 THEN excluded.output_chars ELSE run_stats.output_chars END,
+                    input_tokens=CASE WHEN excluded.input_tokens > 0 THEN excluded.input_tokens ELSE run_stats.input_tokens END,
+                    output_tokens=CASE WHEN excluded.output_tokens > 0 THEN excluded.output_tokens ELSE run_stats.output_tokens END,
+                    cached_tokens=CASE WHEN excluded.cached_tokens > 0 THEN excluded.cached_tokens ELSE run_stats.cached_tokens END,
+                    reasoning_tokens=CASE WHEN excluded.reasoning_tokens > 0 THEN excluded.reasoning_tokens ELSE run_stats.reasoning_tokens END,
                     updated_at=excluded.updated_at;
-                END;
-                UPDATE run_stats SET
+                END;",
+            )
+            .map_err(ServiceError::storage)?;
+        }
+        if altered {
+            conn.execute_batch(
+                "UPDATE run_stats SET
                   input_tokens=coalesce((SELECT json_extract(o.payload,'$.result.usage.input_tokens') FROM objects o WHERE o.scope='local' AND o.kind='run' AND o.id=run_stats.id),0),
                   output_tokens=coalesce((SELECT json_extract(o.payload,'$.result.usage.output_tokens') FROM objects o WHERE o.scope='local' AND o.kind='run' AND o.id=run_stats.id),0),
                   cached_tokens=coalesce((SELECT json_extract(o.payload,'$.result.usage.cached_tokens') FROM objects o WHERE o.scope='local' AND o.kind='run' AND o.id=run_stats.id),0),
@@ -882,13 +935,21 @@ impl Store {
     pub fn event(&self, run_id: &str, kind: &str, data: Value) -> Result<Event> {
         let conn = self.conn.lock().map_err(ServiceError::storage)?;
         let at = now_ms();
+        let db_max = Self::query_max_event_seq(&conn);
+        let prev = self
+            .next_event_seq
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.max(db_max) + 1)
+            })
+            .unwrap();
+        let sequence = prev.max(db_max) + 1;
         conn.execute(
-            "INSERT INTO events(run_id,kind,data,at) VALUES(?1,?2,?3,?4)",
-            params![run_id, kind, data.to_string(), at],
+            "INSERT INTO events(sequence,run_id,kind,data,at) VALUES(?1,?2,?3,?4,?5)",
+            params![sequence, run_id, kind, data.to_string(), at],
         )
         .map_err(ServiceError::storage)?;
         Ok(Event {
-            sequence: conn.last_insert_rowid(),
+            sequence,
             run_id: run_id.into(),
             kind: kind.into(),
             data,
@@ -1488,6 +1549,171 @@ impl Store {
             .map(|r| serde_json::to_value(r).map_err(ServiceError::storage))
             .collect()
     }
+    pub(crate) fn status_db_snapshot(
+        &self,
+        include_provider_cache: bool,
+    ) -> Result<StatusDbSnapshot> {
+        let conn = self.conn.lock().map_err(ServiceError::storage)?;
+        let mut catalogs = std::collections::HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT scope, payload FROM objects WHERE kind='catalog' AND id='models'")
+                .map_err(ServiceError::storage)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(ServiceError::storage)?;
+            for row in rows {
+                let (scope, payload) = row.map_err(ServiceError::storage)?;
+                if let Ok(record) = serde_json::from_str::<ModelCatalogRecord>(&payload) {
+                    catalogs.insert(scope, record);
+                }
+            }
+        }
+        let mut runtime_selections = std::collections::HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT scope, payload FROM objects WHERE kind='runtime' AND id='selection'",
+                )
+                .map_err(ServiceError::storage)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(ServiceError::storage)?;
+            for row in rows {
+                let (scope, payload) = row.map_err(ServiceError::storage)?;
+                if let Ok(sel) = serde_json::from_str::<RuntimeSelection>(&payload) {
+                    runtime_selections.insert(scope, sel);
+                }
+            }
+        }
+        let mut account_logins = std::collections::HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, payload FROM objects WHERE scope='local' AND kind='account_login'",
+                )
+                .map_err(ServiceError::storage)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(ServiceError::storage)?;
+            for row in rows {
+                let (id, payload) = row.map_err(ServiceError::storage)?;
+                if let Ok(login) = serde_json::from_str::<Option<LoginStatus>>(&payload) {
+                    account_logins.insert(id, login);
+                }
+            }
+        }
+        let usage = Self::query_usage_record(&conn, None, None)?;
+        let pending_interactions: u32 = conn
+            .query_row(
+                "SELECT count(*) FROM interactions WHERE state = 'pending'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0)
+            .try_into()
+            .unwrap_or(u32::MAX);
+        let mut chat_cleanup_payloads = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT payload FROM objects WHERE scope='local' AND kind='chat_cleanup' ORDER BY id",
+                )
+                .map_err(ServiceError::storage)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(ServiceError::storage)?;
+            for row in rows {
+                chat_cleanup_payloads.push(row.map_err(ServiceError::storage)?);
+            }
+        }
+        let mut cached_providers = Vec::new();
+        if include_provider_cache {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT payload FROM objects WHERE scope='local' AND kind='provider_cache' ORDER BY id",
+                )
+                .map_err(ServiceError::storage)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(ServiceError::storage)?;
+            for row in rows {
+                let payload = row.map_err(ServiceError::storage)?;
+                if let Ok(info) = serde_json::from_str::<crate::provider::ProviderInfo>(&payload) {
+                    cached_providers.push(info);
+                }
+            }
+        }
+        Ok(StatusDbSnapshot {
+            catalogs,
+            runtime_selections,
+            account_logins,
+            usage,
+            pending_interactions,
+            chat_cleanup_payloads,
+            cached_providers,
+        })
+    }
+
+    pub(crate) fn provider_sync_db_snapshot(&self) -> Result<ProviderSyncDbSnapshot> {
+        let conn = self.conn.lock().map_err(ServiceError::storage)?;
+        let mut providers = std::collections::HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, payload FROM objects WHERE scope='local' AND kind='provider_cache'",
+                )
+                .map_err(ServiceError::storage)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(ServiceError::storage)?;
+            for row in rows {
+                let (id, payload) = row.map_err(ServiceError::storage)?;
+                if let Ok(info) = serde_json::from_str::<crate::provider::ProviderInfo>(&payload) {
+                    providers.insert(id, info);
+                }
+            }
+        }
+        let mut catalogs = std::collections::HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT scope, payload FROM objects WHERE kind='catalog' AND id='models'")
+                .map_err(ServiceError::storage)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(ServiceError::storage)?;
+            for row in rows {
+                let (scope, payload) = row.map_err(ServiceError::storage)?;
+                if let Ok(record) = serde_json::from_str::<ModelCatalogRecord>(&payload) {
+                    catalogs.insert(scope, record);
+                }
+            }
+        }
+        let mut account_logins = std::collections::HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, payload FROM objects WHERE scope='local' AND kind='account_login'",
+                )
+                .map_err(ServiceError::storage)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(ServiceError::storage)?;
+            for row in rows {
+                let (id, payload) = row.map_err(ServiceError::storage)?;
+                if let Ok(login) = serde_json::from_str::<Option<LoginStatus>>(&payload) {
+                    account_logins.insert(id, login);
+                }
+            }
+        }
+        Ok(ProviderSyncDbSnapshot {
+            providers,
+            catalogs,
+            account_logins,
+        })
+    }
+
     pub fn usage_record(&self) -> Result<UsageSummary> {
         self.usage_record_for(None, None)
     }
@@ -1496,11 +1722,16 @@ impl Store {
         provider: Option<&str>,
         account: Option<&str>,
     ) -> Result<UsageSummary> {
-        self.conn
-            .lock()
-            .map_err(ServiceError::storage)?
-            .query_row(
-                "SELECT
+        let conn = self.conn.lock().map_err(ServiceError::storage)?;
+        Self::query_usage_record(&conn, provider, account)
+    }
+    fn query_usage_record(
+        conn: &Connection,
+        provider: Option<&str>,
+        account: Option<&str>,
+    ) -> Result<UsageSummary> {
+        conn.query_row(
+            "SELECT
                    coalesce(sum(r.state='queued'),0),
                    coalesce(sum(r.state IN ('preparing','submitted','running')),0),
                    coalesce(sum(r.input_chars),0),
@@ -1516,30 +1747,30 @@ impl Store {
                  LEFT JOIN transfer_stats t ON t.run_id=r.id
                  WHERE (?1 IS NULL OR r.provider=?1)
                    AND (?2 IS NULL OR r.account=?2)",
-                params![provider, account],
-                |r| {
-                    let input_tokens = r.get::<_, i64>(7)?.max(0) as u64;
-                    let output_tokens = r.get::<_, i64>(8)?.max(0) as u64;
-                    let cached_tokens = r.get::<_, i64>(9)?.max(0) as u64;
-                    let reasoning_tokens = r.get::<_, i64>(10)?.max(0) as u64;
-                    let has_tokens = input_tokens > 0 || output_tokens > 0;
-                    Ok(UsageSummary {
-                        queued: r.get::<_, i64>(0)?.max(0) as u64,
-                        running: r.get::<_, i64>(1)?.max(0) as u64,
-                        input_chars: r.get::<_, i64>(2)?.max(0) as u64,
-                        output_chars: r.get::<_, i64>(3)?.max(0) as u64,
-                        completed: r.get::<_, i64>(4)?.max(0) as u64,
-                        submitted_chars: r.get::<_, i64>(5)?.max(0) as u64,
-                        reused_turns: r.get::<_, i64>(6)?.max(0) as u64,
-                        input_tokens: has_tokens.then_some(input_tokens),
-                        output_tokens: has_tokens.then_some(output_tokens),
-                        tokens: has_tokens.then_some(input_tokens.saturating_add(output_tokens)),
-                        cached_tokens: (cached_tokens > 0).then_some(cached_tokens),
-                        reasoning_tokens: (reasoning_tokens > 0).then_some(reasoning_tokens),
-                    })
-                },
-            )
-            .map_err(ServiceError::storage)
+            params![provider, account],
+            |r| {
+                let input_tokens = r.get::<_, i64>(7)?.max(0) as u64;
+                let output_tokens = r.get::<_, i64>(8)?.max(0) as u64;
+                let cached_tokens = r.get::<_, i64>(9)?.max(0) as u64;
+                let reasoning_tokens = r.get::<_, i64>(10)?.max(0) as u64;
+                let has_tokens = input_tokens > 0 || output_tokens > 0;
+                Ok(UsageSummary {
+                    queued: r.get::<_, i64>(0)?.max(0) as u64,
+                    running: r.get::<_, i64>(1)?.max(0) as u64,
+                    input_chars: r.get::<_, i64>(2)?.max(0) as u64,
+                    output_chars: r.get::<_, i64>(3)?.max(0) as u64,
+                    completed: r.get::<_, i64>(4)?.max(0) as u64,
+                    submitted_chars: r.get::<_, i64>(5)?.max(0) as u64,
+                    reused_turns: r.get::<_, i64>(6)?.max(0) as u64,
+                    input_tokens: has_tokens.then_some(input_tokens),
+                    output_tokens: has_tokens.then_some(output_tokens),
+                    tokens: has_tokens.then_some(input_tokens.saturating_add(output_tokens)),
+                    cached_tokens: (cached_tokens > 0).then_some(cached_tokens),
+                    reasoning_tokens: (reasoning_tokens > 0).then_some(reasoning_tokens),
+                })
+            },
+        )
+        .map_err(ServiceError::storage)
     }
     pub fn usage_by_provider(&self) -> Result<Vec<ScopedUsageSummary>> {
         let conn = self.conn.lock().map_err(ServiceError::storage)?;
@@ -1877,6 +2108,8 @@ impl Store {
             [account_id],
         )
         .map_err(ServiceError::storage)?;
+        tx.execute("DELETE FROM run_stats WHERE account=?1", [account_id])
+            .map_err(ServiceError::storage)?;
         tx.commit().map_err(ServiceError::storage)?;
         drop(conn);
         json_config::delete(&self.root, json_config::ConfigTarget::Account, account_id)
@@ -2776,5 +3009,94 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(store.usage_by_provider().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn wal_mode_uses_synchronous_normal_and_monotonic_ephemeral_event_sequences() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        {
+            let conn = store.lock_conn();
+            let journal: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            let sync_mode: i64 = conn
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(journal.to_ascii_lowercase(), "wal");
+            assert_eq!(
+                sync_mode, 1,
+                "WAL store should use PRAGMA synchronous=NORMAL"
+            );
+        }
+
+        // Durable + ephemeral + durable sequences must be strictly increasing with zero collisions.
+        let e1 = store
+            .event("run_1", "queued", serde_json::json!({}))
+            .unwrap();
+        let eph1 = store.next_ephemeral_event_seq();
+        let eph2 = store.next_ephemeral_event_seq();
+        let e2 = store
+            .event("run_1", "completed", serde_json::json!({}))
+            .unwrap();
+        assert_eq!(e1.sequence, 1);
+        assert_eq!(eph1, 2);
+        assert_eq!(eph2, 3);
+        assert_eq!(e2.sequence, 4);
+
+        let persisted = store.events("run_1", 0).unwrap();
+        assert_eq!(
+            persisted
+                .iter()
+                .map(|e| (e.sequence, e.kind.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, "queued"), (4, "completed")]
+        );
+
+        // Single-lock status_db_snapshot and provider_sync_db_snapshot reflect stored data.
+        let catalog = ModelCatalogRecord {
+            models: vec![ModelOption {
+                label: "Model 1".into(),
+                mode_id: "m1".into(),
+                selected: true,
+                ..Default::default()
+            }],
+            checked_at: Some(100),
+            ..Default::default()
+        };
+        store.put("acct_1", "catalog", "models", &catalog).unwrap();
+        store
+            .put(
+                "acct_1",
+                "runtime",
+                "selection",
+                &RuntimeSelection {
+                    model: Some("Model 1".into()),
+                    thinking: None,
+                },
+            )
+            .unwrap();
+        let login = Some(LoginStatus {
+            state: "ready".into(),
+            error: String::new(),
+        });
+        store
+            .put("local", "account_login", "acct_1", &login)
+            .unwrap();
+
+        let snap = store.status_db_snapshot(true).unwrap();
+        assert_eq!(snap.catalogs.get("acct_1"), Some(&catalog));
+        assert_eq!(
+            snap.runtime_selections
+                .get("acct_1")
+                .and_then(|s| s.model.as_deref()),
+            Some("Model 1")
+        );
+        assert_eq!(snap.account_logins.get("acct_1"), Some(&login));
+        assert_eq!(snap.pending_interactions, 0);
+
+        let sync_snap = store.provider_sync_db_snapshot().unwrap();
+        assert_eq!(sync_snap.catalogs.get("acct_1"), Some(&catalog));
+        assert_eq!(sync_snap.account_logins.get("acct_1"), Some(&login));
     }
 }

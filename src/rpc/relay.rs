@@ -140,34 +140,21 @@ pub(super) async fn download_artifact(
 pub(super) const PROVIDER_CACHE_KIND: &str = "provider_cache";
 
 impl Backend for Relay {
-    fn provider_transport(&self, provider_id: &str) -> ProviderTransport {
+    fn provider_info(&self, provider_id: &str) -> Option<crate::provider::ProviderInfo> {
+        let key = if provider_id.is_empty() {
+            crate::provider::DEFAULT_PROVIDER_ID
+        } else {
+            provider_id
+        };
         self.store
-            .get::<crate::provider::ProviderInfo>("local", PROVIDER_CACHE_KIND, provider_id)
-            .map(|info| info.transport)
-            .unwrap_or(ProviderTransport::Web)
+            .get::<crate::provider::ProviderInfo>("local", PROVIDER_CACHE_KIND, key)
+            .ok()
     }
 
-    fn provider_allows_anonymous(&self, provider_id: &str) -> bool {
+    fn list_providers(&self) -> Vec<crate::provider::ProviderInfo> {
         self.store
-            .get::<crate::provider::ProviderInfo>("local", PROVIDER_CACHE_KIND, provider_id)
-            .map(|info| info.allow_anonymous)
-            .unwrap_or(false)
-    }
-
-    fn first_byte_timeout_secs(&self, provider_id: &str) -> Option<u64> {
-        let info = self
-            .store
-            .get::<crate::provider::ProviderInfo>("local", PROVIDER_CACHE_KIND, provider_id)
-            .ok()?;
-        if info.transport != ProviderTransport::Api {
-            return None;
-        }
-        let secs = info
-            .preset
-            .as_deref()
-            .and_then(crate::provider::api::openai_compat::presets::preset_defaults)
-            .map_or(120, |p| p.first_byte_timeout_secs);
-        Some(secs)
+            .list::<crate::provider::ProviderInfo>("local", PROVIDER_CACHE_KIND)
+            .unwrap_or_default()
     }
 
     fn delete_conversation(
@@ -611,19 +598,8 @@ pub(crate) async fn workspace_with_provider(
         }
         store.put("local", "host", "provider_peer", &info.server_id)?;
     }
-    for account in client.list_accounts(pb::Empty {}).await?.accounts {
-        let value = codec::account_from(account)?;
-        store.put("local", "account", &value.id, &value)?;
-    }
-    if let Ok(status) = client.get_status(pb::Empty {}).await {
-        for p in &status.providers {
-            let info = codec::provider_info_from(p.clone());
-            let _ = store.put("local", PROVIDER_CACHE_KIND, &info.id, &info);
-        }
-        if let Some(active) = status.active_account_id {
-            let _ = store.set_active_account_id(&active);
-        }
-    }
+    let status = client.get_status(pb::Empty {}).await?;
+    super::host_sync::sync_provider_host_cache(&store, &status)?;
     let backend = Arc::new(Relay {
         client: client.clone(),
         runtime: tokio::runtime::Handle::current(),
@@ -631,13 +607,11 @@ pub(crate) async fn workspace_with_provider(
         peer: info.server_id,
     });
     let service = crate::service::Service::new(store, backend)?;
-    super::host::Host::with_connection(
+    super::host::Host::workspace_with_service(
         service,
         Some(client),
-        "workspace",
         Some(lease),
         Some(provider_connection),
-        crate::provider::ProviderRegistry::with_builtins(),
     )
 }
 
@@ -766,13 +740,10 @@ mod tests {
             .unwrap();
         let server_service =
             crate::service::Service::new(server_store, Arc::new(SlowStreamingBackend)).unwrap();
-        let server_host = super::super::host::Host::with_connection(
+        let server_host = super::super::host::Host::provider_with_service(
             server_service,
-            None,
-            "provider",
-            None,
-            None,
             crate::provider::ProviderRegistry::with_builtins(),
+            None,
         )
         .unwrap();
 
@@ -1061,13 +1032,10 @@ mod tests {
             .unwrap();
         let server_service =
             crate::service::Service::new(server_store, Arc::new(FastStreamingBackend)).unwrap();
-        let server_host = super::super::host::Host::with_connection(
+        let server_host = super::super::host::Host::provider_with_service(
             server_service,
-            None,
-            "provider",
-            None,
-            None,
             crate::provider::ProviderRegistry::with_builtins(),
+            None,
         )
         .unwrap();
 
@@ -1127,5 +1095,999 @@ mod tests {
             started.elapsed()
         );
         server_host.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn workspace_relay_propagates_api_provider_ssot_native_tools_and_prunes_stale_cache() {
+        use crate::core::{
+            orchestrator::{ProviderSessionLifecycle, RunBackendSpec, RuntimeToolBridges},
+            service_backend::service_backend_factory,
+        };
+
+        let prov_dir = tempfile::tempdir().unwrap();
+        let prov_empty_dir = prov_dir.path().join("providers");
+        let provider_host = super::super::host::Host::provider_with_providers_dir(
+            prov_dir.path(),
+            Some(&prov_empty_dir),
+        )
+        .unwrap();
+        let prov_client = RpcClient::embedded(
+            Arc::clone(&provider_host),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+
+        // Register OpenAI-compatible DeepSeek API provider with native_tools=true,
+        // context_window=128_000, and custom first_byte_timeout_secs=45 + active account.
+        prov_client
+            .upsert_provider(pb::UpsertProviderRequest {
+                provider: Some(pb::ProviderSpec {
+                    id: "deepseek".into(),
+                    name: "DeepSeek".into(),
+                    version: "v1".into(),
+                    default_model: Some("deepseek-chat".into()),
+                    capabilities: Some(pb::ProviderCapabilities {
+                        native_tools: true,
+                        streaming: true,
+                        ..Default::default()
+                    }),
+                    config: Some(pb::provider_spec::Config::OpenaiCompat(
+                        pb::OpenAiCompatConfig {
+                            base_url: "https://api.deepseek.com/v1".into(),
+                            preset: Some("deepseek".into()),
+                            auth_mode: pb::AuthMode::ApiKey as i32,
+                            context_window: Some(128_000),
+                            first_byte_timeout_secs: Some(45),
+                            ..Default::default()
+                        },
+                    )),
+                }),
+                ensure_default_account: true,
+                initial_credentials: Some(pb::AccountCredentials {
+                    api_key: Some("sk-test-deepseek".into()),
+                    ..Default::default()
+                }),
+                set_active: true,
+            })
+            .await
+            .unwrap();
+        // Also ensure a web account for contrast (`is_api_account("gemini") == false`).
+        prov_client
+            .ensure_provider_account(pb::ProviderRef {
+                id: "gemini-web".into(),
+            })
+            .await
+            .unwrap();
+
+        // Pre-seed stale provider_cache and stale account in the workspace store before startup.
+        let ws_dir = tempfile::tempdir().unwrap();
+        {
+            let pre_store = Store::open(ws_dir.path()).unwrap();
+            let stale_provider = crate::provider::ProviderInfo {
+                id: "stale-provider".into(),
+                name: "Stale".into(),
+                version: "v1".into(),
+                transport: ProviderTransport::Api,
+                kind: "openai_compat".into(),
+                source: "runtime".into(),
+                endpoint: None,
+                default_model: "stale".into(),
+                capabilities: crate::provider::ProviderCapabilities::default(),
+                auth_mode: AuthMode::ApiKey,
+                preset: None,
+                context_window: None,
+                warnings: vec![],
+                inline_prompt_chars: crate::provider::DEFAULT_INLINE_PROMPT_CHARS,
+                allow_anonymous: false,
+                first_byte_timeout_secs: Some(15),
+            };
+            pre_store
+                .put(
+                    "local",
+                    PROVIDER_CACHE_KIND,
+                    "stale-provider",
+                    &stale_provider,
+                )
+                .unwrap();
+            pre_store
+                .put(
+                    "local",
+                    "account",
+                    "stale-account",
+                    &Account {
+                        id: "stale-account".into(),
+                        provider: "stale-provider".into(),
+                        state: "ready".into(),
+                        identity: None,
+                        label: None,
+                        browser: None,
+                        api_key_env: None,
+                        user_field: None,
+                        header_names: vec![],
+                        credentials_configured: false,
+                    },
+                )
+                .unwrap();
+        }
+
+        // Connect Workspace host via relay::workspace_with_provider.
+        let ws_host = workspace_with_provider(
+            ws_dir.path(),
+            super::super::client::Connection::Local,
+            Some(Arc::clone(&provider_host)),
+        )
+        .await
+        .unwrap();
+
+        // Typed HostRole enforcement.
+        assert!(ws_host.is_workspace());
+        assert!(!ws_host.is_provider());
+        assert!(ws_host.provider_state().is_err());
+
+        // Stale cache entries must be pruned on startup.
+        assert!(ws_host.service.provider_info("stale-provider").is_none());
+        assert!(ws_host
+            .service
+            .store
+            .get::<Account>("local", "account", "stale-account")
+            .is_err());
+
+        // SSOT metadata propagated through Relay without preset guessing.
+        let ds_info = ws_host
+            .service
+            .provider_info("deepseek")
+            .expect("deepseek synced into workspace provider_cache");
+        assert_eq!(ds_info.transport, ProviderTransport::Api);
+        assert!(ds_info.capabilities.native_tools);
+        assert_eq!(ds_info.context_window, Some(128_000));
+        assert_eq!(ds_info.first_byte_timeout_secs, Some(45));
+        assert_eq!(
+            ws_host.service.provider_info("").map(|p| p.id),
+            Some(crate::provider::DEFAULT_PROVIDER_ID.to_owned())
+        );
+
+        // ServiceAgentBackend sees native_tools=true and context_window=128_000 for both lifecycles.
+        let factory = service_backend_factory(Arc::clone(&ws_host.service));
+        for lifecycle in [
+            ProviderSessionLifecycle::RetainForSession,
+            ProviderSessionLifecycle::OneShotSubagent,
+        ] {
+            let mut backend = factory(&RunBackendSpec {
+                workspace: pb::Workspace::default(),
+                session: pb::Session {
+                    id: "ses-check".into(),
+                    ..Default::default()
+                },
+                profile: pb::AgentProfile {
+                    id: "coding".into(),
+                    ..Default::default()
+                },
+                model_selection: Some(pb::ModelSelection {
+                    account_id: "deepseek".into(),
+                    model: None,
+                    thinking: None,
+                }),
+                temporary: lifecycle == ProviderSessionLifecycle::OneShotSubagent,
+                lifecycle,
+            })
+            .unwrap();
+            assert!(
+                backend.supports_native_tools(),
+                "expected native tools for {lifecycle:?}"
+            );
+            assert_eq!(backend.context_window(), Some(128_000));
+        }
+
+        // RuntimeToolBridges classifies API vs Web accounts using Service SSOT.
+        let bridges = RuntimeToolBridges {
+            service: Arc::clone(&ws_host.service),
+            browser_control: Arc::new(crate::browser_control::BrowserControlRegistry::default()),
+            secrets: crate::secrets::SecretStore::for_home(ws_dir.path()),
+        };
+        assert!(bridges.is_api_account("deepseek"));
+        assert!(!bridges.is_api_account("gemini"));
+
+        // Runtime UpsertProvider through Workspace host immediately updates newly built backends.
+        let ws_client =
+            RpcClient::embedded(Arc::clone(&ws_host), tokio::runtime::Handle::current()).unwrap();
+        ws_client
+            .upsert_provider(pb::UpsertProviderRequest {
+                provider: Some(pb::ProviderSpec {
+                    id: "deepseek".into(),
+                    name: "DeepSeek".into(),
+                    version: "v1".into(),
+                    default_model: Some("deepseek-chat".into()),
+                    capabilities: Some(pb::ProviderCapabilities {
+                        native_tools: false,
+                        streaming: true,
+                        ..Default::default()
+                    }),
+                    config: Some(pb::provider_spec::Config::OpenaiCompat(
+                        pb::OpenAiCompatConfig {
+                            base_url: "https://api.deepseek.com/v1".into(),
+                            preset: Some("deepseek".into()),
+                            auth_mode: pb::AuthMode::ApiKey as i32,
+                            context_window: Some(64_000),
+                            first_byte_timeout_secs: Some(90),
+                            ..Default::default()
+                        },
+                    )),
+                }),
+                ensure_default_account: false,
+                initial_credentials: None,
+                set_active: false,
+            })
+            .await
+            .unwrap();
+        let updated = ws_host.service.provider_info("deepseek").unwrap();
+        assert!(!updated.capabilities.native_tools);
+        assert_eq!(updated.context_window, Some(64_000));
+        assert_eq!(updated.first_byte_timeout_secs, Some(90));
+        let mut updated_backend = factory(&RunBackendSpec {
+            workspace: pb::Workspace::default(),
+            session: pb::Session {
+                id: "ses-check-2".into(),
+                ..Default::default()
+            },
+            profile: pb::AgentProfile {
+                id: "coding".into(),
+                ..Default::default()
+            },
+            model_selection: Some(pb::ModelSelection {
+                account_id: "deepseek".into(),
+                model: None,
+                thinking: None,
+            }),
+            temporary: false,
+            lifecycle: ProviderSessionLifecycle::RetainForSession,
+        })
+        .unwrap();
+        assert!(!updated_backend.supports_native_tools());
+        assert_eq!(updated_backend.context_window(), Some(64_000));
+
+        // UpsertAccount with set_active=true refreshes provider_cache too (even if locally evicted).
+        ws_host
+            .service
+            .store
+            .delete("local", PROVIDER_CACHE_KIND, "deepseek")
+            .unwrap();
+        assert!(ws_host.service.provider_info("deepseek").is_none());
+        ws_client
+            .upsert_account(pb::UpsertAccountRequest {
+                provider: "deepseek".into(),
+                id: Some("deepseek-alt".into()),
+                label: Some("Alt".into()),
+                identity: None,
+                credentials: Some(pb::AccountCredentials {
+                    api_key: Some("sk-alt".into()),
+                    ..Default::default()
+                }),
+                set_active: true,
+            })
+            .await
+            .unwrap();
+        assert!(ws_host.service.provider_info("deepseek").is_some());
+
+        // EnsureProviderAccount also refreshes provider_cache.
+        ws_host
+            .service
+            .store
+            .delete("local", PROVIDER_CACHE_KIND, "deepseek")
+            .unwrap();
+        ws_client
+            .ensure_provider_account(pb::ProviderRef {
+                id: "deepseek".into(),
+            })
+            .await
+            .unwrap();
+        assert!(ws_host.service.provider_info("deepseek").is_some());
+
+        // Runtime DeleteProvider immediately removes metadata from workspace cache.
+        ws_client
+            .delete_provider(pb::DeleteProviderRequest {
+                id: "deepseek".into(),
+                cascade_accounts: true,
+            })
+            .await
+            .unwrap();
+        assert!(ws_host.service.provider_info("deepseek").is_none());
+
+        ws_client.close().await.unwrap();
+        prov_client.close().await.unwrap();
+        ws_host.shutdown();
+        provider_host.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_api_spawn_agent_over_relay_uses_native_tools_no_leases_and_no_close_stall() {
+        use crate::core::auth::CallerIdentity;
+        use axum::{
+            body::Body, extract::State, http::StatusCode, response::Response, routing::post, Router,
+        };
+
+        // Mock OpenAI-compatible SSE server recording every request payload.
+        let captured = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let active_subagent_calls = Arc::new(AtomicUsize::new(0));
+        let max_concurrent_subagent_calls = Arc::new(AtomicUsize::new(0));
+
+        #[derive(Clone)]
+        struct MockState {
+            captured: Arc<Mutex<Vec<serde_json::Value>>>,
+            active: Arc<AtomicUsize>,
+            peak: Arc<AtomicUsize>,
+        }
+
+        fn make_sse(chunks: Vec<serde_json::Value>) -> Response {
+            let mut body = String::new();
+            for chunk in chunks {
+                body.push_str("data: ");
+                body.push_str(&chunk.to_string());
+                body.push_str("\n\n");
+            }
+            body.push_str("data: [DONE]\n\n");
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(Body::from(body))
+                .unwrap()
+        }
+
+        async fn chat_completions(
+            State(state): State<MockState>,
+            body: axum::body::Bytes,
+        ) -> Response {
+            let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            state.captured.lock().unwrap().push(req.clone());
+
+            let has_spawn_tool = req
+                .get("tools")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| {
+                    arr.iter().any(|t| {
+                        t.pointer("/function/name").and_then(|n| n.as_str()) == Some("spawn_agent")
+                    })
+                });
+            let msgs = req
+                .get("messages")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let has_tool_result = msgs
+                .iter()
+                .any(|m| m.get("role").and_then(|r| r.as_str()) == Some("tool"));
+
+            if has_spawn_tool {
+                if !has_tool_result {
+                    // Parent step 1: fan out 3 parallel read-only explore subagents.
+                    return make_sse(vec![
+                        json!({
+                            "model": "deepseek-chat",
+                            "choices": [{"index": 0, "delta": {"tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_parent_w1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "spawn_agent",
+                                        "arguments": json!({
+                                            "mode": "explore",
+                                            "label": "FastWorker",
+                                            "task": "worker-fast inspect target.txt"
+                                        }).to_string()
+                                    }
+                                },
+                                {
+                                    "index": 1,
+                                    "id": "call_parent_w2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "spawn_agent",
+                                        "arguments": json!({
+                                            "mode": "explore",
+                                            "label": "SlowWorkerA",
+                                            "task": "worker-slow-a inspect target.txt"
+                                        }).to_string()
+                                    }
+                                },
+                                {
+                                    "index": 2,
+                                    "id": "call_parent_w3",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "spawn_agent",
+                                        "arguments": json!({
+                                            "mode": "explore",
+                                            "label": "SlowWorkerB",
+                                            "task": "worker-slow-b inspect target.txt"
+                                        }).to_string()
+                                    }
+                                }
+                            ]}}]
+                        }),
+                        json!({
+                            "model": "deepseek-chat",
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+                        }),
+                    ]);
+                }
+                return make_sse(vec![json!({
+                    "model": "deepseek-chat",
+                    "choices": [{"index": 0, "delta": {"content": "Parent synthesized all 3 explore workers."}, "finish_reason": "stop"}]
+                })]);
+            }
+
+            // Subagent call: track real concurrency & let fast worker finish/close while slow ones run.
+            let prev = state.active.fetch_add(1, Ordering::SeqCst);
+            let now_active = prev + 1;
+            let mut cur_peak = state.peak.load(Ordering::SeqCst);
+            while now_active > cur_peak {
+                match state.peak.compare_exchange(
+                    cur_peak,
+                    now_active,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => break,
+                    Err(p) => cur_peak = p,
+                }
+            }
+            let prompt_text = msgs
+                .iter()
+                .map(|m| m.to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if prompt_text.contains("worker-slow") {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            state.active.fetch_sub(1, Ordering::SeqCst);
+
+            if !has_tool_result {
+                let call_id = if prompt_text.contains("worker-fast") {
+                    "call_sub_fast"
+                } else if prompt_text.contains("worker-slow-a") {
+                    "call_sub_slow_a"
+                } else {
+                    "call_sub_slow_b"
+                };
+                make_sse(vec![
+                    json!({
+                        "model": "deepseek-chat",
+                        "choices": [{"index": 0, "delta": {"tool_calls": [{
+                            "index": 0,
+                            "id": call_id,
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": "{\"path\":\"target.txt\"}"
+                            }
+                        }]}}]
+                    }),
+                    json!({
+                        "model": "deepseek-chat",
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+                    }),
+                ])
+            } else {
+                make_sse(vec![json!({
+                    "model": "deepseek-chat",
+                    "choices": [{"index": 0, "delta": {"content": "Subagent verified NATIVE_RELAY_OK."}, "finish_reason": "stop"}]
+                })])
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/v1");
+        let app = Router::new()
+            .route("/v1/chat/completions", post(chat_completions))
+            .with_state(MockState {
+                captured: Arc::clone(&captured),
+                active: Arc::clone(&active_subagent_calls),
+                peak: Arc::clone(&max_concurrent_subagent_calls),
+            });
+        let mock_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let prov_dir = tempfile::tempdir().unwrap();
+        let prov_empty_dir = prov_dir.path().join("providers");
+        let provider_host = super::super::host::Host::provider_with_providers_dir(
+            prov_dir.path(),
+            Some(&prov_empty_dir),
+        )
+        .unwrap();
+        let prov_client = RpcClient::embedded(
+            Arc::clone(&provider_host),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        prov_client
+            .upsert_provider(pb::UpsertProviderRequest {
+                provider: Some(pb::ProviderSpec {
+                    id: "deepseek".into(),
+                    name: "DeepSeek".into(),
+                    version: "v1".into(),
+                    default_model: Some("deepseek-chat".into()),
+                    capabilities: Some(pb::ProviderCapabilities {
+                        native_tools: true,
+                        streaming: true,
+                        ..Default::default()
+                    }),
+                    config: Some(pb::provider_spec::Config::OpenaiCompat(
+                        pb::OpenAiCompatConfig {
+                            base_url,
+                            preset: Some("deepseek".into()),
+                            auth_mode: pb::AuthMode::ApiKey as i32,
+                            context_window: Some(128_000),
+                            first_byte_timeout_secs: Some(45),
+                            ..Default::default()
+                        },
+                    )),
+                }),
+                ensure_default_account: true,
+                initial_credentials: Some(pb::AccountCredentials {
+                    api_key: Some("sk-e2e-test".into()),
+                    ..Default::default()
+                }),
+                set_active: true,
+            })
+            .await
+            .unwrap();
+
+        let ws_dir = tempfile::tempdir().unwrap();
+        let ws_host = workspace_with_provider(
+            ws_dir.path(),
+            super::super::client::Connection::Local,
+            Some(Arc::clone(&provider_host)),
+        )
+        .await
+        .unwrap();
+
+        let project_dir = tempfile::tempdir().unwrap();
+        std::fs::write(project_dir.path().join("target.txt"), "NATIVE_RELAY_OK\n").unwrap();
+
+        let ws = ws_host
+            .core
+            .create_workspace(
+                &CallerIdentity::LocalOwner,
+                pb::CreateWorkspaceRequest {
+                    name: "relay-e2e".into(),
+                    root_path: Some(project_dir.path().to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let session = ws_host
+            .core
+            .create_session(
+                &CallerIdentity::LocalOwner,
+                pb::CreateSessionRequest {
+                    workspace_id: ws.id.clone(),
+                    title: Some("Parallel Native Subagents".into()),
+                    profile_id: Some("coding".into()),
+                    model: Some(pb::ModelSelection {
+                        account_id: "deepseek".into(),
+                        model: Some("deepseek-chat".into()),
+                        thinking: None,
+                    }),
+                    isolation: pb::SessionIsolation::SharedDir as i32,
+                    policy_override: None,
+                    temporary: false,
+                },
+            )
+            .unwrap();
+
+        let resp = ws_host
+            .core
+            .orchestrator
+            .send_input(
+                pb::SendInputRequest {
+                    session_id: session.id.clone(),
+                    idempotency_key: "e2e-parallel-native".into(),
+                    origin: None,
+                    parts: vec![pb::ContentPart {
+                        kind: Some(pb::content_part::Kind::Text(
+                            "Run 3 explore workers in parallel on target.txt".into(),
+                        )),
+                    }],
+                    busy_policy: pb::BusyPolicy::Reject as i32,
+                    model_override: None,
+                },
+                "user_input",
+            )
+            .unwrap();
+
+        let mut sub = ws_host
+            .core
+            .session_bus
+            .subscribe(pb::SubscribeSessionRequest {
+                session_id: session.id.clone(),
+                start_from: Some(pb::subscribe_session_request::StartFrom::AfterSeq(resp.seq)),
+                include_ephemeral: false,
+                run_id: resp.run_id.clone(),
+            })
+            .unwrap();
+
+        let completed = tokio::time::timeout(Duration::from_secs(15), async {
+            while let Some(Ok(ev)) = sub.recv().await {
+                if let Some(pb::session_event::Payload::RunChanged(r)) = ev.payload {
+                    if r.state == pb::RunState::Completed as i32 {
+                        return true;
+                    }
+                    if r.state == pb::RunState::Failed as i32 {
+                        panic!("run failed unexpectedly: {:?}", r.error);
+                    }
+                }
+            }
+            false
+        })
+        .await
+        .expect("parallel API spawn_agent run timed out");
+        assert!(completed);
+
+        // Verify ALL HTTP requests (parent + 3 subagents, step 1 & step 2 = 8 total).
+        let reqs = captured.lock().unwrap().clone();
+        assert_eq!(
+            reqs.len(),
+            8,
+            "expected 2 parent + 6 subagent HTTP requests"
+        );
+        let mut tool_result_requests = 0usize;
+        for (idx, req) in reqs.iter().enumerate() {
+            let tools = req
+                .get("tools")
+                .and_then(|v| v.as_array())
+                .expect("every API request must carry tools array");
+            assert!(!tools.is_empty(), "request #{idx} had empty tools");
+            assert_eq!(
+                req.get("tool_choice").and_then(|v| v.as_str()),
+                Some("auto"),
+                "request #{idx} must set tool_choice=auto"
+            );
+            let msgs = req
+                .get("messages")
+                .and_then(|v| v.as_array())
+                .expect("messages array");
+            assert_eq!(
+                msgs[0].get("role").and_then(|v| v.as_str()),
+                Some("system"),
+                "request #{idx} must start with role=system"
+            );
+            if msgs
+                .iter()
+                .any(|m| m.get("role").and_then(|v| v.as_str()) == Some("tool"))
+            {
+                tool_result_requests += 1;
+            }
+        }
+        // 1 parent step-2 + 3 subagent step-2 requests must contain structured role=tool results.
+        assert_eq!(tool_result_requests, 4);
+        assert!(
+            max_concurrent_subagent_calls.load(Ordering::SeqCst) >= 2,
+            "expected explore subagents to run in parallel over Relay"
+        );
+
+        // Verify API subagents NEVER emitted HoldProviderSessions TabPool leases.
+        assert!(
+            ws_host
+                .workspace_state()
+                .unwrap()
+                .session_leases
+                .current_remote_ids()
+                .is_empty(),
+            "API sessions must never register workspace session leases"
+        );
+        for ps in provider_host
+            .service
+            .store
+            .list::<Session>("local", "session")
+            .unwrap()
+        {
+            assert!(
+                !provider_host.service.tab_pool.is_session_leased(&ps.id),
+                "API session {} must not be leased in Provider Host TabPool",
+                ps.id
+            );
+        }
+
+        ws_host.shutdown();
+        prov_client.close().await.unwrap();
+        provider_host.shutdown();
+        mock_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn relay_api_multiturn_session_does_not_duplicate_history_or_system_prompt() {
+        use crate::core::auth::CallerIdentity;
+        use axum::{
+            extract::State, http::header, response::IntoResponse, routing::post, Json, Router,
+        };
+        use std::sync::Mutex;
+
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+
+        fn make_sse(chunks: Vec<serde_json::Value>) -> impl IntoResponse {
+            let mut body = String::new();
+            for chunk in chunks {
+                body.push_str(&format!("data: {chunk}\n\n"));
+            }
+            body.push_str("data: [DONE]\n\n");
+            ([(header::CONTENT_TYPE, "text/event-stream")], body)
+        }
+
+        async fn chat_completions(
+            State(captured): State<Arc<Mutex<Vec<serde_json::Value>>>>,
+            Json(body): Json<serde_json::Value>,
+        ) -> impl IntoResponse {
+            captured.lock().unwrap().push(body.clone());
+            let msgs = body
+                .get("messages")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let has_tool_result = msgs
+                .iter()
+                .any(|m| m.get("role").and_then(|v| v.as_str()) == Some("tool"));
+            let last_user_text = msgs
+                .iter()
+                .rev()
+                .find(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
+                .and_then(|m| m.get("content"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+
+            if last_user_text.contains("turn 2") {
+                make_sse(vec![json!({
+                    "model": "deepseek-chat",
+                    "choices": [{"index": 0, "delta": {"content": "Turn 2 confirms ALPHA_MULTITURN."}, "finish_reason": "stop"}]
+                })])
+            } else if !has_tool_result {
+                make_sse(vec![
+                    json!({
+                        "model": "deepseek-chat",
+                        "choices": [{"index": 0, "delta": {"tool_calls": [{
+                            "index": 0,
+                            "id": "call_t1_read",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": "{\"path\":\"target.txt\"}"
+                            }
+                        }]}}]
+                    }),
+                    json!({
+                        "model": "deepseek-chat",
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+                    }),
+                ])
+            } else {
+                make_sse(vec![json!({
+                    "model": "deepseek-chat",
+                    "choices": [{"index": 0, "delta": {"content": "Turn 1 found ALPHA_MULTITURN."}, "finish_reason": "stop"}]
+                })])
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/v1");
+        let app = Router::new()
+            .route("/v1/chat/completions", post(chat_completions))
+            .with_state(Arc::clone(&captured));
+        let mock_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let prov_dir = tempfile::tempdir().unwrap();
+        let prov_empty_dir = prov_dir.path().join("providers");
+        let provider_host = super::super::host::Host::provider_with_providers_dir(
+            prov_dir.path(),
+            Some(&prov_empty_dir),
+        )
+        .unwrap();
+        let prov_client = RpcClient::embedded(
+            Arc::clone(&provider_host),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        prov_client
+            .upsert_provider(pb::UpsertProviderRequest {
+                provider: Some(pb::ProviderSpec {
+                    id: "deepseek".into(),
+                    name: "DeepSeek".into(),
+                    version: "v1".into(),
+                    default_model: Some("deepseek-chat".into()),
+                    capabilities: Some(pb::ProviderCapabilities {
+                        native_tools: true,
+                        streaming: true,
+                        ..Default::default()
+                    }),
+                    config: Some(pb::provider_spec::Config::OpenaiCompat(
+                        pb::OpenAiCompatConfig {
+                            base_url,
+                            preset: Some("deepseek".into()),
+                            auth_mode: pb::AuthMode::ApiKey as i32,
+                            context_window: Some(128_000),
+                            ..Default::default()
+                        },
+                    )),
+                }),
+                ensure_default_account: true,
+                initial_credentials: Some(pb::AccountCredentials {
+                    api_key: Some("sk-multiturn-test".into()),
+                    ..Default::default()
+                }),
+                set_active: true,
+            })
+            .await
+            .unwrap();
+
+        let ws_dir = tempfile::tempdir().unwrap();
+        let ws_host = workspace_with_provider(
+            ws_dir.path(),
+            super::super::client::Connection::Local,
+            Some(Arc::clone(&provider_host)),
+        )
+        .await
+        .unwrap();
+
+        let project_dir = tempfile::tempdir().unwrap();
+        std::fs::write(project_dir.path().join("target.txt"), "ALPHA_MULTITURN\n").unwrap();
+
+        let ws = ws_host
+            .core
+            .create_workspace(
+                &CallerIdentity::LocalOwner,
+                pb::CreateWorkspaceRequest {
+                    name: "multiturn-e2e".into(),
+                    root_path: Some(project_dir.path().to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let session = ws_host
+            .core
+            .create_session(
+                &CallerIdentity::LocalOwner,
+                pb::CreateSessionRequest {
+                    workspace_id: ws.id.clone(),
+                    title: Some("API Multi-Turn".into()),
+                    profile_id: Some("coding".into()),
+                    model: Some(pb::ModelSelection {
+                        account_id: "deepseek".into(),
+                        model: Some("deepseek-chat".into()),
+                        thinking: None,
+                    }),
+                    isolation: pb::SessionIsolation::SharedDir as i32,
+                    policy_override: None,
+                    temporary: false,
+                },
+            )
+            .unwrap();
+
+        async fn run_user_turn(
+            ws_host: &Arc<super::super::host::Host>,
+            session_id: &str,
+            key: &str,
+            text: &str,
+        ) {
+            let resp = ws_host
+                .core
+                .orchestrator
+                .send_input(
+                    pb::SendInputRequest {
+                        session_id: session_id.to_owned(),
+                        idempotency_key: key.to_owned(),
+                        origin: None,
+                        parts: vec![pb::ContentPart {
+                            kind: Some(pb::content_part::Kind::Text(text.to_owned())),
+                        }],
+                        busy_policy: pb::BusyPolicy::Reject as i32,
+                        model_override: None,
+                    },
+                    "user_input",
+                )
+                .unwrap();
+            let mut sub = ws_host
+                .core
+                .session_bus
+                .subscribe(pb::SubscribeSessionRequest {
+                    session_id: session_id.to_owned(),
+                    start_from: Some(pb::subscribe_session_request::StartFrom::AfterSeq(resp.seq)),
+                    include_ephemeral: false,
+                    run_id: resp.run_id.clone(),
+                })
+                .unwrap();
+            let ok = tokio::time::timeout(Duration::from_secs(15), async {
+                while let Some(Ok(ev)) = sub.recv().await {
+                    if let Some(pb::session_event::Payload::RunChanged(r)) = ev.payload {
+                        if r.state == pb::RunState::Completed as i32 {
+                            return true;
+                        }
+                        if r.state == pb::RunState::Failed as i32 {
+                            panic!("turn '{key}' failed unexpectedly: {:?}", r.error);
+                        }
+                    }
+                }
+                false
+            })
+            .await
+            .expect("multi-turn run timed out");
+            assert!(ok, "turn '{key}' did not complete");
+        }
+
+        // Turn 1: triggers native read_file tool call + final reply.
+        run_user_turn(
+            &ws_host,
+            &session.id,
+            "multiturn-1",
+            "Inspect target.txt for turn 1",
+        )
+        .await;
+
+        // API sessions must NOT bind a cross-turn provider_session_id in Core DB.
+        assert_eq!(
+            ws_host
+                .service
+                .store
+                .get_session_provider_session_id(&session.id)
+                .unwrap(),
+            None,
+            "API sessions must not persist cross-turn provider_session_id"
+        );
+
+        // Turn 2: follow-up turn on the same Volvox session.
+        run_user_turn(
+            &ws_host,
+            &session.id,
+            "multiturn-2",
+            "What token did you find in turn 2?",
+        )
+        .await;
+
+        let reqs = captured.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 3, "expected 2 Turn-1 steps + 1 Turn-2 step");
+
+        let roles_of = |req: &serde_json::Value| -> Vec<String> {
+            req["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["role"].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        // Turn 1 Step 1: [system, user]
+        assert_eq!(roles_of(&reqs[0]), vec!["system", "user"]);
+        // Turn 1 Step 2 (intra-run session reuse): [system, user, assistant(tool_calls), tool]
+        assert_eq!(
+            roles_of(&reqs[1]),
+            vec!["system", "user", "assistant", "tool"]
+        );
+        // Turn 2 Step 1: exactly ONE system prompt + Turn 1 [user, assistant] + Turn 2 [user].
+        assert_eq!(
+            roles_of(&reqs[2]),
+            vec!["system", "user", "assistant", "user"],
+            "Turn 2 must not duplicate system prompt or prior turns: {}",
+            reqs[2]["messages"]
+        );
+        let turn2_msgs = reqs[2]["messages"].as_array().unwrap();
+        assert!(turn2_msgs[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Inspect target.txt for turn 1"));
+        assert!(turn2_msgs[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Turn 1 found ALPHA_MULTITURN."));
+        assert!(turn2_msgs[3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("What token did you find in turn 2?"));
+
+        ws_host.shutdown();
+        prov_client.close().await.unwrap();
+        provider_host.shutdown();
+        mock_task.abort();
     }
 }

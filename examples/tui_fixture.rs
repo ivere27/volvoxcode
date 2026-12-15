@@ -24,6 +24,15 @@ type Reply<T> = std::result::Result<Response<T>, Status>;
 
 struct NoBrowser;
 impl Backend for NoBrowser {
+    fn provider_info(&self, provider_id: &str) -> Option<volvoxcode::provider::ProviderInfo> {
+        volvoxcode::provider::ProviderRegistry::with_builtins()
+            .resolve(provider_id)
+            .ok()
+            .map(|p| p.info())
+    }
+    fn list_providers(&self) -> Vec<volvoxcode::provider::ProviderInfo> {
+        volvoxcode::provider::ProviderRegistry::with_builtins().list()
+    }
     fn generate(
         &self,
         _: &Account,
@@ -905,10 +914,10 @@ async fn start(root: PathBuf) -> (Arc<Host>, String, tokio::task::JoinHandle<()>
         )
         .unwrap();
     store.set_active_account_id("default").unwrap();
-    let host = Host::with_service(
+    let host = Host::workspace_with_service(
         Service::new(store, Arc::new(NoBrowser)).unwrap(),
         None,
-        "workspace",
+        None,
         None,
     )
     .unwrap();

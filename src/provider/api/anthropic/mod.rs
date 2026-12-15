@@ -159,6 +159,7 @@ impl Provider for AnthropicApiProvider {
             warnings: env_key_warnings(self.auth_mode, self.default_api_key_env.as_deref()),
             inline_prompt_chars: super::super::DEFAULT_INLINE_PROMPT_CHARS,
             allow_anonymous: false,
+            first_byte_timeout_secs: Some(self.first_byte_timeout_secs),
         }
     }
 

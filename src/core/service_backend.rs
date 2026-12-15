@@ -12,7 +12,7 @@ use crate::{
         digest, Block, ErrorCode, Message, ProviderTransport, Role, SessionMode, SessionRetention,
         TurnRequest,
     },
-    provider::{ProviderInfo, ProviderRegistry},
+    provider::ProviderInfo,
     service::Service,
 };
 use std::sync::Arc;
@@ -79,16 +79,12 @@ pub trait ProviderSessionLeaseBridge: Send + Sync {
     fn release_ephemeral_lease(&self, lease_id: u64);
 }
 
-pub fn service_backend_factory(
-    service: Arc<Service>,
-    providers: Arc<ProviderRegistry>,
-) -> BackendFactory {
-    service_backend_factory_with_lease_bridge(service, providers, None)
+pub fn service_backend_factory(service: Arc<Service>) -> BackendFactory {
+    service_backend_factory_with_lease_bridge(service, None)
 }
 
 pub fn service_backend_factory_with_lease_bridge(
     service: Arc<Service>,
-    providers: Arc<ProviderRegistry>,
     lease_bridge: Option<Arc<dyn ProviderSessionLeaseBridge>>,
 ) -> BackendFactory {
     Arc::new(move |spec: &RunBackendSpec| {
@@ -109,11 +105,38 @@ pub fn service_backend_factory_with_lease_bridge(
             .as_ref()
             .and_then(|m| m.thinking.clone());
         let expected_mode = SessionMode::from_temporary(spec.temporary);
-        // One-shot subagents never read or mutate the parent Session's `provider_session_id`,
-        // whereas retained user sessions (both standard and `/temp`) reuse their remote session
-        // across turns for true multi-turn continuity.
+        let provider_info = service.provider_info_for_account(&account_id);
+        let is_api = provider_info
+            .as_ref()
+            .is_some_and(|info| info.transport == ProviderTransport::Api);
+        // One-shot subagents never read or mutate the parent Session's `provider_session_id`.
+        // Stateless API providers also start each user turn with a fresh run-scoped session
+        // (because `SessionOrchestrator::load_prior_history` is the cross-turn SSOT; reusing a
+        // prior API `Session` would concatenate `session.history + request.messages` and duplicate
+        // the system prompt and prior turns). Retained stateful Web sessions (both standard and
+        // `/temp`) reuse their remote session across turns for true multi-turn continuity.
         let provider_session_id = match spec.lifecycle {
             ProviderSessionLifecycle::OneShotSubagent => None,
+            ProviderSessionLifecycle::RetainForSession if is_api => {
+                // Switching a retained session from a stateful Web account onto an API account
+                // invalidates the stale Web binding so TabPool leases are released and a later
+                // switch back to Web rebuilds full context from `load_prior_history`.
+                if service
+                    .store
+                    .get_session_provider_session_id(&spec.session.id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    let _ = service
+                        .store
+                        .set_session_provider_session_id(&spec.session.id, None);
+                    if let Some(bridge) = &lease_bridge {
+                        bridge.on_retained_session_changed();
+                    }
+                }
+                None
+            }
             ProviderSessionLifecycle::RetainForSession => resolvable_provider_session_id(
                 &service.store,
                 &spec.session.id,
@@ -121,15 +144,10 @@ pub fn service_backend_factory_with_lease_bridge(
                 expected_mode,
             ),
         };
-        let provider_info = service
-            .store
-            .get::<crate::domain::Account>("local", "account", &account_id)
-            .ok()
-            .and_then(|acc| providers.resolve(&acc.provider).ok())
-            .map(|p| p.info());
-        let native_tools = provider_info.as_ref().is_some_and(|info| {
-            info.transport == ProviderTransport::Api && info.capabilities.native_tools
-        });
+        let native_tools = is_api
+            && provider_info
+                .as_ref()
+                .is_some_and(|info| info.capabilities.native_tools);
 
         let mut backend = ServiceAgentBackend {
             service: Arc::clone(&service),
@@ -182,24 +200,35 @@ struct ServiceAgentBackend {
 impl Drop for ServiceAgentBackend {
     fn drop(&mut self) {
         self.release_ephemeral_leases();
-        if self.lifecycle == ProviderSessionLifecycle::OneShotSubagent {
-            if let Some(sid) = self.provider_session_id.take() {
-                let service = Arc::clone(&self.service);
-                if let Some(rt) = self
-                    .runtime
-                    .clone()
-                    .or_else(|| tokio::runtime::Handle::try_current().ok())
-                {
-                    rt.spawn(async move {
-                        let _ = service.close_session(&sid).await;
-                    });
-                }
-            }
-        }
+        self.close_ephemeral_provider_session();
     }
 }
 
 impl ServiceAgentBackend {
+    fn is_api_transport(&self) -> bool {
+        self.provider_info
+            .as_ref()
+            .is_some_and(|p| p.transport == ProviderTransport::Api)
+    }
+
+    fn close_ephemeral_provider_session(&mut self) {
+        if self.lifecycle != ProviderSessionLifecycle::OneShotSubagent && !self.is_api_transport() {
+            return;
+        }
+        if let Some(sid) = self.provider_session_id.take() {
+            let service = Arc::clone(&self.service);
+            if let Some(rt) = self
+                .runtime
+                .clone()
+                .or_else(|| tokio::runtime::Handle::try_current().ok())
+            {
+                rt.spawn(async move {
+                    let _ = service.close_session(&sid).await;
+                });
+            }
+        }
+    }
+
     /// Holds an in-flight lease on the current `provider_session_id` in both the local
     /// `TabPool` (for direct/standalone `Service`) and the workspace `ProviderSessionLeaseBridge`
     /// (for 2-hop propagation to a remote Provider Host `TabPool`).
@@ -208,6 +237,9 @@ impl ServiceAgentBackend {
     /// while executing local tools between steps instead of being evicted under `worker_tabs`
     /// contention or reaped after 30s.
     fn sync_ephemeral_lease(&mut self) {
+        if self.is_api_transport() {
+            return;
+        }
         let sid = self
             .provider_session_id
             .as_deref()
@@ -468,9 +500,11 @@ impl AgentBackend for ServiceAgentBackend {
         Ok(())
     }
     fn reset_session(&mut self) -> Result<(), String> {
+        self.close_ephemeral_provider_session();
         self.provider_session_id = None;
         self.sync_ephemeral_lease();
-        if self.lifecycle == ProviderSessionLifecycle::RetainForSession {
+        if self.lifecycle == ProviderSessionLifecycle::RetainForSession && !self.is_api_transport()
+        {
             let _ = self
                 .service
                 .store
@@ -530,7 +564,11 @@ impl AgentBackend for ServiceAgentBackend {
         let mut turn_req = TurnRequest {
             account_id: self.account_id.clone(),
             session_id: self.provider_session_id.clone(),
-            mode: SessionMode::from_temporary(self.temporary),
+            mode: if self.is_api_transport() {
+                SessionMode::Temporary
+            } else {
+                SessionMode::from_temporary(self.temporary)
+            },
             retention: SessionRetention::Retain,
             // Retained TUI sessions track `provider_session_id` explicitly in Core DB.
             // Never set `reuse_scope` here so the HTTP `/v1` prefix-cache 2-session cap
@@ -588,23 +626,44 @@ impl AgentBackend for ServiceAgentBackend {
                 return Err("cancelled".into());
             }
             sub.mark_seen();
-            let events = self
-                .service
-                .store
-                .events(&turn_id, after_seq)
-                .map_err(|e| e.message)?;
-            for ev in events {
-                after_seq = ev.sequence;
-                self.forward_event(req.step.max(1), &ev, &mut emitted, on_chunk);
+            loop {
+                let events = self
+                    .service
+                    .read_events(&turn_id, after_seq)
+                    .map_err(|e| e.message)?;
+                let count = events.len();
+                for ev in events {
+                    after_seq = ev.sequence;
+                    self.forward_event(req.step.max(1), &ev, &mut emitted, on_chunk);
+                }
+                if count < 256 {
+                    break;
+                }
+            }
+
+            if self.service.is_run_active_fast(&turn_id) == Some(true) {
+                let cancel = self.cancel.clone();
+                rt.block_on(async {
+                    tokio::select! {
+                        _ = cancel.cancelled() => {}
+                        _ = sub.wait() => {}
+                    }
+                });
+                continue;
             }
 
             let run = self.service.snapshot(&turn_id).map_err(|e| e.message)?;
             match run.state.as_str() {
                 "completed" => {
                     // Drain any final events written right before completion.
-                    if let Ok(tail) = self.service.store.events(&turn_id, after_seq) {
+                    while let Ok(tail) = self.service.read_events(&turn_id, after_seq) {
+                        let count = tail.len();
                         for ev in tail {
+                            after_seq = ev.sequence;
                             self.forward_event(req.step.max(1), &ev, &mut emitted, on_chunk);
+                        }
+                        if count < 256 {
+                            break;
                         }
                     }
                     let result = run
@@ -616,7 +675,9 @@ impl AgentBackend for ServiceAgentBackend {
                     if !result.session_id.is_empty() {
                         self.provider_session_id = Some(result.session_id.clone());
                         self.sync_ephemeral_lease();
-                        if self.lifecycle == ProviderSessionLifecycle::RetainForSession {
+                        if self.lifecycle == ProviderSessionLifecycle::RetainForSession
+                            && !self.is_api_transport()
+                        {
                             let _ = self.service.store.set_session_provider_session_id(
                                 &self.session_id,
                                 Some(&result.session_id),
@@ -673,5 +734,311 @@ impl AgentBackend for ServiceAgentBackend {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        domain::{Account, AuthMode, Session, TurnResult},
+        provider::ProviderCapabilities,
+        rpc::pb,
+        service::{Backend, Emit},
+        store::Store,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ApiStubBackend;
+    impl Backend for ApiStubBackend {
+        fn provider_info(&self, provider_id: &str) -> Option<ProviderInfo> {
+            (provider_id == "deepseek").then(|| ProviderInfo {
+                id: "deepseek".into(),
+                name: "DeepSeek".into(),
+                version: "v1".into(),
+                transport: ProviderTransport::Api,
+                kind: "openai_compat".into(),
+                source: "runtime".into(),
+                endpoint: None,
+                default_model: "deepseek-chat".into(),
+                capabilities: ProviderCapabilities {
+                    native_tools: true,
+                    ..Default::default()
+                },
+                auth_mode: AuthMode::ApiKey,
+                preset: Some("deepseek".into()),
+                context_window: Some(128_000),
+                warnings: Vec::new(),
+                inline_prompt_chars: crate::provider::DEFAULT_INLINE_PROMPT_CHARS,
+                allow_anonymous: false,
+                first_byte_timeout_secs: Some(45),
+            })
+        }
+        fn generate(
+            &self,
+            _: &Account,
+            _: &mut Session,
+            _: &TurnRequest,
+            _: CancelToken,
+            _: Emit<'_>,
+        ) -> crate::domain::Result<TurnResult> {
+            unreachable!()
+        }
+        fn close(&self, _: &Account, _: &Session) -> crate::domain::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct CountingLeaseBridge {
+        retained_changes: AtomicUsize,
+    }
+    impl ProviderSessionLeaseBridge for CountingLeaseBridge {
+        fn on_retained_session_changed(&self) {
+            self.retained_changes.fetch_add(1, Ordering::SeqCst);
+        }
+        fn register_ephemeral_lease(&self) -> u64 {
+            1
+        }
+        fn set_ephemeral_lease(&self, _lease_id: u64, _local_provider_session_id: Option<String>) {}
+        fn release_ephemeral_lease(&self, _lease_id: u64) {}
+    }
+
+    #[test]
+    fn switching_retained_session_from_web_to_api_clears_stale_web_binding_and_notifies_leases() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .put(
+                "local",
+                "account",
+                "deepseek",
+                &Account {
+                    id: "deepseek".into(),
+                    provider: "deepseek".into(),
+                    state: "ready".into(),
+                    identity: None,
+                    label: None,
+                    browser: None,
+                    api_key_env: None,
+                    user_field: None,
+                    header_names: Vec::new(),
+                    credentials_configured: true,
+                },
+            )
+            .unwrap();
+
+        let ws = store
+            .create_workspace(pb::CreateWorkspaceRequest {
+                name: "switch-ws".into(),
+                root_path: Some(dir.path().to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        let session = store
+            .create_session(
+                pb::CreateSessionRequest {
+                    workspace_id: ws.id.clone(),
+                    title: Some("web-to-api".into()),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .set_session_provider_session_id(&session.id, Some("web-ps-1"))
+            .unwrap();
+        store
+            .set_session_prompt_digest(&session.id, Some("digest-web-1"))
+            .unwrap();
+
+        let service = Service::new(store.clone(), Arc::new(ApiStubBackend)).unwrap();
+        let bridge = Arc::new(CountingLeaseBridge {
+            retained_changes: AtomicUsize::new(0),
+        });
+        let factory = service_backend_factory_with_lease_bridge(
+            service,
+            Some(Arc::clone(&bridge) as Arc<dyn ProviderSessionLeaseBridge>),
+        );
+
+        let make_spec = |lifecycle: ProviderSessionLifecycle| RunBackendSpec {
+            workspace: ws.clone(),
+            session: session.clone(),
+            profile: pb::AgentProfile {
+                id: "coding".into(),
+                ..Default::default()
+            },
+            model_selection: Some(pb::ModelSelection {
+                account_id: "deepseek".into(),
+                model: Some("deepseek-chat".into()),
+                thinking: None,
+            }),
+            temporary: false,
+            lifecycle,
+        };
+
+        // 1. OneShotSubagent on an API account must NOT disturb the parent session's Web binding.
+        let _sub = factory(&make_spec(ProviderSessionLifecycle::OneShotSubagent)).unwrap();
+        assert_eq!(
+            store
+                .get_session_provider_session_id(&session.id)
+                .unwrap()
+                .as_deref(),
+            Some("web-ps-1")
+        );
+        assert_eq!(bridge.retained_changes.load(Ordering::SeqCst), 0);
+
+        // 2. Switching the retained session to an API account clears stale Web binding & digest
+        //    and triggers lease recomputation once.
+        let mut retained = factory(&make_spec(ProviderSessionLifecycle::RetainForSession)).unwrap();
+        assert!(retained.supports_native_tools());
+        assert_eq!(
+            store.get_session_provider_session_id(&session.id).unwrap(),
+            None
+        );
+        assert_eq!(store.get_session_prompt_digest(&session.id).unwrap(), None);
+        assert_eq!(bridge.retained_changes.load(Ordering::SeqCst), 1);
+
+        // 3. Subsequent API turns on the already-cleared session must not trigger redundant lease recomputes.
+        let _retained2 = factory(&make_spec(ProviderSessionLifecycle::RetainForSession)).unwrap();
+        assert_eq!(bridge.retained_changes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn api_retained_turn_uses_temporary_mode_and_closes_provider_session_on_drop() {
+        use crate::domain::{SessionState, StepTiming};
+
+        struct RecordingApiBackend;
+        impl Backend for RecordingApiBackend {
+            fn provider_info(&self, provider_id: &str) -> Option<ProviderInfo> {
+                ApiStubBackend.provider_info(provider_id)
+            }
+            fn generate(
+                &self,
+                _: &Account,
+                session: &mut Session,
+                request: &TurnRequest,
+                _: CancelToken,
+                _: Emit<'_>,
+            ) -> crate::domain::Result<TurnResult> {
+                assert_eq!(
+                    request.mode,
+                    SessionMode::Temporary,
+                    "run-scoped API turns must use Temporary provider sessions"
+                );
+                session.remote_turns += 1;
+                Ok(TurnResult {
+                    session_id: session.id.clone(),
+                    text: "ok".into(),
+                    thoughts: vec![],
+                    timing: StepTiming::default(),
+                    tool_calls: vec![],
+                    artifacts: vec![],
+                    elapsed_ms: 1,
+                    model: Some("deepseek-chat".into()),
+                    finish_reason: Some("stop".into()),
+                    usage: None,
+                })
+            }
+            fn close(&self, _: &Account, _: &Session) -> crate::domain::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .put(
+                "local",
+                "account",
+                "deepseek",
+                &Account {
+                    id: "deepseek".into(),
+                    provider: "deepseek".into(),
+                    state: "ready".into(),
+                    identity: None,
+                    label: None,
+                    browser: None,
+                    api_key_env: None,
+                    user_field: None,
+                    header_names: Vec::new(),
+                    credentials_configured: true,
+                },
+            )
+            .unwrap();
+        let ws = store
+            .create_workspace(pb::CreateWorkspaceRequest {
+                name: "api-drop-ws".into(),
+                root_path: Some(dir.path().to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        let core_ses = store
+            .create_session(
+                pb::CreateSessionRequest {
+                    workspace_id: ws.id.clone(),
+                    title: Some("api-drop".into()),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .unwrap();
+
+        let service = Service::new(store.clone(), Arc::new(RecordingApiBackend)).unwrap();
+        let factory = service_backend_factory(service);
+        let spec = RunBackendSpec {
+            workspace: ws,
+            session: core_ses.clone(),
+            profile: pb::AgentProfile {
+                id: "coding".into(),
+                ..Default::default()
+            },
+            model_selection: Some(pb::ModelSelection {
+                account_id: "deepseek".into(),
+                model: Some("deepseek-chat".into()),
+                thinking: None,
+            }),
+            temporary: false,
+            lifecycle: ProviderSessionLifecycle::RetainForSession,
+        };
+
+        let store_for_blocking = store.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut backend = factory(&spec).unwrap();
+            let mut out = String::new();
+            let reply = backend
+                .ask_step("hello api", true, &mut |chunk| out.push_str(chunk))
+                .unwrap();
+            assert_eq!(reply, "ok");
+            assert_eq!(
+                store_for_blocking
+                    .get_session_provider_session_id(&core_ses.id)
+                    .unwrap(),
+                None
+            );
+            drop(backend);
+        })
+        .await
+        .unwrap();
+
+        // Wait briefly for Drop's spawned close_session task to complete.
+        let mut closed = false;
+        for _ in 0..40 {
+            let sessions = store.list::<Session>("local", "session").unwrap();
+            if sessions.len() == 1
+                && sessions[0].state == SessionState::Closed
+                && sessions[0].history.is_empty()
+            {
+                closed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            closed,
+            "dropping API ServiceAgentBackend must close its temporary provider session and clear history: {:?}",
+            store.list::<Session>("local", "session").unwrap()
+        );
     }
 }

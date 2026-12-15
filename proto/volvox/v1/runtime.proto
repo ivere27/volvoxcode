@@ -239,6 +239,10 @@ message CacheStats {
   uint64 pruned_thoughts = 15;
   uint32 thoughts_retention_days = 16;
   uint64 pruned_worktrees = 17;
+  uint64 pruned_provider_runs = 18;
+  uint64 compacted_provider_runs = 19;
+  uint64 pruned_provider_sessions = 20;
+  uint64 compacted_provider_sessions = 21;
 }
 
 message CacheStoreReport {
@@ -440,6 +444,7 @@ message ProviderInfo {
   repeated string warnings = 13;
   optional uint32 inline_prompt_chars = 14;
   bool allow_anonymous = 15;
+  optional uint64 first_byte_timeout_secs = 16;
 }
 
 message ProviderList {

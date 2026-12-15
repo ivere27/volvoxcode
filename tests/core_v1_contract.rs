@@ -530,7 +530,7 @@ async fn phase4_and_5_coalescer_cron_webhook_and_telegram_e2e() {
     let tmp2 = tempfile::tempdir().unwrap();
     let store2 = Store::open(tmp2.path()).unwrap();
     let service = Service::new(store2.clone(), Arc::new(WebBackend::new(store2))).unwrap();
-    let host = Host::with_service(service, None, "core", None).unwrap();
+    let host = Host::workspace_with_service(service, None, None, None).unwrap();
     let rpc = RpcClient::embedded(host, tokio::runtime::Handle::current()).unwrap();
 
     // Verify FFI RPC can list workspaces & create session
@@ -922,7 +922,7 @@ async fn phase7_rbac_hardening_runtime_thoughts_knowledge_and_bindings() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::open(tmp.path()).unwrap();
     let svc = Service::new(store.clone(), Arc::new(WebBackend::new(store.clone()))).unwrap();
-    let host = Host::with_service(svc, None, "test-rbac", None).unwrap();
+    let host = Host::workspace_with_service(svc, None, None, None).unwrap();
 
     let ws_a = host
         .core
@@ -2017,8 +2017,8 @@ async fn temp_session_retains_provider_session_for_multiturn_and_recovers_if_tab
     use volvoxcode::{
         core::{orchestrator::RuntimeToolBridges, service_backend::service_backend_factory},
         domain::{
-            Account, ProviderTransport, Session as ProviderSession, SessionMode, SessionRetention,
-            SessionState, TurnRequest, TurnResult,
+            Account, Session as ProviderSession, SessionMode, SessionRetention, SessionState,
+            TurnRequest, TurnResult,
         },
         provider::ProviderRegistry,
         secrets::SecretStore,
@@ -2039,8 +2039,11 @@ async fn temp_session_retains_provider_session_for_multiturn_and_recovers_if_tab
     }
 
     impl Backend for FakeWebBackend {
-        fn provider_transport(&self, _provider_id: &str) -> ProviderTransport {
-            ProviderTransport::Web
+        fn provider_info(&self, provider_id: &str) -> Option<volvoxcode::provider::ProviderInfo> {
+            ProviderRegistry::with_builtins()
+                .resolve(provider_id)
+                .ok()
+                .map(|p| p.info())
         }
 
         fn generate(
@@ -2132,11 +2135,9 @@ async fn temp_session_retains_provider_session_for_multiturn_and_recovers_if_tab
         closed_sessions: Arc::clone(&closed_sessions),
     });
     let service = Service::new(store.clone(), backend).unwrap();
-    let providers = ProviderRegistry::with_builtins();
-    let factory = service_backend_factory(Arc::clone(&service), Arc::clone(&providers));
+    let factory = service_backend_factory(Arc::clone(&service));
     let bridges = Arc::new(RuntimeToolBridges {
         service: Arc::clone(&service),
-        providers: Arc::clone(&providers),
         browser_control: Arc::new(volvoxcode::browser_control::BrowserControlRegistry::default()),
         secrets: SecretStore::for_home(dir.path()),
     });
@@ -2282,10 +2283,7 @@ async fn web_session_omits_system_prompt_when_digest_matches_and_resends_on_chan
     use std::time::Duration;
     use volvoxcode::{
         core::{orchestrator::RuntimeToolBridges, service_backend::service_backend_factory},
-        domain::{
-            Account, ProviderTransport, Session as ProviderSession, SessionState, TurnRequest,
-            TurnResult,
-        },
+        domain::{Account, Session as ProviderSession, SessionState, TurnRequest, TurnResult},
         provider::ProviderRegistry,
         secrets::SecretStore,
         service::{Backend, Emit, Service},
@@ -2303,8 +2301,11 @@ async fn web_session_omits_system_prompt_when_digest_matches_and_resends_on_chan
     }
 
     impl Backend for CapturingWebBackend {
-        fn provider_transport(&self, _provider_id: &str) -> ProviderTransport {
-            ProviderTransport::Web
+        fn provider_info(&self, provider_id: &str) -> Option<volvoxcode::provider::ProviderInfo> {
+            ProviderRegistry::with_builtins()
+                .resolve(provider_id)
+                .ok()
+                .map(|p| p.info())
         }
 
         fn generate(
@@ -2395,11 +2396,9 @@ async fn web_session_omits_system_prompt_when_digest_matches_and_resends_on_chan
         turns: Arc::clone(&turns),
     });
     let service = Service::new(store.clone(), backend).unwrap();
-    let providers = ProviderRegistry::with_builtins();
-    let factory = service_backend_factory(Arc::clone(&service), Arc::clone(&providers));
+    let factory = service_backend_factory(Arc::clone(&service));
     let bridges = Arc::new(RuntimeToolBridges {
         service: Arc::clone(&service),
-        providers: Arc::clone(&providers),
         browser_control: Arc::new(volvoxcode::browser_control::BrowserControlRegistry::default()),
         secrets: SecretStore::for_home(dir.path()),
     });
@@ -2566,7 +2565,7 @@ async fn session_service_get_timeline_item_lookup_not_found_and_permission_denie
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::open(tmp.path()).unwrap();
     let svc = Service::new(store.clone(), Arc::new(WebBackend::new(store.clone()))).unwrap();
-    let host = Host::with_service(svc, None, "test-hydrate", None).unwrap();
+    let host = Host::workspace_with_service(svc, None, None, None).unwrap();
 
     let ws_a = host
         .core
@@ -2798,7 +2797,7 @@ async fn spawn_agent_explore_with_service_backend_runs_without_tokio_context_pan
     use std::{sync::Mutex, time::Duration};
     use volvoxcode::{
         core::{orchestrator::RuntimeToolBridges, service_backend::service_backend_factory},
-        domain::{Account, ProviderTransport, Session as ProviderSession, TurnRequest, TurnResult},
+        domain::{Account, Session as ProviderSession, TurnRequest, TurnResult},
         provider::ProviderRegistry,
         secrets::SecretStore,
         service::{Backend, Emit, Service},
@@ -2812,8 +2811,11 @@ async fn spawn_agent_explore_with_service_backend_runs_without_tokio_context_pan
     }
 
     impl Backend for SubagentFlowBackend {
-        fn provider_transport(&self, _provider_id: &str) -> ProviderTransport {
-            ProviderTransport::Web
+        fn provider_info(&self, provider_id: &str) -> Option<volvoxcode::provider::ProviderInfo> {
+            ProviderRegistry::with_builtins()
+                .resolve(provider_id)
+                .ok()
+                .map(|p| p.info())
         }
 
         fn generate(
@@ -2908,11 +2910,9 @@ async fn spawn_agent_explore_with_service_backend_runs_without_tokio_context_pan
         closed_sessions: Arc::clone(&closed_sessions),
     });
     let service = Service::new(store.clone(), backend).unwrap();
-    let providers = ProviderRegistry::with_builtins();
-    let factory = service_backend_factory(Arc::clone(&service), Arc::clone(&providers));
+    let factory = service_backend_factory(Arc::clone(&service));
     let bridges = Arc::new(RuntimeToolBridges {
         service: Arc::clone(&service),
-        providers: Arc::clone(&providers),
         browser_control: Arc::new(volvoxcode::browser_control::BrowserControlRegistry::default()),
         secrets: SecretStore::for_home(dir.path()),
     });

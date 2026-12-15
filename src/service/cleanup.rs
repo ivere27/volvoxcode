@@ -1,6 +1,8 @@
 //! Durable, account-serialized cleanup of web conversations after local deletion.
 use super::Service;
-use crate::{domain::*, store::Store};
+use crate::domain::*;
+#[cfg(test)]
+use crate::store::Store;
 use serde::{Deserialize, Serialize};
 use std::{
     sync::{atomic::Ordering, Arc},
@@ -22,10 +24,23 @@ pub(crate) struct Job {
     pub error: String,
 }
 
+#[cfg(test)]
 pub(crate) fn status(store: &Store) -> Result<ChatCleanupSummary> {
+    summarize_jobs(store.list::<Job>("local", "chat_cleanup")?)
+}
+
+pub(crate) fn summarize_payloads(payloads: &[String]) -> Result<ChatCleanupSummary> {
+    let jobs = payloads
+        .iter()
+        .map(|raw| serde_json::from_str::<Job>(raw).map_err(ServiceError::storage))
+        .collect::<Result<Vec<_>>>()?;
+    summarize_jobs(jobs)
+}
+
+fn summarize_jobs(jobs: Vec<Job>) -> Result<ChatCleanupSummary> {
     let mut summary = ChatCleanupSummary::default();
     let mut latest = 0;
-    for job in store.list::<Job>("local", "chat_cleanup")? {
+    for job in jobs {
         match job.state.as_str() {
             "pending" => summary.pending += 1,
             "running" => summary.running += 1,
@@ -300,6 +315,7 @@ impl Service {
                 session.target_id = None;
             }
             session.state = SessionState::Deleted;
+            crate::service::clear_unneeded_session_history(&mut session);
             service.store.put("local", "session", &session.id, &session)
         })
         .await

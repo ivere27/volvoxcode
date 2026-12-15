@@ -31,6 +31,15 @@ struct Echo {
     cleared: Mutex<Vec<String>>,
 }
 impl Backend for Echo {
+    fn provider_info(&self, provider_id: &str) -> Option<volvoxcode::provider::ProviderInfo> {
+        volvoxcode::provider::ProviderRegistry::with_builtins()
+            .resolve(provider_id)
+            .ok()
+            .map(|p| p.info())
+    }
+    fn list_providers(&self) -> Vec<volvoxcode::provider::ProviderInfo> {
+        volvoxcode::provider::ProviderRegistry::with_builtins().list()
+    }
     fn delete_conversation(
         &self,
         account: &Account,
@@ -177,10 +186,9 @@ fn fixture(root: &Path) -> (Arc<Host>, Arc<Echo>) {
         deleted: Mutex::new(Vec::new()),
         cleared: Mutex::new(Vec::new()),
     });
-    let host = Host::with_service(
+    let host = Host::provider_with_service(
         Service::new(store, echo.clone()).unwrap(),
-        None,
-        "provider",
+        volvoxcode::provider::ProviderRegistry::with_builtins(),
         None,
     )
     .unwrap();
@@ -459,7 +467,7 @@ async fn web_usage_preserves_optional_values_across_projection_ffi_and_remote_ho
     let store = local.service.store.clone();
     let before = store.model_catalog("default").unwrap();
     let workspace =
-        Host::with_service(local.service.clone(), Some(remote), "workspace", None).unwrap();
+        Host::workspace_with_service(local.service.clone(), Some(remote), None, None).unwrap();
     let client = RpcClient::embedded(workspace.clone(), tokio::runtime::Handle::current()).unwrap();
     let value = volvoxcode::rpc::workspace_client::presentation(
         &client,
@@ -570,6 +578,7 @@ async fn web_usage_runs_concurrently_with_active_turn_while_blocking_login_and_c
                 context_window: None,
                 warnings: Vec::new(),
                 allow_anonymous: false,
+                first_byte_timeout_secs: None,
             }
         }
         fn as_web(&self) -> Option<&dyn WebProvider> {
@@ -664,14 +673,9 @@ async fn web_usage_runs_concurrently_with_active_turn_while_blocking_login_and_c
         deleted: Mutex::new(Vec::new()),
         cleared: Mutex::new(Vec::new()),
     });
-    let host = Host::with_service_and_providers(
-        Service::new(store.clone(), echo).unwrap(),
-        None,
-        "provider",
-        None,
-        providers,
-    )
-    .unwrap();
+    let host =
+        Host::provider_with_service(Service::new(store.clone(), echo).unwrap(), providers, None)
+            .unwrap();
     let client = RpcClient::embedded(host.clone(), tokio::runtime::Handle::current()).unwrap();
 
     // 1. Holding account_gate (simulating an ongoing conversation turn) must NOT block GetUsage.
@@ -755,7 +759,7 @@ async fn browser_fetch_relays_across_ffi_and_remote_host_and_enforces_account_ga
     let directory = tempfile::tempdir().unwrap();
     let (local, echo) = fixture(directory.path());
     let workspace =
-        Host::with_service(local.service.clone(), Some(remote), "workspace", None).unwrap();
+        Host::workspace_with_service(local.service.clone(), Some(remote), None, None).unwrap();
     let client = RpcClient::embedded(workspace.clone(), tokio::runtime::Handle::current()).unwrap();
 
     let ws_client =
@@ -862,7 +866,7 @@ async fn cache_rpc_previews_and_cleans_both_hosts_and_reports_partial_failure() 
         .await
         .unwrap();
     let workspace =
-        Host::with_service(local.service.clone(), Some(remote), "workspace", None).unwrap();
+        Host::workspace_with_service(local.service.clone(), Some(remote), None, None).unwrap();
     let client = RpcClient::embedded(workspace.clone(), tokio::runtime::Handle::current()).unwrap();
     let mut expired = Vec::new();
     for store in [&browser.service.store, &workspace.service.store] {
@@ -942,7 +946,8 @@ async fn cache_rpc_previews_and_cleans_both_hosts_and_reports_partial_failure() 
         .await
         .unwrap();
     let disconnected =
-        Host::with_service(local.service.clone(), Some(unauthorized), "workspace", None).unwrap();
+        Host::workspace_with_service(local.service.clone(), Some(unauthorized), None, None)
+            .unwrap();
     let bytes = disconnected
         .dispatch(
             "/volvox.v1.PlatformService/ManageCache",
@@ -983,10 +988,9 @@ async fn owned_host_automatically_cleans_expired_unreferenced_files_on_startup()
         .unwrap();
     image.created_at -= 8 * 86_400_000;
     store.put("default", "artifact", &image.id, &image).unwrap();
-    let host = Host::with_service(
+    let host = Host::provider_with_service(
         fixture.service.clone(),
-        None,
-        "provider",
+        volvoxcode::provider::ProviderRegistry::with_builtins(),
         Some(Host::lease(directory.path()).unwrap()),
     )
     .unwrap();
@@ -2079,10 +2083,10 @@ async fn separate_hosts_transfer_bytes_and_keep_session_identities_distinct() {
     // identities, including on startup with an old completed status.
     let observer_dir = tempfile::tempdir().unwrap();
     let (observer_base, _) = fixture(observer_dir.path());
-    let observer = Host::with_service(
+    let observer = Host::workspace_with_service(
         observer_base.service.clone(),
-        workspace.remote.clone(),
-        "workspace",
+        workspace.remote().cloned(),
+        None,
         None,
     )
     .unwrap();
@@ -2184,10 +2188,9 @@ async fn separate_hosts_transfer_bytes_and_keep_session_identities_distinct() {
 async fn static_module_unary_stream_and_cancellation_use_generated_api() {
     let directory = tempfile::tempdir().unwrap();
     let (fixture_host, echo) = fixture(directory.path());
-    let host = Host::with_service(
+    let host = Host::provider_with_service(
         fixture_host.service.clone(),
-        None,
-        "provider",
+        volvoxcode::provider::ProviderRegistry::with_builtins(),
         Some(Host::lease(directory.path()).unwrap()),
     )
     .unwrap();
@@ -2273,7 +2276,7 @@ async fn embedded_workspace_services_and_borrowed_clients_are_root_scoped() {
         let (browser, echo) = fixture(root);
         echo.events.store(0, std::sync::atomic::Ordering::Relaxed);
         let workspace =
-            Host::with_service(browser.service.clone(), None, "workspace", None).unwrap();
+            Host::workspace_with_service(browser.service.clone(), None, None, None).unwrap();
         let id = workspace.server_id.clone();
         let client = RpcClient::embedded(workspace, tokio::runtime::Handle::current()).unwrap();
         let info = client.get_info(pb::Empty {}).await.unwrap();

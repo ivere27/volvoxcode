@@ -24,6 +24,10 @@ enum Role {
     Assistant,
 }
 
+/// Footer appended to non-native observation turns instructing the model to emit a text JSON block.
+/// Stripped by [`Transcript::render_prior_context`] when resuming a non-native run on a native-tool backend.
+pub(crate) const TEXT_TOOL_NEXT_FOOTER: &str = "\n\nNext: output a ```json code block with {\"tool_calls\": [{\"tool\": \"<name>\", \"args\": {...}}]} or give your final answer:";
+
 /// Number of newest turns that are never touched by compaction.
 const KEEP_RECENT: usize = 2;
 
@@ -123,6 +127,36 @@ impl Transcript {
             out.push_str(&format!("\n\n{label}:\n{}", t.text));
         }
         out
+    }
+
+    /// Render a non-native transcript as prior context for a native-tool resume, stripping any
+    /// text-mode system preamble / `[TOOLS]` block before `[USER_TASK]` and trailing text-mode
+    /// JSON tool-call footers so the native model does not receive conflicting tool instructions.
+    pub fn render_prior_context(&self, budget_chars: usize) -> String {
+        let mut cleaned = self.clone();
+        if let Some(first) = cleaned.turns.first_mut() {
+            if let Some(task_idx) = first.text.find("[USER_TASK]\n") {
+                let mut stripped = String::new();
+                if let Some(prior_start) = first.text[..task_idx].find("[PRIOR_CONVERSATION]\n") {
+                    if let Some(prior_end_rel) =
+                        first.text[prior_start..task_idx].find("[/PRIOR_CONVERSATION]")
+                    {
+                        let end = prior_start + prior_end_rel + "[/PRIOR_CONVERSATION]".len();
+                        stripped.push_str(first.text[prior_start..end].trim());
+                        stripped.push_str("\n\n");
+                    }
+                }
+                stripped.push_str(first.text[task_idx..].trim());
+                first.text = stripped;
+            }
+        }
+        let footer_trimmed = TEXT_TOOL_NEXT_FOOTER.trim();
+        for turn in &mut cleaned.turns {
+            if let Some(stripped) = turn.text.trim_end().strip_suffix(footer_trimmed) {
+                turn.text = stripped.trim_end().to_owned();
+            }
+        }
+        cleaned.render(budget_chars.max(512))
     }
 }
 
@@ -406,6 +440,75 @@ impl MessageHistory {
     fn total_chars(messages: &[Message]) -> usize {
         messages.iter().map(Self::message_chars).sum()
     }
+
+    /// Render structured conversation history (excluding system/developer prompts) into a
+    /// compact plain-text transcript suitable for `[PRIOR_CONVERSATION]` when resuming a
+    /// native-tool run on a non-native backend.
+    pub fn render_as_prior_conversation(&self, budget_chars: usize) -> String {
+        let mut compacted = self.clone();
+        let _ = compacted.compact(budget_chars.max(512));
+        let mut out = String::new();
+        for msg in &compacted.messages {
+            match msg.role {
+                DomainRole::System | DomainRole::Developer => continue,
+                DomainRole::User => {
+                    let mut parts = Vec::new();
+                    for block in &msg.blocks {
+                        match block {
+                            Block::Text { text } if !text.trim().is_empty() => {
+                                parts.push(text.trim().to_owned());
+                            }
+                            Block::Artifact { artifact_id } => {
+                                parts.push(format!("[artifact: {artifact_id}]"));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !parts.is_empty() {
+                        out.push_str("User:\n");
+                        out.push_str(&parts.join("\n"));
+                        out.push_str("\n\n");
+                    }
+                }
+                DomainRole::Assistant => {
+                    let mut parts = Vec::new();
+                    for block in &msg.blocks {
+                        match block {
+                            Block::Text { text } if !text.trim().is_empty() => {
+                                parts.push(text.trim().to_owned());
+                            }
+                            Block::ToolCall { call } => {
+                                parts.push(format!(
+                                    "[tool_call: {}({})]",
+                                    call.name, call.arguments
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !parts.is_empty() {
+                        out.push_str("Assistant:\n");
+                        out.push_str(&parts.join("\n"));
+                        out.push_str("\n\n");
+                    }
+                }
+                DomainRole::Tool => {
+                    let mut parts = Vec::new();
+                    for block in &msg.blocks {
+                        if let Block::ToolResult { call_id, content } = block {
+                            parts.push(format!("[tool_result: {call_id}]\n{}", content.trim()));
+                        }
+                    }
+                    if !parts.is_empty() {
+                        out.push_str("Tool:\n");
+                        out.push_str(&parts.join("\n\n"));
+                        out.push_str("\n\n");
+                    }
+                }
+            }
+        }
+        out.trim().to_owned()
+    }
 }
 
 #[cfg(test)]
@@ -447,5 +550,23 @@ mod tests {
         assert!(r.starts_with("TASK"));
         assert!(r.contains("earlier turn(s) omitted"));
         assert!(r.ends_with("ok"));
+    }
+
+    #[test]
+    fn render_prior_context_strips_preamble_and_text_tool_footer() {
+        let mut t = Transcript::new(
+            "Tool Protocol: emit json\n[TOOLS]\nread_file\n\n[USER_TASK]\nRead alpha.txt".into(),
+        );
+        t.push_assistant("```json\n{\"tool_calls\":[]}\n```");
+        t.push_user(
+            format!("[TOOL_RESULT read_file ok]\nALPHA_42{TEXT_TOOL_NEXT_FOOTER}"),
+            true,
+        );
+        let rendered = t.render_prior_context(10_000);
+        assert!(rendered.contains("[USER_TASK]\nRead alpha.txt"));
+        assert!(rendered.contains("ALPHA_42"));
+        assert!(!rendered.contains("Tool Protocol:"));
+        assert!(!rendered.contains("[TOOLS]"));
+        assert!(!rendered.contains("Next: output a ```json code block"));
     }
 }
