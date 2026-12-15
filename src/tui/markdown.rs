@@ -290,6 +290,27 @@ fn closing(text: &str, start: usize, mark: char, count: usize) -> Option<usize> 
     None
 }
 
+fn match_html_br(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 4 || bytes[0] != b'<' {
+        return None;
+    }
+    if !bytes[1].eq_ignore_ascii_case(&b'b') || !bytes[2].eq_ignore_ascii_case(&b'r') {
+        return None;
+    }
+    let mut i = 3;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'/' {
+        i += 1;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+    }
+    (i < bytes.len() && bytes[i] == b'>').then_some(i + 1)
+}
+
 fn inline(text: &str, face: Face, depth: usize, budget: &mut usize, spans: &mut Line) {
     if depth >= 8 || *budget == 0 {
         push(spans, text, face);
@@ -306,6 +327,13 @@ fn inline(text: &str, face: Face, depth: usize, budget: &mut usize, spans: &mut 
             {
                 push_char(spans, next, face);
                 at += 1 + next.len_utf8();
+                continue;
+            }
+        }
+        if ch == '<' {
+            if let Some(len) = match_html_br(&text[at..]) {
+                push_char(spans, '\n', face);
+                at += len;
                 continue;
             }
         }
@@ -1210,5 +1238,20 @@ mod tests {
             "{}",
             style::SetForegroundColor(latte.syntax.keyword)
         )));
+    }
+
+    #[test]
+    fn html_br_tags_render_as_line_breaks_except_in_code_and_escapes() {
+        let result = lines(
+            "first<br>second<br/>third<BR />fourth\n**bold<br>line**\n`<br>` and \\<br>\n```html\n<br>\n```",
+            80,
+        );
+        assert_eq!(
+            plain(&result),
+            "first\nsecond\nthird\nfourth\nbold\nline\n<br> and <br>\nhtml\n<br>"
+        );
+        assert!(result[4].iter().all(|s| s.face.bold));
+        assert!(result[5].iter().all(|s| s.face.bold));
+        assert!(result[6].iter().any(|s| s.text == "<br>" && s.face.code));
     }
 }
