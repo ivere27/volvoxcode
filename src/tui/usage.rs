@@ -381,6 +381,238 @@ pub(super) fn api_alert(
     (level, summary, detail)
 }
 
+#[derive(Clone, Debug)]
+pub(in crate::tui) enum AllUsageOutcome {
+    Usage(Box<pb::AccountUsage>),
+    Skipped(String),
+    Error(String),
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::tui) struct AllUsageEntry {
+    pub account_id: String,
+    pub account_label: String,
+    pub provider_id: String,
+    pub provider_name: String,
+    pub outcome: AllUsageOutcome,
+}
+
+fn flatten_cell_text(raw: &str) -> String {
+    let with_spaces = raw.replace(['\r', '\n', '\t'], " ");
+    let cleaned: String = super::markdown::strip_controls(&with_spaces, false).collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn sanitize_table_cell(raw: &str) -> String {
+    let collapsed = flatten_cell_text(raw);
+    let mut out = String::with_capacity(collapsed.len());
+    for ch in collapsed.chars() {
+        if matches!(ch, '\\' | '|' | '`' | '*' | '~') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn web_usage_table_cells(usage: &pb::WebUsage) -> (String, String) {
+    if usage.limits.is_empty() {
+        let info = clean_opt(usage.plan.as_deref()).unwrap_or_else(|| "—".into());
+        return ("Unavailable".into(), info);
+    }
+    let mut usage_parts = Vec::new();
+    let mut reset_parts = Vec::new();
+    for limit in usage.limits.iter().take(2) {
+        let label = clean_str(&limit.label).unwrap_or_else(|| "Left".into());
+        let short = match label.as_str() {
+            "Current usage" => "Left".into(),
+            "Weekly limit" => "Wk".into(),
+            _ => super::clip(&label, 8).trim_end().to_owned(),
+        };
+        let balance = remaining_percent(limit)
+            .or_else(|| remaining(limit))
+            .unwrap_or_else(|| "?".into());
+        if limit.status == "exhausted" || used_percent(limit).is_some_and(|p| p >= 100.0) {
+            usage_parts.push(format!("{short}:0% (limit)"));
+        } else {
+            usage_parts.push(format!("{short}:{}", super::clip(&balance, 12)));
+        }
+        if let Some(reset) = clean_opt(limit.reset.as_deref()) {
+            let short_reset = super::clip(&compact_reset(&reset), 20)
+                .trim_end()
+                .to_owned();
+            if !short_reset.is_empty() {
+                reset_parts.push(short_reset);
+            }
+        }
+    }
+    let mut info_parts = Vec::new();
+    if let Some(plan) = clean_opt(usage.plan.as_deref()) {
+        info_parts.push(plan);
+    }
+    if !reset_parts.is_empty() {
+        info_parts.push(reset_parts.join(" / "));
+    }
+    let info = if info_parts.is_empty() {
+        "—".into()
+    } else {
+        info_parts.join(" · ")
+    };
+    (usage_parts.join(" · "), info)
+}
+
+fn compact_runtime_metrics(u: &pb::Usage) -> String {
+    match (u.input_tokens, u.output_tokens) {
+        (Some(in_t), Some(out_t)) if in_t > 0 || out_t > 0 => {
+            format!("{}t · {in_t}/{out_t} tok", u.completed)
+        }
+        _ => format!("{}t", u.completed),
+    }
+}
+
+fn api_usage_table_cells(usage: &pb::AccountUsage, provider_id: &str) -> (String, String) {
+    let api_quota = match usage.quota.as_ref() {
+        Some(pb::account_usage::Quota::Api(api)) => Some(api),
+        _ => None,
+    };
+    let effective_pid = api_quota
+        .filter(|api| !api.provider_id.is_empty())
+        .map(|api| api.provider_id.as_str())
+        .unwrap_or(provider_id);
+    let runtime = usage
+        .by_provider
+        .iter()
+        .find(|s| s.provider == effective_pid)
+        .and_then(|s| s.usage.as_ref())
+        .map(compact_runtime_metrics);
+    let note = api_quota
+        .and_then(|api| api.note.as_deref())
+        .map(strip_md_bold)
+        .and_then(|s| clean_str(&s));
+    if let Some(compact) = api_quota.and_then(api_footer) {
+        let info = runtime
+            .or_else(|| note.map(|n| super::clip(&n, 32).trim_end().to_owned()))
+            .unwrap_or_else(|| "—".into());
+        (compact, info)
+    } else if let Some(rt) = runtime {
+        let info = note
+            .map(|n| super::clip(&n, 32).trim_end().to_owned())
+            .unwrap_or_else(|| "—".into());
+        (rt, info)
+    } else if let Some(n) = note {
+        (super::clip(&n, 28).trim_end().to_owned(), "—".into())
+    } else {
+        ("0t".into(), "—".into())
+    }
+}
+
+/// Renders a Markdown table summarizing usage across all configured accounts,
+/// sorted with the main session account first, followed by subagent-routed accounts,
+/// other ready accounts, and skipped/inactive accounts last.
+pub(super) fn all_report(
+    entries: &[AllUsageEntry],
+    main_account_id: &str,
+    routes: Option<&crate::store::SubagentRoutesConfig>,
+) -> String {
+    if entries.is_empty() {
+        return "No accounts configured. Run `/provider` to configure.".into();
+    }
+
+    let mut ranked: Vec<(u8, usize, String, &AllUsageEntry)> = entries
+        .iter()
+        .enumerate()
+        .map(|(idx, entry)| {
+            let is_main = !main_account_id.is_empty() && entry.account_id == main_account_id;
+            let mut roles = Vec::new();
+            if is_main {
+                roles.push("main");
+            }
+            if let Some(r) = routes {
+                for mode in crate::tools::SubagentMode::ALL {
+                    if r.for_mode(mode)
+                        .is_some_and(|e| e.account_id == entry.account_id)
+                    {
+                        roles.push(mode.as_str());
+                    }
+                }
+            }
+            let is_skipped = matches!(entry.outcome, AllUsageOutcome::Skipped(_));
+            let tier = if is_main {
+                0
+            } else if !roles.is_empty() {
+                1
+            } else if !is_skipped {
+                2
+            } else {
+                3
+            };
+            let role_label = if roles.is_empty() {
+                "—".into()
+            } else {
+                roles.join(", ")
+            };
+            (tier, idx, role_label, entry)
+        })
+        .collect();
+    ranked.sort_by_key(|(tier, idx, _, _)| (*tier, *idx));
+
+    let checked = entries
+        .iter()
+        .filter(|e| matches!(e.outcome, AllUsageOutcome::Usage(_)))
+        .count();
+    let skipped = entries
+        .iter()
+        .filter(|e| matches!(e.outcome, AllUsageOutcome::Skipped(_)))
+        .count();
+    let failed = entries
+        .iter()
+        .filter(|e| matches!(e.outcome, AllUsageOutcome::Error(_)))
+        .count();
+
+    let mut summary_parts = vec![format!("{} account(s)", entries.len())];
+    if checked > 0 {
+        summary_parts.push(format!("{checked} checked"));
+    }
+    if skipped > 0 {
+        summary_parts.push(format!("{skipped} skipped"));
+    }
+    if failed > 0 {
+        summary_parts.push(format!("{failed} error(s)"));
+    }
+
+    let mut lines = vec![
+        format!("**All provider usage** · {}", summary_parts.join(" · ")),
+        String::new(),
+        "| Role | Provider | Account | Usage / Balance | Reset / Info |".into(),
+        "| --- | --- | --- | --- | --- |".into(),
+    ];
+
+    for (_, _, role, entry) in ranked {
+        let (usage_col, info_col) = match &entry.outcome {
+            AllUsageOutcome::Usage(u) => match u.quota.as_ref() {
+                Some(pb::account_usage::Quota::Web(web)) => web_usage_table_cells(web),
+                _ => api_usage_table_cells(u, &entry.provider_id),
+            },
+            AllUsageOutcome::Skipped(reason) => (format!("— ({reason})"), "—".into()),
+            AllUsageOutcome::Error(err) => {
+                let flat = flatten_cell_text(err);
+                let clipped = super::clip(&flat, 36).trim_end().to_owned();
+                (format!("Error: {clipped}"), "—".into())
+            }
+        };
+        lines.push(format!(
+            "| {} | {} | {} | {} | {} |",
+            sanitize_table_cell(&role),
+            sanitize_table_cell(&entry.provider_name),
+            sanitize_table_cell(&entry.account_label),
+            sanitize_table_cell(&usage_col),
+            sanitize_table_cell(&info_col),
+        ));
+    }
+
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -626,5 +858,165 @@ mod tests {
         assert!(korean_report.contains("**오후 1:39에 초기화**"));
         assert!(korean_report.contains("**Weekly limit**: **≈65% remaining**"));
         assert!(korean_report.contains("**11월 28일 오후 10:39에 초기화**"));
+    }
+
+    #[test]
+    fn all_report_renders_sorted_markdown_table_with_roles_and_sanitization() {
+        let mut routes = crate::store::SubagentRoutesConfig::default();
+        routes.set_mode(
+            crate::tools::SubagentMode::Explore,
+            Some(crate::store::SubagentRouteEntry {
+                account_id: "deepseek-acct".into(),
+                model: None,
+                thinking: None,
+            }),
+        );
+        routes.set_mode(
+            crate::tools::SubagentMode::Review,
+            Some(crate::store::SubagentRouteEntry {
+                account_id: "deepseek-acct".into(),
+                model: None,
+                thinking: None,
+            }),
+        );
+
+        let entries = vec![
+            AllUsageEntry {
+                account_id: "paused-acct".into(),
+                account_label: "paused|name".into(),
+                provider_id: "chatgpt-web".into(),
+                provider_name: "ChatGPT Web".into(),
+                outcome: AllUsageOutcome::Skipped("paused".into()),
+            },
+            AllUsageEntry {
+                account_id: "backup-web".into(),
+                account_label: "backup@example.com".into(),
+                provider_id: "gemini-web".into(),
+                provider_name: "Gemini Web".into(),
+                outcome: AllUsageOutcome::Error("timeout\nreached".into()),
+            },
+            AllUsageEntry {
+                account_id: "deepseek-acct".into(),
+                account_label: "DeepSeek Main".into(),
+                provider_id: "deepseek".into(),
+                provider_name: "DeepSeek".into(),
+                outcome: AllUsageOutcome::Usage(Box::new(pb::AccountUsage {
+                    account_id: "deepseek-acct".into(),
+                    provider_id: "deepseek".into(),
+                    quota: Some(pb::account_usage::Quota::Api(pb::ApiQuota {
+                        provider_id: "deepseek".into(),
+                        account_id: "deepseek-acct".into(),
+                        lines: vec![pb::QuotaLine {
+                            label: "Balance".into(),
+                            value: "**4.82 USD**".into(),
+                        }],
+                        ..Default::default()
+                    })),
+                    by_provider: vec![pb::ScopedUsage {
+                        provider: "deepseek".into(),
+                        account_id: None,
+                        usage: Some(pb::Usage {
+                            completed: 3,
+                            input_tokens: Some(1200),
+                            output_tokens: Some(450),
+                            ..Default::default()
+                        }),
+                    }],
+                    ..Default::default()
+                })),
+            },
+            AllUsageEntry {
+                account_id: "claude-main".into(),
+                account_label: "work@example.com".into(),
+                provider_id: "claude-web".into(),
+                provider_name: "Claude Web".into(),
+                outcome: AllUsageOutcome::Usage(Box::new(pb::AccountUsage {
+                    account_id: "claude-main".into(),
+                    provider_id: "claude-web".into(),
+                    quota: Some(pb::account_usage::Quota::Web(pb::WebUsage {
+                        account_id: "claude-main".into(),
+                        plan: Some("PRO".into()),
+                        limits: vec![
+                            pb::WebUsageLimit {
+                                label: "Current usage".into(),
+                                used_percent: Some(25.0),
+                                reset: Some("Resets at 5:41 AM".into()),
+                                ..Default::default()
+                            },
+                            pb::WebUsageLimit {
+                                label: "Weekly limit".into(),
+                                used_percent: Some(10.0),
+                                reset: Some("Resets Nov 20 at 3:41 PM".into()),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                })),
+            },
+        ];
+
+        let table = all_report(&entries, "claude-main", Some(&routes));
+        assert!(table.contains(
+            "**All provider usage** · 4 account(s) · 2 checked · 1 skipped · 1 error(s)"
+        ));
+        assert!(table.contains("| Role | Provider | Account | Usage / Balance | Reset / Info |"));
+
+        // Verify sort order: main -> subagent -> other active/error -> skipped.
+        let pos_main = table.find("| main | Claude Web |").expect("main row");
+        let pos_sa = table
+            .find("| explore, review | DeepSeek |")
+            .expect("subagent row");
+        let pos_other = table.find("| — | Gemini Web |").expect("other active row");
+        let pos_skipped = table.find("| — | ChatGPT Web |").expect("skipped row");
+        assert!(pos_main < pos_sa);
+        assert!(pos_sa < pos_other);
+        assert!(pos_other < pos_skipped);
+
+        // Verify cell formatting and pipe/newline sanitization.
+        assert!(table.contains("Left:≈75% · Wk:≈90%"));
+        assert!(table.contains("PRO · 5:41am / Nov 20 3:41pm"));
+        assert!(table.contains("Bal:4.82 USD"));
+        assert!(table.contains("3t · 1200/450 tok"));
+        assert!(table.contains("Error: timeout reached"));
+        assert!(table.contains("paused\\|name"));
+        assert!(table.contains("— (paused)"));
+    }
+
+    #[test]
+    fn all_report_escapes_backslash_pipe_and_preserves_rendered_table_rows() {
+        let entries = vec![
+            AllUsageEntry {
+                account_id: "acct-1".into(),
+                account_label: "foo\\|bar *baz* `x|y`".into(),
+                provider_id: "deepseek".into(),
+                provider_name: "DeepSeek".into(),
+                outcome: AllUsageOutcome::Error("\x1b[31m\x07failed\\|bad\nline".into()),
+            },
+            AllUsageEntry {
+                account_id: "acct-2".into(),
+                account_label: "second".into(),
+                provider_id: "claude-web".into(),
+                provider_name: "Claude Web".into(),
+                outcome: AllUsageOutcome::Skipped("paused".into()),
+            },
+        ];
+
+        let table = all_report(&entries, "acct-1", None);
+        assert!(table.contains("foo\\\\\\|bar \\*baz\\* \\`x\\|y\\`"));
+        // Render through the real TUI markdown table parser and ensure no row truncation.
+        let rendered = super::super::markdown::lines(&table, 140);
+        let plain: String = rendered
+            .iter()
+            .map(|line| line.iter().map(|s| s.text.as_str()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plain.contains("foo\\|bar *baz* `x|y`"),
+            "rendered:\n{plain}"
+        );
+        assert!(plain.contains("second"), "table truncated:\n{plain}");
+        assert!(plain.contains("— (paused)"), "table truncated:\n{plain}");
     }
 }

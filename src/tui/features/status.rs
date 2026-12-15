@@ -24,8 +24,8 @@ pub(super) const SPEC_STATUS: CommandSpec = CommandSpec {
 pub(super) const SPEC_USAGE: CommandSpec = CommandSpec {
     name: "/usage",
     aliases: &[],
-    summary: "Check provider usage (/usage [full]); default updates status bar & toast",
-    subcommands: &["full"],
+    summary: "Check provider usage (/usage [full|all]); default updates status bar & toast",
+    subcommands: &["full", "all"],
     run: run_usage,
 };
 
@@ -73,11 +73,22 @@ fn run_status(state: &mut State, _arg: &str, sink: &mut dyn EffectSink) -> bool 
 }
 
 fn run_usage(state: &mut State, arg: &str, sink: &mut dyn EffectSink) -> bool {
-    let full_transcript = match arg.trim().to_ascii_lowercase().as_str() {
+    let mode = arg.trim().to_ascii_lowercase();
+    if mode == "all" {
+        let seq = state.next_usage_seq_with_mode(true);
+        if state.turn.active.is_none() && state.turn.pending.is_none() {
+            state.activity = Activity::Loading;
+        }
+        state.log("Checking usage across all connected providers…");
+        state.send(sink, Command::FetchAllUsage { seq });
+        return false;
+    }
+
+    let full_transcript = match mode.as_str() {
         "" => false,
         "full" => true,
         _ => {
-            state.log("Usage: /usage [full]");
+            state.log("Usage: /usage [full|all]");
             return false;
         }
     };

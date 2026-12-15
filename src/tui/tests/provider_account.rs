@@ -2120,7 +2120,7 @@ fn usage_bar_and_full_persist_and_avoid_splitting_tool_blocks() {
     state.composer.editor.set("/usage quiet".into());
     assert!(!state.submit(&mut tx));
     assert!(rx.try_recv().is_err());
-    assert!(state.logs().contains("Usage: /usage [full]"));
+    assert!(state.logs().contains("Usage: /usage [full|all]"));
 
     // Simulate an active turn with a live ToolBlock in the transcript.
     state.turn.active = Some("turn-1".into());
@@ -2893,4 +2893,139 @@ fn alerts_overlay_ctrl_o_live_push_clamped_scroll_mouse_and_footer_badge_hitbox(
     buf.clear();
     state.render_frame(&mut buf, 100, 30).unwrap();
     assert!(state.frame.renderer.last_popup_rect().is_none());
+}
+
+#[test]
+fn usage_all_dispatches_fetch_renders_table_updates_main_footer_and_supports_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tx, rx) = mpsc::sync_channel(8);
+    let mut state = State::new(PromptOptions {
+        workspace: dir.path().into(),
+        account: "claude".into(),
+        ..Default::default()
+    });
+    state.daemon.status = Some(pb::HostStatus {
+        active_account_id: Some("claude".into()),
+        providers: vec![
+            pb_provider("claude-web", "Claude Web", pb::ProviderTransport::Web),
+            pb_provider("deepseek", "DeepSeek", pb::ProviderTransport::Api),
+        ],
+        accounts: vec![
+            pb_account("claude", "claude-web", "ready"),
+            pb_account("deepseek", "deepseek", "ready"),
+        ],
+        ..Default::default()
+    });
+
+    // `/usage all` dispatches `Command::FetchAllUsage` and enters Loading.
+    state.composer.editor.set("/usage all".into());
+    assert!(!state.submit(&mut tx));
+    let seq1 = match rx.try_recv().unwrap() {
+        Command::FetchAllUsage { seq } => seq,
+        _ => panic!("expected Command::FetchAllUsage"),
+    };
+    assert_eq!(state.activity, Activity::Loading);
+    assert!(state
+        .logs()
+        .contains("Checking usage across all connected providers"));
+
+    // Cancelling via `Esc` aborts the usage check and logs cancellation.
+    assert!(state.cancel_loading(&mut tx));
+    assert!(matches!(rx.try_recv().unwrap(), Command::CancelUsage));
+    assert_eq!(state.activity, Activity::Idle);
+    assert!(state.logs().contains("Usage check cancelled."));
+
+    // Stale AllUsage response for cancelled seq is ignored.
+    let stale = Update::AllUsage {
+        seq: seq1,
+        result: Ok(crate::tui::worker::AllUsageSnapshot {
+            entries: vec![],
+            routes: None,
+        }),
+    };
+    assert!(!state.update(stale, &mut tx));
+
+    // Fresh `/usage all` renders the table and updates the main account footer cache.
+    state.composer.editor.set("/usage all".into());
+    assert!(!state.submit(&mut tx));
+    let seq2 = match rx.try_recv().unwrap() {
+        Command::FetchAllUsage { seq } => seq,
+        _ => panic!("expected Command::FetchAllUsage"),
+    };
+    let snapshot = crate::tui::worker::AllUsageSnapshot {
+        entries: vec![
+            crate::tui::usage::AllUsageEntry {
+                account_id: "claude".into(),
+                account_label: "claude@work".into(),
+                provider_id: "claude-web".into(),
+                provider_name: "Claude Web".into(),
+                outcome: crate::tui::usage::AllUsageOutcome::Usage(Box::new(pb::AccountUsage {
+                    account_id: "claude".into(),
+                    provider_id: "claude-web".into(),
+                    quota: Some(pb::account_usage::Quota::Web(pb::WebUsage {
+                        account_id: "claude".into(),
+                        limits: vec![pb::WebUsageLimit {
+                            label: "Current usage".into(),
+                            used_percent: Some(30.0),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                })),
+            },
+            crate::tui::usage::AllUsageEntry {
+                account_id: "deepseek".into(),
+                account_label: "DeepSeek".into(),
+                provider_id: "deepseek".into(),
+                provider_name: "DeepSeek".into(),
+                outcome: crate::tui::usage::AllUsageOutcome::Skipped("no credentials".into()),
+            },
+        ],
+        routes: None,
+    };
+    assert!(state.update(
+        Update::AllUsage {
+            seq: seq2,
+            result: Ok(snapshot),
+        },
+        &mut tx,
+    ));
+    assert_eq!(state.activity, Activity::Idle);
+    assert!(state
+        .logs()
+        .contains("| Role | Provider | Account | Usage / Balance | Reset / Info |"));
+    assert!(state
+        .logs()
+        .contains("| main | Claude Web | claude@work | Left:≈70% |"));
+    assert!(state.logs().contains("— (no credentials)"));
+    assert!(state.daemon.web_usage.is_some());
+    assert!(!state.daemon.web_usage_stale);
+
+    // Main account failure in `/usage all` marks cached footer usage stale.
+    state.composer.editor.set("/usage all".into());
+    assert!(!state.submit(&mut tx));
+    let seq3 = match rx.try_recv().unwrap() {
+        Command::FetchAllUsage { seq } => seq,
+        _ => panic!("expected Command::FetchAllUsage"),
+    };
+    let failed_main = crate::tui::worker::AllUsageSnapshot {
+        entries: vec![crate::tui::usage::AllUsageEntry {
+            account_id: "claude".into(),
+            account_label: "claude@work".into(),
+            provider_id: "claude-web".into(),
+            provider_name: "Claude Web".into(),
+            outcome: crate::tui::usage::AllUsageOutcome::Error("timed out".into()),
+        }],
+        routes: None,
+    };
+    assert!(state.update(
+        Update::AllUsage {
+            seq: seq3,
+            result: Ok(failed_main),
+        },
+        &mut tx,
+    ));
+    assert!(state.daemon.web_usage_stale);
+    assert!(state.logs().contains("Error: timed out"));
 }

@@ -190,6 +190,70 @@ impl State {
                 self.daemon.global_stream_connected = connected;
                 return false;
             }
+            Update::AllUsage { seq, result } => {
+                if self.active_usage_seq != Some(seq) {
+                    return false;
+                }
+                self.active_usage_seq = None;
+                self.active_usage_full = false;
+                self.dirty |= DirtyFlags::FOOTER;
+                match result {
+                    Ok(snapshot) => {
+                        self.finish_loading_if_idle();
+                        if let Some(main_entry) = snapshot
+                            .entries
+                            .iter()
+                            .find(|e| e.account_id == self.session.options.account)
+                        {
+                            match &main_entry.outcome {
+                                usage::AllUsageOutcome::Usage(report) => {
+                                    match report.quota.as_ref() {
+                                        Some(pb::account_usage::Quota::Web(web)) => {
+                                            self.daemon.web_usage = Some(web.clone());
+                                            self.daemon.web_usage_stale = false;
+                                            self.daemon.api_usage = None;
+                                            self.daemon.api_usage_stale = false;
+                                        }
+                                        Some(pb::account_usage::Quota::Api(api)) => {
+                                            self.daemon.api_usage = Some(api.clone());
+                                            self.daemon.api_usage_stale = false;
+                                            self.daemon.web_usage = None;
+                                            self.daemon.web_usage_stale = false;
+                                        }
+                                        None => {
+                                            self.daemon.api_usage_stale = false;
+                                        }
+                                    }
+                                }
+                                usage::AllUsageOutcome::Error(_) => {
+                                    self.daemon.web_usage_stale = true;
+                                    if self.is_api_provider(self.provider_id()) {
+                                        self.daemon.api_usage_stale = true;
+                                    }
+                                }
+                                usage::AllUsageOutcome::Skipped(_) => {}
+                            }
+                        }
+                        self.log_markdown(&usage::all_report(
+                            &snapshot.entries,
+                            &self.session.options.account,
+                            snapshot.routes.as_ref(),
+                        ));
+                    }
+                    Err(error) => {
+                        self.daemon.web_usage_stale = true;
+                        if self.is_api_provider(self.provider_id()) {
+                            self.daemon.api_usage_stale = true;
+                        }
+                        if self.turn.active.is_none() && self.turn.pending.is_none() {
+                            self.error(&error);
+                        } else {
+                            self.log_error(&format!("! {error}"));
+                        }
+                    }
+                }
+                return true;
+            }
             Update::Rpc { tag, result } => return self.handle_rpc_result(tag, result, sink),
             Update::ProviderCandidateProbed {
                 seq,

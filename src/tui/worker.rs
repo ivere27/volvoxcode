@@ -213,6 +213,16 @@ pub(in crate::tui) enum Update {
         items: Vec<ThoughtSummaryRecord>,
         total: u64,
     },
+    AllUsage {
+        seq: u64,
+        result: std::result::Result<AllUsageSnapshot, String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::tui) struct AllUsageSnapshot {
+    pub entries: Vec<super::usage::AllUsageEntry>,
+    pub routes: Option<crate::store::SubagentRoutesConfig>,
 }
 
 pub(in crate::tui) enum Command {
@@ -245,6 +255,9 @@ pub(in crate::tui) enum Command {
     },
     CancelRefresh,
     CancelUsage,
+    FetchAllUsage {
+        seq: u64,
+    },
     ProbeProviderCandidate {
         seq: u64,
         request: pb::TestProviderRequest,
@@ -729,6 +742,17 @@ pub(in crate::tui) async fn worker(
                             if let Some(handle) = usage_task.take() {
                                 handle.abort();
                             }
+                        }
+                        Command::FetchAllUsage { seq } => {
+                            if let Some(handle) = usage_task.take() {
+                                handle.abort();
+                            }
+                            let rpc = client.rpc.clone();
+                            let tx = tx.clone();
+                            usage_task = Some(tokio::spawn(async move {
+                                let result = fetch_all_usage(rpc).await;
+                                let _ = tx.send(Update::AllUsage { seq, result }).await;
+                            }));
                         }
                         Command::ProbeProviderCandidate {
                             seq,
@@ -1309,6 +1333,129 @@ fn spawn_session_lease_task(
     })
 }
 
+const ALL_USAGE_ACCOUNT_TIMEOUT: Duration = Duration::from_secs(45);
+
+fn account_usage_skip_reason(
+    acct: &pb::AccountStatus,
+    provider: Option<&pb::ProviderInfo>,
+) -> Option<&'static str> {
+    if matches!(acct.state.as_str(), "paused" | "disabled") {
+        return Some("paused");
+    }
+    let is_api = provider.is_some_and(|p| p.transport == pb::ProviderTransport::Api as i32);
+    if is_api {
+        let allow_anonymous = provider.is_some_and(|p| p.allow_anonymous);
+        if !acct.credentials_configured && !allow_anonymous {
+            return Some("no credentials");
+        }
+        return None;
+    }
+    let supports_web_usage = provider
+        .and_then(|p| p.capabilities.as_ref())
+        .is_some_and(|c| c.web_usage);
+    if !supports_web_usage {
+        return Some("unsupported");
+    }
+    if acct.state == "awaiting_human" {
+        return Some("verify required");
+    }
+    if acct
+        .login
+        .as_ref()
+        .is_some_and(|l| matches!(l.state.as_str(), "waiting" | "refreshing"))
+    {
+        return Some("signing in");
+    }
+    if acct.state == "auth_required" {
+        return Some("login needed");
+    }
+    let logged_in =
+        acct.state == "ready" || acct.login.as_ref().is_some_and(|l| l.state == "ready");
+    if !logged_in {
+        return Some("login needed");
+    }
+    None
+}
+
+async fn fetch_all_usage(
+    rpc: crate::rpc::client::RpcClient,
+) -> std::result::Result<AllUsageSnapshot, String> {
+    let (status_res, routes_res) = tokio::join!(
+        rpc.dispatch(RpcRequest::GetStatus(pb::Empty {})),
+        rpc.dispatch(RpcRequest::GetSubagentRoutes(pb::Empty {})),
+    );
+    let status = match status_res {
+        Ok(RpcResponse::GetStatus(s)) => s,
+        Ok(_) => return Err("unexpected status response".into()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let routes = match routes_res {
+        Ok(RpcResponse::GetSubagentRoutes(proto)) => {
+            Some(crate::store::SubagentRoutesConfig::from_proto(proto))
+        }
+        _ => None,
+    };
+
+    let futs = status.accounts.iter().map(|acct| {
+        let provider = status.providers.iter().find(|p| p.id == acct.provider);
+        let provider_id = acct.provider.clone();
+        let provider_name = provider
+            .map(|p| p.name.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| super::reducer::fallback_provider_display_name(&acct.provider))
+            .to_owned();
+        let account_id = acct.id.clone();
+        let account_label = acct
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                acct.identity
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or(&acct.id)
+            .to_owned();
+        let skip = account_usage_skip_reason(acct, provider);
+        let rpc = rpc.clone();
+        async move {
+            let outcome = if let Some(reason) = skip {
+                super::usage::AllUsageOutcome::Skipped(reason.to_owned())
+            } else {
+                match tokio::time::timeout(
+                    ALL_USAGE_ACCOUNT_TIMEOUT,
+                    rpc.dispatch(RpcRequest::GetAccountUsage(pb::AccountRef {
+                        account_id: account_id.clone(),
+                    })),
+                )
+                .await
+                {
+                    Ok(Ok(RpcResponse::GetAccountUsage(usage))) => {
+                        super::usage::AllUsageOutcome::Usage(Box::new(usage))
+                    }
+                    Ok(Ok(_)) => {
+                        super::usage::AllUsageOutcome::Error("unexpected usage response".into())
+                    }
+                    Ok(Err(e)) => super::usage::AllUsageOutcome::Error(e.to_string()),
+                    Err(_) => super::usage::AllUsageOutcome::Error("timed out".into()),
+                }
+            };
+            super::usage::AllUsageEntry {
+                account_id,
+                account_label,
+                provider_id,
+                provider_name,
+                outcome,
+            }
+        }
+    });
+
+    let entries = futures_util::future::join_all(futs).await;
+    Ok(AllUsageSnapshot { entries, routes })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1463,5 +1610,131 @@ mod tests {
         };
         assert_eq!(tracker.observe(&turn2_item), (true, false));
         assert_eq!(tracker.final_response, "Turn 2 answer");
+    }
+
+    #[test]
+    fn account_usage_skip_reason_handles_disabled_auth_and_login_states() {
+        let web_provider = pb::ProviderInfo {
+            id: "claude-web".into(),
+            transport: pb::ProviderTransport::Web as i32,
+            capabilities: Some(pb::ProviderCapabilities {
+                web_usage: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let web_no_usage = pb::ProviderInfo {
+            id: "custom-web".into(),
+            transport: pb::ProviderTransport::Web as i32,
+            capabilities: Some(pb::ProviderCapabilities {
+                web_usage: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let api_provider = pb::ProviderInfo {
+            id: "deepseek".into(),
+            transport: pb::ProviderTransport::Api as i32,
+            ..Default::default()
+        };
+        let anon_api = pb::ProviderInfo {
+            id: "ollama".into(),
+            transport: pb::ProviderTransport::Api as i32,
+            allow_anonymous: true,
+            ..Default::default()
+        };
+
+        // Both "disabled" (daemon PauseAccount) and "paused" skip as paused.
+        for state in ["disabled", "paused"] {
+            let acct = pb::AccountStatus {
+                state: state.into(),
+                credentials_configured: true,
+                login: Some(pb::LoginStatus {
+                    state: "ready".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(
+                account_usage_skip_reason(&acct, Some(&web_provider)),
+                Some("paused")
+            );
+            assert_eq!(
+                account_usage_skip_reason(&acct, Some(&api_provider)),
+                Some("paused")
+            );
+        }
+
+        // auth_required skips even if stale login.state == "ready".
+        let auth_req = pb::AccountStatus {
+            state: "auth_required".into(),
+            login: Some(pb::LoginStatus {
+                state: "ready".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            account_usage_skip_reason(&auth_req, Some(&web_provider)),
+            Some("login needed")
+        );
+
+        // Active sign-in skips even when account state is "ready".
+        for login_state in ["waiting", "refreshing"] {
+            let signing_in = pb::AccountStatus {
+                state: "ready".into(),
+                login: Some(pb::LoginStatus {
+                    state: login_state.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(
+                account_usage_skip_reason(&signing_in, Some(&web_provider)),
+                Some("signing in")
+            );
+        }
+
+        // awaiting_human and unsupported web providers.
+        let verify = pb::AccountStatus {
+            state: "awaiting_human".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            account_usage_skip_reason(&verify, Some(&web_provider)),
+            Some("verify required")
+        );
+        let ready_web = pb::AccountStatus {
+            state: "ready".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            account_usage_skip_reason(&ready_web, Some(&web_provider)),
+            None
+        );
+        assert_eq!(
+            account_usage_skip_reason(&ready_web, Some(&web_no_usage)),
+            Some("unsupported")
+        );
+
+        // API credentials vs allow_anonymous.
+        let no_creds = pb::AccountStatus {
+            state: "ready".into(),
+            credentials_configured: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            account_usage_skip_reason(&no_creds, Some(&api_provider)),
+            Some("no credentials")
+        );
+        assert_eq!(account_usage_skip_reason(&no_creds, Some(&anon_api)), None);
+        let with_creds = pb::AccountStatus {
+            credentials_configured: true,
+            ..no_creds
+        };
+        assert_eq!(
+            account_usage_skip_reason(&with_creds, Some(&api_provider)),
+            None
+        );
     }
 }
