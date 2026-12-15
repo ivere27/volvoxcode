@@ -13,7 +13,7 @@ use crate::{
             policy::PermissionsOverlay,
             provider::ProviderMenuOverlay,
             resume::ResumeOverlay,
-            subagent::SubagentRoutesOverlay,
+            subagent::SubagentConfigOverlay,
             theme::ThemePickerOverlay,
         },
         layout::{PaneId, Placement, Rect},
@@ -35,7 +35,7 @@ pub(in crate::tui) enum Overlay {
     Theme(ThemePickerOverlay),
     Inspector(InspectorOverlay),
     Permissions(Box<PermissionsOverlay>),
-    SubagentRoutes(Box<SubagentRoutesOverlay>),
+    SubagentConfig(Box<SubagentConfigOverlay>),
     Providers(ProviderMenuOverlay),
     Accounts(AccountMenuOverlay),
     Resume(ResumeOverlay),
@@ -55,7 +55,7 @@ enum OverlayKind {
     Theme,
     Inspector,
     Permissions,
-    SubagentRoutes,
+    SubagentConfig,
     Providers,
     Accounts,
     Resume,
@@ -76,7 +76,7 @@ impl Overlay {
             Self::Theme(_) => OverlayKind::Theme,
             Self::Inspector(_) => OverlayKind::Inspector,
             Self::Permissions(_) => OverlayKind::Permissions,
-            Self::SubagentRoutes(_) => OverlayKind::SubagentRoutes,
+            Self::SubagentConfig(_) => OverlayKind::SubagentConfig,
             Self::Providers(_) => OverlayKind::Providers,
             Self::Accounts(_) => OverlayKind::Accounts,
             Self::Resume(_) => OverlayKind::Resume,
@@ -101,7 +101,7 @@ impl Overlay {
             Self::Theme(picker) => picker.placement(workspace),
             Self::Inspector(modal) => modal.placement(),
             Self::Permissions(modal) => modal.placement(),
-            Self::SubagentRoutes(modal) => modal.placement(workspace),
+            Self::SubagentConfig(modal) => modal.placement(workspace),
             Self::Providers(modal) => modal.placement(),
             Self::Accounts(modal) => modal.placement(),
             Self::Resume(modal) => modal.placement(),
@@ -169,7 +169,7 @@ impl Overlay {
             | Self::Theme(_)
             | Self::Inspector(_)
             | Self::Permissions(_)
-            | Self::SubagentRoutes(_)
+            | Self::SubagentConfig(_)
             | Self::Providers(_)
             | Self::Accounts(_)
             | Self::Resume(_)
@@ -290,9 +290,9 @@ impl State {
     }
 
     #[cfg(test)]
-    pub(in crate::tui) fn subagent_routes_overlay(&self) -> Option<&SubagentRoutesOverlay> {
+    pub(in crate::tui) fn subagent_config_overlay(&self) -> Option<&SubagentConfigOverlay> {
         match self.overlay.as_ref() {
-            Some(Overlay::SubagentRoutes(m)) => Some(m),
+            Some(Overlay::SubagentConfig(m)) => Some(m),
             _ => None,
         }
     }
@@ -383,7 +383,7 @@ impl State {
             OverlayKind::Theme => self.handle_theme_key(key),
             OverlayKind::Inspector => self.handle_inspector_menu_key(key),
             OverlayKind::Permissions => self.handle_permissions_key(key, sink),
-            OverlayKind::SubagentRoutes => self.handle_subagent_routes_key(key, sink),
+            OverlayKind::SubagentConfig => self.handle_subagent_config_key(key, sink),
             OverlayKind::Providers => self.handle_providers_key(key, sink),
             OverlayKind::Accounts => self.handle_accounts_key(key, sink),
             OverlayKind::Resume => self.handle_resume_key(key, sink),
@@ -841,7 +841,7 @@ impl State {
                 | Overlay::Theme(_)
                 | Overlay::Inspector(_)
                 | Overlay::Permissions(_)
-                | Overlay::SubagentRoutes(_)
+                | Overlay::SubagentConfig(_)
                 | Overlay::Providers(_)
                 | Overlay::Accounts(_)
                 | Overlay::Resume(_),
@@ -901,7 +901,7 @@ impl State {
                 p.move_selection(up);
                 true
             }
-            Some(Overlay::SubagentRoutes(m)) => {
+            Some(Overlay::SubagentConfig(m)) => {
                 m.move_selection(up);
                 true
             }

@@ -52,12 +52,23 @@ pub enum ToolArgMatcher {
         field: String,
         value: Value,
     },
-    /// Matches `spawn_agent` calls whose `mode` is strictly read-only (`explore` or `review`).
+    /// Matches `spawn_agent` calls whose `mode` is strictly read-only (`explore` or `review`),
+    /// or `resume_agent` calls whose saved `agent_id` resolves to a read-only mode.
     SubagentReadOnly,
 }
 
+pub type SubagentModeLookup = dyn Fn(&str) -> Option<crate::tools::SubagentMode> + Send + Sync;
+
 impl ToolArgMatcher {
     pub fn matches(&self, args: &Value) -> bool {
+        self.matches_with_lookup(args, None)
+    }
+
+    pub fn matches_with_lookup(
+        &self,
+        args: &Value,
+        subagent_lookup: Option<&SubagentModeLookup>,
+    ) -> bool {
         match self {
             Self::Any => true,
             Self::PathPrefix { prefix } => {
@@ -86,8 +97,21 @@ impl ToolArgMatcher {
                 .and_then(|url| url.host_str().map(str::to_owned))
                 .is_some_and(|actual| actual.eq_ignore_ascii_case(host.trim())),
             Self::FieldEquals { field, value } => args.get(field) == Some(value),
-            Self::SubagentReadOnly => crate::tools::SubagentMode::parse_from_json(args)
-                .is_some_and(crate::tools::SubagentMode::is_read_only),
+            Self::SubagentReadOnly => {
+                if let Some(mode) = crate::tools::SubagentMode::parse_from_json(args) {
+                    return mode.is_read_only();
+                }
+                if let (Some(lookup), Some(agent_id)) = (
+                    subagent_lookup,
+                    args.get("agent_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                ) {
+                    return lookup(agent_id).is_some_and(crate::tools::SubagentMode::is_read_only);
+                }
+                false
+            }
         }
     }
 }
@@ -103,6 +127,14 @@ pub struct ToolPermissionRule {
 
 impl ToolPermissionRule {
     pub fn matches(&self, call: &ToolCallRequest) -> bool {
+        self.matches_with_lookup(call, None)
+    }
+
+    pub fn matches_with_lookup(
+        &self,
+        call: &ToolCallRequest,
+        subagent_lookup: Option<&SubagentModeLookup>,
+    ) -> bool {
         if self.tool != "*" && self.tool != call.tool {
             return false;
         }
@@ -115,7 +147,8 @@ impl ToolPermissionRule {
                     .is_some_and(|cmd| command_any_segment_matches_prefix(cmd, prefix));
             }
         }
-        self.matcher.matches(&call.args)
+        self.matcher
+            .matches_with_lookup(&call.args, subagent_lookup)
     }
 }
 
@@ -219,20 +252,25 @@ impl ToolApprovalPolicy {
             }
         }
 
-        // Read-only `spawn_agent` (`explore` / `review`) is strictly non-mutating
+        // Read-only `spawn_agent` / `resume_agent` (`explore` / `review`) is strictly non-mutating
         // (`SandboxMode::ReadOnly`, no fs_edit/shell, no browser_control/save_note).
         // Auto-approve it whenever `delegate` is enabled and `fs_read` is auto-approved so parallel
         // read-only workers do not trigger redundant double-approval prompts under AskAll.
-        let spawn_tool = crate::tools::catalog::SPAWN_AGENT.name;
         if policy.has_pack(crate::core::model::PACK_DELEGATE)
             && policy.is_pack_auto_approved(crate::core::model::PACK_FS_READ)
-            && !rules.iter().any(|r| r.tool == spawn_tool)
         {
-            rules.push(ToolPermissionRule {
-                tool: spawn_tool.to_owned(),
-                matcher: ToolArgMatcher::SubagentReadOnly,
-                decision: PermissionDecision::Allow,
-            });
+            for delegate_tool in [
+                crate::tools::catalog::SPAWN_AGENT.name,
+                crate::tools::catalog::RESUME_AGENT.name,
+            ] {
+                if !rules.iter().any(|r| r.tool == delegate_tool) {
+                    rules.push(ToolPermissionRule {
+                        tool: delegate_tool.to_owned(),
+                        matcher: ToolArgMatcher::SubagentReadOnly,
+                        decision: PermissionDecision::Allow,
+                    });
+                }
+            }
         }
 
         let default_decision = match policy.approval.mode {
@@ -253,13 +291,14 @@ impl ToolApprovalPolicy {
 
     pub fn evaluate_call(&self, call: &ToolCallRequest) -> PermissionDecision {
         let compiled = CompiledShellRules::new(self.shell_rules.clone());
-        self.evaluate_call_with_compiled(call, &compiled)
+        self.evaluate_call_with_compiled(call, &compiled, None)
     }
 
     fn evaluate_call_with_compiled(
         &self,
         call: &ToolCallRequest,
         compiled: &CompiledShellRules,
+        subagent_lookup: Option<&SubagentModeLookup>,
     ) -> PermissionDecision {
         if self.bypass_all {
             return PermissionDecision::Allow;
@@ -267,7 +306,7 @@ impl ToolApprovalPolicy {
         let matched_rule = self
             .rules
             .iter()
-            .find(|rule| rule.matches(call))
+            .find(|rule| rule.matches_with_lookup(call, subagent_lookup))
             .map(|rule| rule.decision.clone());
 
         if sandbox::is_shell_command_tool(&call.tool) {
@@ -303,17 +342,18 @@ impl ToolApprovalPolicy {
     /// user reviews and approves or rejects them together in a single `Y/N` decision.
     pub fn evaluate_batch(&self, calls: &[ToolCallRequest]) -> BatchApprovalPlan {
         let compiled = CompiledShellRules::new(self.shell_rules.clone());
-        self.evaluate_batch_with_compiled(calls, &compiled)
+        self.evaluate_batch_with_compiled(calls, &compiled, None)
     }
 
     fn evaluate_batch_with_compiled(
         &self,
         calls: &[ToolCallRequest],
         compiled: &CompiledShellRules,
+        subagent_lookup: Option<&SubagentModeLookup>,
     ) -> BatchApprovalPlan {
         let decisions: Vec<PermissionDecision> = calls
             .iter()
-            .map(|call| self.evaluate_call_with_compiled(call, compiled))
+            .map(|call| self.evaluate_call_with_compiled(call, compiled, subagent_lookup))
             .collect();
         let prompt_indices: Vec<usize> = decisions
             .iter()
@@ -327,10 +367,20 @@ impl ToolApprovalPolicy {
     }
 }
 
-#[derive(Debug)]
 struct RuntimePolicyState {
     policy: ToolApprovalPolicy,
     compiled_shell_rules: CompiledShellRules,
+    subagent_lookup: Option<Arc<SubagentModeLookup>>,
+}
+
+impl std::fmt::Debug for RuntimePolicyState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimePolicyState")
+            .field("policy", &self.policy)
+            .field("compiled_shell_rules", &self.compiled_shell_rules)
+            .field("has_subagent_lookup", &self.subagent_lookup.is_some())
+            .finish()
+    }
 }
 
 /// Thread-safe runtime handle to [`ToolApprovalPolicy`] shared across an agent run,
@@ -362,15 +412,23 @@ impl SharedApprovalPolicy {
             inner: Arc::new(RwLock::new(RuntimePolicyState {
                 policy,
                 compiled_shell_rules,
+                subagent_lookup: None,
             })),
         }
     }
 
+    pub fn set_subagent_lookup(&self, lookup: Option<Arc<SubagentModeLookup>>) {
+        let mut state = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        state.subagent_lookup = lookup;
+    }
+
     pub fn evaluate_batch(&self, calls: &[ToolCallRequest]) -> BatchApprovalPlan {
         let state = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        state
-            .policy
-            .evaluate_batch_with_compiled(calls, &state.compiled_shell_rules)
+        state.policy.evaluate_batch_with_compiled(
+            calls,
+            &state.compiled_shell_rules,
+            state.subagent_lookup.as_deref(),
+        )
     }
 
     /// Replace the active approval policy atomically (e.g. live `/mode yolo` or `/sandbox` change).

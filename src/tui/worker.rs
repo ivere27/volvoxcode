@@ -116,12 +116,12 @@ pub(in crate::tui) enum RpcTag {
         rollback_disk: PolicyRollbackDisk,
         previous: Box<SessionPolicySnapshot>,
     },
-    SubagentRoutesOpen,
-    SubagentRoutesStatus,
-    SubagentRoutesMutate(crate::tui::features::subagent::SubagentRouteMutation),
-    SubagentRoutesSave {
+    SubagentConfigOpen,
+    SubagentConfigStatus,
+    SubagentConfigMutate(crate::tui::features::subagent::SubagentConfigMutation),
+    SubagentConfigSave {
         seq: u64,
-        previous: Box<crate::store::SubagentRoutesConfig>,
+        previous: Box<crate::store::SubagentConfig>,
         announce: Option<String>,
     },
     SubagentModelCatalog {
@@ -222,7 +222,7 @@ pub(in crate::tui) enum Update {
 #[derive(Clone, Debug)]
 pub(in crate::tui) struct AllUsageSnapshot {
     pub entries: Vec<super::usage::AllUsageEntry>,
-    pub routes: Option<crate::store::SubagentRoutesConfig>,
+    pub routes: Option<crate::store::SubagentConfig>,
 }
 
 pub(in crate::tui) enum Command {
@@ -1382,7 +1382,7 @@ async fn fetch_all_usage(
 ) -> std::result::Result<AllUsageSnapshot, String> {
     let (status_res, routes_res) = tokio::join!(
         rpc.dispatch(RpcRequest::GetStatus(pb::Empty {})),
-        rpc.dispatch(RpcRequest::GetSubagentRoutes(pb::Empty {})),
+        rpc.dispatch(RpcRequest::GetSubagentConfig(pb::Empty {})),
     );
     let status = match status_res {
         Ok(RpcResponse::GetStatus(s)) => s,
@@ -1390,8 +1390,8 @@ async fn fetch_all_usage(
         Err(e) => return Err(e.to_string()),
     };
     let routes = match routes_res {
-        Ok(RpcResponse::GetSubagentRoutes(proto)) => {
-            Some(crate::store::SubagentRoutesConfig::from_proto(proto))
+        Ok(RpcResponse::GetSubagentConfig(proto)) => {
+            Some(crate::store::SubagentConfig::from_proto(proto))
         }
         _ => None,
     };

@@ -3,9 +3,9 @@
 //! per-call InteractionGate approvals, thoughts persistence, and dual EventBus publishing.
 use crate::{
     agent::{
-        sandbox, AgentBackend, AgentConfig, AgentEvent, AgentStatus, ApprovalOutcome, CancelToken,
-        CodingAgent, EventSink, OutputStream, RunControl, SharedApprovalPolicy, SteerInbox,
-        ToolApprovalGate, ToolApprovalPolicy,
+        sandbox, AgentBackend, AgentConfig, AgentEvent, ApprovalOutcome, CancelToken, CodingAgent,
+        EventSink, OutputStream, RunControl, SharedApprovalPolicy, SteerInbox, ToolApprovalGate,
+        ToolApprovalPolicy,
     },
     core::{
         event_bus::{GlobalEventBus, SessionEventBus},
@@ -13,7 +13,7 @@ use crate::{
         model::{
             effective_policy, pack_for_tool, retry_hint_from_str, run_state_from_str, PACK_SHELL,
         },
-        subagent::CoreSubagentRunner,
+        subagent::{CoreSubagentRunner, SubagentRegistry},
     },
     domain::{
         digest, now_ms, Account, Block, Message, ProviderTransport, Result, Role, ServiceError,
@@ -263,6 +263,7 @@ pub struct SessionOrchestrator {
     backend_factory: BackendFactory,
     bridges: Option<Arc<RuntimeToolBridges>>,
     active: Arc<Mutex<HashMap<String, ActiveSessionRun>>>,
+    subagent_registry: Arc<SubagentRegistry>,
 }
 
 impl SessionOrchestrator {
@@ -299,7 +300,12 @@ impl SessionOrchestrator {
             backend_factory,
             bridges,
             active: Arc::new(Mutex::new(HashMap::new())),
+            subagent_registry: Arc::new(SubagentRegistry::new()),
         }
+    }
+
+    pub fn remove_session_subagents(&self, session_id: &str) {
+        self.subagent_registry.remove_session(session_id);
     }
 
     pub fn active_run_count(&self) -> u32 {
@@ -947,6 +953,12 @@ impl SessionOrchestrator {
 
         let approval_policy = build_agent_approval_policy(&policy);
         let shared_policy = SharedApprovalPolicy::new(approval_policy);
+        {
+            let reg = Arc::clone(&self.subagent_registry);
+            let sid = session_id.to_string();
+            shared_policy
+                .set_subagent_lookup(Some(Arc::new(move |agent_id| reg.mode_for(&sid, agent_id))));
+        }
         let gate = ToolApprovalGate::default();
 
         let exec_policy = sandbox::ExecutionPolicy::from_proto(&policy);
@@ -1031,6 +1043,7 @@ impl SessionOrchestrator {
             live_proxy: Some(live_proxy.clone()),
             environment: None,
             run_id: run_id.to_string(),
+            subagent_registry: Arc::clone(&self.subagent_registry),
         });
         let browser_runtime = self
             .bridges
@@ -1299,6 +1312,7 @@ impl SessionOrchestrator {
             | AgentEvent::Started { .. }
             | AgentEvent::StepStarted { .. }
             | AgentEvent::Synthesizing { .. }
+            | AgentEvent::StreamAlive
             | AgentEvent::ModelResponse { .. }
             | AgentEvent::ToolApprovalResolved { .. }
             | AgentEvent::Steered { .. }
@@ -1373,6 +1387,7 @@ impl SessionOrchestrator {
             approvals: gate,
             approval_policy: shared_policy,
             events,
+            ..RunControl::default()
         };
 
         let mut agent = CodingAgent::with_registry(BoxedBackend(backend), registry, config);
@@ -1582,12 +1597,7 @@ impl SessionOrchestrator {
         })?;
         self.session_bus.publish_item(assistant_item);
 
-        let state = match run_result.status {
-            AgentStatus::Completed => "completed",
-            AgentStatus::MaxSteps => "max_steps",
-            AgentStatus::Cancelled => "cancelled",
-        }
-        .to_string();
+        let state = run_result.status.as_str().to_string();
         let preview: String = run_result.final_response.chars().take(120).collect();
         let model_used = model_selection.and_then(|m| m.model);
         Ok((state, preview, pb_usage, model_used))

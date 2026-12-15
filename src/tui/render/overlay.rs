@@ -497,7 +497,7 @@ impl State {
             Overlay::Theme(picker) => picker.render(canvas, rect, hit_map, &self.theme),
             Overlay::Inspector(modal) => modal.render(canvas, rect, hit_map, &self.theme),
             Overlay::Permissions(modal) => modal.render(canvas, rect, hit_map, &self.theme),
-            Overlay::SubagentRoutes(modal) => modal.render(canvas, rect, hit_map, &self.theme),
+            Overlay::SubagentConfig(modal) => modal.render(canvas, rect, hit_map, &self.theme),
             Overlay::Providers(modal) => modal.render(canvas, rect, hit_map, &self.theme),
             Overlay::Accounts(modal) => modal.render(canvas, rect, hit_map, &self.theme),
             Overlay::Resume(modal) => modal.render(canvas, rect, hit_map, &self.theme),

@@ -1152,11 +1152,14 @@ impl Service {
         _admission: OwnedSemaphorePermit,
     ) {
         let transport = self.backend.provider_transport(&account.provider);
-        let first_byte_timeout = self
-            .backend
-            .first_byte_timeout_secs(&account.provider)
+        let first_byte_timeout = run
+            .request
+            .first_byte_timeout_secs
+            .or_else(|| self.backend.first_byte_timeout_secs(&account.provider))
             .unwrap_or(run.request.timeout_secs);
-        let queue_timeout_secs = if transport == ProviderTransport::Api {
+        let queue_timeout_secs = if run.request.timeout_secs == 0 {
+            first_byte_timeout.max(300)
+        } else if transport == ProviderTransport::Api {
             run.request.timeout_secs.max(first_byte_timeout).max(1)
         } else {
             run.request.timeout_secs.max(1)
@@ -1202,9 +1205,13 @@ impl Service {
             )?;
             let remaining = deadline.saturating_duration_since(Instant::now());
             if transport != ProviderTransport::Api {
-                request.timeout_secs = remaining.as_secs().max(1);
+                request.timeout_secs = if worker_run.request.timeout_secs == 0 {
+                    0
+                } else {
+                    remaining.as_secs().max(1)
+                };
             } else {
-                request.timeout_secs = worker_run.request.timeout_secs.max(1);
+                request.timeout_secs = worker_run.request.timeout_secs;
             }
             let mut emit = |kind: &str, data: Value| -> Result<()> {
                 if kind == "submitted" {
@@ -2265,6 +2272,100 @@ mod tests {
         for sid in session_ids {
             let s: Session = store.get("local", "session", &sid).unwrap();
             assert_eq!(s.state, SessionState::Ready);
+        }
+    }
+
+    #[tokio::test]
+    async fn service_execute_preserves_unlimited_and_long_idle_timeouts_end_to_end() {
+        use std::sync::Mutex;
+
+        type SeenTimeouts = Arc<Mutex<Vec<(u64, Option<u64>)>>>;
+
+        struct CaptureTimeoutBackend {
+            transport: ProviderTransport,
+            seen: SeenTimeouts,
+        }
+        impl Backend for CaptureTimeoutBackend {
+            fn provider_transport(&self, _provider: &str) -> ProviderTransport {
+                self.transport
+            }
+            fn generate(
+                &self,
+                _: &Account,
+                session: &mut Session,
+                request: &TurnRequest,
+                _: CancelToken,
+                _: Emit<'_>,
+            ) -> Result<TurnResult> {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((request.timeout_secs, request.first_byte_timeout_secs));
+                Ok(TurnResult {
+                    session_id: session.id.clone(),
+                    text: "ok".into(),
+                    thoughts: vec![],
+                    timing: StepTiming::default(),
+                    tool_calls: vec![],
+                    artifacts: vec![],
+                    elapsed_ms: 0,
+                    model: None,
+                    finish_reason: Some("stop".into()),
+                    usage: None,
+                })
+            }
+            fn close(&self, _: &Account, _: &Session) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        for transport in [ProviderTransport::Api, ProviderTransport::Web] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path()).unwrap();
+            let account = Account {
+                id: "default".into(),
+                provider: default_provider(),
+                state: "ready".into(),
+                identity: None,
+                label: None,
+                browser: None,
+                api_key_env: None,
+                user_field: None,
+                header_names: vec![],
+                credentials_configured: false,
+            };
+            store.put("local", "account", "default", &account).unwrap();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let service = Service::new(
+                store.clone(),
+                Arc::new(CaptureTimeoutBackend {
+                    transport,
+                    seen: Arc::clone(&seen),
+                }),
+            )
+            .unwrap();
+
+            for (timeout_secs, fb) in [(0u64, Some(0u64)), (1800u64, Some(1800u64))] {
+                let mut req = TurnRequest::text("ping");
+                req.timeout_secs = timeout_secs;
+                req.first_byte_timeout_secs = fb;
+                let run_id = service.submit_async(req).await.unwrap();
+                let run = service.wait(&run_id).await.unwrap();
+                assert_eq!(
+                    run.state, "completed",
+                    "transport={transport:?} timeout={timeout_secs}"
+                );
+            }
+
+            let recorded = seen.lock().unwrap().clone();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[0], (0, Some(0)));
+            if transport == ProviderTransport::Api {
+                assert_eq!(recorded[1], (1800, Some(1800)));
+            } else {
+                assert!(recorded[1].0 > 900 && recorded[1].0 <= 1800);
+                assert_eq!(recorded[1].1, Some(1800));
+            }
         }
     }
 }

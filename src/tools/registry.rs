@@ -558,7 +558,13 @@ impl ToolRegistryBuilder {
         if let Some(subagent) = self.subagent.take() {
             if self.registry.contains("spawn_agent") {
                 self.registry
-                    .register_typed(builtin::delegate::SpawnAgentTool::new(Some(subagent)));
+                    .register_typed(builtin::delegate::SpawnAgentTool::new(Some(Arc::clone(
+                        &subagent,
+                    ))));
+            }
+            if self.registry.contains("resume_agent") {
+                self.registry
+                    .register_typed(builtin::delegate::ResumeAgentTool::new(Some(subagent)));
             }
         }
         self.registry

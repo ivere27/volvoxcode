@@ -39,8 +39,8 @@ pub(crate) enum ConfigTarget {
     ModelSelection,
     /// `<root>/settings.json`: `{ "active_account": Option<String> }`
     ActiveAccount,
-    /// `<root>/settings.json`: `{ "subagent_routes": SubagentRoutesConfig }`
-    SubagentRoutes,
+    /// `<root>/settings.json`: `{ "subagent": SubagentConfig }`
+    SubagentConfig,
 }
 
 pub(crate) fn route(scope: &str, kind: &str, key: &str) -> Option<ConfigTarget> {
@@ -50,7 +50,7 @@ pub(crate) fn route(scope: &str, kind: &str, key: &str) -> Option<ConfigTarget> 
         ("ui", "settings", _) => Some(ConfigTarget::UiSetting),
         ("ui", "model_selection", _) => Some(ConfigTarget::ModelSelection),
         ("local", "runtime", "active_account") => Some(ConfigTarget::ActiveAccount),
-        ("local", "runtime", "subagent_routes") => Some(ConfigTarget::SubagentRoutes),
+        ("local", "runtime", "subagent") => Some(ConfigTarget::SubagentConfig),
         _ => None,
     }
 }
@@ -88,7 +88,7 @@ fn target_file(root: &Path, target: ConfigTarget) -> PathBuf {
         ConfigTarget::UiSetting
         | ConfigTarget::ModelSelection
         | ConfigTarget::ActiveAccount
-        | ConfigTarget::SubagentRoutes => root.join(SETTINGS_FILE),
+        | ConfigTarget::SubagentConfig => root.join(SETTINGS_FILE),
     }
 }
 
@@ -140,7 +140,7 @@ fn normalize_document_order(target: ConfigTarget, doc: &Map<String, Value>) -> M
         ConfigTarget::UiSetting
             | ConfigTarget::ModelSelection
             | ConfigTarget::ActiveAccount
-            | ConfigTarget::SubagentRoutes
+            | ConfigTarget::SubagentConfig
     ) {
         for section in ["settings", "model_selection"] {
             if let Some(Value::Object(inner)) = sorted.get_mut(section) {
@@ -271,7 +271,7 @@ fn read_entry(doc: &Map<String, Value>, target: ConfigTarget, key: &str) -> Opti
             .map(|v| hydrate_account_from_disk(key, v)),
         ConfigTarget::Provider => doc.get(key).cloned(),
         ConfigTarget::ActiveAccount => doc.get("active_account").cloned(),
-        ConfigTarget::SubagentRoutes => doc.get("subagent_routes").cloned(),
+        ConfigTarget::SubagentConfig => doc.get("subagent").cloned(),
         ConfigTarget::UiSetting | ConfigTarget::ModelSelection => {
             let section = section_name(target).unwrap();
             doc.get(section)
@@ -297,11 +297,11 @@ fn write_entry(doc: &mut Map<String, Value>, target: ConfigTarget, key: &str, en
                 doc.insert("active_account".into(), encoded);
             }
         }
-        ConfigTarget::SubagentRoutes => {
+        ConfigTarget::SubagentConfig => {
             if encoded.is_null() {
-                doc.remove("subagent_routes");
+                doc.remove("subagent");
             } else {
-                doc.insert("subagent_routes".into(), encoded);
+                doc.insert("subagent".into(), encoded);
             }
         }
         ConfigTarget::UiSetting | ConfigTarget::ModelSelection => {
@@ -369,7 +369,7 @@ pub(crate) fn list<T: DeserializeOwned>(root: &Path, target: ConfigTarget) -> Re
                 .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default()
         }
-        ConfigTarget::ActiveAccount | ConfigTarget::SubagentRoutes => BTreeMap::new(),
+        ConfigTarget::ActiveAccount | ConfigTarget::SubagentConfig => BTreeMap::new(),
     };
 
     entries
@@ -389,7 +389,7 @@ pub(crate) fn delete(root: &Path, target: ConfigTarget, key: &str) -> Result<boo
     let removed = match target {
         ConfigTarget::Account | ConfigTarget::Provider => doc.remove(key).is_some(),
         ConfigTarget::ActiveAccount => doc.remove("active_account").is_some(),
-        ConfigTarget::SubagentRoutes => doc.remove("subagent_routes").is_some(),
+        ConfigTarget::SubagentConfig => doc.remove("subagent").is_some(),
         ConfigTarget::UiSetting | ConfigTarget::ModelSelection => {
             let section = section_name(target).unwrap();
             doc.get_mut(section)
@@ -635,86 +635,131 @@ mod tests {
     }
 
     #[test]
-    fn subagent_routes_persist_load_default_and_delete_in_settings_json() {
-        use crate::store::{SubagentRouteEntry, SubagentRoutesConfig};
+    fn subagent_config_persist_load_inheritance_and_delete_in_settings_json() {
+        use crate::store::{
+            SubagentConfig, SubagentDefaults, SubagentModeConfig,
+            DEFAULT_SUBAGENT_GRACE_TIMEOUT_SECS, DEFAULT_SUBAGENT_IDLE_TIMEOUT_SECS,
+            DEFAULT_SUBAGENT_RETENTION_SECS, DEFAULT_SUBAGENT_STUCK_ERROR_LIMIT,
+            DEFAULT_SUBAGENT_STUCK_REPEAT_LIMIT,
+        };
         use crate::tools::SubagentMode;
 
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
 
-        // Default when unset: all inherit, fallback_to_parent = true.
-        let initial = store.get_subagent_routes().unwrap();
-        assert_eq!(initial, SubagentRoutesConfig::default());
+        // Default when unset: all inherit, fallback_to_parent = true, built-in limits.
+        let initial = store.get_subagent_config().unwrap();
+        assert_eq!(initial, SubagentConfig::default());
         assert!(initial.fallback_to_parent);
-        assert!(initial.for_mode(SubagentMode::Explore).is_none());
+        assert!(initial.mode_config(SubagentMode::Explore).is_none());
+        let eff_explore = initial.resolve_limits(SubagentMode::Explore);
+        assert_eq!(eff_explore.max_steps, 24);
+        assert_eq!(
+            eff_explore.idle_timeout_secs,
+            DEFAULT_SUBAGENT_IDLE_TIMEOUT_SECS
+        );
+        assert_eq!(
+            eff_explore.grace_timeout_secs,
+            DEFAULT_SUBAGENT_GRACE_TIMEOUT_SECS
+        );
+        assert_eq!(
+            eff_explore.stuck_repeat_limit,
+            DEFAULT_SUBAGENT_STUCK_REPEAT_LIMIT
+        );
+        assert_eq!(
+            eff_explore.stuck_error_limit,
+            DEFAULT_SUBAGENT_STUCK_ERROR_LIMIT
+        );
+        assert_eq!(eff_explore.retention_secs, DEFAULT_SUBAGENT_RETENTION_SECS);
 
-        // Save per-mode routes and verify settings.json structure + reload.
-        let mut cfg = SubagentRoutesConfig {
+        // Save per-mode routing + limits (including limits-only mode without account_id, and 0 = unlimited).
+        let mut cfg = SubagentConfig {
             fallback_to_parent: false,
-            routes: BTreeMap::new(),
+            defaults: SubagentDefaults {
+                idle_timeout_secs: Some(900),
+                grace_timeout_secs: Some(60),
+                stuck_repeat_limit: Some(3),
+                stuck_error_limit: None,
+                retention_secs: Some(0),
+            },
+            modes: BTreeMap::new(),
         };
-        cfg.set_mode(
+        cfg.set_mode_config(
             SubagentMode::Explore,
-            Some(SubagentRouteEntry {
-                account_id: "gemini-work".into(),
+            Some(SubagentModeConfig {
+                account_id: Some("gemini-work".into()),
                 model: Some("gemini-2.5-flash".into()),
                 thinking: Some("low".into()),
+                max_steps: Some(30),
+                ..Default::default()
             }),
         );
-        cfg.set_mode(
+        cfg.set_mode_config(
             SubagentMode::Review,
-            Some(SubagentRouteEntry {
-                account_id: "claude-api".into(),
-                model: Some("claude-opus-4-6".into()),
-                thinking: Some("high".into()),
+            Some(SubagentModeConfig {
+                // No account_id, only idle_timeout_secs = 0 (unlimited)
+                idle_timeout_secs: Some(0),
+                ..Default::default()
             }),
         );
-        cfg.set_mode(
-            SubagentMode::Edit,
-            Some(SubagentRouteEntry {
-                account_id: "claude-api".into(),
-                model: Some("claude-sonnet-4-6".into()),
-                thinking: Some("medium".into()),
-            }),
-        );
-        let saved = store.set_subagent_routes(&cfg).unwrap();
+        let saved = store.set_subagent_config(&cfg).unwrap();
         assert_eq!(saved, cfg);
-        assert_eq!(store.get_subagent_routes().unwrap(), cfg);
+        assert_eq!(store.get_subagent_config().unwrap(), cfg);
+
+        // Verify 2-tier inheritance: Review overrides idle=0 (unlimited), inherits grace=60 from defaults,
+        // and inherits stuck_error=5 from built-in.
+        let eff_rev = saved.resolve_limits(SubagentMode::Review);
+        assert_eq!(eff_rev.max_steps, 20);
+        assert_eq!(eff_rev.idle_timeout_secs, 0);
+        assert_eq!(eff_rev.grace_timeout_secs, 60);
+        assert_eq!(eff_rev.stuck_repeat_limit, 3);
+        assert_eq!(
+            eff_rev.stuck_error_limit,
+            DEFAULT_SUBAGENT_STUCK_ERROR_LIMIT
+        );
+        assert_eq!(eff_rev.retention_secs, 0);
+
+        // Explore inherits idle=900 from defaults and overrides max_steps=30.
+        let eff_exp = saved.resolve_limits(SubagentMode::Explore);
+        assert_eq!(eff_exp.max_steps, 30);
+        assert_eq!(eff_exp.idle_timeout_secs, 900);
 
         let raw = fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
         let parsed: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(
-            parsed["subagent_routes"]["routes"]["explore"]["account_id"],
+            parsed["subagent"]["modes"]["explore"]["account_id"],
             "gemini-work"
         );
+        assert_eq!(parsed["subagent"]["modes"]["explore"]["max_steps"], 30);
         assert_eq!(
-            parsed["subagent_routes"]["routes"]["review"]["model"],
-            "claude-opus-4-6"
+            parsed["subagent"]["modes"]["review"]["idle_timeout_secs"],
+            0
         );
-        assert!(parsed["subagent_routes"]["routes"]["verify"].is_null());
-        assert_eq!(parsed["subagent_routes"]["fallback_to_parent"], false);
+        assert!(parsed["subagent"]["modes"]["verify"].is_null());
+        assert_eq!(parsed["subagent"]["fallback_to_parent"], false);
 
         // Hand-edited settings.json omitting fallback_to_parent defaults to true.
         fs::write(
             dir.path().join(SETTINGS_FILE),
-            r#"{"subagent_routes":{"routes":{"explore":{"account_id":"fast-acct"}}}}"#,
+            r#"{"subagent":{"modes":{"explore":{"account_id":"fast-acct","max_steps":18}}}}"#,
         )
         .unwrap();
-        let reloaded = store.get_subagent_routes().unwrap();
+        let reloaded = store.get_subagent_config().unwrap();
         assert!(reloaded.fallback_to_parent);
         assert_eq!(
             reloaded
-                .for_mode(SubagentMode::Explore)
-                .map(|e| e.account_id.as_str()),
+                .mode_config(SubagentMode::Explore)
+                .and_then(|e| e.account_id.as_deref()),
             Some("fast-acct")
         );
+        assert_eq!(reloaded.resolve_limits(SubagentMode::Explore).max_steps, 18);
 
-        // Delete removes the subagent_routes key cleanly and restores default.
-        assert!(store.delete_subagent_routes().unwrap());
-        assert!(!store.delete_subagent_routes().unwrap());
+        // Delete removes the subagent key cleanly and restores default.
+        assert!(store.delete_subagent_config().unwrap());
+        assert!(!store.delete_subagent_config().unwrap());
         assert_eq!(
-            store.get_subagent_routes().unwrap(),
-            SubagentRoutesConfig::default()
+            store.get_subagent_config().unwrap(),
+            SubagentConfig::default()
         );
     }
 }

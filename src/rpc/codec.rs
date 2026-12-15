@@ -246,6 +246,7 @@ pub fn request_from(value: pb::TurnRequest) -> Result<d::TurnRequest> {
             .map(json_value)
             .transpose()?,
         timeout_secs: value.timeout_secs,
+        first_byte_timeout_secs: value.first_byte_timeout_secs,
         idempotency_key: value.idempotency_key,
         generate_image: value.generate_image,
         retention: session_retention_from(value.retention)?,
@@ -311,6 +312,7 @@ pub fn request_to(value: d::TurnRequest) -> pb::TurnRequest {
         stop: value.stop,
         response_format_json: value.response_format.map(|v| v.to_string()),
         timeout_secs: value.timeout_secs,
+        first_byte_timeout_secs: value.first_byte_timeout_secs,
         idempotency_key: value.idempotency_key,
         generate_image: value.generate_image,
         retention: session_retention_to(value.retention),

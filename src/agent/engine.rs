@@ -9,9 +9,10 @@ use crate::tools::{
 
 use super::approval::PermissionDecision;
 use super::backend::{AgentBackend, AgentStepRequest};
+use super::cancel::CancelToken;
 use super::events::{
-    AgentConfig, AgentEvent, AgentRunResult, AgentStatus, AgentStepRecord, OutputStream,
-    RunControl, ToolCallRequest, ToolOutput,
+    AgentConfig, AgentEvent, AgentResumeState, AgentRunResult, AgentStatus, AgentStepRecord,
+    OutputStream, RunControl, ToolCallRequest, ToolOutput,
 };
 use super::prompts::{LoadedPrompts, PromptContext, DEFAULT_AST_NOTE, DEFAULT_SUBAGENT_NOTE};
 use super::transcript::{MessageHistory, Transcript};
@@ -153,6 +154,7 @@ impl<B: AgentBackend> CodingAgent<B> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn result(
         &self,
         scope: &RunScope<'_>,
@@ -160,6 +162,8 @@ impl<B: AgentBackend> CodingAgent<B> {
         final_response: String,
         steps: Vec<AgentStepRecord>,
         usage: Option<TokenUsage>,
+        stop_detail: Option<String>,
+        final_state: Option<AgentResumeState>,
     ) -> AgentRunResult {
         let result = AgentRunResult {
             task: scope.task.to_string(),
@@ -171,6 +175,8 @@ impl<B: AgentBackend> CodingAgent<B> {
             elapsed_ms: scope.start.elapsed().as_millis(),
             inspector_pruned: false,
             usage,
+            stop_detail,
+            final_state,
         };
         scope.control.events.emit(AgentEvent::Finished {
             result: result.clone(),
@@ -178,11 +184,11 @@ impl<B: AgentBackend> CodingAgent<B> {
         result
     }
 
-    /// Run the agent to completion (or cancellation / step budget). `Err` means the backend kept
-    /// failing; cancellation is reported as `Ok` with [`AgentStatus::Cancelled`].
+    /// Run the agent to completion (or cancellation / step budget / stuck / idle timeout).
+    /// `Err` means the backend kept failing; cancellation is reported as `Ok` with [`AgentStatus::Cancelled`].
     pub fn run(&mut self, task: &str, control: &RunControl) -> Result<AgentRunResult, String> {
         let start = Instant::now();
-        self.backend.set_cancel(control.cancel.clone());
+        self.backend.set_cancel(control.effective_step_cancel());
         self.backend.set_events(control.events.clone());
         let ev = &control.events;
         let max_steps = if self.config.max_steps == 0 {
@@ -237,77 +243,104 @@ impl<B: AgentBackend> CodingAgent<B> {
             Vec::new()
         };
 
-        let initial = if native_tools || use_structured_chat {
-            task.to_string()
+        let mut resumed_structured = false;
+        let (mut transcript, mut outgoing) = if let Some(saved_tr) = self
+            .config
+            .initial_state
+            .as_ref()
+            .and_then(|s| s.transcript.as_ref())
+        {
+            let mut tr = saved_tr.clone();
+            let resume_part = format!("[RESUME_TASK]\n{task}");
+            tr.push_user(resume_part, false);
+            let rendered = tr.render(self.config.context_budget_chars);
+            (tr, vec![rendered])
         } else {
-            let base = if self.config.omit_system_prompt {
-                if self.registry.is_empty() {
-                    task.to_string()
-                } else {
-                    format!("{task}\n\n{}", self.build_tool_reminder())
-                }
+            let initial = if native_tools || use_structured_chat {
+                task.to_string()
             } else {
-                self.build_initial_prompt(task)
-            };
-            if self.config.prior_history.is_empty() {
-                base
-            } else {
-                let mut prefix = String::from("[PRIOR_CONVERSATION]\n");
-                for msg in &self.config.prior_history {
-                    let role = match msg.role {
-                        Role::User => "User",
-                        Role::Assistant => "Assistant",
-                        Role::System | Role::Developer => "System",
-                        Role::Tool => "Tool",
-                    };
-                    let text: String = msg
-                        .blocks
-                        .iter()
-                        .filter_map(|b| match b {
-                            Block::Text { text } => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    if !text.trim().is_empty() {
-                        prefix.push_str(&format!("{role}: {text}\n\n"));
+                let base = if self.config.omit_system_prompt {
+                    if self.registry.is_empty() {
+                        task.to_string()
+                    } else {
+                        format!("{task}\n\n{}", self.build_tool_reminder())
                     }
+                } else {
+                    self.build_initial_prompt(task)
+                };
+                if self.config.prior_history.is_empty() {
+                    base
+                } else {
+                    let mut prefix = String::from("[PRIOR_CONVERSATION]\n");
+                    for msg in &self.config.prior_history {
+                        let role = match msg.role {
+                            Role::User => "User",
+                            Role::Assistant => "Assistant",
+                            Role::System | Role::Developer => "System",
+                            Role::Tool => "Tool",
+                        };
+                        let text: String = msg
+                            .blocks
+                            .iter()
+                            .filter_map(|b| match b {
+                                Block::Text { text } => Some(text.as_str()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if !text.trim().is_empty() {
+                            prefix.push_str(&format!("{role}: {text}\n\n"));
+                        }
+                    }
+                    prefix.push_str("[/PRIOR_CONVERSATION]\n\n");
+                    prefix.push_str(&base);
+                    prefix
                 }
-                prefix.push_str("[/PRIOR_CONVERSATION]\n\n");
-                prefix.push_str(&base);
-                prefix
-            }
-        };
-        let mut transcript = Transcript::new(initial.clone());
-        // User-side parts to send with the next model call (persistent chat sends only these).
-        let mut outgoing: Vec<String> = vec![initial];
-        let mut msg_history = if let Some(prompts) = loaded_prompts.as_ref() {
-            let sys = if native_tools {
-                Some(Message {
-                    role: Role::System,
-                    blocks: vec![Block::Text {
-                        text: self.build_native_system_prompt(prompts),
-                    }],
-                })
-            } else {
-                let injected = prompts.format_injected_instructions();
-                (!injected.trim().is_empty()).then(|| Message {
-                    role: Role::System,
-                    blocks: vec![Block::Text { text: injected }],
-                })
             };
-            let mut h = if let Some(first_prior) = self.config.prior_history.first() {
-                let mut h = MessageHistory::new(sys, first_prior.clone());
-                for msg in self.config.prior_history.iter().skip(1) {
-                    h.push(msg.clone());
-                }
+            (Transcript::new(initial.clone()), vec![initial])
+        };
+        let mut msg_history = if native_tools || use_structured_chat {
+            if let Some(saved_hist) = self
+                .config
+                .initial_state
+                .as_ref()
+                .and_then(|s| s.msg_history.as_ref())
+            {
+                resumed_structured = true;
+                let mut h = saved_hist.clone();
                 h.push(Message::user(task));
+                let _ = h.compact_for_window(context_window, self.config.context_budget_chars);
+                h
+            } else if let Some(prompts) = loaded_prompts.as_ref() {
+                let sys = if native_tools {
+                    Some(Message {
+                        role: Role::System,
+                        blocks: vec![Block::Text {
+                            text: self.build_native_system_prompt(prompts),
+                        }],
+                    })
+                } else {
+                    let injected = prompts.format_injected_instructions();
+                    (!injected.trim().is_empty()).then(|| Message {
+                        role: Role::System,
+                        blocks: vec![Block::Text { text: injected }],
+                    })
+                };
+                let mut h = if let Some(first_prior) = self.config.prior_history.first() {
+                    let mut h = MessageHistory::new(sys, first_prior.clone());
+                    for msg in self.config.prior_history.iter().skip(1) {
+                        h.push(msg.clone());
+                    }
+                    h.push(Message::user(task));
+                    h
+                } else {
+                    MessageHistory::new(sys, Message::user(task))
+                };
+                let _ = h.compact_for_window(context_window, self.config.context_budget_chars);
                 h
             } else {
-                MessageHistory::new(sys, Message::user(task))
-            };
-            let _ = h.compact_for_window(context_window, self.config.context_budget_chars);
-            h
+                MessageHistory::default()
+            }
         } else {
             MessageHistory::default()
         };
@@ -321,7 +354,16 @@ impl<B: AgentBackend> CodingAgent<B> {
         let mut malformed_streak = 0u32;
         let mut last_signature: Vec<String> = Vec::new();
         let mut repeat_count = 0u32;
+        let mut error_streak = 0u32;
         let mut last_response = String::new();
+        let mut stop_trigger: Option<StopTrigger> = None;
+
+        let snapshot_state = |msg_history: &MessageHistory, transcript: &Transcript| {
+            Some(AgentResumeState {
+                msg_history: (native_tools || use_structured_chat).then(|| msg_history.clone()),
+                transcript: Some(transcript.clone()),
+            })
+        };
 
         for step in 1..=max_steps {
             if control.cancel.is_cancelled() {
@@ -331,7 +373,13 @@ impl<B: AgentBackend> CodingAgent<B> {
                     last_response,
                     steps,
                     total_usage,
+                    None,
+                    None,
                 ));
+            }
+            if control.is_idle_triggered() {
+                stop_trigger = Some(StopTrigger::IdleTimeout);
+                break;
             }
             let mut notes: Vec<String> = Vec::new();
 
@@ -367,27 +415,30 @@ impl<B: AgentBackend> CodingAgent<B> {
                 return Err("context budget exceeded after compaction; shorten the task or tool results (user instructions were preserved)".into());
             }
 
-            let compacted_messages = if native_tools && step > 1 {
-                let compacted = msg_history
-                    .compact_for_window(context_window, self.config.context_budget_chars);
-                if compacted {
-                    ev.emit(AgentEvent::BrowserStage {
-                        stage: "context_compacted".into(),
-                        detail: format!(
-                            "compacted history to {} messages (~{} tokens)",
-                            msg_history.messages().len(),
-                            msg_history.estimated_tokens()
-                        ),
-                    });
+            let compacted_messages =
+                if (native_tools || use_structured_chat) && step == 1 && resumed_structured {
                     Some(msg_history.messages().to_vec())
-                } else if self.config.temp_chat {
-                    Some(msg_history.messages().to_vec())
+                } else if native_tools && step > 1 {
+                    let compacted = msg_history
+                        .compact_for_window(context_window, self.config.context_budget_chars);
+                    if compacted {
+                        ev.emit(AgentEvent::BrowserStage {
+                            stage: "context_compacted".into(),
+                            detail: format!(
+                                "compacted history to {} messages (~{} tokens)",
+                                msg_history.messages().len(),
+                                msg_history.estimated_tokens()
+                            ),
+                        });
+                        Some(msg_history.messages().to_vec())
+                    } else if self.config.temp_chat {
+                        Some(msg_history.messages().to_vec())
+                    } else {
+                        None
+                    }
                 } else {
                     None
-                }
-            } else {
-                None
-            };
+                };
 
             let step_request = AgentStepRequest {
                 step,
@@ -409,10 +460,13 @@ impl<B: AgentBackend> CodingAgent<B> {
                 },
                 is_first_step: step == 1,
                 fallback_prompt: prompt,
+                idle_timeout_secs: self.config.turn_idle_timeout_secs,
+                first_byte_timeout_secs: self.config.turn_idle_timeout_secs,
             };
 
             // ---- model call (with retries) ----------------------------------------------
             let mut attempt = 0u32;
+            let mut step_idle_aborted = false;
             let step_response = loop {
                 let mut on_chunk = |chunk: &str| {
                     ev.emit(AgentEvent::ModelChunk {
@@ -421,7 +475,7 @@ impl<B: AgentBackend> CodingAgent<B> {
                     })
                 };
                 match self.backend.ask_structured(&step_request, &mut on_chunk) {
-                    Ok(r) => break r,
+                    Ok(r) => break Some(r),
                     Err(err) => {
                         if control.cancel.is_cancelled() {
                             return Ok(self.result(
@@ -430,7 +484,13 @@ impl<B: AgentBackend> CodingAgent<B> {
                                 last_response,
                                 steps,
                                 total_usage,
+                                None,
+                                None,
                             ));
+                        }
+                        if control.is_idle_triggered() {
+                            step_idle_aborted = true;
+                            break None;
                         }
                         attempt += 1;
                         if !self.backend.retry_safe() || attempt > self.config.step_retries {
@@ -453,11 +513,22 @@ impl<B: AgentBackend> CodingAgent<B> {
                                 last_response,
                                 steps,
                                 total_usage,
+                                None,
+                                None,
                             ));
+                        }
+                        if control.is_idle_triggered() {
+                            step_idle_aborted = true;
+                            break None;
                         }
                     }
                 }
             };
+            if step_idle_aborted {
+                stop_trigger = Some(StopTrigger::IdleTimeout);
+                break;
+            }
+            let step_response = step_response.expect("non-aborted step must have response");
             outgoing.clear();
             outgoing_msgs.clear();
             if let Some(u) = &step_response.usage {
@@ -479,7 +550,7 @@ impl<B: AgentBackend> CodingAgent<B> {
                 text: response.clone(),
             });
             transcript.push_assistant(response.clone());
-            if native_tools {
+            if native_tools || use_structured_chat {
                 let mut blocks = Vec::new();
                 for thought in &step_response.thoughts {
                     blocks.push(Block::Thought {
@@ -516,6 +587,8 @@ impl<B: AgentBackend> CodingAgent<B> {
                     last_response,
                     steps,
                     total_usage,
+                    None,
+                    None,
                 ));
             }
 
@@ -611,7 +684,7 @@ impl<B: AgentBackend> CodingAgent<B> {
                         let part = format!("[USER_MESSAGE]\n{msg}");
                         transcript.push_user(part.clone(), false);
                         outgoing.push(part);
-                        if native_tools {
+                        if native_tools || use_structured_chat {
                             let user_msg = Message::user(msg);
                             msg_history.push(user_msg.clone());
                             outgoing_msgs.push(user_msg);
@@ -646,6 +719,8 @@ impl<B: AgentBackend> CodingAgent<B> {
                     response,
                     steps,
                     total_usage,
+                    None,
+                    snapshot_state(&msg_history, &transcript),
                 ));
             }
             malformed_streak = 0;
@@ -720,6 +795,8 @@ impl<B: AgentBackend> CodingAgent<B> {
                             last_response,
                             steps,
                             total_usage,
+                            None,
+                            None,
                         ));
                     }
                 }
@@ -847,7 +924,7 @@ impl<B: AgentBackend> CodingAgent<B> {
                 .collect::<Vec<_>>();
             self.backend.set_step_artifacts(&artifacts)?;
 
-            // ---- loop detection ----------------------------------------------------------
+            // ---- loop / stuck detection --------------------------------------------------
             let signature: Vec<String> = calls
                 .iter()
                 .map(|c| format!("{}:{}", c.tool, c.args))
@@ -858,13 +935,24 @@ impl<B: AgentBackend> CodingAgent<B> {
                 repeat_count = 1;
                 last_signature = signature;
             }
+            if !observations.is_empty() && observations.iter().all(|o| !o.ok) {
+                error_streak += 1;
+            } else {
+                error_streak = 0;
+            }
+            let repeat_warn_at = self
+                .config
+                .stuck_repeat_limit
+                .filter(|&l| l > 0)
+                .map(|l| l.saturating_sub(1).max(2))
+                .unwrap_or(REPEAT_WARN_THRESHOLD);
             let mut feedback = format_observations(&observations);
             if truncated_calls > 0 {
                 feedback.push_str(&format!(
                     "\n\n[NOTE] Only the first {max_calls} tool calls were executed; {truncated_calls} more were skipped. Re-issue them if still needed."
                 ));
             }
-            if repeat_count >= REPEAT_WARN_THRESHOLD {
+            if repeat_count >= repeat_warn_at {
                 let msg =
                     format!("the same tool call(s) were issued {repeat_count} times in a row");
                 ev.emit(AgentEvent::Warning {
@@ -917,7 +1005,7 @@ impl<B: AgentBackend> CodingAgent<B> {
                     msg_history.push(tool_msg.clone());
                     outgoing_msgs.push(tool_msg);
                 }
-                if repeat_count >= REPEAT_WARN_THRESHOLD {
+                if repeat_count >= repeat_warn_at {
                     let warn_msg = Message::user(
                         "[WARNING] You are repeating the same tool call(s) with the same arguments. Change your approach (re-read the error, inspect other files) or give your final answer.",
                     );
@@ -947,46 +1035,96 @@ impl<B: AgentBackend> CodingAgent<B> {
                     last_response,
                     steps,
                     total_usage,
+                    None,
+                    None,
                 ));
+            }
+            if let Some(limit) = self.config.stuck_repeat_limit.filter(|&l| l > 0) {
+                if repeat_count >= limit {
+                    stop_trigger = Some(StopTrigger::Stuck(format!(
+                        "repeated identical tool calls {repeat_count} times"
+                    )));
+                    break;
+                }
+            }
+            if let Some(limit) = self.config.stuck_error_limit.filter(|&l| l > 0) {
+                if error_streak >= limit {
+                    stop_trigger = Some(StopTrigger::Stuck(format!(
+                        "{error_streak} consecutive failing tool steps"
+                    )));
+                    break;
+                }
             }
         }
 
-        ev.emit(AgentEvent::Warning {
-            message: format!(
-                "step budget of {max_steps} exhausted before the model gave a final answer"
+        let trigger = stop_trigger.unwrap_or(StopTrigger::MaxSteps);
+        let (final_status, stop_detail, warning_msg, synthesis_prompt, synth_note) = match &trigger
+        {
+            StopTrigger::MaxSteps => (
+                AgentStatus::MaxSteps,
+                None,
+                format!("step budget of {max_steps} exhausted before the model gave a final answer"),
+                "[SYSTEM] Step budget reached. Do not emit any tool calls. Synthesize everything discovered or changed so far concisely with exact file:line references and note any remaining unchecked items.".to_owned(),
+                "grace synthesis turn after step budget exhaustion".to_owned(),
             ),
+            StopTrigger::Stuck(reason) => (
+                AgentStatus::Stuck,
+                Some(reason.clone()),
+                format!("loop stopped by stuck detector: {reason}"),
+                format!("[SYSTEM] Execution stopped because the loop appears stuck ({reason}). Do not emit any tool calls. Summarize what you discovered so far, what failed or blocked progress, exact file:line references, and concrete next steps."),
+                format!("grace synthesis turn after stuck detection ({reason})"),
+            ),
+            StopTrigger::IdleTimeout => (
+                AgentStatus::IdleTimeout,
+                Some("model turn timed out due to inactivity".to_owned()),
+                "model turn interrupted by idle watchdog".to_owned(),
+                "[SYSTEM] The previous model turn timed out due to inactivity. Do not emit any tool calls. Synthesize all findings from completed steps so far concisely with exact file:line references and note what remains unfinished.".to_owned(),
+                "grace synthesis turn after idle timeout".to_owned(),
+            ),
+        };
+        ev.emit(AgentEvent::Warning {
+            message: warning_msg,
         });
-        if self.config.synthesize_on_max_steps && !control.cancel.is_cancelled() {
-            const GRACE_SYNTHESIS_PROMPT: &str = "[SYSTEM] Step budget reached. Do not emit any tool calls. Synthesize everything discovered or changed so far concisely with exact file:line references and note any remaining unchecked items.";
-            let synth_step = max_steps.saturating_add(1);
+
+        if self.config.synthesize_on_stop
+            && !self.config.grace_timeout.is_zero()
+            && !control.cancel.is_cancelled()
+        {
+            let synth_step = steps.len().saturating_add(1);
             ev.emit(AgentEvent::Synthesizing { step: synth_step });
-            transcript.push_user(GRACE_SYNTHESIS_PROMPT.to_owned(), false);
-            outgoing.push(GRACE_SYNTHESIS_PROMPT.to_owned());
+            let mut synth_transcript = transcript.clone();
+            synth_transcript.push_user(synthesis_prompt.clone(), false);
+            let mut synth_outgoing = outgoing.clone();
+            synth_outgoing.push(synthesis_prompt.clone());
+            let mut synth_history = msg_history.clone();
+            let mut synth_outgoing_msgs = outgoing_msgs.clone();
             if native_tools || use_structured_chat {
-                let synth_msg = Message::user(GRACE_SYNTHESIS_PROMPT);
-                msg_history.push(synth_msg.clone());
-                outgoing_msgs.push(synth_msg);
+                let synth_msg = Message::user(synthesis_prompt.clone());
+                synth_history.push(synth_msg.clone());
+                synth_outgoing_msgs.push(synth_msg);
             }
             let fallback_prompt = if !native_tools && self.config.temp_chat {
-                transcript.render(self.config.context_budget_chars)
+                synth_transcript.render(self.config.context_budget_chars)
             } else {
-                outgoing.join("\n\n")
+                synth_outgoing.join("\n\n")
             };
             let compacted_messages = if native_tools || use_structured_chat {
-                let compacted = msg_history
+                let compacted = synth_history
                     .compact_for_window(context_window, self.config.context_budget_chars);
-                if compacted || self.config.temp_chat {
-                    Some(msg_history.messages().to_vec())
+                if compacted || self.config.temp_chat || matches!(trigger, StopTrigger::IdleTimeout)
+                {
+                    Some(synth_history.messages().to_vec())
                 } else {
                     None
                 }
             } else {
                 None
             };
+            let grace_secs = self.config.grace_timeout.as_secs().max(1);
             let synth_request = AgentStepRequest {
                 step: synth_step,
                 messages: if native_tools || use_structured_chat {
-                    outgoing_msgs.clone()
+                    synth_outgoing_msgs
                 } else {
                     Vec::new()
                 },
@@ -1006,14 +1144,88 @@ impl<B: AgentBackend> CodingAgent<B> {
                 },
                 is_first_step: false,
                 fallback_prompt,
+                idle_timeout_secs: Some(grace_secs),
+                first_byte_timeout_secs: Some(grace_secs),
             };
+
+            let grace_cancel = CancelToken::new();
+            let parent_cancel = control.cancel.clone();
+            let gc = grace_cancel.clone();
+            let grace_timeout = self.config.grace_timeout;
+            let (async_watcher, sync_watcher) = if let Ok(rt) =
+                tokio::runtime::Handle::try_current()
+            {
+                let handle = rt.spawn(async move {
+                    tokio::select! {
+                        _ = parent_cancel.cancelled() => {
+                            gc.cancel();
+                        }
+                        _ = tokio::time::sleep(grace_timeout) => {
+                            gc.cancel();
+                        }
+                    }
+                });
+                (Some(handle), None)
+            } else {
+                let done_pair =
+                    std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+                let done_bg = done_pair.clone();
+                let handle = std::thread::spawn(move || {
+                    let deadline = Instant::now() + grace_timeout;
+                    let (lock, cvar) = &*done_bg;
+                    let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*done {
+                        if parent_cancel.is_cancelled() || Instant::now() >= deadline {
+                            gc.cancel();
+                            return;
+                        }
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            gc.cancel();
+                            return;
+                        }
+                        let slice = rem.min(Duration::from_millis(10));
+                        let (guard, _) = cvar
+                            .wait_timeout(done, slice)
+                            .unwrap_or_else(|e| e.into_inner());
+                        done = guard;
+                    }
+                });
+                (None, Some((done_pair, handle)))
+            };
+            self.backend.set_cancel(grace_cancel);
             let mut on_chunk = |chunk: &str| {
                 ev.emit(AgentEvent::ModelChunk {
                     step: synth_step,
                     text: chunk.to_string(),
                 })
             };
-            match self.backend.ask_structured(&synth_request, &mut on_chunk) {
+            let synth_res = self.backend.ask_structured(&synth_request, &mut on_chunk);
+            if let Some(handle) = async_watcher {
+                handle.abort();
+            }
+            if let Some((done_pair, handle)) = sync_watcher {
+                let (lock, cvar) = &*done_pair;
+                if let Ok(mut done) = lock.lock() {
+                    *done = true;
+                }
+                cvar.notify_all();
+                let _ = handle.join();
+            }
+
+            if control.cancel.is_cancelled() {
+                return Ok(self.result(
+                    &scope,
+                    AgentStatus::Cancelled,
+                    strip_raw_tool_call_blocks(&last_response),
+                    steps,
+                    total_usage,
+                    None,
+                    None,
+                ));
+            }
+
+            match synth_res {
                 Ok(synth_resp) => {
                     if let Some(u) = &synth_resp.usage {
                         merge_usage(&mut total_usage, u);
@@ -1029,6 +1241,24 @@ impl<B: AgentBackend> CodingAgent<B> {
                     });
                     if !synth_text.is_empty() {
                         last_response = synth_text.clone();
+                        synth_transcript.push_assistant(synth_text.clone());
+                        transcript = synth_transcript;
+                        if native_tools || use_structured_chat {
+                            let mut blocks = Vec::new();
+                            for thought in &synth_resp.thoughts {
+                                blocks.push(Block::Thought {
+                                    thought: thought.clone(),
+                                });
+                            }
+                            blocks.push(Block::Text {
+                                text: synth_text.clone(),
+                            });
+                            synth_history.push(Message {
+                                role: Role::Assistant,
+                                blocks,
+                            });
+                            msg_history = synth_history;
+                        }
                     } else {
                         last_response = strip_raw_tool_call_blocks(&last_response);
                     }
@@ -1040,7 +1270,7 @@ impl<B: AgentBackend> CodingAgent<B> {
                         synth_resp.usage,
                         vec![],
                         vec![],
-                        vec!["grace synthesis turn after step budget exhaustion".into()],
+                        vec![synth_note],
                     ));
                 }
                 Err(err) => {
@@ -1050,15 +1280,25 @@ impl<B: AgentBackend> CodingAgent<B> {
                     });
                 }
             }
+        } else {
+            last_response = strip_raw_tool_call_blocks(&last_response);
         }
         Ok(self.result(
             &scope,
-            AgentStatus::MaxSteps,
+            final_status,
             last_response,
             steps,
             total_usage,
+            stop_detail,
+            snapshot_state(&msg_history, &transcript),
         ))
     }
+}
+
+enum StopTrigger {
+    MaxSteps,
+    Stuck(String),
+    IdleTimeout,
 }
 
 /// Immutable per-run state needed to build the final result.

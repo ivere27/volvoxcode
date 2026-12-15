@@ -1648,6 +1648,10 @@ mod unix_pty {
 
         let mut pty = PtyHarness::spawn(&binary, &state, &workspace, &env);
         pty.wait_for("project");
+        // Wait for the initial async HostStatus poll to settle (it logs the initial
+        // daemon connection row once) so it cannot append below the viewport after we
+        // scroll up and flip `[ ↓ Jump to bottom ]` into `[ ↓ New output ]`.
+        pty.wait_for("gemini-web:ready");
 
         // Build enough transcript lines to scroll off-screen (26 rows total -> 23 transcript rows).
         pty.send("/help\r");

@@ -73,7 +73,7 @@ vxc --temp   # Ephemeral session (no upstream chat history, stats-only CoT local
 
 - **Remote Control (`vxc server` / `vxc connect`)** — Expose a TLS-pinned gRPC control plane with scoped bearer tokens (`vxc pair --label laptop`) and attach from another machine.
 - **Telegram & Slack Sync** — Control sessions and approve tool calls atomically across TUI and chat apps (`vxc channel telegram` / `vxc channel slack`).
-- **Isolated Git Worktrees & Subagents** — Run parallel multi-provider subagents (`spawn_agent`) and isolated worktree sessions (`GetSessionDiff` / `MergeWorktree`).
+- **Isolated Git Worktrees & Resumable Subagents** — Run parallel multi-provider subagents (`spawn_agent` / `resume_agent`) with idle watchdog, stuck detection, grace synthesis, and isolated worktree sessions (`GetSessionDiff` / `MergeWorktree`).
 - **Workspaces, Notes & Triggers** — Switch between coding, notebook, and personal workspaces (`/workspace`), store Obsidian-compatible Markdown notes (`spaces/<id>/notes/`), and automate tasks with Cron or HMAC-verified Webhooks.
 
 See [Runtime, RPC & Remote Control](docs/rpc.md) and [Architecture](docs/architecture.md) for details.

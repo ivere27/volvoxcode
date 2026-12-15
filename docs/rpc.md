@@ -41,6 +41,8 @@ Clients sharing the same OS user and `VOLVOXCODE_HOME` share one daemon across p
 - An automatic daemon exits cleanly after its last IPC client disconnects.
 - An explicit `vxc daemon` or `vxc server` runs until stopped.
 - `PlatformService.ConnectClient` verifies schema compatibility and binds each client cleanly.
+- `PlatformService.GetSubagentConfig` / `SetSubagentConfig` reads and atomically persists unified subagent routing and runtime limits (`SubagentConfig`: `fallback_to_parent`, `defaults`, `modes`) under `settings.json` -> `"subagent"`.
+- `CompletionService.CreateTurn` accepts `timeout_secs` and optional `first_byte_timeout_secs` (`0` = unlimited idle/first-byte wait for long-reasoning models, respected across local API providers and remote relays).
 
 State under `VOLVOXCODE_HOME` (default `~/.volvoxcode`, directory permissions `0700`, config/secret files `0600`):
 

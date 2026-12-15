@@ -350,20 +350,17 @@ impl Provider for OpenAiCompatProvider {
         )?;
 
         let url = format!("{}/chat/completions", self.base_url);
-        let idle_timeout_secs = request.timeout_secs.max(1);
-        let max_turn_secs =
-            max_turn_timeout_secs(idle_timeout_secs.max(self.first_byte_timeout_secs));
+        let timeouts = http_client::SseTimeouts::from_request(
+            self.connect_timeout_secs,
+            self.first_byte_timeout_secs,
+            request,
+        );
         let mut acc = sse::SseAccumulator::new(self.dialect.reasoning_fields.clone());
         http_client::post_sse(
             &url,
             &headers,
             &body,
-            http_client::SseTimeouts {
-                connect_secs: self.connect_timeout_secs,
-                first_byte_secs: self.first_byte_timeout_secs,
-                idle_secs: idle_timeout_secs,
-                max_turn_secs,
-            },
+            timeouts,
             cancel,
             emit,
             |data_line, emit| acc.feed_data(data_line, emit),

@@ -20,6 +20,10 @@ pub struct AgentStepRequest {
     pub is_first_step: bool,
     /// Rendered plain-text fallback prompt for text-only / Web providers and mock backends.
     pub fallback_prompt: String,
+    /// Optional per-turn idle timeout hint (`Some(0)` = unlimited, `None` = backend default).
+    pub idle_timeout_secs: Option<u64>,
+    /// Optional per-turn first-byte timeout hint (`Some(0)` = unlimited, `None` = provider default).
+    pub first_byte_timeout_secs: Option<u64>,
 }
 
 /// Structured model step output carrying prose text, native tool calls, thoughts, timing, and token usage.

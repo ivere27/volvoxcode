@@ -79,20 +79,20 @@ pub trait PlatformServiceService: synurang_call::Service + 'static {
     ) -> impl synurang_call::ServiceFuture<Result<Empty>>;
 
 
-    fn get_subagent_routes(&self, context: Context,
+    fn get_subagent_config(&self, context: Context,
 
         request: Empty,
 
 
-    ) -> impl synurang_call::ServiceFuture<Result<SubagentRoutes>>;
+    ) -> impl synurang_call::ServiceFuture<Result<SubagentConfig>>;
 
 
-    fn set_subagent_routes(&self, context: Context,
+    fn set_subagent_config(&self, context: Context,
 
-        request: SubagentRoutes,
+        request: SubagentConfig,
 
 
-    ) -> impl synurang_call::ServiceFuture<Result<SubagentRoutes>>;
+    ) -> impl synurang_call::ServiceFuture<Result<SubagentConfig>>;
 
 
 }
@@ -298,19 +298,19 @@ pub fn register_platform_service<S: PlatformServiceService>(instance: &mut Insta
 
     {
         let service = service.clone();
-        instance.register("/volvox.v1.PlatformService/GetSubagentRoutes",
+        instance.register("/volvox.v1.PlatformService/GetSubagentConfig",
             false,
             false,
             move |context, requests, responses| {
                 let service = service.clone();
                 Box::pin(async move {
                     let mut requests = requests.typed::<Empty>();
-                    let responses = responses.typed::<SubagentRoutes>();
+                    let responses = responses.typed::<SubagentConfig>();
 
                     let request = requests.one().await?;
 
 
-                    let response = service.get_subagent_routes(context,
+                    let response = service.get_subagent_config(context,
                         request).await?;
                     responses.send(response).await
 
@@ -320,19 +320,19 @@ pub fn register_platform_service<S: PlatformServiceService>(instance: &mut Insta
 
     {
         let service = service.clone();
-        instance.register("/volvox.v1.PlatformService/SetSubagentRoutes",
+        instance.register("/volvox.v1.PlatformService/SetSubagentConfig",
             false,
             false,
             move |context, requests, responses| {
                 let service = service.clone();
                 Box::pin(async move {
-                    let mut requests = requests.typed::<SubagentRoutes>();
-                    let responses = responses.typed::<SubagentRoutes>();
+                    let mut requests = requests.typed::<SubagentConfig>();
+                    let responses = responses.typed::<SubagentConfig>();
 
                     let request = requests.one().await?;
 
 
-                    let response = service.set_subagent_routes(context,
+                    let response = service.set_subagent_config(context,
                         request).await?;
                     responses.send(response).await
 

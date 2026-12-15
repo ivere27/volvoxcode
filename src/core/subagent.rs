@@ -8,15 +8,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     Arc, Mutex,
 };
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde_json::Value;
 
 use crate::agent::{
-    events::{summarize_tool_result, SubagentTrace},
+    events::{summarize_tool_result, AgentResumeState, SubagentTrace},
     AgentConfig, AgentEvent, AgentStatus, AgentStepRecord, CancelToken, CodingAgent, EventSink,
     OutputStream, RunControl, SharedApprovalPolicy, ToolApprovalGate, ToolApprovalPolicy,
     ToolCallRequest, ToolOutput,
@@ -30,16 +30,330 @@ use crate::core::orchestrator::{
 };
 use crate::domain::{id, now_ms, StepThought, ThoughtBlock, TokenUsage};
 use crate::rpc::{codec, pb};
-use crate::store::Store;
+use crate::store::{ResolvedSubagentLimits, Store, SubagentConfig};
 use crate::tools::{
-    assemble_for_policy, BuiltinRuntime, SubagentMode, SubagentOutcome, SubagentRequest,
-    SubagentRunner, ToolError,
+    assemble_for_policy, BuiltinRuntime, ResumeSubagentRequest, SavedSubagentMeta, SubagentMode,
+    SubagentOutcome, SubagentRequest, SubagentRunner, ToolError,
 };
 
 /// Max persisted output size per child tool execution (24 KiB).
 pub const SUBAGENT_CHILD_OUTPUT_MAX_BYTES: usize = 24 * 1024;
 /// Max total persisted payload size for a single `SubagentTrace` (256 KiB).
 pub const SUBAGENT_TRACE_MAX_BYTES: usize = 256 * 1024;
+/// Max saved subagents retained in memory per parent session (LRU evicted).
+pub const MAX_SAVED_SUBAGENTS_PER_SESSION: usize = 16;
+
+// =============================================================================
+// Activity Watchdog (Idle timeout + pause during approvals & local tool exec)
+// =============================================================================
+
+#[derive(Debug)]
+pub(crate) struct ActivityWatchdog {
+    started: Instant,
+    last_activity_ms: AtomicU64,
+    paused_approvals: AtomicU32,
+    in_tool_exec: AtomicU32,
+    last_dom_stage: Mutex<Option<String>>,
+}
+
+impl ActivityWatchdog {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            started: Instant::now(),
+            last_activity_ms: AtomicU64::new(0),
+            paused_approvals: AtomicU32::new(0),
+            in_tool_exec: AtomicU32::new(0),
+            last_dom_stage: Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn touch(&self) {
+        let elapsed = self.started.elapsed().as_millis() as u64;
+        self.last_activity_ms.store(elapsed, Ordering::SeqCst);
+    }
+
+    pub(crate) fn pause_approval(&self) {
+        self.paused_approvals.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn resume_approval(&self) {
+        let _ = self
+            .paused_approvals
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                Some(v.saturating_sub(1))
+            });
+        if !self.is_paused() {
+            self.touch();
+        }
+    }
+
+    pub(crate) fn enter_tool_exec(&self) {
+        self.in_tool_exec.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn exit_tool_exec(&self) {
+        let _ = self
+            .in_tool_exec
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                Some(v.saturating_sub(1))
+            });
+        if !self.is_paused() {
+            self.touch();
+        }
+    }
+
+    /// Resets the tracked Web DOM stage at the start of a new agent step so repeated
+    /// stages across consecutive steps (e.g. `"thinking"` in step 1 and step 2) still count.
+    pub(crate) fn reset_dom_stage(&self) {
+        if let Ok(mut prev) = self.last_dom_stage.lock() {
+            *prev = None;
+        }
+    }
+
+    /// Handles `BrowserStage` events: ignores local `"prefill"` heartbeats, refreshes on
+    /// active `"generating"` progress, and resets on genuine Web DOM stage transitions.
+    pub(crate) fn on_browser_stage(&self, stage: &str) {
+        if stage == "prefill" {
+            return;
+        }
+        if stage == "generating" {
+            if let Ok(mut prev) = self.last_dom_stage.lock() {
+                *prev = Some(stage.to_owned());
+            }
+            self.touch();
+            return;
+        }
+        if matches!(
+            stage,
+            "thinking" | "responding" | "uploading" | "submitting" | "waiting_stream"
+        ) {
+            if let Ok(mut prev) = self.last_dom_stage.lock() {
+                if prev.as_deref() != Some(stage) {
+                    *prev = Some(stage.to_owned());
+                    self.touch();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused_approvals.load(Ordering::SeqCst) > 0
+            || self.in_tool_exec.load(Ordering::SeqCst) > 0
+    }
+
+    pub(crate) fn is_idle(&self, idle_timeout_ms: u64) -> bool {
+        if self.is_paused() {
+            return false;
+        }
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        let last_ms = self.last_activity_ms.load(Ordering::SeqCst);
+        now_ms.saturating_sub(last_ms) >= idle_timeout_ms
+    }
+}
+
+// =============================================================================
+// Session-scoped SubagentRegistry (for `resume_agent`)
+// =============================================================================
+
+#[derive(Debug, Clone)]
+pub struct SavedSubagent {
+    pub subagent_id: String,
+    pub parent_session_id: String,
+    pub mode: SubagentMode,
+    pub label: String,
+    pub scope: Option<Vec<PathBuf>>,
+    pub model_selection: pb::ModelSelection,
+    pub resume_state: AgentResumeState,
+    pub total_steps: u32,
+    pub last_used: Instant,
+    pub retention_secs: u64,
+    pub in_flight: bool,
+}
+
+impl SavedSubagent {
+    fn is_expired(&self) -> bool {
+        !self.in_flight
+            && self.retention_secs > 0
+            && self.last_used.elapsed() >= Duration::from_secs(self.retention_secs)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct SubagentRegistry {
+    sessions: Mutex<HashMap<String, HashMap<String, SavedSubagent>>>,
+}
+
+impl SubagentRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn gc_locked(map: &mut HashMap<String, SavedSubagent>, retention_secs: u64) {
+        if retention_secs > 0 {
+            let ttl = Duration::from_secs(retention_secs);
+            map.retain(|_, entry| entry.in_flight || entry.last_used.elapsed() < ttl);
+        }
+        while map.len() > MAX_SAVED_SUBAGENTS_PER_SESSION {
+            let oldest_id = map
+                .iter()
+                .filter(|(_, e)| !e.in_flight)
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone());
+            match oldest_id {
+                Some(k) => {
+                    map.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
+
+    pub fn save(&self, mut entry: SavedSubagent, retention_secs: u64) {
+        entry.in_flight = false;
+        entry.last_used = Instant::now();
+        entry.retention_secs = retention_secs;
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let map = sessions.entry(entry.parent_session_id.clone()).or_default();
+        map.insert(entry.subagent_id.clone(), entry);
+        Self::gc_locked(map, retention_secs);
+    }
+
+    pub fn acquire_for_resume(
+        &self,
+        parent_session_id: &str,
+        subagent_id: &str,
+        retention_secs: u64,
+    ) -> Result<SavedSubagent, ToolError> {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = sessions.get_mut(parent_session_id) else {
+            return Err(ToolError::invalid(format!(
+                "subagent '{subagent_id}' not found in this session"
+            )));
+        };
+        Self::gc_locked(map, retention_secs);
+        let Some(entry) = map.get_mut(subagent_id) else {
+            return Err(ToolError::invalid(format!(
+                "subagent '{subagent_id}' not found or expired in this session"
+            )));
+        };
+        if entry.in_flight {
+            return Err(ToolError::invalid(format!(
+                "subagent '{subagent_id}' is already running; wait for it to finish before resuming"
+            )));
+        }
+        entry.in_flight = true;
+        Ok(entry.clone())
+    }
+
+    pub fn release_after_resume(
+        &self,
+        parent_session_id: &str,
+        subagent_id: &str,
+        updated: Option<SavedSubagent>,
+        retention_secs: u64,
+    ) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let map = sessions.entry(parent_session_id.to_owned()).or_default();
+        if let Some(mut upd) = updated {
+            upd.in_flight = false;
+            upd.last_used = Instant::now();
+            upd.retention_secs = retention_secs;
+            map.insert(subagent_id.to_owned(), upd);
+        } else if let Some(existing) = map.get_mut(subagent_id) {
+            existing.in_flight = false;
+            existing.last_used = Instant::now();
+            existing.retention_secs = retention_secs;
+        }
+        Self::gc_locked(map, retention_secs);
+    }
+
+    pub fn inspect(&self, parent_session_id: &str, subagent_id: &str) -> Option<SavedSubagentMeta> {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = sessions.get(parent_session_id)?.get(subagent_id)?;
+        if entry.is_expired() {
+            return None;
+        }
+        Some(SavedSubagentMeta {
+            mode: entry.mode,
+            label: entry.label.clone(),
+            scope: entry.scope.clone(),
+        })
+    }
+
+    pub fn mode_for(&self, parent_session_id: &str, subagent_id: &str) -> Option<SubagentMode> {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = sessions.get(parent_session_id)?.get(subagent_id)?;
+        if entry.is_expired() {
+            return None;
+        }
+        Some(entry.mode)
+    }
+
+    pub fn remove_session(&self, parent_session_id: &str) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.remove(parent_session_id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len_for_session(&self, parent_session_id: &str) -> usize {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(parent_session_id)
+            .map_or(0, HashMap::len)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_last_used_for_test(
+        &self,
+        parent_session_id: &str,
+        subagent_id: &str,
+        when: Instant,
+    ) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            if let Some(entry) = sessions
+                .get_mut(parent_session_id)
+                .and_then(|m| m.get_mut(subagent_id))
+            {
+                entry.last_used = when;
+            }
+        }
+    }
+}
+
+struct ResumeLeaseGuard {
+    registry: Arc<SubagentRegistry>,
+    parent_session_id: String,
+    subagent_id: String,
+    retention_secs: u64,
+    completed: bool,
+}
+
+impl ResumeLeaseGuard {
+    fn complete(mut self, updated: SavedSubagent) {
+        self.completed = true;
+        self.registry.release_after_resume(
+            &self.parent_session_id,
+            &self.subagent_id,
+            Some(updated),
+            self.retention_secs,
+        );
+    }
+}
+
+impl Drop for ResumeLeaseGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.registry.release_after_resume(
+                &self.parent_session_id,
+                &self.subagent_id,
+                None,
+                self.retention_secs,
+            );
+        }
+    }
+}
 
 pub struct CoreSubagentRunner {
     pub store: Store,
@@ -61,12 +375,13 @@ pub struct CoreSubagentRunner {
     pub live_proxy: Option<crate::agent::sandbox::LiveNetworkProxy>,
     pub environment: Option<BTreeMap<String, String>>,
     pub run_id: String,
+    pub subagent_registry: Arc<SubagentRegistry>,
 }
 
 /// Resolves the target [`pb::ModelSelection`] for a subagent invocation.
 ///
 /// Pure 2-tier resolution (zero LLM argument overrides):
-/// 1. User-configured per-mode route (`settings.json` -> `subagent_routes.routes[req.mode]`)
+/// 1. User-configured per-mode route (`settings.json` -> `subagent.modes[req.mode]`)
 /// 2. Parent session model (`parent_model`)
 ///
 /// Cross-provider model isolation: when the route's `account_id` differs from the parent
@@ -76,7 +391,7 @@ pub struct CoreSubagentRunner {
 pub(crate) fn resolve_subagent_model(
     store: &Store,
     parent_model: Option<&pb::ModelSelection>,
-    routes: &crate::store::SubagentRoutesConfig,
+    config: &SubagentConfig,
     mode: SubagentMode,
 ) -> pb::ModelSelection {
     let parent = parent_model.cloned().unwrap_or(pb::ModelSelection {
@@ -85,7 +400,7 @@ pub(crate) fn resolve_subagent_model(
         thinking: None,
     });
     let parent_account = parent.account_id.trim().to_owned();
-    let Some(route) = routes.for_mode(mode) else {
+    let Some(route) = config.mode_config(mode).filter(|c| c.has_route()) else {
         return pb::ModelSelection {
             account_id: parent_account,
             model: parent.model,
@@ -93,7 +408,7 @@ pub(crate) fn resolve_subagent_model(
         };
     };
 
-    let account_id = route.account_id.clone();
+    let account_id = route.account_id.clone().unwrap_or_default();
     let switched_account = !account_id.is_empty() && account_id != parent_account;
     let (base_model, base_thinking) = if switched_account {
         store.account_model_selection(&account_id)
@@ -744,7 +1059,27 @@ impl Drop for AbortOnDrop {
     }
 }
 
-fn summarize_partial_steps(steps: &[AgentStepRecord]) -> String {
+fn brief_tool_target(args: &Value) -> String {
+    for key in [
+        "path", "file", "dir", "pattern", "query", "url", "command", "symbol", "agent_id",
+    ] {
+        if let Some(s) = args.get(key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                let mut chars = trimmed.chars();
+                let taken: String = chars.by_ref().take(60).collect();
+                return if chars.next().is_some() {
+                    format!("{taken}…")
+                } else {
+                    taken
+                };
+            }
+        }
+    }
+    String::new()
+}
+
+pub(crate) fn summarize_partial_steps(steps: &[AgentStepRecord]) -> String {
     if let Some(text) = steps
         .iter()
         .rev()
@@ -756,6 +1091,46 @@ fn summarize_partial_steps(steps: &[AgentStepRecord]) -> String {
     if steps.is_empty() {
         return String::new();
     }
+
+    // Extract recent successful observations within a 6 KiB total budget (1.5 KiB per item).
+    const TOTAL_BUDGET_BYTES: usize = 6 * 1024;
+    const ITEM_BUDGET_BYTES: usize = 1536;
+    let mut snippets: Vec<String> = Vec::new();
+    let mut used_bytes = 0usize;
+    'outer: for step in steps.iter().rev() {
+        for (idx, obs) in step.observations.iter().enumerate().rev() {
+            if !obs.ok || obs.output.trim().is_empty() {
+                continue;
+            }
+            let target = step
+                .tool_calls
+                .get(idx)
+                .map(|tc| brief_tool_target(&tc.args))
+                .unwrap_or_default();
+            let header = if target.is_empty() {
+                format!("step {} · {}:", step.step, obs.tool)
+            } else {
+                format!("step {} · {}({}):", step.step, obs.tool, target)
+            };
+            let remaining = TOTAL_BUDGET_BYTES.saturating_sub(used_bytes);
+            if remaining < header.len() + 32 {
+                break 'outer;
+            }
+            let item_budget = ITEM_BUDGET_BYTES.min(remaining.saturating_sub(header.len() + 4));
+            let (excerpt, _) = cap_subagent_output(obs.output.trim(), item_budget);
+            let block = format!("{header}\n{excerpt}");
+            used_bytes = used_bytes.saturating_add(block.len() + 2);
+            snippets.push(block);
+            if used_bytes >= TOTAL_BUDGET_BYTES {
+                break 'outer;
+            }
+        }
+    }
+    if !snippets.is_empty() {
+        snippets.reverse();
+        return snippets.join("\n\n");
+    }
+
     let mut tools = Vec::new();
     for step in steps {
         for call in &step.tool_calls {
@@ -765,10 +1140,10 @@ fn summarize_partial_steps(steps: &[AgentStepRecord]) -> String {
         }
     }
     if tools.is_empty() {
-        format!("Completed {} step(s) before timing out.", steps.len())
+        format!("Completed {} step(s) before stopping.", steps.len())
     } else {
         format!(
-            "Completed {} step(s) before timing out; tools invoked: {}.",
+            "Completed {} step(s) before stopping; tools invoked: {}.",
             steps.len(),
             tools.join(", ")
         )
@@ -790,17 +1165,141 @@ impl SubagentRunner for CoreSubagentRunner {
         cancel: &CancelToken,
         on_files_changed: &(dyn Fn(&[String]) + Send + Sync),
     ) -> Result<SubagentOutcome, ToolError> {
-        let timeout = req.mode.default_timeout();
-        self.run_with_timeout(req, cancel, timeout, on_files_changed)
+        let config = self.store.get_subagent_config().unwrap_or_default();
+        let mut limits = config.resolve_limits(req.mode);
+        if config
+            .mode_config(req.mode)
+            .and_then(|c| c.max_steps)
+            .is_none()
+            && req.max_steps > 0
+            && req.max_steps != req.mode.default_max_steps()
+        {
+            limits.max_steps = req.max_steps;
+        }
+        let model_selection =
+            resolve_subagent_model(&self.store, self.parent_model.as_ref(), &config, req.mode);
+        let subagent_id = id("sub");
+        self.execute_subagent(
+            SubagentExecSpec {
+                subagent_id,
+                mode: req.mode,
+                label: req.label,
+                task: req.task,
+                scope: req.scope,
+                parent_call_id: req.parent_call_id.unwrap_or_default(),
+                model_selection,
+                fallback_to_parent: config.fallback_to_parent,
+                limits,
+                initial_state: None,
+                prior_steps: 0,
+                resume_guard: None,
+            },
+            cancel,
+            on_files_changed,
+        )
+    }
+
+    fn resume_with_change_sink(
+        &self,
+        req: ResumeSubagentRequest,
+        cancel: &CancelToken,
+        on_files_changed: &(dyn Fn(&[String]) + Send + Sync),
+    ) -> Result<SubagentOutcome, ToolError> {
+        let config = self.store.get_subagent_config().unwrap_or_default();
+        let retention_secs = config
+            .defaults
+            .retention_secs
+            .unwrap_or(crate::store::DEFAULT_SUBAGENT_RETENTION_SECS);
+        let saved = self.subagent_registry.acquire_for_resume(
+            &self.session.id,
+            &req.agent_id,
+            retention_secs,
+        )?;
+        let limits = config.resolve_limits(saved.mode);
+        let guard = ResumeLeaseGuard {
+            registry: Arc::clone(&self.subagent_registry),
+            parent_session_id: self.session.id.clone(),
+            subagent_id: saved.subagent_id.clone(),
+            retention_secs: limits.retention_secs,
+            completed: false,
+        };
+        self.execute_subagent(
+            SubagentExecSpec {
+                subagent_id: saved.subagent_id,
+                mode: saved.mode,
+                label: saved.label,
+                task: req.task,
+                scope: saved.scope,
+                parent_call_id: req.parent_call_id.unwrap_or_default(),
+                model_selection: saved.model_selection,
+                fallback_to_parent: config.fallback_to_parent,
+                limits,
+                initial_state: Some(saved.resume_state),
+                prior_steps: saved.total_steps,
+                resume_guard: Some(guard),
+            },
+            cancel,
+            on_files_changed,
+        )
+    }
+
+    fn inspect_saved(&self, agent_id: &str) -> Option<SavedSubagentMeta> {
+        self.subagent_registry.inspect(&self.session.id, agent_id)
     }
 }
 
+struct SubagentExecSpec {
+    subagent_id: String,
+    mode: SubagentMode,
+    label: String,
+    task: String,
+    scope: Option<Vec<PathBuf>>,
+    parent_call_id: String,
+    model_selection: pb::ModelSelection,
+    fallback_to_parent: bool,
+    limits: ResolvedSubagentLimits,
+    initial_state: Option<AgentResumeState>,
+    prior_steps: u32,
+    resume_guard: Option<ResumeLeaseGuard>,
+}
+
 impl CoreSubagentRunner {
-    pub(crate) fn run_with_timeout(
+    #[cfg(test)]
+    pub(crate) fn run_with_limits(
         &self,
         req: SubagentRequest,
         cancel: &CancelToken,
-        timeout: std::time::Duration,
+        limits: ResolvedSubagentLimits,
+        on_files_changed: &(dyn Fn(&[String]) + Send + Sync),
+    ) -> Result<SubagentOutcome, ToolError> {
+        let config = self.store.get_subagent_config().unwrap_or_default();
+        let model_selection =
+            resolve_subagent_model(&self.store, self.parent_model.as_ref(), &config, req.mode);
+        let subagent_id = id("sub");
+        self.execute_subagent(
+            SubagentExecSpec {
+                subagent_id,
+                mode: req.mode,
+                label: req.label,
+                task: req.task,
+                scope: req.scope,
+                parent_call_id: req.parent_call_id.unwrap_or_default(),
+                model_selection,
+                fallback_to_parent: config.fallback_to_parent,
+                limits,
+                initial_state: None,
+                prior_steps: 0,
+                resume_guard: None,
+            },
+            cancel,
+            on_files_changed,
+        )
+    }
+
+    fn execute_subagent(
+        &self,
+        mut spec: SubagentExecSpec,
+        cancel: &CancelToken,
         on_files_changed: &(dyn Fn(&[String]) + Send + Sync),
     ) -> Result<SubagentOutcome, ToolError> {
         // `ToolRegistry::execute_batch` runs tools on scoped OS worker threads that do not
@@ -809,39 +1308,60 @@ impl CoreSubagentRunner {
         // Tokio handle.
         let _rt_guard = self.runtime.enter();
         let child_cancel = CancelToken::new();
-        let timed_out = Arc::new(AtomicBool::new(false));
+        let step_cancel = CancelToken::new();
+        let idle_triggered = Arc::new(AtomicBool::new(false));
+        let watchdog = ActivityWatchdog::new();
         if cancel.is_cancelled() {
             child_cancel.cancel();
+            step_cancel.cancel();
         }
-        let _watchdog = {
+        let idle_timeout_secs = spec.limits.idle_timeout_secs;
+        let _watchdog_task = {
             let parent_cancel = cancel.clone();
             let child_cancel = child_cancel.clone();
-            let timed_out = timed_out.clone();
+            let step_cancel = step_cancel.clone();
+            let idle_triggered = Arc::clone(&idle_triggered);
+            let wd = Arc::clone(&watchdog);
             AbortOnDrop(Some(self.runtime.spawn(async move {
-                tokio::select! {
-                    _ = parent_cancel.cancelled() => {
-                        child_cancel.cancel();
-                    }
-                    _ = tokio::time::sleep(timeout) => {
-                        if !parent_cancel.is_cancelled() {
-                            timed_out.store(true, Ordering::SeqCst);
+                if idle_timeout_secs == 0 {
+                    parent_cancel.cancelled().await;
+                    child_cancel.cancel();
+                    step_cancel.cancel();
+                    return;
+                }
+                let idle_timeout_ms = idle_timeout_secs.saturating_mul(1000);
+                let mut tick = tokio::time::interval(Duration::from_millis(200));
+                tick.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = parent_cancel.cancelled() => {
+                            child_cancel.cancel();
+                            step_cancel.cancel();
+                            return;
                         }
-                        child_cancel.cancel();
+                        _ = tick.tick() => {
+                            if wd.is_idle(idle_timeout_ms) && !parent_cancel.is_cancelled() {
+                                idle_triggered.store(true, Ordering::SeqCst);
+                                step_cancel.cancel();
+                                // Keep listening for parent_cancel during grace synthesis.
+                                parent_cancel.cancelled().await;
+                                child_cancel.cancel();
+                                return;
+                            }
+                        }
                     }
                 }
             })))
         };
-        let routes = self.store.get_subagent_routes().unwrap_or_default();
+
         let parent_model = self.parent_model.clone().unwrap_or(pb::ModelSelection {
             account_id: String::new(),
             model: None,
             thinking: None,
         });
-        let mut model_selection =
-            resolve_subagent_model(&self.store, self.parent_model.as_ref(), &routes, req.mode);
-
-        let subagent_id = id("sub");
-        let parent_call_id = req.parent_call_id.clone().unwrap_or_default();
+        let mut model_selection = spec.model_selection.clone();
+        let subagent_id = spec.subagent_id.clone();
+        let parent_call_id = spec.parent_call_id.clone();
         let started = Instant::now();
 
         // Isolated one-shot child spec so subagents never mutate parent's `provider_session_id`.
@@ -865,9 +1385,9 @@ impl CoreSubagentRunner {
         let child_exec_policy = self
             .parent_policy
             .snapshot()
-            .attenuate_for_subagent(req.mode);
+            .attenuate_for_subagent(spec.mode);
         let child_policy = child_exec_policy.to_proto();
-        let allow_shell = matches!(req.mode, SubagentMode::Verify | SubagentMode::Edit)
+        let allow_shell = matches!(spec.mode, SubagentMode::Verify | SubagentMode::Edit)
             && child_exec_policy
                 .capabilities
                 .enabled_packs
@@ -881,9 +1401,9 @@ impl CoreSubagentRunner {
         if let Some(custom) = custom_subagent {
             extra_instructions.push(("subagent:instructions".to_owned(), custom));
         }
-        let (mode_source, mode_text) = crate::agent::prompts::mode_subagent_instructions(req.mode);
+        let (mode_source, mode_text) = crate::agent::prompts::mode_subagent_instructions(spec.mode);
         extra_instructions.push((mode_source.to_owned(), mode_text.to_owned()));
-        if let Some(scope) = req.scope.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(scope) = spec.scope.as_deref().filter(|s| !s.is_empty()) {
             let scope_list = scope
                 .iter()
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -896,14 +1416,14 @@ impl CoreSubagentRunner {
                 ),
             ));
         }
-        let allow_net_proxy = !req.mode.is_read_only();
+        let allow_net_proxy = !spec.mode.is_read_only();
 
-        let track_shell_mutations = matches!(req.mode, SubagentMode::Verify | SubagentMode::Edit);
+        let track_shell_mutations = matches!(spec.mode, SubagentMode::Verify | SubagentMode::Edit);
         let pre_snapshot =
             track_shell_mutations.then(|| take_workspace_snapshot(&self.workspace_root));
 
-        let max_steps_u32 = req.max_steps as u32;
-        let mode_str = req.mode.as_str().to_owned();
+        let max_steps_u32 = spec.limits.max_steps as u32;
+        let mode_str = spec.mode.as_str().to_owned();
         let mut last_recorder: Option<Arc<Mutex<SubagentTraceRecorder>>>;
 
         let result = loop {
@@ -911,7 +1431,7 @@ impl CoreSubagentRunner {
                 Ok(b) => b,
                 Err(err)
                     if !did_fallback
-                        && routes.fallback_to_parent
+                        && spec.fallback_to_parent
                         && model_selection != parent_model =>
                 {
                     did_fallback = true;
@@ -934,7 +1454,7 @@ impl CoreSubagentRunner {
                                 parent_call_id: parent_call_id.clone(),
                                 subagent_id: subagent_id.clone(),
                                 mode: mode_str.clone(),
-                                label: req.label.clone(),
+                                label: spec.label.clone(),
                                 phase: pb::SubagentPhase::Failed as i32,
                                 resolved_model: resolved_model.clone(),
                                 current_step: 0,
@@ -950,7 +1470,7 @@ impl CoreSubagentRunner {
                         trace: Box::new(SubagentTrace {
                             subagent_id,
                             mode: mode_str,
-                            label: req.label,
+                            label: spec.label,
                             resolved_model,
                             fallback_reason,
                             steps_used: 0,
@@ -983,7 +1503,7 @@ impl CoreSubagentRunner {
                         parent_call_id: parent_call_id.clone(),
                         subagent_id: subagent_id.clone(),
                         mode: mode_str.clone(),
-                        label: req.label.clone(),
+                        label: spec.label.clone(),
                         phase: phase as i32,
                         resolved_model: resolved_model.clone(),
                         current_step: 0,
@@ -1017,7 +1537,7 @@ impl CoreSubagentRunner {
                 },
             );
             child_registry.remove_names(
-                crate::agent::sandbox::ExecutionPolicy::excluded_tools_for_subagent(req.mode),
+                crate::agent::sandbox::ExecutionPolicy::excluded_tools_for_subagent(spec.mode),
             );
 
             let child_approval_policy = SharedApprovalPolicy::new(
@@ -1027,6 +1547,7 @@ impl CoreSubagentRunner {
             let saw_tool_call = Arc::new(AtomicBool::new(false));
             let recorder = Arc::new(Mutex::new(SubagentTraceRecorder::default()));
             last_recorder = Some(Arc::clone(&recorder));
+            watchdog.touch();
 
             let child_events = {
                 let rt = self.runtime.clone();
@@ -1041,12 +1562,13 @@ impl CoreSubagentRunner {
                 let run_id = self.run_id.clone();
                 let sub_id = subagent_id.clone();
                 let sub_mode = mode_str.clone();
-                let sub_label = req.label.clone();
+                let sub_label = spec.label.clone();
                 let sub_model = resolved_model.clone();
                 let parent_cid = parent_call_id.clone();
                 let cancel_c = child_cancel.clone();
                 let saw_tool_c = Arc::clone(&saw_tool_call);
                 let recorder_c = Arc::clone(&recorder);
+                let wd_c = Arc::clone(&watchdog);
                 let started_at = started;
                 EventSink::new(move |ev| {
                     let parent_opt = (!parent_cid.is_empty()).then(|| parent_cid.clone());
@@ -1059,6 +1581,8 @@ impl CoreSubagentRunner {
                     };
                     match ev {
                         AgentEvent::StepStarted { step } => {
+                            wd_c.reset_dom_stage();
+                            wd_c.touch();
                             if let Ok(mut r) = recorder_c.lock() {
                                 r.record_step_started(step);
                             }
@@ -1086,6 +1610,7 @@ impl CoreSubagentRunner {
                             });
                         }
                         AgentEvent::Synthesizing { step } => {
+                            wd_c.touch();
                             bus.publish(pb::SessionEvent {
                                 session_id: ses_id.clone(),
                                 seq: 0,
@@ -1109,7 +1634,11 @@ impl CoreSubagentRunner {
                                 )),
                             });
                         }
+                        AgentEvent::ModelChunk { .. } | AgentEvent::StreamAlive => {
+                            wd_c.touch();
+                        }
                         AgentEvent::BrowserStage { stage, detail } => {
+                            wd_c.on_browser_stage(&stage);
                             let cur_step = recorder_c
                                 .lock()
                                 .map(|r| r.current_step as u32)
@@ -1147,6 +1676,7 @@ impl CoreSubagentRunner {
                             block_index,
                             text,
                         } => {
+                            wd_c.touch();
                             if let Ok(mut r) = recorder_c.lock() {
                                 r.record_thought_delta(step, block_index, &text);
                             }
@@ -1171,6 +1701,7 @@ impl CoreSubagentRunner {
                             block_index,
                             bytes,
                         } => {
+                            wd_c.touch();
                             if let Ok(mut r) = recorder_c.lock() {
                                 r.record_thought_redacted(step, block_index, bytes);
                             }
@@ -1196,6 +1727,7 @@ impl CoreSubagentRunner {
                             tool,
                             args,
                         } => {
+                            wd_c.enter_tool_exec();
                             saw_tool_c.store(true, Ordering::Relaxed);
                             if let Ok(mut r) = recorder_c.lock() {
                                 r.record_tool_started(step, index, &tool, &args);
@@ -1224,6 +1756,7 @@ impl CoreSubagentRunner {
                             text,
                             ..
                         } => {
+                            wd_c.touch();
                             bus.publish(pb::SessionEvent {
                                 session_id: ses_id.clone(),
                                 seq: 0,
@@ -1251,6 +1784,7 @@ impl CoreSubagentRunner {
                             output,
                             elapsed_ms,
                         } => {
+                            wd_c.exit_tool_exec();
                             let args = recorder_c
                                 .lock()
                                 .map(|mut r| {
@@ -1304,6 +1838,7 @@ impl CoreSubagentRunner {
                             call_indices,
                             ..
                         } => {
+                            wd_c.pause_approval();
                             spawn_approval_bridge(
                                 &rt,
                                 &ix_gate,
@@ -1324,7 +1859,11 @@ impl CoreSubagentRunner {
                                 &cancel_c,
                             );
                         }
+                        AgentEvent::ToolApprovalResolved { .. } => {
+                            wd_c.resume_approval();
+                        }
                         AgentEvent::ModelResponse { step, text } => {
+                            wd_c.touch();
                             if let Ok(mut r) = recorder_c.lock() {
                                 r.record_model_response(step, &text);
                             }
@@ -1335,8 +1874,6 @@ impl CoreSubagentRunner {
                         | AgentEvent::ModelInput { .. }
                         | AgentEvent::ModelInfo { .. }
                         | AgentEvent::Started { .. }
-                        | AgentEvent::ModelChunk { .. }
-                        | AgentEvent::ToolApprovalResolved { .. }
                         | AgentEvent::Steered { .. }
                         | AgentEvent::Retrying { .. }
                         | AgentEvent::Warning { .. }
@@ -1349,7 +1886,7 @@ impl CoreSubagentRunner {
             let child_config = AgentConfig {
                 environment: self.environment.clone(),
                 workspace_root: self.workspace_root.clone(),
-                max_steps: req.max_steps,
+                max_steps: spec.limits.max_steps,
                 allow_shell,
                 temp_chat: false,
                 prompts_dir: prompts_dir.clone(),
@@ -1365,12 +1902,21 @@ impl CoreSubagentRunner {
                     .flatten(),
                 proxy_tcp_port: allow_net_proxy.then_some(self.proxy_tcp_port).flatten(),
                 live_proxy: allow_net_proxy.then(|| self.live_proxy.clone()).flatten(),
-                write_scope: req.scope.clone(),
-                synthesize_on_max_steps: true,
+                write_scope: spec.scope.clone(),
+                synthesize_on_stop: spec.limits.grace_timeout_secs > 0,
+                grace_timeout: Duration::from_secs(spec.limits.grace_timeout_secs),
+                stuck_repeat_limit: (spec.limits.stuck_repeat_limit > 0)
+                    .then_some(spec.limits.stuck_repeat_limit),
+                stuck_error_limit: (spec.limits.stuck_error_limit > 0)
+                    .then_some(spec.limits.stuck_error_limit),
+                initial_state: spec.initial_state.clone(),
+                turn_idle_timeout_secs: Some(spec.limits.idle_timeout_secs),
                 ..AgentConfig::default()
             };
             let control = RunControl {
                 cancel: child_cancel.clone(),
+                step_cancel: Some(step_cancel.clone()),
+                idle_triggered: Some(Arc::clone(&idle_triggered)),
                 approvals: child_gate,
                 approval_policy: child_approval_policy,
                 events: child_events,
@@ -1378,13 +1924,14 @@ impl CoreSubagentRunner {
             };
             let mut agent =
                 CodingAgent::with_registry(BoxedBackend(backend), child_registry, child_config);
-            match agent.run(&req.task, &control) {
+            match agent.run(&spec.task, &control) {
                 Ok(res) => break Ok(res),
                 Err(err)
                     if !did_fallback
                         && !saw_tool_call.load(Ordering::Relaxed)
                         && !child_cancel.is_cancelled()
-                        && routes.fallback_to_parent
+                        && !idle_triggered.load(Ordering::SeqCst)
+                        && spec.fallback_to_parent
                         && model_selection != parent_model =>
                 {
                     did_fallback = true;
@@ -1396,7 +1943,7 @@ impl CoreSubagentRunner {
                 Err(err) => break Err(err),
             }
         };
-        drop(_watchdog);
+        drop(_watchdog_task);
         let elapsed_ms = started.elapsed().as_millis() as u64;
 
         let shell_changed = pre_snapshot
@@ -1408,11 +1955,8 @@ impl CoreSubagentRunner {
             .unwrap_or_default();
 
         let resolved_model = format_resolved_model(&model_selection);
-        let did_timeout = timed_out.load(Ordering::SeqCst) && !cancel.is_cancelled();
-        let timeout_secs = timeout.as_secs().max(1);
         match result {
             Ok(res) => {
-                let did_timeout = did_timeout && res.status == AgentStatus::Cancelled;
                 let pb_usage = res.usage.as_ref().map(|u| pb::TokenUsage {
                     input_tokens: u.input_tokens,
                     output_tokens: u.output_tokens,
@@ -1420,8 +1964,14 @@ impl CoreSubagentRunner {
                     reasoning_tokens: u.reasoning_tokens,
                 });
                 let steps_used = res.steps.len() as u32;
-                let timeout_detail =
-                    did_timeout.then(|| format!("timed out after {timeout_secs}s"));
+                let status_detail = match res.status {
+                    AgentStatus::IdleTimeout => Some(format!(
+                        "idle timeout after {}s",
+                        spec.limits.idle_timeout_secs
+                    )),
+                    AgentStatus::Stuck => res.stop_detail.clone(),
+                    _ => None,
+                };
                 self.session_bus.publish(pb::SessionEvent {
                     session_id: self.session.id.clone(),
                     seq: 0,
@@ -1433,12 +1983,12 @@ impl CoreSubagentRunner {
                             parent_call_id: parent_call_id.clone(),
                             subagent_id: subagent_id.clone(),
                             mode: mode_str.clone(),
-                            label: req.label.clone(),
+                            label: spec.label.clone(),
                             phase: pb::SubagentPhase::Completed as i32,
                             resolved_model: resolved_model.clone(),
                             current_step: steps_used,
                             max_steps: max_steps_u32,
-                            detail: timeout_detail,
+                            detail: status_detail,
                             usage: pb_usage,
                             elapsed_ms,
                         },
@@ -1455,55 +2005,95 @@ impl CoreSubagentRunner {
                     on_files_changed(&files_changed);
                 }
 
-                let mut headers = Vec::new();
-                if req.mode == SubagentMode::Verify && !shell_changed.is_empty() {
+                // Persist resumable state in session-scoped SubagentRegistry on non-cancelled exit.
+                let cumulative_steps = spec.prior_steps.saturating_add(steps_used);
+                let saved_for_resume = if res.status != AgentStatus::Cancelled {
+                    if let Some(final_state) = res.final_state {
+                        let entry = SavedSubagent {
+                            subagent_id: subagent_id.clone(),
+                            parent_session_id: self.session.id.clone(),
+                            mode: spec.mode,
+                            label: spec.label.clone(),
+                            scope: spec.scope.clone(),
+                            model_selection: model_selection.clone(),
+                            resume_state: final_state,
+                            total_steps: cumulative_steps,
+                            last_used: Instant::now(),
+                            retention_secs: spec.limits.retention_secs,
+                            in_flight: false,
+                        };
+                        if let Some(guard) = spec.resume_guard.take() {
+                            guard.complete(entry);
+                        } else {
+                            self.subagent_registry
+                                .save(entry, spec.limits.retention_secs);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                let final_status = res.status.as_str().to_owned();
+                let header = if spec.prior_steps > 0 {
+                    format!(
+                        "[subagent_id: {subagent_id} | mode: {mode_str} | status: {final_status} | steps: {steps_used}/{max_steps_u32} | total_steps: {cumulative_steps}]"
+                    )
+                } else {
+                    format!(
+                        "[subagent_id: {subagent_id} | mode: {mode_str} | status: {final_status} | steps: {steps_used}/{max_steps_u32}]"
+                    )
+                };
+                let mut headers = vec![header];
+                if spec.mode == SubagentMode::Verify && !shell_changed.is_empty() {
                     headers.push(format!(
                         "[WARNING: verify subagent modified workspace files via shell: {}]",
                         shell_changed.join(", ")
                     ));
                 }
-                if did_timeout {
-                    headers.push(format!(
-                        "[subagent timed out after {timeout_secs}s; partial findings below]"
-                    ));
-                } else if res.status == AgentStatus::MaxSteps {
-                    headers.push(format!(
-                        "[subagent reached step limit ({}); partial findings below]",
-                        req.max_steps
-                    ));
-                }
-                let body = if did_timeout {
-                    let cleaned =
-                        crate::agent::engine::strip_raw_tool_call_blocks(&res.final_response);
-                    if cleaned.trim().is_empty() {
-                        summarize_partial_steps(&res.steps)
-                    } else {
-                        cleaned
+                if let Some(detail) = res.stop_detail.as_deref() {
+                    if matches!(res.status, AgentStatus::Stuck | AgentStatus::IdleTimeout) {
+                        headers.push(format!("[stop_reason: {detail}]"));
                     }
+                }
+                let cleaned = crate::agent::engine::strip_raw_tool_call_blocks(&res.final_response);
+                let body = if cleaned.trim().is_empty()
+                    && matches!(
+                        res.status,
+                        AgentStatus::MaxSteps | AgentStatus::Stuck | AgentStatus::IdleTimeout
+                    ) {
+                    summarize_partial_steps(&res.steps)
+                } else if matches!(
+                    res.status,
+                    AgentStatus::MaxSteps | AgentStatus::Stuck | AgentStatus::IdleTimeout
+                ) {
+                    cleaned
                 } else {
                     res.final_response
                 };
-                let summary = if headers.is_empty() {
-                    body
-                } else if body.trim().is_empty() {
+
+                let mut summary = if body.trim().is_empty() {
                     headers.join("\n")
                 } else {
                     format!("{}\n\n{}", headers.join("\n"), body)
                 };
-                let final_status = if did_timeout {
-                    "timed_out"
-                } else {
-                    match res.status {
-                        AgentStatus::Completed => "completed",
-                        AgentStatus::MaxSteps => "max_steps",
-                        AgentStatus::Cancelled => "cancelled",
-                    }
+                if saved_for_resume
+                    && matches!(
+                        res.status,
+                        AgentStatus::MaxSteps | AgentStatus::Stuck | AgentStatus::IdleTimeout
+                    )
+                {
+                    summary.push_str(&format!(
+                        "\n\n[You can continue this worker with resume_agent(agent_id=\"{subagent_id}\", task=\"...\")]"
+                    ));
                 }
-                .to_owned();
+
                 let trace = SubagentTrace {
                     subagent_id,
                     mode: mode_str,
-                    label: req.label,
+                    label: spec.label,
                     resolved_model,
                     fallback_reason,
                     steps_used,
@@ -1537,65 +2127,6 @@ impl CoreSubagentRunner {
                     cached_tokens: u.cached_tokens,
                     reasoning_tokens: u.reasoning_tokens,
                 });
-                if did_timeout {
-                    let detail = format!("timed out after {timeout_secs}s");
-                    self.session_bus.publish(pb::SessionEvent {
-                        session_id: self.session.id.clone(),
-                        seq: 0,
-                        at_ms: now_ms(),
-                        ephemeral: true,
-                        payload: Some(pb::session_event::Payload::SubagentStatus(
-                            pb::SubagentStatus {
-                                run_id: self.run_id.clone(),
-                                parent_call_id,
-                                subagent_id: subagent_id.clone(),
-                                mode: mode_str.clone(),
-                                label: req.label.clone(),
-                                phase: pb::SubagentPhase::Completed as i32,
-                                resolved_model: resolved_model.clone(),
-                                current_step: steps_used,
-                                max_steps: max_steps_u32,
-                                detail: Some(detail),
-                                usage: pb_usage,
-                                elapsed_ms,
-                            },
-                        )),
-                    });
-                    let mut headers = Vec::new();
-                    if req.mode == SubagentMode::Verify && !shell_changed.is_empty() {
-                        headers.push(format!(
-                            "[WARNING: verify subagent modified workspace files via shell: {}]",
-                            shell_changed.join(", ")
-                        ));
-                    }
-                    headers.push(format!(
-                        "[subagent timed out after {timeout_secs}s; partial findings below]"
-                    ));
-                    let body = summarize_partial_steps(&partial_steps);
-                    let summary = if body.trim().is_empty() {
-                        headers.join("\n")
-                    } else {
-                        format!("{}\n\n{}", headers.join("\n"), body)
-                    };
-                    let trace = SubagentTrace {
-                        subagent_id,
-                        mode: mode_str,
-                        label: req.label,
-                        resolved_model,
-                        fallback_reason,
-                        steps_used,
-                        max_steps: max_steps_u32,
-                        final_status: "timed_out".into(),
-                        usage: partial_usage,
-                        files_changed: shell_changed.clone(),
-                        steps: partial_steps,
-                    };
-                    return Ok(SubagentOutcome {
-                        summary,
-                        files_changed: shell_changed,
-                        trace: Some(Box::new(trace)),
-                    });
-                }
                 self.session_bus.publish(pb::SessionEvent {
                     session_id: self.session.id.clone(),
                     seq: 0,
@@ -1607,7 +2138,7 @@ impl CoreSubagentRunner {
                             parent_call_id,
                             subagent_id: subagent_id.clone(),
                             mode: mode_str.clone(),
-                            label: req.label.clone(),
+                            label: spec.label.clone(),
                             phase: pb::SubagentPhase::Failed as i32,
                             resolved_model: resolved_model.clone(),
                             current_step: steps_used,
@@ -1621,7 +2152,7 @@ impl CoreSubagentRunner {
                 let trace = SubagentTrace {
                     subagent_id,
                     mode: mode_str,
-                    label: req.label,
+                    label: spec.label,
                     resolved_model,
                     fallback_reason,
                     steps_used,
@@ -1821,23 +2352,11 @@ mod tests {
     }
 
     #[test]
-    fn default_timeout_and_partial_step_summary() {
-        assert_eq!(
-            SubagentMode::Explore.default_timeout(),
-            std::time::Duration::from_secs(360)
-        );
-        assert_eq!(
-            SubagentMode::Review.default_timeout(),
-            std::time::Duration::from_secs(360)
-        );
-        assert_eq!(
-            SubagentMode::Verify.default_timeout(),
-            std::time::Duration::from_secs(360)
-        );
-        assert_eq!(
-            SubagentMode::Edit.default_timeout(),
-            std::time::Duration::from_secs(600)
-        );
+    fn default_max_steps_and_partial_step_summary() {
+        assert_eq!(SubagentMode::Explore.default_max_steps(), 24);
+        assert_eq!(SubagentMode::Review.default_max_steps(), 20);
+        assert_eq!(SubagentMode::Verify.default_max_steps(), 20);
+        assert_eq!(SubagentMode::Edit.default_max_steps(), 40);
 
         let steps = vec![AgentStepRecord {
             step: 1,
@@ -1846,18 +2365,30 @@ mod tests {
         }];
         assert_eq!(summarize_partial_steps(&steps), "Investigated src/lib.rs");
 
-        let json_only = vec![AgentStepRecord {
+        // When model_response is empty/JSON-only, extract successful observations instead of discarding them.
+        let with_obs = vec![AgentStepRecord {
             step: 1,
-            model_response: "```json\n{\"tool_calls\":[{\"tool\":\"read_file\",\"args\":{\"path\":\"a.rs\"}}]}\n```".into(),
+            model_response: "```json\n{\"tool_calls\":[{\"tool\":\"read_file\",\"args\":{\"path\":\"src/auth.rs\"}}]}\n```".into(),
             tool_calls: vec![ToolCallRequest {
                 call_id: Some("s1_c0".into()),
                 tool: "read_file".into(),
-                args: serde_json::json!({"path": "a.rs"}),
+                args: serde_json::json!({"path": "src/auth.rs"}),
+            }],
+            observations: vec![ToolOutput {
+                call_id: Some("s1_c0".into()),
+                tool: "read_file".into(),
+                ok: true,
+                output: "fn verify_token() { /* line 42 */ }".into(),
+                artifacts: vec![],
+                elapsed_ms: 5,
+                subagent_trace: None,
             }],
             ..AgentStepRecord::default()
         }];
-        assert!(summarize_partial_steps(&json_only).contains("read_file"));
-        assert!(!summarize_partial_steps(&json_only).contains("tool_calls"));
+        let summary = summarize_partial_steps(&with_obs);
+        assert!(summary.contains("step 1 · read_file(src/auth.rs):"));
+        assert!(summary.contains("fn verify_token()"));
+        assert!(!summary.contains("tool_calls"));
 
         let tool_only = vec![AgentStepRecord {
             step: 1,
