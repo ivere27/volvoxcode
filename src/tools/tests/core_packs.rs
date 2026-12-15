@@ -279,7 +279,7 @@ fn spawn_agent_runs_read_only_in_parallel_serializes_writers_and_invalidates_par
         "explore/review subagents must execute concurrently"
     );
     assert!(
-        outs[0].output.contains("[Worker A]") && outs[0].output.contains("steps=16"),
+        outs[0].output.contains("[Worker A]") && outs[0].output.contains("steps=24"),
         "{}",
         outs[0].output
     );
@@ -448,7 +448,7 @@ fn spawn_agent_modes_scoped_parallel_edit_and_fail_closed_validation() {
     );
     assert!(disjoint_outs[0]
         .output
-        .contains("mode=edit ro=false steps=32"));
+        .contains("mode=edit ro=false steps=40"));
 
     // 2. Overlapping `scope` edit subagents (`a/` vs `a/sub/`) run sequentially.
     peak.store(0, Ordering::SeqCst);
@@ -512,7 +512,7 @@ fn spawn_agent_modes_scoped_parallel_edit_and_fail_closed_validation() {
     ]);
     assert!(ver_outs.iter().all(|o| o.ok));
     assert_eq!(peak.load(Ordering::SeqCst), 1);
-    assert!(ver_outs[0].output.contains("mode=verify ro=false steps=16"));
+    assert!(ver_outs[0].output.contains("mode=verify ro=false steps=20"));
 
     // 4. Non-edit modes reject non-empty `scope`; invalid scopes are rejected in `edit`.
     let non_edit_scope = h.call_err(
@@ -711,4 +711,87 @@ fn interact_pack_ask_user_resolves_structured_answer_and_honors_cancel() {
     let parsed: serde_json::Value = serde_json::from_str(&out.output).unwrap();
     assert_eq!(parsed["selected_option_ids"], json!(["opt_a"]));
     assert_eq!(parsed["free_text"], json!("Use schemars"));
+}
+
+#[test]
+fn resume_agent_tool_concurrency_for_matches_saved_mode_and_scope() {
+    use crate::agent::CancelToken;
+    use crate::tools::builtin::{ResumeAgentArgs, ResumeAgentTool};
+    use crate::tools::contract::TypedTool;
+    use crate::tools::{
+        Concurrency, SavedSubagentMeta, SubagentMode, SubagentOutcome, SubagentRequest,
+        SubagentRunner, ToolError,
+    };
+    use std::path::PathBuf;
+
+    struct InspectOnlyRunner;
+    impl SubagentRunner for InspectOnlyRunner {
+        fn run(
+            &self,
+            _req: SubagentRequest,
+            _cancel: &CancelToken,
+        ) -> Result<SubagentOutcome, ToolError> {
+            unreachable!()
+        }
+        fn inspect_saved(&self, agent_id: &str) -> Option<SavedSubagentMeta> {
+            match agent_id {
+                "sub_explore" => Some(SavedSubagentMeta {
+                    mode: SubagentMode::Explore,
+                    label: "e".into(),
+                    scope: None,
+                }),
+                "sub_review" => Some(SavedSubagentMeta {
+                    mode: SubagentMode::Review,
+                    label: "r".into(),
+                    scope: None,
+                }),
+                "sub_edit_scoped" => Some(SavedSubagentMeta {
+                    mode: SubagentMode::Edit,
+                    label: "ed".into(),
+                    scope: Some(vec![PathBuf::from("src/a.rs")]),
+                }),
+                "sub_edit_unscoped" => Some(SavedSubagentMeta {
+                    mode: SubagentMode::Edit,
+                    label: "ed2".into(),
+                    scope: None,
+                }),
+                "sub_verify" => Some(SavedSubagentMeta {
+                    mode: SubagentMode::Verify,
+                    label: "v".into(),
+                    scope: None,
+                }),
+                _ => None,
+            }
+        }
+    }
+
+    let tool = ResumeAgentTool::new(Some(Arc::new(InspectOnlyRunner)));
+    let mk = |id: &str| ResumeAgentArgs {
+        agent_id: id.into(),
+        task: "go".into(),
+    };
+    assert_eq!(
+        tool.concurrency_for(&mk("sub_explore")),
+        Concurrency::Parallel
+    );
+    assert_eq!(
+        tool.concurrency_for(&mk("sub_review")),
+        Concurrency::Parallel
+    );
+    assert_eq!(
+        tool.concurrency_for(&mk("sub_edit_scoped")),
+        Concurrency::Scoped(vec![PathBuf::from("src/a.rs")])
+    );
+    assert_eq!(
+        tool.concurrency_for(&mk("sub_edit_unscoped")),
+        Concurrency::Sequential
+    );
+    assert_eq!(
+        tool.concurrency_for(&mk("sub_verify")),
+        Concurrency::Sequential
+    );
+    assert_eq!(
+        tool.concurrency_for(&mk("sub_missing")),
+        Concurrency::Sequential
+    );
 }

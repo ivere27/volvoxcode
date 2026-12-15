@@ -1749,6 +1749,18 @@ pub(crate) fn describe_tool_approval_call(call: &Value) -> ToolCallPreview {
                 });
             }
         }
+        "resume_agent" => {
+            let agent_id = args["agent_id"].as_str().unwrap_or("worker");
+            detail = format!(": [resume {agent_id}]");
+            if let Some(task) = args["task"].as_str() {
+                blocks.push(ToolPreviewBlock {
+                    prefix: "      ",
+                    text: task.to_owned(),
+                    kind: ToolPreviewKind::Muted,
+                    max_lines: 4,
+                });
+            }
+        }
         _ => {
             if !args.is_null() && args.as_object().is_none_or(|m| !m.is_empty()) {
                 let compact =

@@ -63,8 +63,33 @@ pub enum AgentStatus {
     Completed,
     /// The step budget ran out before the model finished.
     MaxSteps,
+    /// The loop was stopped by the stuck detector (repeated identical calls or consecutive errors).
+    Stuck,
+    /// The run was stopped because the model became inactive past the idle watchdog threshold.
+    IdleTimeout,
     /// The run was cancelled by the user / supervisor.
     Cancelled,
+}
+
+impl AgentStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::MaxSteps => "max_steps",
+            Self::Stuck => "stuck",
+            Self::IdleTimeout => "idle_timeout",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Snapshot of a finished agent's conversation state used by `resume_agent`.
+#[derive(Debug, Clone, Default)]
+pub struct AgentResumeState {
+    /// Structured message history for API / native-tools backends.
+    pub msg_history: Option<super::transcript::MessageHistory>,
+    /// Plain-text conversation transcript for Web / text-fallback backends.
+    pub transcript: Option<super::transcript::Transcript>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -109,6 +134,12 @@ pub struct AgentRunResult {
     /// Aggregated upstream token usage across all steps when reported by the provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::domain::TokenUsage>,
+    /// Optional detail explaining why the run stopped (e.g. stuck reason or idle duration).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_detail: Option<String>,
+    /// Resumable conversation snapshot captured at run exit (in-memory only, not persisted to SQLite).
+    #[serde(skip)]
+    pub final_state: Option<AgentResumeState>,
 }
 
 /// Progress notifications emitted while an agent runs. Consumers (CLI renderer, job log,
@@ -158,6 +189,8 @@ pub enum AgentEvent {
     Synthesizing {
         step: usize,
     },
+    /// Server-originated SSE keep-alive / comment frame proving the upstream connection is alive.
+    StreamAlive,
     /// Incremental model output (only emitted by backends that stream).
     ModelChunk {
         step: usize,
@@ -245,6 +278,7 @@ impl AgentEvent {
                 | Self::ModelChunk { .. }
                 | Self::ThoughtDelta { .. }
                 | Self::ThoughtRedacted { .. }
+                | Self::StreamAlive
                 | Self::BrowserStage { .. }
                 | Self::Synthesizing { .. }
                 | Self::RequestPayload { .. }
@@ -318,6 +352,11 @@ impl SteerInbox {
 #[derive(Debug, Clone, Default)]
 pub struct RunControl {
     pub cancel: CancelToken,
+    /// Optional per-step cancel token separate from hard `cancel`, allowing an idle watchdog
+    /// to interrupt a hung model turn while still permitting grace synthesis afterward.
+    pub step_cancel: Option<CancelToken>,
+    /// Flag set by the idle watchdog before cancelling `step_cancel`.
+    pub idle_triggered: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub inbox: SteerInbox,
     pub approvals: ToolApprovalGate,
     pub approval_policy: SharedApprovalPolicy,
@@ -330,6 +369,18 @@ impl RunControl {
             events,
             ..Self::default()
         }
+    }
+
+    pub fn effective_step_cancel(&self) -> CancelToken {
+        self.step_cancel
+            .clone()
+            .unwrap_or_else(|| self.cancel.clone())
+    }
+
+    pub fn is_idle_triggered(&self) -> bool {
+        self.idle_triggered
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
     }
 }
 
@@ -379,9 +430,21 @@ pub struct AgentConfig {
     /// Optional workspace-relative path prefixes restricting where file-editing tools may write
     /// (enforced by `WorkspaceJail` for scoped `edit` subagents).
     pub write_scope: Option<Vec<std::path::PathBuf>>,
-    /// When `true` (used by subagents), hitting `max_steps` triggers one final tool-disabled
-    /// synthesis turn so collected findings are compressed and returned instead of lost.
-    pub synthesize_on_max_steps: bool,
+    /// When `true` (used by subagents), hitting `max_steps`, `stuck`, or `idle_timeout` triggers
+    /// one final tool-disabled synthesis turn so collected findings are compressed and returned.
+    pub synthesize_on_stop: bool,
+    /// Maximum duration allowed for the grace synthesis turn (zero disables grace synthesis).
+    pub grace_timeout: Duration,
+    /// Optional limit on identical consecutive tool-call batches before stopping with `Stuck`.
+    /// `None` or `Some(0)` disables repeat stuck termination.
+    pub stuck_repeat_limit: Option<u32>,
+    /// Optional limit on consecutive all-failing tool steps before stopping with `Stuck`.
+    /// `None` or `Some(0)` disables consecutive-error stuck termination.
+    pub stuck_error_limit: Option<u32>,
+    /// Optional saved conversation state injected by `resume_agent` to continue a prior worker.
+    pub initial_state: Option<AgentResumeState>,
+    /// Optional per-turn idle/first-byte timeout hint forwarded to the backend (`Some(0)` = unlimited).
+    pub turn_idle_timeout_secs: Option<u64>,
 }
 
 impl Default for AgentConfig {
@@ -412,7 +475,12 @@ impl Default for AgentConfig {
             proxy_tcp_port: None,
             live_proxy: None,
             write_scope: None,
-            synthesize_on_max_steps: false,
+            synthesize_on_stop: false,
+            grace_timeout: Duration::from_secs(90),
+            stuck_repeat_limit: None,
+            stuck_error_limit: None,
+            initial_state: None,
+            turn_idle_timeout_secs: None,
         }
     }
 }
@@ -701,6 +769,13 @@ pub fn summarize_tool_result(
                 .and_then(Value::as_str)
                 .unwrap_or("subagent");
             format!("{mode} · {}", format_elapsed_short(elapsed_ms))
+        }
+        "resume_agent" => {
+            let agent_id = args
+                .get("agent_id")
+                .and_then(Value::as_str)
+                .unwrap_or("subagent");
+            format!("resume {agent_id} · {}", format_elapsed_short(elapsed_ms))
         }
         _ => format!("ok · {}", format_bytes_short(output.len())),
     }

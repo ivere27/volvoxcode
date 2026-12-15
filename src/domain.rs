@@ -926,6 +926,8 @@ pub struct TurnRequest {
     pub response_format: Option<serde_json::Value>,
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_byte_timeout_secs: Option<u64>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
     #[serde(default)]
@@ -962,6 +964,7 @@ impl TurnRequest {
             stop: vec![],
             response_format: None,
             timeout_secs: 120,
+            first_byte_timeout_secs: None,
             idempotency_key: None,
             generate_image: false,
             retention: SessionRetention::Ephemeral,

@@ -528,19 +528,29 @@ impl State {
                 p.selected.hash(&mut h);
                 p.policy.summary().hash(&mut h);
             }
-            Some(Overlay::SubagentRoutes(s)) => {
+            Some(Overlay::SubagentConfig(s)) => {
                 16u8.hash(&mut h);
                 s.selected.hash(&mut h);
                 s.loading_models.hash(&mut h);
-                s.routes.fallback_to_parent.hash(&mut h);
+                s.config.fallback_to_parent.hash(&mut h);
+                s.config.defaults.idle_timeout_secs.hash(&mut h);
+                s.config.defaults.grace_timeout_secs.hash(&mut h);
+                s.config.defaults.stuck_repeat_limit.hash(&mut h);
+                s.config.defaults.stuck_error_limit.hash(&mut h);
+                s.config.defaults.retention_secs.hash(&mut h);
                 for mode in crate::tools::SubagentMode::ALL {
                     mode.hash(&mut h);
-                    let entry = s.routes.for_mode(mode);
+                    let entry = s.config.mode_config(mode);
                     entry.is_some().hash(&mut h);
                     if let Some(e) = entry {
                         e.account_id.hash(&mut h);
                         e.model.hash(&mut h);
                         e.thinking.hash(&mut h);
+                        e.max_steps.hash(&mut h);
+                        e.idle_timeout_secs.hash(&mut h);
+                        e.grace_timeout_secs.hash(&mut h);
+                        e.stuck_repeat_limit.hash(&mut h);
+                        e.stuck_error_limit.hash(&mut h);
                     }
                 }
                 match &s.step {
@@ -565,6 +575,23 @@ impl State {
                         if let Some(item) = picker.items.get(picker.selected) {
                             item.choice.selected.hash(&mut h);
                         }
+                    }
+                    crate::tui::features::subagent::SubagentStep::EditLimits {
+                        target,
+                        selected,
+                        editing,
+                    } => {
+                        3u8.hash(&mut h);
+                        match target {
+                            crate::tui::features::subagent::LimitsTarget::Mode(m) => {
+                                m.as_str().hash(&mut h);
+                            }
+                            crate::tui::features::subagent::LimitsTarget::Defaults => {
+                                "defaults".hash(&mut h);
+                            }
+                        }
+                        selected.hash(&mut h);
+                        editing.hash(&mut h);
                     }
                 }
             }

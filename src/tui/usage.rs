@@ -512,7 +512,7 @@ fn api_usage_table_cells(usage: &pb::AccountUsage, provider_id: &str) -> (String
 pub(super) fn all_report(
     entries: &[AllUsageEntry],
     main_account_id: &str,
-    routes: Option<&crate::store::SubagentRoutesConfig>,
+    routes: Option<&crate::store::SubagentConfig>,
 ) -> String {
     if entries.is_empty() {
         return "No accounts configured. Run `/provider` to configure.".into();
@@ -529,8 +529,8 @@ pub(super) fn all_report(
             }
             if let Some(r) = routes {
                 for mode in crate::tools::SubagentMode::ALL {
-                    if r.for_mode(mode)
-                        .is_some_and(|e| e.account_id == entry.account_id)
+                    if r.mode_config(mode).and_then(|e| e.account_id.as_deref())
+                        == Some(entry.account_id.as_str())
                     {
                         roles.push(mode.as_str());
                     }
@@ -862,22 +862,18 @@ mod tests {
 
     #[test]
     fn all_report_renders_sorted_markdown_table_with_roles_and_sanitization() {
-        let mut routes = crate::store::SubagentRoutesConfig::default();
-        routes.set_mode(
+        let mut routes = crate::store::SubagentConfig::default();
+        routes.set_mode_route(
             crate::tools::SubagentMode::Explore,
-            Some(crate::store::SubagentRouteEntry {
-                account_id: "deepseek-acct".into(),
-                model: None,
-                thinking: None,
-            }),
+            Some("deepseek-acct".into()),
+            None,
+            None,
         );
-        routes.set_mode(
+        routes.set_mode_route(
             crate::tools::SubagentMode::Review,
-            Some(crate::store::SubagentRouteEntry {
-                account_id: "deepseek-acct".into(),
-                model: None,
-                thinking: None,
-            }),
+            Some("deepseek-acct".into()),
+            None,
+            None,
         );
 
         let entries = vec![

@@ -180,7 +180,10 @@ impl ToolItem {
     }
 
     pub(super) fn is_subagent(&self) -> bool {
-        self.tool == "spawn_agent" || self.subagent.is_some() || !self.children.is_empty()
+        self.tool == "spawn_agent"
+            || self.tool == "resume_agent"
+            || self.subagent.is_some()
+            || !self.children.is_empty()
     }
 
     pub(super) fn has_pending_child(&self) -> bool {
@@ -284,6 +287,16 @@ impl ToolItem {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("worker")
                 .to_owned(),
+            "resume_agent" => {
+                let label = self
+                    .subagent
+                    .as_ref()
+                    .map(|m| m.label.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| args["agent_id"].as_str().filter(|s| !s.is_empty()))
+                    .unwrap_or("worker");
+                format!("resume {label}")
+            }
             _ => args["path"]
                 .as_str()
                 .or_else(|| args["command"].as_str())
@@ -416,6 +429,13 @@ impl ToolItem {
                 }
                 None => " (invalid)".into(),
             },
+            "resume_agent" => self
+                .subagent
+                .as_ref()
+                .map(|m| m.mode.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|m| format!(" ({m})"))
+                .unwrap_or_default(),
             _ => String::new(),
         }
     }
@@ -503,6 +523,7 @@ fn compact_args_for_retention(args: &Value) -> Value {
         "label",
         "action",
         "id",
+        "agent_id",
         "mode",
         "scope",
         "replace_all",
@@ -2546,8 +2567,8 @@ impl ToolBlockStore {
                     if let Some(reason) = s.detail.as_ref().filter(|d| !d.is_empty()) {
                         meta.fallback_reason = Some(reason.clone());
                     }
-                }
-                if s.detail.is_some() {
+                    meta.detail = None;
+                } else {
                     meta.detail = s.detail.clone();
                 }
                 if let Some(u) = s.usage {
@@ -4621,7 +4642,10 @@ pub(super) fn inspector_header_line(
                 let metrics = thought.compact_metrics();
                 let mut parts: Vec<(String, Face)> = vec![
                     (
-                        format!(" Inspector · spawn_agent [{parent_label}] › [{cidx}/{ctotal}] "),
+                        format!(
+                            " Inspector · {} [{parent_label}] › [{cidx}/{ctotal}] ",
+                            parent_tool.tool
+                        ),
                         Face::MUTED,
                     ),
                     ("thought".into(), Face::ACCENT_BOLD),
@@ -4642,7 +4666,10 @@ pub(super) fn inspector_header_line(
                 };
                 let mut parts: Vec<(String, Face)> = vec![
                     (
-                        format!(" Inspector · spawn_agent [{parent_label}] › [{cidx}/{ctotal}] "),
+                        format!(
+                            " Inspector · {} [{parent_label}] › [{cidx}/{ctotal}] ",
+                            parent_tool.tool
+                        ),
                         Face::MUTED,
                     ),
                     (child.tool.clone(), Face::ACCENT_BOLD),
@@ -5642,7 +5669,7 @@ fn render_item_detail_lines(
             }
             append_output_section(&mut out, item, w, "Response");
         }
-        "spawn_agent" => {
+        "spawn_agent" | "resume_agent" => {
             render_spawn_agent_overview(&mut out, item, w, zoom_mode);
         }
         _ => {
@@ -5714,6 +5741,7 @@ fn render_spawn_agent_overview(
         .map(|m| m.label.as_str())
         .filter(|s| !s.is_empty())
         .or_else(|| args["label"].as_str().filter(|s| !s.is_empty()))
+        .or_else(|| args["agent_id"].as_str().filter(|s| !s.is_empty()))
         .unwrap_or("worker");
     let mode_str = item
         .subagent
@@ -5752,8 +5780,20 @@ fn render_spawn_agent_overview(
         }
         if meta.phase == "synthesizing" {
             stats_parts.push("synthesizing".into());
-        } else if meta.phase == "timed_out" {
-            stats_parts.push("timed out".into());
+        } else if meta.phase == "timed_out" || meta.phase == "idle_timeout" {
+            stats_parts.push("idle timeout".into());
+        } else if meta.phase == "stuck" {
+            stats_parts.push("stuck".into());
+        } else if meta.phase == "max_steps" {
+            stats_parts.push("max steps".into());
+        }
+        if let Some(detail) = meta
+            .detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            stats_parts.push(clip(detail, 64));
         }
     }
     if tool_n > 0 {

@@ -924,6 +924,8 @@ fn ask_all_prompts_entire_tool_batch_once_and_runs_all_on_approve() {
 
     let control = RunControl {
         cancel: CancelToken::new(),
+        step_cancel: None,
+        idle_triggered: None,
         inbox: SteerInbox::default(),
         approvals: gate,
         approval_policy: SharedApprovalPolicy::default(),
@@ -1014,6 +1016,8 @@ fn ask_all_skips_entire_batch_on_reject_and_returns_rejection_feedback() {
 
     let control = RunControl {
         cancel: CancelToken::new(),
+        step_cancel: None,
+        idle_triggered: None,
         inbox: SteerInbox::default(),
         approvals: gate,
         approval_policy: SharedApprovalPolicy::default(),
@@ -1070,6 +1074,8 @@ fn approval_wait_cancels_cleanly_when_cancel_token_fires() {
     let events_ref = Arc::clone(&events_log);
     let control = RunControl {
         cancel,
+        step_cancel: None,
+        idle_triggered: None,
         inbox: SteerInbox::default(),
         approvals: gate,
         approval_policy: SharedApprovalPolicy::default(),
@@ -1153,6 +1159,8 @@ fn structured_permission_rules_prompt_only_for_unapproved_calls_in_mixed_batch()
     let started_ref = Arc::clone(&started_tools);
     let control = RunControl {
         cancel: CancelToken::new(),
+        step_cancel: None,
+        idle_triggered: None,
         inbox: SteerInbox::default(),
         approvals: gate,
         approval_policy: SharedApprovalPolicy::default(),
@@ -1302,6 +1310,8 @@ fn shell_tool_streams_output_chunks_with_coalescing_and_64kib_cap() {
     let chunks_ref = Arc::clone(&chunks);
     let control = RunControl {
         cancel: CancelToken::new(),
+        step_cancel: None,
+        idle_triggered: None,
         inbox: SteerInbox::default(),
         approvals: ToolApprovalGate::default(),
         approval_policy: SharedApprovalPolicy::default(),
@@ -1385,6 +1395,8 @@ fn partial_approval_batch_emits_exact_original_call_indices() {
     let indices_ref = Arc::clone(&recorded_indices);
     let control = RunControl {
         cancel: CancelToken::new(),
+        step_cancel: None,
+        idle_triggered: None,
         inbox: SteerInbox::default(),
         approvals: gate,
         approval_policy: SharedApprovalPolicy::default(),
@@ -1453,6 +1465,8 @@ fn shell_rules_mixed_batch_and_runtime_remember_allow_applies_immediately() {
     let prompt_batches_ref = Arc::clone(&prompt_batches);
     let control = RunControl {
         cancel: CancelToken::new(),
+        step_cancel: None,
+        idle_triggered: None,
         inbox: SteerInbox::default(),
         approvals: gate,
         approval_policy: shared_policy,
@@ -1648,6 +1662,7 @@ fn core_subagent_runner_injects_instructions_and_enforces_mode_tools() {
         live_proxy: None,
         environment: None,
         run_id: run.id,
+        subagent_registry: Arc::new(crate::core::subagent::SubagentRegistry::new()),
     };
 
     // Seed global AGENTS.md under volvoxcode_home to verify child subagents inherit it like parent.
@@ -1668,7 +1683,15 @@ fn core_subagent_runner_injects_instructions_and_enforces_mode_tools() {
             &CancelToken::default(),
         )
         .unwrap();
-    assert_eq!(explore_out.summary, "Summary: ok");
+    assert!(
+        explore_out.summary.starts_with("[subagent_id: sub_")
+            && explore_out
+                .summary
+                .contains("mode: explore | status: completed")
+            && explore_out.summary.ends_with("Summary: ok"),
+        "unexpected explore summary: {}",
+        explore_out.summary
+    );
     {
         let prompts = captured.lock().unwrap();
         let p = prompts.last().expect("explore prompt captured");
@@ -1709,7 +1732,15 @@ fn core_subagent_runner_injects_instructions_and_enforces_mode_tools() {
             &CancelToken::default(),
         )
         .unwrap();
-    assert_eq!(verify_default_out.summary, "Summary: ok");
+    assert!(
+        verify_default_out.summary.starts_with("[subagent_id: sub_")
+            && verify_default_out
+                .summary
+                .contains("mode: verify | status: completed")
+            && verify_default_out.summary.ends_with("Summary: ok"),
+        "unexpected verify summary: {}",
+        verify_default_out.summary
+    );
     {
         let prompts = captured.lock().unwrap();
         let p = prompts.last().expect("verify default prompt captured");
@@ -1737,7 +1768,15 @@ fn core_subagent_runner_injects_instructions_and_enforces_mode_tools() {
             &CancelToken::default(),
         )
         .unwrap();
-    assert_eq!(verify_out.summary, "Summary: ok");
+    assert!(
+        verify_out.summary.starts_with("[subagent_id: sub_")
+            && verify_out
+                .summary
+                .contains("mode: verify | status: completed")
+            && verify_out.summary.ends_with("Summary: ok"),
+        "unexpected verify summary: {}",
+        verify_out.summary
+    );
     {
         let prompts = captured.lock().unwrap();
         let p = prompts.last().expect("verify prompt captured");
@@ -1768,7 +1807,7 @@ fn core_subagent_runner_routes_by_mode_prevents_model_leak_and_falls_back() {
     use crate::core::subagent::CoreSubagentRunner;
     use crate::domain::ServiceError;
     use crate::rpc::pb;
-    use crate::store::{Store, SubagentRouteEntry, SubagentRoutesConfig};
+    use crate::store::{Store, SubagentConfig};
     use crate::tools::{SubagentMode, SubagentRequest, SubagentRunner};
 
     struct OkBackend;
@@ -1835,32 +1874,21 @@ fn core_subagent_runner_routes_by_mode_prevents_model_leak_and_falls_back() {
     // - review  -> other-acct (no saved preference -> model=None, NEVER inherit Claude)
     // - verify  -> broken-acct (simulated backend failure -> fallback_to_parent)
     // - edit    -> omitted (inherit parent)
-    let mut cfg = SubagentRoutesConfig::default();
-    cfg.set_mode(
+    let mut cfg = SubagentConfig::default();
+    cfg.set_mode_route(
         SubagentMode::Explore,
-        Some(SubagentRouteEntry {
-            account_id: "gemini-saved".into(),
-            model: None,
-            thinking: None,
-        }),
+        Some("gemini-saved".into()),
+        None,
+        None,
     );
-    cfg.set_mode(
-        SubagentMode::Review,
-        Some(SubagentRouteEntry {
-            account_id: "other-acct".into(),
-            model: None,
-            thinking: None,
-        }),
-    );
-    cfg.set_mode(
+    cfg.set_mode_route(SubagentMode::Review, Some("other-acct".into()), None, None);
+    cfg.set_mode_route(
         SubagentMode::Verify,
-        Some(SubagentRouteEntry {
-            account_id: "broken-acct".into(),
-            model: Some("broken-model".into()),
-            thinking: None,
-        }),
+        Some("broken-acct".into()),
+        Some("broken-model".into()),
+        None,
     );
-    store.set_subagent_routes(&cfg).unwrap();
+    store.set_subagent_config(&cfg).unwrap();
 
     let seen_specs: Arc<Mutex<Vec<pb::ModelSelection>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_clone = Arc::clone(&seen_specs);
@@ -1920,6 +1948,7 @@ fn core_subagent_runner_routes_by_mode_prevents_model_leak_and_falls_back() {
         live_proxy: None,
         environment: None,
         run_id: run.id,
+        subagent_registry: Arc::new(crate::core::subagent::SubagentRegistry::new()),
     };
 
     // 1. Explore routes to gemini-saved, uses saved model/thinking, and NEVER inherits parent Claude model.
@@ -2026,16 +2055,14 @@ fn core_subagent_runner_routes_by_mode_prevents_model_leak_and_falls_back() {
 
     // 5. Runtime first-turn failure (factory returned Ok, ask_step failed before any tool call)
     // also falls back to parent once and emits `phase="fallback"` with `fallback→parent`.
-    let mut rt_fail_routes = store.get_subagent_routes().unwrap();
-    rt_fail_routes.set_mode(
+    let mut rt_fail_routes = store.get_subagent_config().unwrap();
+    rt_fail_routes.set_mode_route(
         SubagentMode::Verify,
-        Some(SubagentRouteEntry {
-            account_id: "runtime-fail-acct".into(),
-            model: Some("remote-model".into()),
-            thinking: None,
-        }),
+        Some("runtime-fail-acct".into()),
+        Some("remote-model".into()),
+        None,
     );
-    store.set_subagent_routes(&rt_fail_routes).unwrap();
+    store.set_subagent_config(&rt_fail_routes).unwrap();
     runner
         .run(
             SubagentRequest {
@@ -2077,17 +2104,15 @@ fn core_subagent_runner_routes_by_mode_prevents_model_leak_and_falls_back() {
     );
 
     // 6. With fallback_to_parent=false, broken-acct fails immediately without falling back.
-    let mut no_fb = store.get_subagent_routes().unwrap();
-    no_fb.set_mode(
+    let mut no_fb = store.get_subagent_config().unwrap();
+    no_fb.set_mode_route(
         SubagentMode::Verify,
-        Some(SubagentRouteEntry {
-            account_id: "broken-acct".into(),
-            model: Some("broken-model".into()),
-            thinking: None,
-        }),
+        Some("broken-acct".into()),
+        Some("broken-model".into()),
+        None,
     );
     no_fb.fallback_to_parent = false;
-    store.set_subagent_routes(&no_fb).unwrap();
+    store.set_subagent_config(&no_fb).unwrap();
     let err = runner
         .run(
             SubagentRequest {
@@ -2224,6 +2249,7 @@ fn subagent_grace_synthesis_turn_and_write_scope_jail_enforced() {
         live_proxy: None,
         environment: None,
         run_id: run.id,
+        subagent_registry: Arc::new(crate::core::subagent::SubagentRegistry::new()),
     };
 
     let out = runner
@@ -2240,9 +2266,9 @@ fn subagent_grace_synthesis_turn_and_write_scope_jail_enforced() {
         )
         .unwrap();
     assert!(
-        out.summary
-            .starts_with("[subagent reached step limit (1); partial findings below]"),
-        "expected step limit header: {}",
+        out.summary.starts_with("[subagent_id: sub_")
+            && out.summary.contains("mode: explore | status: max_steps"),
+        "expected max_steps meta header: {}",
         out.summary
     );
     assert!(
@@ -2299,6 +2325,7 @@ fn subagent_grace_synthesis_turn_and_write_scope_jail_enforced() {
         live_proxy: None,
         environment: None,
         run_id: runner.run_id.clone(),
+        subagent_registry: Arc::new(crate::core::subagent::SubagentRegistry::new()),
     };
 
     let edit_mut_out = runner_mut
@@ -2490,7 +2517,7 @@ fn subagent_review_fixes_grace_native_tools_thinking_git_subdir_and_err_cache() 
     };
     use crate::domain::{ToolCall, ToolChoice};
     use crate::rpc::pb;
-    use crate::store::{Store, SubagentRouteEntry, SubagentRoutesConfig};
+    use crate::store::{Store, SubagentConfig};
     use crate::tools::{SubagentMode, SubagentRequest, SubagentRunner};
 
     let ws = temp_ws("subagent_review_fixes");
@@ -2556,7 +2583,7 @@ fn subagent_review_fixes_grace_native_tools_thinking_git_subdir_and_err_cache() 
     let saw_none = Arc::new(Mutex::new(false));
     let mut agent_cfg = cfg(&ws);
     agent_cfg.max_steps = 1;
-    agent_cfg.synthesize_on_max_steps = true;
+    agent_cfg.synthesize_on_stop = true;
     let mut agent = CodingAgent::new(
         NativeToolsGraceBackend {
             saw_synth_tools_non_empty: Arc::clone(&saw_tools),
@@ -2612,14 +2639,12 @@ fn subagent_review_fixes_grace_native_tools_thinking_git_subdir_and_err_cache() 
         model: Some("claude-opus-4-6".into()),
         thinking: Some("high".into()),
     };
-    let mut routes = SubagentRoutesConfig::default();
-    routes.routes.insert(
+    let mut routes = SubagentConfig::default();
+    routes.set_mode_route(
         SubagentMode::Explore,
-        SubagentRouteEntry {
-            account_id: "claude-api".into(),
-            model: Some("claude-haiku-4-5".into()),
-            thinking: None,
-        },
+        Some("claude-api".into()),
+        Some("claude-haiku-4-5".into()),
+        None,
     );
     let resolved_same_acct =
         resolve_subagent_model(&store, Some(&parent_sel), &routes, SubagentMode::Explore);
@@ -2632,13 +2657,11 @@ fn subagent_review_fixes_grace_native_tools_thinking_git_subdir_and_err_cache() 
         "switching model on same account must not inherit parent thinking"
     );
 
-    routes.routes.insert(
+    routes.set_mode_route(
         SubagentMode::Review,
-        SubagentRouteEntry {
-            account_id: "other-acct".into(),
-            model: Some("fast-model".into()),
-            thinking: None,
-        },
+        Some("other-acct".into()),
+        Some("fast-model".into()),
+        None,
     );
     let resolved_other_acct =
         resolve_subagent_model(&store, Some(&parent_sel), &routes, SubagentMode::Review);
@@ -2760,6 +2783,7 @@ fn subagent_review_fixes_grace_native_tools_thinking_git_subdir_and_err_cache() 
         live_proxy: None,
         environment: None,
         run_id: run.id,
+        subagent_registry: Arc::new(crate::core::subagent::SubagentRegistry::new()),
     };
     let notified = Arc::new(Mutex::new(Vec::<String>::new()));
     let notified_cb = Arc::clone(&notified);
@@ -2889,11 +2913,12 @@ fn subagent_wall_clock_timeout_returns_partial_findings_without_cancelling_paren
         live_proxy: None,
         environment: None,
         run_id: run.id,
+        subagent_registry: Arc::new(crate::core::subagent::SubagentRegistry::new()),
     };
 
     let parent_cancel = CancelToken::new();
     let out = runner
-        .run_with_timeout(
+        .run_with_limits(
             SubagentRequest {
                 task: "Inspect lib.rs".into(),
                 label: "Slow".into(),
@@ -2903,19 +2928,25 @@ fn subagent_wall_clock_timeout_returns_partial_findings_without_cancelling_paren
                 parent_call_id: Some("s1_c0".into()),
             },
             &parent_cancel,
-            std::time::Duration::from_millis(120),
+            crate::store::ResolvedSubagentLimits {
+                max_steps: 16,
+                idle_timeout_secs: 1,
+                grace_timeout_secs: 0,
+                stuck_repeat_limit: 4,
+                stuck_error_limit: 5,
+                retention_secs: 1800,
+            },
             &|_| {},
         )
         .unwrap();
 
     assert!(
         !parent_cancel.is_cancelled(),
-        "subagent timeout must not cancel parent CancelToken"
+        "subagent idle timeout must not cancel parent CancelToken"
     );
     assert!(
-        out.summary
-            .starts_with("[subagent timed out after 1s; partial findings below]"),
-        "expected timeout header, got: {}",
+        out.summary.contains("status: idle_timeout"),
+        "expected idle_timeout status header, got: {}",
         out.summary
     );
     assert!(
@@ -2929,7 +2960,963 @@ fn subagent_wall_clock_timeout_returns_partial_findings_without_cancelling_paren
         out.summary
     );
     let trace = out.trace.expect("subagent trace present");
-    assert_eq!(trace.final_status, "timed_out");
+    assert_eq!(trace.final_status, "idle_timeout");
     assert_eq!(trace.steps_used, 1);
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn activity_watchdog_resets_on_progress_ignores_prefill_and_pauses_on_approvals() {
+    use crate::core::subagent::ActivityWatchdog;
+    let wd = ActivityWatchdog::new();
+    std::thread::sleep(std::time::Duration::from_millis(45));
+    // Local prefill heartbeat must NOT reset idle timer.
+    wd.on_browser_stage("prefill");
+    assert!(wd.is_idle(30), "prefill heartbeat must not reset watchdog");
+
+    // Genuine progress resets idle timer.
+    wd.touch();
+    assert!(!wd.is_idle(50), "touch() must reset idle timer");
+
+    // DOM stage transition resets once, repeated same stage does NOT reset.
+    std::thread::sleep(std::time::Duration::from_millis(45));
+    wd.on_browser_stage("thinking");
+    assert!(!wd.is_idle(40));
+    std::thread::sleep(std::time::Duration::from_millis(45));
+    wd.on_browser_stage("thinking");
+    assert!(
+        wd.is_idle(30),
+        "duplicate DOM stage must not reset watchdog"
+    );
+
+    // Approval pause freezes idle detection and resume touches on exit.
+    wd.pause_approval();
+    assert!(wd.is_paused());
+    assert!(!wd.is_idle(1), "paused approval must never fire idle");
+    wd.resume_approval();
+    assert!(!wd.is_paused());
+    assert!(
+        !wd.is_idle(50),
+        "resume_approval must touch() when unpaused"
+    );
+
+    // Tool execution pause freezes idle detection as well.
+    wd.enter_tool_exec();
+    assert!(!wd.is_idle(1));
+    wd.exit_tool_exec();
+    assert!(!wd.is_idle(50));
+}
+
+#[test]
+fn stuck_detector_stops_on_repeated_calls_and_consecutive_errors_with_grace_synthesis() {
+    let ws = temp_ws("stuck_detector_test");
+    fs::write(ws.join("a.txt"), "hello\n").unwrap();
+
+    // 1. Repeated identical tool calls -> AgentStatus::Stuck + Grace Synthesis.
+    struct RepeatingBackend {
+        calls: usize,
+        saw_synth_prompt: Arc<Mutex<bool>>,
+    }
+    impl AgentBackend for RepeatingBackend {
+        fn ask_step(
+            &mut self,
+            prompt: &str,
+            _is_first_step: bool,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<String, String> {
+            self.calls += 1;
+            if prompt.contains("loop appears stuck") {
+                *self.saw_synth_prompt.lock().unwrap() = true;
+                return Ok("Synthesized after repeat stuck.".into());
+            }
+            Ok(
+                "```json\n{\"tool_calls\":[{\"tool\":\"read_file\",\"args\":{\"path\":\"a.txt\"}}]}\n```"
+                    .into(),
+            )
+        }
+    }
+
+    let saw_synth = Arc::new(Mutex::new(false));
+    let mut c = cfg(&ws);
+    c.max_steps = 10;
+    c.stuck_repeat_limit = Some(3);
+    c.synthesize_on_stop = true;
+    c.grace_timeout = std::time::Duration::from_secs(5);
+    let mut agent = CodingAgent::new(
+        RepeatingBackend {
+            calls: 0,
+            saw_synth_prompt: Arc::clone(&saw_synth),
+        },
+        c,
+    );
+    let res = agent.run("read a.txt", &RunControl::default()).unwrap();
+    assert_eq!(res.status, AgentStatus::Stuck);
+    assert!(*saw_synth.lock().unwrap());
+    assert_eq!(res.final_response, "Synthesized after repeat stuck.");
+    assert!(res
+        .stop_detail
+        .as_deref()
+        .is_some_and(|d| d.contains("repeated identical tool calls 3 times")));
+
+    // 2. Consecutive all-failing tool steps -> AgentStatus::Stuck + Grace Synthesis.
+    struct FailingCallsBackend {
+        calls: usize,
+    }
+    impl AgentBackend for FailingCallsBackend {
+        fn ask_step(
+            &mut self,
+            prompt: &str,
+            _is_first_step: bool,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<String, String> {
+            self.calls += 1;
+            if prompt.contains("loop appears stuck") {
+                return Ok("Synthesized after consecutive errors.".into());
+            }
+            Ok(format!(
+                "```json\n{{\"tool_calls\":[{{\"tool\":\"read_file\",\"args\":{{\"path\":\"missing_{}.txt\"}}}}]}}\n```",
+                self.calls
+            ))
+        }
+    }
+    let mut c2 = cfg(&ws);
+    c2.max_steps = 10;
+    c2.stuck_error_limit = Some(2);
+    c2.synthesize_on_stop = true;
+    c2.grace_timeout = std::time::Duration::from_secs(5);
+    let mut agent2 = CodingAgent::new(FailingCallsBackend { calls: 0 }, c2);
+    let res2 = agent2.run("read missing", &RunControl::default()).unwrap();
+    assert_eq!(res2.status, AgentStatus::Stuck);
+    assert_eq!(res2.final_response, "Synthesized after consecutive errors.");
+    assert!(res2
+        .stop_detail
+        .as_deref()
+        .is_some_and(|d| d.contains("2 consecutive failing tool steps")));
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn idle_timeout_runs_grace_synthesis_and_falls_back_to_observations() {
+    use crate::agent::sandbox::{ExecutionPolicy, SharedExecutionPolicy};
+    use crate::core::event_bus::{GlobalEventBus, SessionEventBus};
+    use crate::core::interaction_gate::InteractionGate;
+    use crate::core::orchestrator::RunBackendSpec;
+    use crate::core::subagent::{CoreSubagentRunner, SubagentRegistry};
+    use crate::rpc::pb;
+    use crate::store::{ResolvedSubagentLimits, Store};
+    use crate::tools::{SubagentMode, SubagentRequest};
+
+    struct IdleThenSynthesizeBackend {
+        calls: usize,
+        cancel: Option<CancelToken>,
+        synth_ok: bool,
+    }
+    impl AgentBackend for IdleThenSynthesizeBackend {
+        fn set_cancel(&mut self, cancel: CancelToken) {
+            self.cancel = Some(cancel);
+        }
+        fn ask_step(
+            &mut self,
+            prompt: &str,
+            _is_first_step: bool,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<String, String> {
+            self.calls += 1;
+            if prompt.contains("timed out due to inactivity") {
+                if self.synth_ok {
+                    return Ok("Grace synthesis recovered step 1 findings.".into());
+                } else {
+                    return Err("synthesis backend error".into());
+                }
+            }
+            if self.calls == 1 {
+                // Tool-call only response (no prose) so fallback must extract observations!
+                Ok(
+                    "```json\n{\"tool_calls\":[{\"tool\":\"read_file\",\"args\":{\"path\":\"src/lib.rs\"}}]}\n```"
+                        .into(),
+                )
+            } else {
+                if let Some(c) = &self.cancel {
+                    let _ = c.sleep_or_cancelled(std::time::Duration::from_secs(5));
+                }
+                Err("step idle cancelled".into())
+            }
+        }
+    }
+
+    let ws = temp_ws("idle_grace_test");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(
+        ws.join("src/lib.rs"),
+        "pub fn secret_clue() -> u32 { 42 }\n",
+    )
+    .unwrap();
+    let home_dir = ws.join(".volvox_home");
+    fs::create_dir_all(&home_dir).unwrap();
+    let store = Store::open(&home_dir).unwrap();
+    let workspace = store
+        .create_workspace(pb::CreateWorkspaceRequest {
+            name: "idle-ws".into(),
+            kind: pb::WorkspaceKind::Coding as i32,
+            ..Default::default()
+        })
+        .unwrap();
+    let session = store
+        .create_session(
+            pb::CreateSessionRequest {
+                workspace_id: workspace.id.clone(),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    let run = store
+        .create_run(&session.id, "user", &pb::InputOrigin::default())
+        .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _rt_guard = rt.enter();
+    let bus = Arc::new(SessionEventBus::new(store.clone()));
+    let global_bus = Arc::new(GlobalEventBus::new());
+    let gate = Arc::new(InteractionGate::new(
+        store.clone(),
+        Arc::clone(&bus),
+        global_bus,
+    ));
+
+    let make_runner = |synth_ok: bool| CoreSubagentRunner {
+        store: store.clone(),
+        gate: Arc::clone(&gate),
+        session_bus: Arc::clone(&bus),
+        backend_factory: Arc::new(move |_spec: &RunBackendSpec| {
+            Ok(Box::new(IdleThenSynthesizeBackend {
+                calls: 0,
+                cancel: None,
+                synth_ok,
+            }))
+        }),
+        bridges: None,
+        runtime: rt.handle().clone(),
+        workspace: workspace.clone(),
+        session: session.clone(),
+        profile: pb::AgentProfile::default(),
+        parent_model: None,
+        parent_policy: SharedExecutionPolicy::new(ExecutionPolicy::default_coding()),
+        workspace_root: ws.clone(),
+        volvoxcode_home: Some(home_dir.clone()),
+        session_tmp_dir: None,
+        proxy_uds_path: None,
+        proxy_tcp_port: None,
+        live_proxy: None,
+        environment: None,
+        run_id: run.id.clone(),
+        subagent_registry: Arc::new(SubagentRegistry::new()),
+    };
+
+    let limits = ResolvedSubagentLimits {
+        max_steps: 10,
+        idle_timeout_secs: 1,
+        grace_timeout_secs: 5,
+        stuck_repeat_limit: 4,
+        stuck_error_limit: 5,
+        retention_secs: 1800,
+    };
+
+    // Case A: IdleTimeout -> Grace Synthesis succeeds.
+    let out_ok = make_runner(true)
+        .run_with_limits(
+            SubagentRequest {
+                task: "Read lib.rs".into(),
+                label: "IdleSynthOk".into(),
+                mode: SubagentMode::Explore,
+                max_steps: 10,
+                scope: None,
+                parent_call_id: Some("s1_c0".into()),
+            },
+            &CancelToken::new(),
+            limits,
+            &|_| {},
+        )
+        .unwrap();
+    assert!(out_ok.summary.contains("status: idle_timeout"));
+    assert!(out_ok
+        .summary
+        .contains("Grace synthesis recovered step 1 findings."));
+    assert!(out_ok.summary.contains("resume_agent(agent_id="));
+
+    // Case B: IdleTimeout -> Grace Synthesis fails -> observation fallback preserves read_file output.
+    let out_fb = make_runner(false)
+        .run_with_limits(
+            SubagentRequest {
+                task: "Read lib.rs".into(),
+                label: "IdleSynthFail".into(),
+                mode: SubagentMode::Explore,
+                max_steps: 10,
+                scope: None,
+                parent_call_id: Some("s1_c1".into()),
+            },
+            &CancelToken::new(),
+            limits,
+            &|_| {},
+        )
+        .unwrap();
+    assert!(out_fb.summary.contains("status: idle_timeout"));
+    assert!(
+        out_fb.summary.contains("secret_clue"),
+        "observation fallback must preserve read_file output: {}",
+        out_fb.summary
+    );
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn resume_agent_preserves_state_enforces_mode_scope_concurrency_session_and_retention() {
+    use crate::agent::sandbox::{ExecutionPolicy, SharedExecutionPolicy};
+    use crate::core::event_bus::{GlobalEventBus, SessionEventBus};
+    use crate::core::interaction_gate::InteractionGate;
+    use crate::core::orchestrator::RunBackendSpec;
+    use crate::core::subagent::{
+        CoreSubagentRunner, SubagentRegistry, MAX_SAVED_SUBAGENTS_PER_SESSION,
+    };
+    use crate::rpc::pb;
+    use crate::store::Store;
+    use crate::tools::{ResumeSubagentRequest, SubagentMode, SubagentRequest, SubagentRunner};
+
+    // Native-tools backend that verifies resumed calls receive prior msg_history in compacted_messages.
+    struct ResumableNativeBackend {
+        saw_prior_history: Arc<Mutex<bool>>,
+    }
+    impl AgentBackend for ResumableNativeBackend {
+        fn supports_native_tools(&mut self) -> bool {
+            true
+        }
+        fn ask_step(
+            &mut self,
+            _prompt: &str,
+            _is_first_step: bool,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<String, String> {
+            unreachable!()
+        }
+        fn ask_structured(
+            &mut self,
+            req: &crate::agent::backend::AgentStepRequest,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<crate::agent::backend::AgentStepResponse, String> {
+            if let Some(hist) = &req.compacted_messages {
+                let has_prev = hist.iter().any(|m| {
+                    m.blocks.iter().any(|b| match b {
+                        crate::domain::Block::Text { text } => text.contains("initial-answer-42"),
+                        _ => false,
+                    })
+                });
+                if has_prev {
+                    *self.saw_prior_history.lock().unwrap() = true;
+                }
+                return Ok(crate::agent::backend::AgentStepResponse {
+                    text: "resumed-answer-99".into(),
+                    ..Default::default()
+                });
+            }
+            Ok(crate::agent::backend::AgentStepResponse {
+                text: "initial-answer-42".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let ws = temp_ws("resume_agent_test");
+    let home_dir = ws.join(".volvox_home");
+    fs::create_dir_all(&home_dir).unwrap();
+    let store = Store::open(&home_dir).unwrap();
+    let workspace = store
+        .create_workspace(pb::CreateWorkspaceRequest {
+            name: "resume-ws".into(),
+            kind: pb::WorkspaceKind::Coding as i32,
+            ..Default::default()
+        })
+        .unwrap();
+    let session_a = store
+        .create_session(
+            pb::CreateSessionRequest {
+                workspace_id: workspace.id.clone(),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    let session_b = store
+        .create_session(
+            pb::CreateSessionRequest {
+                workspace_id: workspace.id.clone(),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    let run = store
+        .create_run(&session_a.id, "user", &pb::InputOrigin::default())
+        .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _rt_guard = rt.enter();
+    let bus = Arc::new(SessionEventBus::new(store.clone()));
+    let global_bus = Arc::new(GlobalEventBus::new());
+    let gate = Arc::new(InteractionGate::new(
+        store.clone(),
+        Arc::clone(&bus),
+        global_bus,
+    ));
+    let registry = Arc::new(SubagentRegistry::new());
+    let saw_prior = Arc::new(Mutex::new(false));
+    let saw_prior_c = Arc::clone(&saw_prior);
+
+    let runner_a = CoreSubagentRunner {
+        store: store.clone(),
+        gate: Arc::clone(&gate),
+        session_bus: Arc::clone(&bus),
+        backend_factory: Arc::new(move |_spec: &RunBackendSpec| {
+            Ok(Box::new(ResumableNativeBackend {
+                saw_prior_history: Arc::clone(&saw_prior_c),
+            }))
+        }),
+        bridges: None,
+        runtime: rt.handle().clone(),
+        workspace: workspace.clone(),
+        session: session_a.clone(),
+        profile: pb::AgentProfile::default(),
+        parent_model: None,
+        parent_policy: SharedExecutionPolicy::new(ExecutionPolicy::default_coding()),
+        workspace_root: ws.clone(),
+        volvoxcode_home: Some(home_dir.clone()),
+        session_tmp_dir: None,
+        proxy_uds_path: None,
+        proxy_tcp_port: None,
+        live_proxy: None,
+        environment: None,
+        run_id: run.id.clone(),
+        subagent_registry: Arc::clone(&registry),
+    };
+
+    // 1. Initial spawn returns deterministic meta header with subagent_id and saves state.
+    let out1 = runner_a
+        .run(
+            SubagentRequest {
+                task: "First task".into(),
+                label: "ExploreWorker".into(),
+                mode: SubagentMode::Explore,
+                max_steps: 24,
+                scope: None,
+                parent_call_id: Some("s1_c0".into()),
+            },
+            &CancelToken::new(),
+        )
+        .unwrap();
+    let sub_id = out1.trace.as_ref().unwrap().subagent_id.clone();
+    assert!(out1.summary.starts_with(&format!(
+        "[subagent_id: {sub_id} | mode: explore | status: completed"
+    )));
+    assert_eq!(
+        runner_a.inspect_saved(&sub_id).map(|m| m.mode),
+        Some(SubagentMode::Explore)
+    );
+
+    // 2. Resume in same session restores msg_history and inherits mode.
+    let out2 = runner_a
+        .resume_with_change_sink(
+            ResumeSubagentRequest {
+                agent_id: sub_id.clone(),
+                task: "Follow-up task".into(),
+                parent_call_id: Some("s2_c0".into()),
+            },
+            &CancelToken::new(),
+            &|_| {},
+        )
+        .unwrap();
+    assert!(
+        *saw_prior.lock().unwrap(),
+        "resume_agent must inject prior msg_history via compacted_messages"
+    );
+    assert!(out2.summary.contains("resumed-answer-99"));
+
+    // 3. Cross-session resume MUST be rejected.
+    let runner_b = CoreSubagentRunner {
+        session: session_b,
+        ..runner_a
+    };
+    let cross_err = runner_b
+        .resume_with_change_sink(
+            ResumeSubagentRequest {
+                agent_id: sub_id.clone(),
+                task: "Steal session A worker".into(),
+                parent_call_id: None,
+            },
+            &CancelToken::new(),
+            &|_| {},
+        )
+        .unwrap_err();
+    assert!(cross_err.to_string().contains("not found"));
+
+    // 4. Concurrent resume on same ID is blocked while in_flight.
+    let _lease = registry
+        .acquire_for_resume(&session_a.id, &sub_id, 1800)
+        .unwrap();
+    let dup_err = registry
+        .acquire_for_resume(&session_a.id, &sub_id, 1800)
+        .unwrap_err();
+    assert!(dup_err.to_string().contains("already running"));
+    registry.release_after_resume(&session_a.id, &sub_id, None, 1800);
+
+    // 5. Retention expiration & LRU eviction (MAX_SAVED_SUBAGENTS_PER_SESSION = 16).
+    registry.set_last_used_for_test(
+        &session_a.id,
+        &sub_id,
+        std::time::Instant::now() - std::time::Duration::from_secs(120),
+    );
+    let exp_err = registry
+        .acquire_for_resume(&session_a.id, &sub_id, 60)
+        .unwrap_err();
+    assert!(exp_err.to_string().contains("not found or expired"));
+
+    for i in 0..(MAX_SAVED_SUBAGENTS_PER_SESSION + 4) {
+        registry.save(
+            crate::core::subagent::SavedSubagent {
+                subagent_id: format!("sub_lru_{i}"),
+                parent_session_id: session_a.id.clone(),
+                mode: SubagentMode::Explore,
+                label: format!("w{i}"),
+                scope: None,
+                model_selection: pb::ModelSelection::default(),
+                resume_state: Default::default(),
+                total_steps: 1,
+                last_used: std::time::Instant::now(),
+                retention_secs: 1800,
+                in_flight: false,
+            },
+            1800,
+        );
+    }
+    assert_eq!(
+        registry.len_for_session(&session_a.id),
+        MAX_SAVED_SUBAGENTS_PER_SESSION
+    );
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn resume_agent_approval_auto_approves_readonly_and_fail_closes_mutating_or_unknown() {
+    use crate::agent::approval::{PermissionDecision, SharedApprovalPolicy, ToolApprovalPolicy};
+    use crate::agent::sandbox::ExecutionPolicy;
+    use crate::tools::SubagentMode;
+
+    let policy = ExecutionPolicy::default_coding();
+    let shared = SharedApprovalPolicy::new(ToolApprovalPolicy::from_execution_policy(&policy));
+    shared.set_subagent_lookup(Some(Arc::new(|id: &str| match id {
+        "sub_explore" => Some(SubagentMode::Explore),
+        "sub_review" => Some(SubagentMode::Review),
+        "sub_verify" => Some(SubagentMode::Verify),
+        "sub_edit" => Some(SubagentMode::Edit),
+        _ => None,
+    })));
+
+    let mk = |agent_id: &str| ToolCallRequest {
+        call_id: None,
+        tool: "resume_agent".into(),
+        args: serde_json::json!({"agent_id": agent_id, "task": "continue"}),
+    };
+    let plan = shared.evaluate_batch(&[
+        mk("sub_explore"),
+        mk("sub_review"),
+        mk("sub_verify"),
+        mk("sub_edit"),
+        mk("sub_unknown"),
+    ]);
+    assert_eq!(plan.decisions[0], PermissionDecision::Allow);
+    assert_eq!(plan.decisions[1], PermissionDecision::Allow);
+    assert_eq!(plan.decisions[2], PermissionDecision::Ask);
+    assert_eq!(plan.decisions[3], PermissionDecision::Ask);
+    assert_eq!(plan.decisions[4], PermissionDecision::Ask);
+}
+
+#[test]
+fn grace_synthesis_user_cancel_returns_cancelled_without_final_state() {
+    use crate::agent::CancelToken;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CancelDuringSynthBackend {
+        calls: AtomicUsize,
+        parent_cancel: CancelToken,
+        step_cancel: Mutex<CancelToken>,
+    }
+    impl AgentBackend for CancelDuringSynthBackend {
+        fn ask_step(
+            &mut self,
+            _prompt: &str,
+            _is_first_step: bool,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<String, String> {
+            unreachable!()
+        }
+        fn set_cancel(&mut self, cancel: CancelToken) {
+            *self.step_cancel.lock().unwrap() = cancel;
+        }
+        fn supports_native_tools(&mut self) -> bool {
+            true
+        }
+        fn ask_structured(
+            &mut self,
+            req: &crate::agent::AgentStepRequest,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<crate::agent::AgentStepResponse, String> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Ok(crate::agent::AgentStepResponse {
+                    text: String::new(),
+                    tool_calls: vec![crate::domain::ToolCall {
+                        id: "c1".into(),
+                        kind: crate::domain::ToolKind::Function,
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path": "a.txt"}),
+                    }],
+                    ..Default::default()
+                })
+            } else {
+                assert_eq!(req.tool_choice, crate::domain::ToolChoice::None);
+                // Simulate user pressing Esc during Grace Synthesis.
+                self.parent_cancel.cancel();
+                Err("cancelled".into())
+            }
+        }
+    }
+
+    let ws = temp_ws("grace-user-cancel");
+    fs::write(ws.join("a.txt"), "hello").unwrap();
+    let parent_cancel = CancelToken::new();
+    let backend = CancelDuringSynthBackend {
+        calls: AtomicUsize::new(0),
+        parent_cancel: parent_cancel.clone(),
+        step_cancel: Mutex::new(CancelToken::new()),
+    };
+    let mut config = cfg(&ws);
+    config.max_steps = 1;
+    config.synthesize_on_stop = true;
+    config.grace_timeout = Duration::from_secs(5);
+    let mut agent = CodingAgent::new(backend, config);
+    let control = RunControl {
+        cancel: parent_cancel,
+        ..RunControl::default()
+    };
+    let res = agent.run("inspect a.txt", &control).unwrap();
+    assert_eq!(res.status, AgentStatus::Cancelled);
+    assert!(
+        res.final_state.is_none(),
+        "user-cancelled grace synthesis must not return resumable final_state"
+    );
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn web_transcript_backend_resume_preserves_state() {
+    let ws = temp_ws("web-resume");
+    fs::write(ws.join("hello.txt"), "hello web").unwrap();
+
+    // Run 1: Web/transcript backend (supports_native_tools() == false) produces final_state.transcript.
+    struct WebRun1Backend(usize);
+    impl AgentBackend for WebRun1Backend {
+        fn ask_step(
+            &mut self,
+            _prompt: &str,
+            _is_first_step: bool,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<String, String> {
+            self.0 += 1;
+            if self.0 == 1 {
+                Ok(r#"```json
+{"tool_calls":[{"tool":"read_file","args":{"path":"hello.txt"}}]}
+```"#
+                    .into())
+            } else {
+                Ok("First web answer with hello web".into())
+            }
+        }
+    }
+    let mut c1 = cfg(&ws);
+    c1.max_steps = 4;
+    let mut agent1 = CodingAgent::new(WebRun1Backend(0), c1);
+    let res1 = agent1
+        .run("Read hello.txt", &RunControl::default())
+        .unwrap();
+    assert_eq!(res1.status, AgentStatus::Completed);
+    let saved = res1
+        .final_state
+        .expect("web backend must snapshot transcript in final_state");
+    assert!(saved.transcript.is_some());
+
+    // Run 2: Resume with saved initial_state; verify prompt includes prior transcript and [RESUME_TASK].
+    let captured_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured_c = Arc::clone(&captured_prompts);
+    struct CaptureWebBackend {
+        prompts: Arc<Mutex<Vec<String>>>,
+    }
+    impl AgentBackend for CaptureWebBackend {
+        fn ask_step(
+            &mut self,
+            prompt: &str,
+            _is_first_step: bool,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<String, String> {
+            self.prompts.lock().unwrap().push(prompt.to_owned());
+            Ok("Resumed web answer".into())
+        }
+    }
+    let mut c2 = cfg(&ws);
+    c2.max_steps = 4;
+    c2.initial_state = Some(saved);
+    let mut agent2 = CodingAgent::new(
+        CaptureWebBackend {
+            prompts: captured_c,
+        },
+        c2,
+    );
+    let res2 = agent2
+        .run("Summarize what you read", &RunControl::default())
+        .unwrap();
+    assert_eq!(res2.status, AgentStatus::Completed);
+    assert_eq!(res2.final_response, "Resumed web answer");
+    let prompts = captured_prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("First web answer with hello web"));
+    assert!(prompts[0].contains("[RESUME_TASK]"));
+    assert!(prompts[0].contains("Summarize what you read"));
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn subagent_registry_expired_entry_hides_from_inspect_and_mode_for() {
+    use crate::core::subagent::{SavedSubagent, SubagentRegistry};
+    use crate::rpc::pb;
+    use crate::tools::SubagentMode;
+
+    let registry = SubagentRegistry::new();
+    registry.save(
+        SavedSubagent {
+            subagent_id: "sub_exp".into(),
+            parent_session_id: "ses_1".into(),
+            mode: SubagentMode::Explore,
+            label: "explorer".into(),
+            scope: None,
+            model_selection: pb::ModelSelection::default(),
+            resume_state: Default::default(),
+            total_steps: 2,
+            last_used: std::time::Instant::now(),
+            retention_secs: 60,
+            in_flight: false,
+        },
+        60,
+    );
+    assert_eq!(
+        registry.mode_for("ses_1", "sub_exp"),
+        Some(SubagentMode::Explore)
+    );
+    assert!(registry.inspect("ses_1", "sub_exp").is_some());
+
+    registry.set_last_used_for_test(
+        "ses_1",
+        "sub_exp",
+        std::time::Instant::now() - Duration::from_secs(120),
+    );
+    assert_eq!(
+        registry.mode_for("ses_1", "sub_exp"),
+        None,
+        "expired entry must fail-closed in mode_for"
+    );
+    assert!(
+        registry.inspect("ses_1", "sub_exp").is_none(),
+        "expired entry must not be visible in inspect"
+    );
+}
+
+#[test]
+fn activity_watchdog_generating_and_step_reset_and_live_stream_survival() {
+    use crate::core::subagent::ActivityWatchdog;
+
+    let wd = ActivityWatchdog::new();
+    std::thread::sleep(Duration::from_millis(25));
+    assert!(wd.is_idle(20));
+
+    // "generating" must refresh activity repeatedly.
+    wd.on_browser_stage("generating");
+    assert!(!wd.is_idle(20));
+    std::thread::sleep(Duration::from_millis(25));
+    assert!(wd.is_idle(20));
+    wd.on_browser_stage("generating");
+    assert!(!wd.is_idle(20));
+
+    // "thinking" triggers on transition, ignores duplicate within same step, then triggers again after reset_dom_stage.
+    wd.on_browser_stage("thinking");
+    std::thread::sleep(Duration::from_millis(25));
+    assert!(wd.is_idle(20));
+    wd.on_browser_stage("thinking");
+    assert!(
+        wd.is_idle(20),
+        "duplicate thinking in same step must not reset"
+    );
+    wd.reset_dom_stage();
+    wd.on_browser_stage("thinking");
+    assert!(
+        !wd.is_idle(20),
+        "thinking after StepStarted reset must refresh"
+    );
+}
+
+#[test]
+fn subagent_watchdog_survives_past_idle_timeout_when_stream_alive_and_thoughts_arrive() {
+    use crate::agent::sandbox::{ExecutionPolicy, SharedExecutionPolicy};
+    use crate::agent::CancelToken;
+    use crate::core::event_bus::{GlobalEventBus, SessionEventBus};
+    use crate::core::interaction_gate::InteractionGate;
+    use crate::core::orchestrator::RunBackendSpec;
+    use crate::core::subagent::{CoreSubagentRunner, SubagentRegistry};
+    use crate::rpc::pb;
+    use crate::store::{ResolvedSubagentLimits, Store};
+    use crate::tools::{SubagentMode, SubagentRequest};
+
+    struct SlowStreamingBackend {
+        cancel: Mutex<CancelToken>,
+        sink: crate::agent::EventSink,
+    }
+    impl AgentBackend for SlowStreamingBackend {
+        fn ask_step(
+            &mut self,
+            _prompt: &str,
+            _is_first_step: bool,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<String, String> {
+            unreachable!()
+        }
+        fn set_cancel(&mut self, cancel: CancelToken) {
+            *self.cancel.lock().unwrap() = cancel;
+        }
+        fn set_events(&mut self, events: crate::agent::EventSink) {
+            self.sink = events;
+        }
+        fn supports_native_tools(&mut self) -> bool {
+            true
+        }
+        fn ask_structured(
+            &mut self,
+            _req: &crate::agent::AgentStepRequest,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<crate::agent::AgentStepResponse, String> {
+            // Exceed idle_timeout_secs (1s) total wall time while emitting genuine progress every 350ms.
+            for i in 0..4 {
+                std::thread::sleep(Duration::from_millis(350));
+                if self.cancel.lock().unwrap().is_cancelled() {
+                    return Err("idle cancelled prematurely".into());
+                }
+                if i % 2 == 0 {
+                    self.sink.emit(AgentEvent::StreamAlive);
+                } else {
+                    self.sink.emit(AgentEvent::ThoughtDelta {
+                        step: 1,
+                        block_index: 0,
+                        text: "thinking...".into(),
+                    });
+                }
+            }
+            Ok(crate::agent::AgentStepResponse {
+                text: "survived-past-idle-timeout".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let ws = temp_ws("wd-live-survive");
+    let home_dir = ws.join("home");
+    fs::create_dir_all(&home_dir).unwrap();
+    let store = Store::open(&home_dir).unwrap();
+    let workspace = store
+        .create_workspace(pb::CreateWorkspaceRequest {
+            name: "wd-ws".into(),
+            kind: pb::WorkspaceKind::Coding as i32,
+            ..Default::default()
+        })
+        .unwrap();
+    let session = store
+        .create_session(
+            pb::CreateSessionRequest {
+                workspace_id: workspace.id.clone(),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    let run = store
+        .create_run(&session.id, "user", &pb::InputOrigin::default())
+        .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _rt_guard = rt.enter();
+    let bus = Arc::new(SessionEventBus::new(store.clone()));
+    let global_bus = Arc::new(GlobalEventBus::new());
+    let gate = Arc::new(InteractionGate::new(
+        store.clone(),
+        Arc::clone(&bus),
+        global_bus,
+    ));
+    let runner = CoreSubagentRunner {
+        store,
+        gate,
+        session_bus: bus,
+        backend_factory: Arc::new(move |_spec: &RunBackendSpec| {
+            Ok(Box::new(SlowStreamingBackend {
+                cancel: Mutex::new(CancelToken::new()),
+                sink: crate::agent::EventSink::default(),
+            }))
+        }),
+        bridges: None,
+        runtime: rt.handle().clone(),
+        workspace,
+        session,
+        profile: pb::AgentProfile::default(),
+        parent_model: None,
+        parent_policy: SharedExecutionPolicy::new(ExecutionPolicy::default_coding()),
+        workspace_root: ws.clone(),
+        volvoxcode_home: Some(home_dir),
+        session_tmp_dir: None,
+        proxy_uds_path: None,
+        proxy_tcp_port: None,
+        live_proxy: None,
+        environment: None,
+        run_id: run.id,
+        subagent_registry: Arc::new(SubagentRegistry::new()),
+    };
+
+    let limits = ResolvedSubagentLimits {
+        max_steps: 4,
+        idle_timeout_secs: 1,
+        grace_timeout_secs: 5,
+        stuck_repeat_limit: 3,
+        stuck_error_limit: 3,
+        retention_secs: 1800,
+    };
+    let out = runner
+        .run_with_limits(
+            SubagentRequest {
+                task: "slow stream".into(),
+                label: "SlowWorker".into(),
+                mode: SubagentMode::Explore,
+                max_steps: 4,
+                scope: None,
+                parent_call_id: None,
+            },
+            &CancelToken::new(),
+            limits,
+            &|_| {},
+        )
+        .unwrap();
+    assert!(out.summary.contains("status: completed"));
+    assert!(out.summary.contains("survived-past-idle-timeout"));
     let _ = fs::remove_dir_all(&ws);
 }

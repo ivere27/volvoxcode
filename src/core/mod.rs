@@ -441,6 +441,7 @@ impl VolvoxCore {
         }
         let ws = self.store.get_workspace(&session.workspace_id)?;
         self.orchestrator.close_provider_session_for(session_id);
+        self.orchestrator.remove_session_subagents(session_id);
         self.store.delete_session(session_id)?;
         self.session_bus.remove_session(session_id);
         if let (Some(root), Some(wt)) = (ws.root_path.as_deref(), session.worktree_path.as_deref())

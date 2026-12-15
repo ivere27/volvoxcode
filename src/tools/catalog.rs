@@ -215,6 +215,16 @@ pub const SPAWN_AGENT: ToolSpec = ToolSpec {
     max_output_chars: DEFAULT_MAX_OUTPUT_CHARS,
 };
 
+pub const RESUME_AGENT: ToolSpec = ToolSpec {
+    name: "resume_agent",
+    pack: BuiltinPack::Delegate,
+    description: "Continue an existing subagent from its saved conversation state using the `subagent_id` returned by a prior `spawn_agent` or `resume_agent` call. Inherits the original worker's mode, write scope, and model route.",
+    concurrency: Concurrency::Sequential,
+    sandbox_approval: SandboxApproval::AutoInSandbox,
+    shell_policy: ShellPolicyClass::None,
+    max_output_chars: DEFAULT_MAX_OUTPUT_CHARS,
+};
+
 // interact
 pub const ASK_USER: ToolSpec = ToolSpec {
     name: "ask_user",
@@ -278,6 +288,7 @@ pub const BUILTIN_SPECS: &[ToolSpec] = &[
     SAVE_NOTE,
     LIST_NOTES,
     SPAWN_AGENT,
+    RESUME_AGENT,
     ASK_USER,
     CREATE_TRIGGER,
     LIST_TRIGGERS,

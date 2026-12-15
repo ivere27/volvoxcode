@@ -817,49 +817,49 @@ impl State {
                     "Policy change ({requested_summary}) rejected by daemon: {error}"
                 ));
             }
-            (RpcTag::SubagentRoutesOpen, Ok(RpcResponse::GetSubagentRoutes(proto))) => {
-                let routes = crate::store::SubagentRoutesConfig::from_proto(proto);
-                self.open_subagent_routes(routes);
+            (RpcTag::SubagentConfigOpen, Ok(RpcResponse::GetSubagentConfig(proto))) => {
+                let config = crate::store::SubagentConfig::from_proto(proto);
+                self.open_subagent_config(config);
             }
-            (RpcTag::SubagentRoutesStatus, Ok(RpcResponse::GetSubagentRoutes(proto))) => {
-                let routes = crate::store::SubagentRoutesConfig::from_proto(proto);
+            (RpcTag::SubagentConfigStatus, Ok(RpcResponse::GetSubagentConfig(proto))) => {
+                let config = crate::store::SubagentConfig::from_proto(proto);
                 self.log(
-                    &crate::tui::features::subagent::format_subagent_routes_summary(
-                        &routes,
+                    &crate::tui::features::subagent::format_subagent_config_summary(
+                        &config,
                         self.daemon.status.as_ref(),
                     ),
                 );
             }
-            (RpcTag::SubagentRoutesMutate(mutation), Ok(RpcResponse::GetSubagentRoutes(proto))) => {
-                let routes = crate::store::SubagentRoutesConfig::from_proto(proto);
-                self.apply_subagent_route_mutation(routes, mutation, sink);
+            (RpcTag::SubagentConfigMutate(mutation), Ok(RpcResponse::GetSubagentConfig(proto))) => {
+                let config = crate::store::SubagentConfig::from_proto(proto);
+                self.apply_subagent_config_mutation(config, mutation, sink);
             }
             (
-                RpcTag::SubagentRoutesSave { seq, announce, .. },
-                Ok(RpcResponse::SetSubagentRoutes(proto)),
+                RpcTag::SubagentConfigSave { seq, announce, .. },
+                Ok(RpcResponse::SetSubagentConfig(proto)),
             ) => {
-                let saved = crate::store::SubagentRoutesConfig::from_proto(proto);
-                if seq == self.session.subagent_routes_seq {
-                    if let Some(crate::tui::ui::overlay::Overlay::SubagentRoutes(modal)) =
+                let saved = crate::store::SubagentConfig::from_proto(proto);
+                if seq == self.session.subagent_config_seq {
+                    if let Some(crate::tui::ui::overlay::Overlay::SubagentConfig(modal)) =
                         self.overlay.as_mut()
                     {
-                        modal.routes = saved;
+                        modal.config = saved;
                     }
                 }
                 if let Some(msg) = announce {
                     self.log(&msg);
                 }
             }
-            (RpcTag::SubagentRoutesSave { seq, previous, .. }, Err(error)) => {
-                if seq == self.session.subagent_routes_seq {
-                    if let Some(crate::tui::ui::overlay::Overlay::SubagentRoutes(modal)) =
+            (RpcTag::SubagentConfigSave { seq, previous, .. }, Err(error)) => {
+                if seq == self.session.subagent_config_seq {
+                    if let Some(crate::tui::ui::overlay::Overlay::SubagentConfig(modal)) =
                         self.overlay.as_mut()
                     {
-                        modal.routes = *previous;
+                        modal.config = *previous;
                     }
                 }
                 self.log_warning(&format!(
-                    "Subagent routing change rejected by daemon: {error}"
+                    "Subagent config change rejected by daemon: {error}"
                 ));
             }
             (
@@ -881,7 +881,7 @@ impl State {
                 Err(error),
             ) => {
                 if seq == self.session.subagent_catalog_seq {
-                    if let Some(crate::tui::ui::overlay::Overlay::SubagentRoutes(modal)) =
+                    if let Some(crate::tui::ui::overlay::Overlay::SubagentConfig(modal)) =
                         self.overlay.as_mut()
                     {
                         modal.loading_models = false;

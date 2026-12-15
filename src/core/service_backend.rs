@@ -438,6 +438,9 @@ impl ServiceAgentBackend {
                     detail: "reused cached response".into(),
                 });
             }
+            "stream_alive" => {
+                self.events.emit(AgentEvent::StreamAlive);
+            }
             _ => {}
         }
     }
@@ -497,6 +500,8 @@ impl AgentBackend for ServiceAgentBackend {
             tool_choice: crate::domain::ToolChoice::Unspecified,
             is_first_step,
             fallback_prompt: prompt.to_string(),
+            idle_timeout_secs: None,
+            first_byte_timeout_secs: None,
         };
         let resp = self.ask_structured(&req, on_chunk)?;
         Ok(resp.text)
@@ -552,7 +557,8 @@ impl AgentBackend for ServiceAgentBackend {
             parallel_tool_calls: true,
             generate_image: false,
             idempotency_key: None,
-            timeout_secs: 300,
+            timeout_secs: req.idle_timeout_secs.unwrap_or(300),
+            first_byte_timeout_secs: req.first_byte_timeout_secs.or(req.idle_timeout_secs),
             output_token_hint: None,
             temperature: None,
             top_p: None,

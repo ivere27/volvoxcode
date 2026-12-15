@@ -32,12 +32,60 @@ const MAX_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_RETRIES_BEFORE_STREAM: usize = 2;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SseTimeouts {
     pub connect_secs: u64,
-    pub first_byte_secs: u64,
-    pub idle_secs: u64,
-    pub max_turn_secs: u64,
+    pub first_byte_secs: Option<u64>,
+    pub idle_secs: Option<u64>,
+    pub max_turn_secs: Option<u64>,
+}
+
+impl SseTimeouts {
+    pub fn from_request(
+        connect_secs: u64,
+        default_first_byte_secs: u64,
+        request: &crate::domain::TurnRequest,
+    ) -> Self {
+        let idle_secs = if request.timeout_secs == 0 {
+            None
+        } else {
+            Some(request.timeout_secs)
+        };
+        let first_byte_secs = match request.first_byte_timeout_secs {
+            Some(0) => None,
+            Some(v) => Some(v),
+            None => Some(default_first_byte_secs),
+        };
+        let max_turn_secs = match (idle_secs, first_byte_secs) {
+            (Some(i), Some(f)) => Some(crate::domain::max_turn_timeout_secs(i.max(f))),
+            _ => None,
+        };
+        Self {
+            connect_secs,
+            first_byte_secs,
+            idle_secs,
+            max_turn_secs,
+        }
+    }
+}
+
+async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn min_instant_opt(
+    a: Option<tokio::time::Instant>,
+    b: Option<tokio::time::Instant>,
+) -> Option<tokio::time::Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
 }
 
 trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -205,10 +253,10 @@ fn backoff_delay(attempt: usize, retry_after: Option<Duration>) -> Duration {
 async fn sleep_retry_backoff(
     delay: Duration,
     cancel: &CancelToken,
-    hard_deadline: tokio::time::Instant,
+    hard_deadline: Option<tokio::time::Instant>,
 ) -> Result<()> {
     let wake = tokio::time::Instant::now() + delay;
-    if wake >= hard_deadline {
+    if hard_deadline.is_some_and(|d| wake >= d) {
         return Err(ServiceError::new(
             ErrorCode::DeadlineExceeded,
             "http",
@@ -313,6 +361,7 @@ pub fn post_sse(
     // and `emit` callbacks via a bounded channel inside `std::thread::scope`.
     enum StreamMsg {
         PrefillHeartbeat(u64),
+        ServerKeepAlive,
         SseData(String),
         Done,
         Err(ServiceError),
@@ -326,13 +375,17 @@ pub fn post_sse(
         let handle = scope.spawn(move || {
             api_runtime().block_on(async move {
                 let turn_start = Instant::now();
-                let hard_deadline =
-                    tokio::time::Instant::now() + Duration::from_secs(timeouts.max_turn_secs.max(1));
+                let hard_deadline = timeouts
+                    .max_turn_secs
+                    .map(|s| tokio::time::Instant::now() + Duration::from_secs(s.max(1)));
 
                 let mut resp_opt = None;
-                let mut first_byte_deadline = (tokio::time::Instant::now()
-                    + Duration::from_secs(timeouts.first_byte_secs.max(1)))
-                .min(hard_deadline);
+                let mut first_byte_deadline = min_instant_opt(
+                    timeouts
+                        .first_byte_secs
+                        .map(|s| tokio::time::Instant::now() + Duration::from_secs(s.max(1))),
+                    hard_deadline,
+                );
                 for attempt in 0..=MAX_RETRIES_BEFORE_STREAM {
                     if cancel_bg.is_cancelled() {
                         let _ = tx.send(StreamMsg::Err(ServiceError::new(
@@ -402,9 +455,12 @@ pub fn post_sse(
                     };
 
                     // Wait for first response headers (prefill phase) while emitting 10s heartbeats.
-                    first_byte_deadline = (tokio::time::Instant::now()
-                        + Duration::from_secs(timeouts.first_byte_secs.max(1)))
-                    .min(hard_deadline);
+                    first_byte_deadline = min_instant_opt(
+                        timeouts
+                            .first_byte_secs
+                            .map(|s| tokio::time::Instant::now() + Duration::from_secs(s.max(1))),
+                        hard_deadline,
+                    );
                     let mut resp_fut = std::pin::pin!(sender.send_request(req));
                     let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
                     heartbeat.tick().await;
@@ -415,11 +471,15 @@ pub fn post_sse(
                                 let elapsed = turn_start.elapsed().as_secs();
                                 let _ = tx.send(StreamMsg::PrefillHeartbeat(elapsed));
                             }
-                            _ = tokio::time::sleep_until(first_byte_deadline) => {
+                            _ = sleep_until_opt(first_byte_deadline) => {
+                                let label = timeouts
+                                    .first_byte_secs
+                                    .map(|s| format!("{s}s"))
+                                    .unwrap_or_else(|| "turn deadline".to_owned());
                                 break Err(ServiceError::new(
                                     ErrorCode::DeadlineExceeded,
                                     "prefill",
-                                    format!("timed out waiting {}s for first byte", timeouts.first_byte_secs),
+                                    format!("timed out waiting {label} for first byte"),
                                 ));
                             }
                             _ = cancel_bg.cancelled() => {
@@ -457,11 +517,14 @@ pub fn post_sse(
                     let retry_after = parse_retry_after(resp.headers());
                     let mut err_buf = Vec::new();
                     let mut err_body = resp.into_body();
-                    let err_deadline = (tokio::time::Instant::now() + Duration::from_secs(10)).min(hard_deadline);
+                    let err_deadline = min_instant_opt(
+                        Some(tokio::time::Instant::now() + Duration::from_secs(10)),
+                        hard_deadline,
+                    );
                     while err_buf.len() < MAX_ERROR_BODY_BYTES {
                         let next_frame = tokio::select! {
                             f = err_body.frame() => f,
-                            _ = tokio::time::sleep_until(err_deadline) => None,
+                            _ = sleep_until_opt(err_deadline) => None,
                             _ = cancel_bg.cancelled() => None,
                             _ = local_cancel_bg.cancelled() => None,
                         };
@@ -503,7 +566,7 @@ pub fn post_sse(
                     loop {
                         let frame_res = tokio::select! {
                             frame = resp.frame() => frame,
-                            _ = tokio::time::sleep_until(hard_deadline) => {
+                            _ = sleep_until_opt(hard_deadline) => {
                                 let _ = tx.send(StreamMsg::Err(ServiceError::new(
                                     ErrorCode::DeadlineExceeded,
                                     "stream",
@@ -563,9 +626,12 @@ pub fn post_sse(
                 prefill_heartbeat.tick().await;
                 loop {
                     let frame_deadline = if received_first_data {
-                        (tokio::time::Instant::now()
-                            + Duration::from_secs(timeouts.idle_secs.max(1)))
-                        .min(hard_deadline)
+                        min_instant_opt(
+                            timeouts
+                                .idle_secs
+                                .map(|s| tokio::time::Instant::now() + Duration::from_secs(s.max(1))),
+                            hard_deadline,
+                        )
                     } else {
                         first_byte_deadline
                     };
@@ -576,11 +642,15 @@ pub fn post_sse(
                                 let elapsed = turn_start.elapsed().as_secs();
                                 let _ = tx.send(StreamMsg::PrefillHeartbeat(elapsed));
                             }
-                            _ = tokio::time::sleep_until(frame_deadline) => {
+                            _ = sleep_until_opt(frame_deadline) => {
                                 let (stage, msg) = if received_first_data {
                                     ("stream", "SSE stream idle timeout exceeded".to_owned())
                                 } else {
-                                    ("prefill", format!("timed out waiting {}s for first byte", timeouts.first_byte_secs))
+                                    let label = timeouts
+                                        .first_byte_secs
+                                        .map(|s| format!("{s}s"))
+                                        .unwrap_or_else(|| "turn deadline".to_owned());
+                                    ("prefill", format!("timed out waiting {label} for first byte"))
                                 };
                                 let _ = tx.send(StreamMsg::Err(ServiceError::new(
                                     ErrorCode::DeadlineExceeded,
@@ -622,6 +692,10 @@ pub fn post_sse(
                                                 return;
                                             }
                                         }
+                                    } else if line.starts_with(':') {
+                                        if tx.send(StreamMsg::ServerKeepAlive).is_err() {
+                                            return;
+                                        }
                                     } else if let Some(rest) = line.strip_prefix("data:") {
                                         event_data.push(rest.trim_start().to_owned());
                                     }
@@ -656,6 +730,8 @@ pub fn post_sse(
             });
         });
 
+        const KEEPALIVE_EMIT_MIN_INTERVAL: Duration = Duration::from_secs(5);
+        let mut last_keepalive_emit: Option<Instant> = None;
         let mut outcome = Ok(());
         while let Ok(msg) = rx.recv() {
             match msg {
@@ -670,6 +746,17 @@ pub fn post_sse(
                     ) {
                         outcome = Err(e);
                         break;
+                    }
+                }
+                StreamMsg::ServerKeepAlive => {
+                    if last_keepalive_emit
+                        .is_none_or(|t| t.elapsed() >= KEEPALIVE_EMIT_MIN_INTERVAL)
+                    {
+                        last_keepalive_emit = Some(Instant::now());
+                        if let Err(e) = emit("stream_alive", json!({})) {
+                            outcome = Err(e);
+                            break;
+                        }
                     }
                 }
                 StreamMsg::SseData(data) => {
@@ -690,4 +777,89 @@ pub fn post_sse(
         let _ = handle.join();
         outcome
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::TurnRequest;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn sse_timeouts_from_request_maps_unlimited_and_overrides() {
+        let mut req = TurnRequest::text("hi");
+        req.timeout_secs = 300;
+        req.first_byte_timeout_secs = None;
+        let default_t = SseTimeouts::from_request(10, 120, &req);
+        assert_eq!(default_t.first_byte_secs, Some(120));
+        assert_eq!(default_t.idle_secs, Some(300));
+        assert!(default_t.max_turn_secs.is_some());
+
+        req.timeout_secs = 600;
+        req.first_byte_timeout_secs = Some(600);
+        let custom_t = SseTimeouts::from_request(10, 120, &req);
+        assert_eq!(custom_t.first_byte_secs, Some(600));
+        assert_eq!(custom_t.idle_secs, Some(600));
+        assert!(custom_t.max_turn_secs.is_some());
+
+        req.timeout_secs = 0;
+        req.first_byte_timeout_secs = Some(0);
+        let unlimited_t = SseTimeouts::from_request(10, 120, &req);
+        assert_eq!(unlimited_t.first_byte_secs, None);
+        assert_eq!(unlimited_t.idle_secs, None);
+        assert_eq!(unlimited_t.max_turn_secs, None);
+    }
+
+    #[test]
+    fn post_sse_emits_stream_alive_for_comments_with_unlimited_timeouts() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = sock.read(&mut req_buf);
+            let resp = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Connection: close\r\n\r\n",
+                ": keep-alive\n\n",
+                "data: {\"chunk\":\"ok\"}\n\n"
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+            sock.flush().unwrap();
+        });
+
+        let mut events = Vec::new();
+        let mut data_chunks = Vec::new();
+        let url = format!("http://{addr}/v1/chat");
+        post_sse(
+            &url,
+            &[],
+            &json!({"stream": true}),
+            SseTimeouts {
+                connect_secs: 5,
+                first_byte_secs: None,
+                idle_secs: None,
+                max_turn_secs: None,
+            },
+            CancelToken::new(),
+            &mut |kind, _| {
+                events.push(kind.to_owned());
+                Ok(())
+            },
+            |data, _| {
+                data_chunks.push(data.to_owned());
+                Ok(())
+            },
+        )
+        .unwrap();
+        server.join().unwrap();
+
+        assert!(
+            events.iter().any(|e| e == "stream_alive"),
+            "expected stream_alive event for SSE comment keep-alive, got: {events:?}"
+        );
+        assert_eq!(data_chunks, vec!["{\"chunk\":\"ok\"}"]);
+    }
 }

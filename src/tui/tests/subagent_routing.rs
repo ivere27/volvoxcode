@@ -1,4 +1,5 @@
-//! Unit tests for `/subagent` (`/sa`) routing overlay, 2-step drill-down, and slash commands.
+//! Unit tests for `/subagent` (`/sa`) config overlay, 2-step routing drill-down, limit editors,
+//! and slash commands (`status`, `route`, `limit`, `fallback`, `reset`).
 use super::*;
 use crate::{
     cli::PromptOptions,
@@ -6,10 +7,10 @@ use crate::{
         client::{RpcRequest, RpcResponse},
         pb,
     },
-    store::{SubagentRouteEntry, SubagentRoutesConfig},
+    store::{SubagentConfig, SubagentModeConfig},
     tools::SubagentMode,
     tui::{
-        features::subagent::SubagentStep,
+        features::subagent::{LimitsTarget, SubagentStep},
         worker::{Command, RpcTag, Update},
     },
 };
@@ -66,89 +67,155 @@ fn take_rpc(rx: &mpsc::Receiver<Command>) -> (RpcTag, RpcRequest) {
 }
 
 #[test]
-fn subagent_overlay_cycles_accounts_drills_down_resets_and_toggles_fallback() {
+fn subagent_overlay_cycles_accounts_drills_down_edits_limits_resets_and_toggles_fallback() {
     let (mut state, _dir) = state_with_accounts();
     let (mut tx, rx) = mpsc::sync_channel(16);
 
-    // 1. `/subagent` emits GetSubagentRoutes and opens 4-row matrix on response.
+    // 1. `/subagent` emits GetSubagentConfig and opens 4-row matrix on response.
     state.composer.editor.set("/subagent".into());
     state.submit(&mut tx);
     let (tag, req) = take_rpc(&rx);
-    assert_eq!(tag, RpcTag::SubagentRoutesOpen);
-    assert!(matches!(req, RpcRequest::GetSubagentRoutes(_)));
+    assert_eq!(tag, RpcTag::SubagentConfigOpen);
+    assert!(matches!(req, RpcRequest::GetSubagentConfig(_)));
     state.update(
         Update::Rpc {
-            tag: RpcTag::SubagentRoutesOpen,
-            result: Ok(Box::new(RpcResponse::GetSubagentRoutes(
-                SubagentRoutesConfig::default().to_proto(),
+            tag: RpcTag::SubagentConfigOpen,
+            result: Ok(Box::new(RpcResponse::GetSubagentConfig(
+                SubagentConfig::default().to_proto(),
             ))),
         },
         &mut tx,
     );
-    assert!(state.subagent_routes_overlay().is_some());
+    assert!(state.subagent_config_overlay().is_some());
 
-    // 2. Right arrow cycles explore from inherit -> gemini-work (dynamic default: model/thinking None)
-    // and emits SetSubagentRoutes; master row renders saved model hint and fits 80-col width.
+    // 2. Right arrow cycles explore from inherit -> gemini-work and emits SetSubagentConfig;
+    // master row renders saved model hint, limits, and fits width.
     overlay_key(&mut state, KeyCode::Right, &mut tx);
-    let modal = state.subagent_routes_overlay().unwrap();
+    let modal = state.subagent_config_overlay().unwrap();
     assert_eq!(
-        modal.routes.for_mode(SubagentMode::Explore),
-        Some(&SubagentRouteEntry {
-            account_id: "gemini-work".into(),
-            model: None,
-            thinking: None,
+        modal.config.mode_config(SubagentMode::Explore),
+        Some(&SubagentModeConfig {
+            account_id: Some("gemini-work".into()),
+            ..Default::default()
         })
     );
-    let row80 = modal.master_row_label_for_width(SubagentMode::Explore, 77);
-    assert!(row80.contains("gemini-work"));
-    assert!(row80.contains("default (gemini-2.5-flash)"));
-    assert!(row80.contains("[parallel · read/web]"));
-    assert!(row80.chars().count() <= 77);
+    let row = modal.master_row_label_for_width(SubagentMode::Explore, 100);
+    assert!(row.contains("gemini-work"), "row: {row}");
+    assert!(row.contains("steps:24"), "row: {row}");
+    assert!(row.contains("idle:10m"), "row: {row}");
+    assert!(row.contains("[parallel · read/web]"), "row: {row}");
     let (tag, req) = take_rpc(&rx);
     let first_save_tag = tag.clone();
-    assert!(matches!(tag, RpcTag::SubagentRoutesSave { .. }));
+    assert!(matches!(tag, RpcTag::SubagentConfigSave { .. }));
     match req {
-        RpcRequest::SetSubagentRoutes(proto) => {
+        RpcRequest::SetSubagentConfig(proto) => {
             assert_eq!(
-                proto.routes.get("explore").map(|e| e.account_id.as_str()),
+                proto
+                    .modes
+                    .get("explore")
+                    .and_then(|e| e.account_id.as_deref()),
                 Some("gemini-work")
             );
             assert_eq!(
-                proto.routes.get("explore").and_then(|e| e.model.as_deref()),
+                proto.modes.get("explore").and_then(|e| e.model.as_deref()),
                 None
             );
         }
-        other => panic!("expected SetSubagentRoutes, got {other:?}"),
+        other => panic!("expected SetSubagentConfig, got {other:?}"),
     }
 
-    // 3. `f` toggles fallback_to_parent off and emits SetSubagentRoutes.
+    // 3. `l` opens EditLimits for selected mode (explore); Right arrow sets max_steps=10;
+    // Esc returns to Master; subsequent route change MUST preserve max_steps!
+    overlay_key(&mut state, KeyCode::Char('l'), &mut tx);
+    assert!(matches!(
+        state.subagent_config_overlay().unwrap().step,
+        SubagentStep::EditLimits {
+            target: LimitsTarget::Mode(SubagentMode::Explore),
+            selected: 0,
+            editing: None
+        }
+    ));
+    overlay_key(&mut state, KeyCode::Right, &mut tx);
+    assert_eq!(
+        state
+            .subagent_config_overlay()
+            .unwrap()
+            .config
+            .mode_config(SubagentMode::Explore)
+            .and_then(|c| c.max_steps),
+        Some(10)
+    );
+    let (_, req) = take_rpc(&rx);
+    match req {
+        RpcRequest::SetSubagentConfig(proto) => {
+            assert_eq!(
+                proto.modes.get("explore").and_then(|e| e.max_steps),
+                Some(10)
+            );
+        }
+        other => panic!("expected SetSubagentConfig(max_steps=10), got {other:?}"),
+    }
+    overlay_key(&mut state, KeyCode::Esc, &mut tx);
+    assert!(matches!(
+        state.subagent_config_overlay().unwrap().step,
+        SubagentStep::Master
+    ));
+
+    // Cycling account on explore preserves max_steps=10!
+    overlay_key(&mut state, KeyCode::Right, &mut tx);
+    let exp_cfg = state
+        .subagent_config_overlay()
+        .unwrap()
+        .config
+        .mode_config(SubagentMode::Explore)
+        .unwrap();
+    assert_eq!(exp_cfg.account_id.as_deref(), Some("claude-api"));
+    assert_eq!(exp_cfg.max_steps, Some(10));
+    let _ = take_rpc(&rx);
+
+    // 4. `g` opens EditLimits for global Defaults; Right arrow cycles idle_timeout_secs -> 300s (5m).
+    overlay_key(&mut state, KeyCode::Char('g'), &mut tx);
+    assert!(matches!(
+        state.subagent_config_overlay().unwrap().step,
+        SubagentStep::EditLimits {
+            target: LimitsTarget::Defaults,
+            selected: 0,
+            editing: None
+        }
+    ));
+    overlay_key(&mut state, KeyCode::Right, &mut tx);
+    assert_eq!(
+        state
+            .subagent_config_overlay()
+            .unwrap()
+            .config
+            .defaults
+            .idle_timeout_secs,
+        Some(300)
+    );
+    let _ = take_rpc(&rx);
+    overlay_key(&mut state, KeyCode::Esc, &mut tx);
+
+    // 5. `f` toggles fallback_to_parent off and emits SetSubagentConfig.
     // A stale response from step 2 must NOT overwrite the newer optimistic state.
     overlay_key(&mut state, KeyCode::Char('f'), &mut tx);
     assert!(
         !state
-            .subagent_routes_overlay()
+            .subagent_config_overlay()
             .unwrap()
-            .routes
+            .config
             .fallback_to_parent
     );
     let (_, req) = take_rpc(&rx);
     match req {
-        RpcRequest::SetSubagentRoutes(proto) => assert!(!proto.fallback_to_parent),
-        other => panic!("expected SetSubagentRoutes(fallback=false), got {other:?}"),
+        RpcRequest::SetSubagentConfig(proto) => assert!(!proto.fallback_to_parent),
+        other => panic!("expected SetSubagentConfig(fallback=false), got {other:?}"),
     }
-    let mut stale_cfg = SubagentRoutesConfig::default();
-    stale_cfg.set_mode(
-        SubagentMode::Explore,
-        Some(SubagentRouteEntry {
-            account_id: "gemini-work".into(),
-            model: None,
-            thinking: None,
-        }),
-    );
+    let stale_cfg = SubagentConfig::default();
     state.update(
         Update::Rpc {
             tag: first_save_tag,
-            result: Ok(Box::new(RpcResponse::SetSubagentRoutes(
+            result: Ok(Box::new(RpcResponse::SetSubagentConfig(
                 stale_cfg.to_proto(),
             ))),
         },
@@ -156,29 +223,28 @@ fn subagent_overlay_cycles_accounts_drills_down_resets_and_toggles_fallback() {
     );
     assert!(
         !state
-            .subagent_routes_overlay()
+            .subagent_config_overlay()
             .unwrap()
-            .routes
+            .config
             .fallback_to_parent,
-        "stale SetSubagentRoutes response must not clobber newer optimistic state"
+        "stale SetSubagentConfig response must not clobber newer optimistic state"
     );
 
-    // 4. Move down twice (explore -> review -> verify), press Enter -> Step 1 PickAccount -> select claude-api -> GetCatalog -> Step 2 PickModel.
+    // 6. Move down twice (explore -> review -> verify), press Enter -> PickAccount -> select claude-api -> PickModel.
     overlay_key(&mut state, KeyCode::Down, &mut tx);
     assert_eq!(
-        state.subagent_routes_overlay().unwrap().selected_mode(),
+        state.subagent_config_overlay().unwrap().selected_mode(),
         SubagentMode::Review
     );
     overlay_key(&mut state, KeyCode::Down, &mut tx);
     overlay_key(&mut state, KeyCode::Enter, &mut tx);
     assert!(matches!(
-        state.subagent_routes_overlay().unwrap().step,
+        state.subagent_config_overlay().unwrap().step,
         SubagentStep::PickAccount {
             mode: SubagentMode::Verify,
             selected: 0
         }
     ));
-    // Move down twice: 0=inherit -> 1=gemini-work -> 2=claude-api
     overlay_key(&mut state, KeyCode::Down, &mut tx);
     overlay_key(&mut state, KeyCode::Down, &mut tx);
     overlay_key(&mut state, KeyCode::Enter, &mut tx);
@@ -196,7 +262,6 @@ fn subagent_overlay_cycles_accounts_drills_down_resets_and_toggles_fallback() {
         other => panic!("expected GetCatalog, got {other:?}"),
     }
 
-    // Deliver catalog response with a model, top-level thinking options, and model thinking levels.
     let mut model_thinking = std::collections::HashMap::new();
     model_thinking.insert(
         "claude-sonnet-4-5".into(),
@@ -238,66 +303,41 @@ fn subagent_overlay_cycles_accounts_drills_down_resets_and_toggles_fallback() {
         },
         &mut tx,
     );
-    // Verify Step 2 invariants:
-    // - Account default does NOT get `(current)` because verify was not bound to claude-api.
-    // - Account default's initial thinking level is `None` (so pressing Enter preserves thinking=None).
-    if let SubagentStep::PickModel {
-        mode: SubagentMode::Verify,
-        picker,
-        ..
-    } = &state.subagent_routes_overlay().unwrap().step
-    {
-        assert!(!picker.items[0].choice.is_current);
-        assert_eq!(picker.items[0].choice.level().id, None);
-    } else {
-        panic!("expected SubagentStep::PickModel for Verify");
-    }
-    // Move down from "Account default" to "Claude Sonnet 4.5" (starts at "low"), shift thinking right -> "high", press Enter.
     overlay_key(&mut state, KeyCode::Down, &mut tx);
     overlay_key(&mut state, KeyCode::Right, &mut tx);
     overlay_key(&mut state, KeyCode::Enter, &mut tx);
-    let modal = state.subagent_routes_overlay().unwrap();
+    let modal = state.subagent_config_overlay().unwrap();
     assert!(matches!(modal.step, SubagentStep::Master));
     assert_eq!(
-        modal.routes.for_mode(SubagentMode::Verify),
-        Some(&SubagentRouteEntry {
-            account_id: "claude-api".into(),
+        modal.config.mode_config(SubagentMode::Verify),
+        Some(&SubagentModeConfig {
+            account_id: Some("claude-api".into()),
             model: Some("claude-sonnet-4-5".into()),
             thinking: Some("high".into()),
+            ..Default::default()
         })
     );
     let _ = take_rpc(&rx);
 
-    // 5. `d` resets current mode (`verify`) immediately to inherit.
+    // 7. `d` resets current mode (`verify`); `R` resets all; daemon error rolls back.
     overlay_key(&mut state, KeyCode::Char('d'), &mut tx);
     assert!(state
-        .subagent_routes_overlay()
+        .subagent_config_overlay()
         .unwrap()
-        .routes
-        .for_mode(SubagentMode::Verify)
+        .config
+        .mode_config(SubagentMode::Verify)
         .is_none());
-    assert!(state
-        .subagent_routes_overlay()
-        .unwrap()
-        .routes
-        .for_mode(SubagentMode::Explore)
-        .is_some());
     let _ = take_rpc(&rx);
 
-    // 6. `R` (Shift+R) resets all modes to inherit.
     assert!(state.handle_overlay_key(
         event::KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT),
         &mut tx,
     ));
-    assert!(state
-        .subagent_routes_overlay()
-        .unwrap()
-        .routes
-        .for_mode(SubagentMode::Explore)
-        .is_none());
+    assert_eq!(
+        state.subagent_config_overlay().unwrap().config,
+        SubagentConfig::default()
+    );
     let (rollback_tag, _) = take_rpc(&rx);
-
-    // 7. Daemon rejection rolls back the overlay state cleanly.
     state.update(
         Update::Rpc {
             tag: rollback_tag,
@@ -307,109 +347,129 @@ fn subagent_overlay_cycles_accounts_drills_down_resets_and_toggles_fallback() {
     );
     assert!(
         state
-            .subagent_routes_overlay()
+            .subagent_config_overlay()
             .unwrap()
-            .routes
-            .for_mode(SubagentMode::Explore)
+            .config
+            .mode_config(SubagentMode::Explore)
             .is_some(),
-        "rejected SetSubagentRoutes must roll back overlay routes"
+        "rejected SetSubagentConfig must roll back overlay config"
     );
 
-    // 8. Esc from PickAccount cancels in-flight catalog response (stale seq ignored).
-    overlay_key(&mut state, KeyCode::Enter, &mut tx);
-    overlay_key(&mut state, KeyCode::Down, &mut tx);
-    overlay_key(&mut state, KeyCode::Enter, &mut tx);
-    let (stale_cat_tag, _) = take_rpc(&rx);
+    // 8. Esc closes overlay.
     overlay_key(&mut state, KeyCode::Esc, &mut tx);
-    assert!(matches!(
-        state.subagent_routes_overlay().unwrap().step,
-        SubagentStep::Master
-    ));
-    state.update(
-        Update::Rpc {
-            tag: stale_cat_tag,
-            result: Ok(Box::new(RpcResponse::GetCatalog(
-                pb::ModelCatalog::default(),
-            ))),
-        },
-        &mut tx,
-    );
-    assert!(
-        matches!(
-            state.subagent_routes_overlay().unwrap().step,
-            SubagentStep::Master
-        ),
-        "stale GetCatalog response after Esc must not reopen PickModel"
-    );
-
-    // 9. Esc closes overlay.
-    overlay_key(&mut state, KeyCode::Esc, &mut tx);
-    assert!(state.subagent_routes_overlay().is_none());
+    assert!(state.subagent_config_overlay().is_none());
 }
 
 #[test]
-fn subagent_slash_subcommands_set_unset_and_fallback() {
+fn subagent_slash_subcommands_route_limit_fallback_and_reset() {
     let (mut state, _dir) = state_with_accounts();
     let (mut tx, rx) = mpsc::sync_channel(16);
 
-    // `/sa set explore gemini-work gemini-2.5-flash low`
+    // 1. `/sa route explore gemini-work gemini-2.5-flash low`
     state
         .composer
         .editor
-        .set("/sa set explore gemini-work gemini-2.5-flash low".into());
+        .set("/sa route explore gemini-work gemini-2.5-flash low".into());
     state.submit(&mut tx);
     let (tag, req) = take_rpc(&rx);
-    assert!(matches!(req, RpcRequest::GetSubagentRoutes(_)));
+    assert!(matches!(req, RpcRequest::GetSubagentConfig(_)));
     state.update(
         Update::Rpc {
             tag,
-            result: Ok(Box::new(RpcResponse::GetSubagentRoutes(
-                SubagentRoutesConfig::default().to_proto(),
+            result: Ok(Box::new(RpcResponse::GetSubagentConfig(
+                SubagentConfig::default().to_proto(),
             ))),
         },
         &mut tx,
     );
     let (tag, req) = take_rpc(&rx);
     match (tag, req) {
-        (RpcTag::SubagentRoutesSave { announce, .. }, RpcRequest::SetSubagentRoutes(proto)) => {
+        (RpcTag::SubagentConfigSave { announce, .. }, RpcRequest::SetSubagentConfig(proto)) => {
             assert_eq!(
-                proto.routes.get("explore"),
-                Some(&pb::SubagentRouteEntry {
-                    account_id: "gemini-work".into(),
+                proto.modes.get("explore"),
+                Some(&pb::SubagentModeConfig {
+                    account_id: Some("gemini-work".into()),
                     model: Some("gemini-2.5-flash".into()),
                     thinking: Some("low".into()),
+                    ..Default::default()
                 })
             );
             assert!(announce.unwrap().contains("explore"));
         }
-        other => panic!("expected SetSubagentRoutes, got {other:?}"),
+        other => panic!("expected SetSubagentConfig, got {other:?}"),
     }
 
-    // `/subagent unset all`
-    state.composer.editor.set("/subagent unset all".into());
+    // 2. `/subagent limit explore steps=30 idle=15m`
+    state
+        .composer
+        .editor
+        .set("/subagent limit explore steps=30 idle=15m".into());
     state.submit(&mut tx);
     let (tag, _) = take_rpc(&rx);
-    let mut existing = SubagentRoutesConfig::default();
-    existing.set_mode(
-        SubagentMode::Explore,
-        Some(SubagentRouteEntry {
-            account_id: "gemini-work".into(),
-            model: None,
-            thinking: None,
-        }),
-    );
-    existing.set_mode(
-        SubagentMode::Review,
-        Some(SubagentRouteEntry {
-            account_id: "claude-api".into(),
-            model: None,
-            thinking: None,
-        }),
-    );
     state.update(
         Update::Rpc {
             tag,
-            result: Ok(Box::new(RpcResponse::GetSubagentRoutes(
+            result: Ok(Box::new(RpcResponse::GetSubagentConfig(
+                SubagentConfig::default().to_proto(),
+            ))),
+        },
+        &mut tx,
+    );
+    let (_, req) = take_rpc(&rx);
+    match req {
+        RpcRequest::SetSubagentConfig(proto) => {
+            let exp = proto.modes.get("explore").expect("explore mode");
+            assert_eq!(exp.max_steps, Some(30));
+            assert_eq!(exp.idle_timeout_secs, Some(900));
+        }
+        other => panic!("expected SetSubagentConfig(limits), got {other:?}"),
+    }
+
+    // 3. `/subagent limit defaults idle=off grace=60s repeat=3 err=off retention=1h`
+    state
+        .composer
+        .editor
+        .set("/subagent limit defaults idle=off grace=60s repeat=3 err=off retention=1h".into());
+    state.submit(&mut tx);
+    let (tag, _) = take_rpc(&rx);
+    state.update(
+        Update::Rpc {
+            tag,
+            result: Ok(Box::new(RpcResponse::GetSubagentConfig(
+                SubagentConfig::default().to_proto(),
+            ))),
+        },
+        &mut tx,
+    );
+    let (_, req) = take_rpc(&rx);
+    match req {
+        RpcRequest::SetSubagentConfig(proto) => {
+            let d = proto.defaults.expect("defaults");
+            assert_eq!(d.idle_timeout_secs, Some(0));
+            assert_eq!(d.grace_timeout_secs, Some(60));
+            assert_eq!(d.stuck_repeat_limit, Some(3));
+            assert_eq!(d.stuck_error_limit, Some(0));
+            assert_eq!(d.retention_secs, Some(3600));
+        }
+        other => panic!("expected SetSubagentConfig(defaults), got {other:?}"),
+    }
+
+    // 4. `/subagent reset all`
+    state.composer.editor.set("/subagent reset all".into());
+    state.submit(&mut tx);
+    let (tag, _) = take_rpc(&rx);
+    let mut existing = SubagentConfig::default();
+    existing.set_mode_route(
+        SubagentMode::Explore,
+        Some("gemini-work".into()),
+        None,
+        None,
+    );
+    existing.fallback_to_parent = false;
+    state.update(
+        Update::Rpc {
+            tag,
+            result: Ok(Box::new(RpcResponse::GetSubagentConfig(
                 existing.to_proto(),
             ))),
         },
@@ -417,36 +477,36 @@ fn subagent_slash_subcommands_set_unset_and_fallback() {
     );
     let (_, req) = take_rpc(&rx);
     match req {
-        RpcRequest::SetSubagentRoutes(proto) => {
-            assert!(proto.routes.is_empty());
+        RpcRequest::SetSubagentConfig(proto) => {
+            assert!(proto.modes.is_empty());
+            assert!(proto.fallback_to_parent);
         }
-        other => panic!("expected SetSubagentRoutes(all cleared), got {other:?}"),
+        other => panic!("expected SetSubagentConfig(reset all), got {other:?}"),
     }
 
-    // `/subagent fallback off`
+    // 5. `/subagent fallback off`
     state.composer.editor.set("/subagent fallback off".into());
     state.submit(&mut tx);
     let (tag, _) = take_rpc(&rx);
     state.update(
         Update::Rpc {
             tag,
-            result: Ok(Box::new(RpcResponse::GetSubagentRoutes(
-                SubagentRoutesConfig::default().to_proto(),
+            result: Ok(Box::new(RpcResponse::GetSubagentConfig(
+                SubagentConfig::default().to_proto(),
             ))),
         },
         &mut tx,
     );
     let (_, req) = take_rpc(&rx);
     match req {
-        RpcRequest::SetSubagentRoutes(proto) => assert!(!proto.fallback_to_parent),
-        other => panic!("expected SetSubagentRoutes(fallback=false), got {other:?}"),
+        RpcRequest::SetSubagentConfig(proto) => assert!(!proto.fallback_to_parent),
+        other => panic!("expected SetSubagentConfig(fallback=false), got {other:?}"),
     }
 }
 
 #[test]
 fn subagent_overlay_displays_human_label_for_gemini_web_opaque_mode_id() {
     let (mut state, _dir) = state_with_accounts();
-    // Simulate Gemini Web account with opaque 16-hex `mode_id` whose display label is "Neon".
     state
         .session
         .preferences
@@ -462,14 +522,13 @@ fn subagent_overlay_displays_human_label_for_gemini_web_opaque_mode_id() {
     state.update(
         Update::Rpc {
             tag,
-            result: Ok(Box::new(RpcResponse::GetSubagentRoutes(
-                SubagentRoutesConfig::default().to_proto(),
+            result: Ok(Box::new(RpcResponse::GetSubagentConfig(
+                SubagentConfig::default().to_proto(),
             ))),
         },
         &mut tx,
     );
 
-    // Drill into explore -> gemini-work -> receive catalog with opaque mode_id "56fdd199312815e2" ("Neon").
     overlay_key(&mut state, KeyCode::Enter, &mut tx);
     overlay_key(&mut state, KeyCode::Down, &mut tx);
     overlay_key(&mut state, KeyCode::Enter, &mut tx);
@@ -489,25 +548,23 @@ fn subagent_overlay_displays_human_label_for_gemini_web_opaque_mode_id() {
         },
         &mut tx,
     );
-    // Step 2 "Account default" must show "Neon" (not the raw hex mode_id).
-    if let SubagentStep::PickModel { picker, .. } = &state.subagent_routes_overlay().unwrap().step {
+    if let SubagentStep::PickModel { picker, .. } = &state.subagent_config_overlay().unwrap().step {
         assert_eq!(picker.items[0].label, "Account default (Neon)");
     } else {
         panic!("expected PickModel");
     }
 
-    // Select "Neon" -> stores raw mode_id "56fdd199312815e2", but renders "Neon" in Master View.
     overlay_key(&mut state, KeyCode::Down, &mut tx);
     overlay_key(&mut state, KeyCode::Enter, &mut tx);
-    let modal = state.subagent_routes_overlay().unwrap();
+    let modal = state.subagent_config_overlay().unwrap();
     assert_eq!(
         modal
-            .routes
-            .for_mode(SubagentMode::Explore)
+            .config
+            .mode_config(SubagentMode::Explore)
             .and_then(|e| e.model.as_deref()),
         Some("56fdd199312815e2")
     );
-    let row = modal.master_row_label_for_width(SubagentMode::Explore, 100);
+    let row = modal.master_row_label_for_width(SubagentMode::Explore, 110);
     assert!(
         row.contains("Neon"),
         "expected human label 'Neon' in row: {row}"

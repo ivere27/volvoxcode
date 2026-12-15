@@ -55,7 +55,7 @@ Tool Protocol:
 {\"tool_calls\": [{\"tool\": \"<name>\", \"args\": { ... }}]}
 ```
 - Batch up to {{max_calls}} calls in one `tool_calls` array.
-- Batch read-only calls (find_files, grep_search, read_file, code_outline, find_symbol, find_references, web_fetch, spawn_agent with mode=\"explore\"/\"review\") so they run in parallel; disjoint-scope mode=\"edit\" sub-agents also run in parallel; other mutations/shell/browser and verify/unscoped-edit sub-agents run sequentially.
+- Batch read-only calls (find_files, grep_search, read_file, code_outline, find_symbol, find_references, web_fetch, spawn_agent with mode=\"explore\"/\"review\", resume_agent for read-only workers) so they run in parallel; disjoint-scope mode=\"edit\" sub-agents also run in parallel; other mutations/shell/browser and verify/unscoped-edit sub-agents run sequentially.
 - Stop immediately after the closing ``` and wait for `[TOOL_RESULTS]`. Follow any `[USER_MESSAGE]` updates.
 - When finished and verified, reply with a concise summary and NO tool call block.";
 
@@ -63,11 +63,12 @@ pub const DEFAULT_AST_NOTE: &str =
     " (prefer code_outline/find_symbol/find_references for symbol structure and AST-verified references)";
 
 pub const DEFAULT_SUBAGENT_NOTE: &str = "\n\
-- Sub-agents (spawn_agent): delegate self-contained work to keep main context clean and work in parallel:\n\
+- Sub-agents (spawn_agent / resume_agent): delegate self-contained work to keep main context clean and work in parallel:\n\
   1) mode=\"explore\": broad search across 3+ files/modules or multi-page web/doc research (batch multiple calls in parallel),\n\
   2) mode=\"review\": independent post-edit code review (bugs, security, concurrency) or deep second-opinion analysis,\n\
   3) mode=\"verify\": noisy test/build/lint suites (e.g. full `cargo test`, `flutter test`) so verbose logs stay out of main context,\n\
   4) mode=\"edit\": self-contained implementation inside a module/sub-project (set non-overlapping `scope` prefixes like `[\"frontend/\"]` and `[\"backend/\"]` to run independent sub-projects in parallel).\n\
+  Each worker returns `[subagent_id: sub_... | mode: ... | status: ... | steps: ...]`. Use `resume_agent(agent_id, task)` to continue a worker from its saved context when it hits a step/idle limit or needs follow-up work.\n\
   Use direct tools for targeted 1-2 file reads, small direct edits, or quick single-test runs.";
 
 pub const DEFAULT_SUBAGENT_INSTRUCTIONS: &str = "Isolated worker sub-agent: complete ONLY the assigned task and return a concise, structured summary (conclusion, key file:line references, failing tests or diagnostics if any, and modified files if any). Keep output brief so the parent context stays clean.";

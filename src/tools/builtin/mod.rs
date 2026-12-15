@@ -12,7 +12,8 @@ pub mod shell;
 pub mod web;
 
 pub use delegate::{
-    SpawnAgentArgs, SpawnAgentTool, SubagentMode, SubagentOutcome, SubagentRequest, SubagentRunner,
+    ResumeAgentArgs, ResumeAgentTool, ResumeSubagentRequest, SavedSubagentMeta, SpawnAgentArgs,
+    SpawnAgentTool, SubagentMode, SubagentOutcome, SubagentRequest, SubagentRunner,
 };
 pub use interact::{AskUserArgs, AskUserTool, QuestionOptionArg};
 pub use knowledge::{
@@ -67,7 +68,8 @@ pub fn register_coding_tools(
     register_fs_edit(&mut reg);
     register_shell(&mut reg);
     register_browser(&mut reg, browser);
-    reg.register_typed(SpawnAgentTool::new(subagent));
+    reg.register_typed(SpawnAgentTool::new(subagent.clone()));
+    reg.register_typed(ResumeAgentTool::new(subagent));
     reg
 }
 
@@ -96,7 +98,8 @@ pub fn assemble_for_policy(policy: &pb::ExecutionPolicy, runtime: BuiltinRuntime
     }
     if has(BuiltinPack::Delegate) {
         if let Some(runner) = runtime.subagent.clone() {
-            reg.register_typed(SpawnAgentTool::new(Some(runner)));
+            reg.register_typed(SpawnAgentTool::new(Some(Arc::clone(&runner))));
+            reg.register_typed(ResumeAgentTool::new(Some(runner)));
         }
     }
     if has(BuiltinPack::Interact) {

@@ -1169,7 +1169,12 @@ impl Provider for ManifestWebProvider {
             ));
         }
         let start = Instant::now();
-        let deadline = start + Duration::from_secs(request.timeout_secs);
+        let effective_timeout_secs = if request.timeout_secs == 0 {
+            7200
+        } else {
+            request.timeout_secs
+        };
+        let deadline = start + Duration::from_secs(effective_timeout_secs);
         cancel
             .check()
             .map_err(|e| ServiceError::backend(e, false))?;

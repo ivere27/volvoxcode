@@ -61,17 +61,9 @@ impl SubagentMode {
 
     pub const fn default_max_steps(self) -> usize {
         match self {
-            Self::Explore | Self::Review | Self::Verify => 16,
-            Self::Edit => 32,
-        }
-    }
-
-    /// Default wall-clock timeout for a subagent run (enforced internally by the runtime,
-    /// not exposed as an LLM tool argument).
-    pub const fn default_timeout(self) -> std::time::Duration {
-        match self {
-            Self::Explore | Self::Review | Self::Verify => std::time::Duration::from_secs(360),
-            Self::Edit => std::time::Duration::from_secs(600),
+            Self::Explore => 24,
+            Self::Review | Self::Verify => 20,
+            Self::Edit => 40,
         }
     }
 
@@ -214,6 +206,20 @@ pub struct SubagentRequest {
     pub parent_call_id: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeSubagentRequest {
+    pub agent_id: String,
+    pub task: String,
+    pub parent_call_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedSubagentMeta {
+    pub mode: SubagentMode,
+    pub label: String,
+    pub scope: Option<Vec<PathBuf>>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SubagentOutcome {
     pub summary: String,
@@ -221,7 +227,7 @@ pub struct SubagentOutcome {
     pub trace: Option<Box<crate::agent::events::SubagentTrace>>,
 }
 
-/// Runtime port executing an isolated subagent run on behalf of `spawn_agent`.
+/// Runtime port executing an isolated subagent run on behalf of `spawn_agent` and `resume_agent`.
 pub trait SubagentRunner: Send + Sync {
     fn run(&self, req: SubagentRequest, cancel: &CancelToken)
         -> Result<SubagentOutcome, ToolError>;
@@ -240,6 +246,21 @@ pub trait SubagentRunner: Send + Sync {
             on_files_changed(&outcome.files_changed);
         }
         Ok(outcome)
+    }
+
+    fn resume_with_change_sink(
+        &self,
+        _req: ResumeSubagentRequest,
+        _cancel: &CancelToken,
+        _on_files_changed: &(dyn Fn(&[String]) + Send + Sync),
+    ) -> Result<SubagentOutcome, ToolError> {
+        Err(ToolError::unavailable(
+            "resume_agent is not supported by this subagent runner",
+        ))
+    }
+
+    fn inspect_saved(&self, _agent_id: &str) -> Option<SavedSubagentMeta> {
+        None
     }
 }
 
@@ -333,6 +354,80 @@ impl TypedTool for SpawnAgentTool {
                 mode: args.mode,
                 max_steps: args.mode.default_max_steps(),
                 scope,
+                parent_call_id: ctx.call_id.clone(),
+            },
+            &ctx.cancel,
+            &|files| ctx.record_relative_changes(files),
+        )?;
+        let mut resp = ToolResponse::text(outcome.summary);
+        resp.subagent_trace = outcome.trace;
+        Ok(resp)
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResumeAgentArgs {
+    /// Existing subagent ID returned by a prior `spawn_agent` or `resume_agent` call (e.g. "sub_...").
+    #[schemars(length(min = 1))]
+    pub agent_id: String,
+    /// Follow-up instructions to continue the worker's work from its saved conversation state.
+    #[schemars(length(min = 1))]
+    pub task: String,
+}
+
+pub struct ResumeAgentTool {
+    runner: Option<Arc<dyn SubagentRunner>>,
+}
+
+impl ResumeAgentTool {
+    pub fn new(runner: Option<Arc<dyn SubagentRunner>>) -> Self {
+        Self { runner }
+    }
+}
+
+impl TypedTool for ResumeAgentTool {
+    type Args = ResumeAgentArgs;
+
+    fn meta(&self) -> ToolMeta {
+        catalog::RESUME_AGENT.into()
+    }
+
+    fn concurrency_for(&self, args: &ResumeAgentArgs) -> Concurrency {
+        let Some(runner) = &self.runner else {
+            return Concurrency::Sequential;
+        };
+        let Some(meta) = runner.inspect_saved(args.agent_id.trim()) else {
+            return Concurrency::Sequential;
+        };
+        match meta.mode {
+            SubagentMode::Explore | SubagentMode::Review => Concurrency::Parallel,
+            SubagentMode::Verify => Concurrency::Sequential,
+            SubagentMode::Edit => match meta.scope {
+                Some(prefixes) if !prefixes.is_empty() => Concurrency::Scoped(prefixes),
+                _ => Concurrency::Sequential,
+            },
+        }
+    }
+
+    fn run(&self, args: ResumeAgentArgs, ctx: &ToolContext) -> ToolResult {
+        let Some(runner) = &self.runner else {
+            return Err(ToolError::unavailable(
+                "resume_agent is unavailable in this agent context (worker sub-agents cannot recursively spawn or resume sub-agents)",
+            ));
+        };
+        let agent_id = args.agent_id.trim();
+        if agent_id.is_empty() {
+            return Err(ToolError::invalid("'agent_id' must not be empty"));
+        }
+        let task = args.task.trim();
+        if task.is_empty() {
+            return Err(ToolError::invalid("'task' must not be empty"));
+        }
+        let outcome = runner.resume_with_change_sink(
+            ResumeSubagentRequest {
+                agent_id: agent_id.to_owned(),
+                task: task.to_owned(),
                 parent_call_id: ctx.call_id.clone(),
             },
             &ctx.cancel,

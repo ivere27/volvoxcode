@@ -21,134 +21,384 @@ fn default_subagent_fallback_to_parent() -> bool {
     true
 }
 
-/// Per-mode subagent provider/model routing target stored in `<VOLVOXCODE_HOME>/settings.json`.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct SubagentRouteEntry {
-    pub account_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking: Option<String>,
+pub const DEFAULT_SUBAGENT_IDLE_TIMEOUT_SECS: u64 = 600;
+pub const DEFAULT_SUBAGENT_GRACE_TIMEOUT_SECS: u64 = 90;
+pub const DEFAULT_SUBAGENT_STUCK_REPEAT_LIMIT: u32 = 4;
+pub const DEFAULT_SUBAGENT_STUCK_ERROR_LIMIT: u32 = 5;
+pub const DEFAULT_SUBAGENT_RETENTION_SECS: u64 = 1800;
+
+pub const SUBAGENT_MAX_STEPS_MIN: u32 = 1;
+pub const SUBAGENT_MAX_STEPS_MAX: u32 = 200;
+pub const SUBAGENT_IDLE_TIMEOUT_MIN_SECS: u64 = 30;
+pub const SUBAGENT_IDLE_TIMEOUT_MAX_SECS: u64 = 7200;
+pub const SUBAGENT_GRACE_TIMEOUT_MIN_SECS: u64 = 15;
+pub const SUBAGENT_GRACE_TIMEOUT_MAX_SECS: u64 = 600;
+pub const SUBAGENT_STUCK_LIMIT_MIN: u32 = 2;
+pub const SUBAGENT_STUCK_LIMIT_MAX: u32 = 20;
+pub const SUBAGENT_RETENTION_MIN_SECS: u64 = 60;
+pub const SUBAGENT_RETENTION_MAX_SECS: u64 = 86_400;
+
+fn clamp_nonzero_u64(v: u64, min: u64, max: u64) -> u64 {
+    if v == 0 {
+        0
+    } else {
+        v.clamp(min, max)
+    }
 }
 
-impl SubagentRouteEntry {
-    pub fn normalized(self) -> Option<Self> {
-        let account_id = self.account_id.trim().to_owned();
-        if account_id.is_empty() {
-            return None;
-        }
-        let model = self
-            .model
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let thinking = self
-            .thinking
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        Some(Self {
-            account_id,
-            model,
-            thinking,
-        })
+fn clamp_nonzero_u32(v: u32, min: u32, max: u32) -> u32 {
+    if v == 0 {
+        0
+    } else {
+        v.clamp(min, max)
+    }
+}
+
+fn clean_opt_str(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+/// Global default runtime limits for subagents (`settings.json` -> `"subagent"."defaults"`).
+///
+/// `None` means inherit built-in default; `Some(0)` means disabled / unlimited.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SubagentDefaults {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grace_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stuck_repeat_limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stuck_error_limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_secs: Option<u64>,
+}
+
+impl SubagentDefaults {
+    pub fn is_empty(&self) -> bool {
+        self.idle_timeout_secs.is_none()
+            && self.grace_timeout_secs.is_none()
+            && self.stuck_repeat_limit.is_none()
+            && self.stuck_error_limit.is_none()
+            && self.retention_secs.is_none()
     }
 
-    pub fn to_proto(&self) -> crate::rpc::pb::SubagentRouteEntry {
-        crate::rpc::pb::SubagentRouteEntry {
-            account_id: self.account_id.clone(),
-            model: self.model.clone(),
-            thinking: self.thinking.clone(),
-        }
-    }
-
-    pub fn from_proto(proto: crate::rpc::pb::SubagentRouteEntry) -> Option<Self> {
+    pub fn normalized(self) -> Self {
         Self {
-            account_id: proto.account_id,
-            model: proto.model,
-            thinking: proto.thinking,
+            idle_timeout_secs: self.idle_timeout_secs.map(|v| {
+                clamp_nonzero_u64(
+                    v,
+                    SUBAGENT_IDLE_TIMEOUT_MIN_SECS,
+                    SUBAGENT_IDLE_TIMEOUT_MAX_SECS,
+                )
+            }),
+            grace_timeout_secs: self.grace_timeout_secs.map(|v| {
+                clamp_nonzero_u64(
+                    v,
+                    SUBAGENT_GRACE_TIMEOUT_MIN_SECS,
+                    SUBAGENT_GRACE_TIMEOUT_MAX_SECS,
+                )
+            }),
+            stuck_repeat_limit: self
+                .stuck_repeat_limit
+                .map(|v| clamp_nonzero_u32(v, SUBAGENT_STUCK_LIMIT_MIN, SUBAGENT_STUCK_LIMIT_MAX)),
+            stuck_error_limit: self
+                .stuck_error_limit
+                .map(|v| clamp_nonzero_u32(v, SUBAGENT_STUCK_LIMIT_MIN, SUBAGENT_STUCK_LIMIT_MAX)),
+            retention_secs: self.retention_secs.map(|v| {
+                clamp_nonzero_u64(v, SUBAGENT_RETENTION_MIN_SECS, SUBAGENT_RETENTION_MAX_SECS)
+            }),
+        }
+    }
+
+    pub fn to_proto(&self) -> crate::rpc::pb::SubagentDefaults {
+        crate::rpc::pb::SubagentDefaults {
+            idle_timeout_secs: self.idle_timeout_secs,
+            grace_timeout_secs: self.grace_timeout_secs,
+            stuck_repeat_limit: self.stuck_repeat_limit,
+            stuck_error_limit: self.stuck_error_limit,
+            retention_secs: self.retention_secs,
+        }
+    }
+
+    pub fn from_proto(proto: crate::rpc::pb::SubagentDefaults) -> Self {
+        Self {
+            idle_timeout_secs: proto.idle_timeout_secs,
+            grace_timeout_secs: proto.grace_timeout_secs,
+            stuck_repeat_limit: proto.stuck_repeat_limit,
+            stuck_error_limit: proto.stuck_error_limit,
+            retention_secs: proto.retention_secs,
         }
         .normalized()
     }
 }
 
-/// Per-mode subagent routing configuration (`settings.json` -> `"subagent_routes"`).
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct SubagentRoutesConfig {
-    #[serde(default = "default_subagent_fallback_to_parent")]
-    pub fallback_to_parent: bool,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub routes: std::collections::BTreeMap<crate::tools::SubagentMode, SubagentRouteEntry>,
+/// Per-mode subagent routing and runtime limit overrides (`settings.json` -> `"subagent"."modes"[mode]`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SubagentModeConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grace_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stuck_repeat_limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stuck_error_limit: Option<u32>,
 }
 
-impl Default for SubagentRoutesConfig {
+impl SubagentModeConfig {
+    pub fn is_empty(&self) -> bool {
+        self.account_id.is_none()
+            && self.model.is_none()
+            && self.thinking.is_none()
+            && self.max_steps.is_none()
+            && self.idle_timeout_secs.is_none()
+            && self.grace_timeout_secs.is_none()
+            && self.stuck_repeat_limit.is_none()
+            && self.stuck_error_limit.is_none()
+    }
+
+    pub fn has_route(&self) -> bool {
+        self.account_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn normalized(self) -> Option<Self> {
+        let account_id = clean_opt_str(self.account_id);
+        let (model, thinking) = if account_id.is_some() {
+            (clean_opt_str(self.model), clean_opt_str(self.thinking))
+        } else {
+            (None, None)
+        };
+        let norm = Self {
+            account_id,
+            model,
+            thinking,
+            max_steps: self
+                .max_steps
+                .map(|v| v.clamp(SUBAGENT_MAX_STEPS_MIN, SUBAGENT_MAX_STEPS_MAX)),
+            idle_timeout_secs: self.idle_timeout_secs.map(|v| {
+                clamp_nonzero_u64(
+                    v,
+                    SUBAGENT_IDLE_TIMEOUT_MIN_SECS,
+                    SUBAGENT_IDLE_TIMEOUT_MAX_SECS,
+                )
+            }),
+            grace_timeout_secs: self.grace_timeout_secs.map(|v| {
+                clamp_nonzero_u64(
+                    v,
+                    SUBAGENT_GRACE_TIMEOUT_MIN_SECS,
+                    SUBAGENT_GRACE_TIMEOUT_MAX_SECS,
+                )
+            }),
+            stuck_repeat_limit: self
+                .stuck_repeat_limit
+                .map(|v| clamp_nonzero_u32(v, SUBAGENT_STUCK_LIMIT_MIN, SUBAGENT_STUCK_LIMIT_MAX)),
+            stuck_error_limit: self
+                .stuck_error_limit
+                .map(|v| clamp_nonzero_u32(v, SUBAGENT_STUCK_LIMIT_MIN, SUBAGENT_STUCK_LIMIT_MAX)),
+        };
+        if norm.is_empty() {
+            None
+        } else {
+            Some(norm)
+        }
+    }
+
+    pub fn to_proto(&self) -> crate::rpc::pb::SubagentModeConfig {
+        crate::rpc::pb::SubagentModeConfig {
+            account_id: self.account_id.clone(),
+            model: self.model.clone(),
+            thinking: self.thinking.clone(),
+            max_steps: self.max_steps,
+            idle_timeout_secs: self.idle_timeout_secs,
+            grace_timeout_secs: self.grace_timeout_secs,
+            stuck_repeat_limit: self.stuck_repeat_limit,
+            stuck_error_limit: self.stuck_error_limit,
+        }
+    }
+
+    pub fn from_proto(proto: crate::rpc::pb::SubagentModeConfig) -> Option<Self> {
+        Self {
+            account_id: proto.account_id,
+            model: proto.model,
+            thinking: proto.thinking,
+            max_steps: proto.max_steps,
+            idle_timeout_secs: proto.idle_timeout_secs,
+            grace_timeout_secs: proto.grace_timeout_secs,
+            stuck_repeat_limit: proto.stuck_repeat_limit,
+            stuck_error_limit: proto.stuck_error_limit,
+        }
+        .normalized()
+    }
+}
+
+/// Effective resolved runtime limits for a specific [`crate::tools::SubagentMode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedSubagentLimits {
+    pub max_steps: usize,
+    /// `0` = unlimited (no idle watchdog timeout).
+    pub idle_timeout_secs: u64,
+    /// `0` = grace synthesis disabled.
+    pub grace_timeout_secs: u64,
+    /// `0` = repeat stuck detection disabled.
+    pub stuck_repeat_limit: u32,
+    /// `0` = consecutive error stuck detection disabled.
+    pub stuck_error_limit: u32,
+    /// `0` = retained until parent session ends.
+    pub retention_secs: u64,
+}
+
+/// Unified subagent routing and runtime configuration (`settings.json` -> `"subagent"`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SubagentConfig {
+    #[serde(default = "default_subagent_fallback_to_parent")]
+    pub fallback_to_parent: bool,
+    #[serde(default, skip_serializing_if = "SubagentDefaults::is_empty")]
+    pub defaults: SubagentDefaults,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub modes: std::collections::BTreeMap<crate::tools::SubagentMode, SubagentModeConfig>,
+}
+
+impl Default for SubagentConfig {
     fn default() -> Self {
         Self {
             fallback_to_parent: true,
-            routes: std::collections::BTreeMap::new(),
+            defaults: SubagentDefaults::default(),
+            modes: std::collections::BTreeMap::new(),
         }
     }
 }
 
-impl SubagentRoutesConfig {
+impl SubagentConfig {
     pub fn normalized(self) -> Self {
-        let mut routes = std::collections::BTreeMap::new();
-        for (mode, entry) in self.routes {
+        let mut modes = std::collections::BTreeMap::new();
+        for (mode, entry) in self.modes {
             if let Some(norm) = entry.normalized() {
-                routes.insert(mode, norm);
+                modes.insert(mode, norm);
             }
         }
         Self {
             fallback_to_parent: self.fallback_to_parent,
-            routes,
+            defaults: self.defaults.normalized(),
+            modes,
         }
     }
 
-    pub fn for_mode(&self, mode: crate::tools::SubagentMode) -> Option<&SubagentRouteEntry> {
-        self.routes.get(&mode)
+    pub fn mode_config(&self, mode: crate::tools::SubagentMode) -> Option<&SubagentModeConfig> {
+        self.modes.get(&mode)
     }
 
-    pub fn set_mode(
+    pub fn set_mode_config(
         &mut self,
         mode: crate::tools::SubagentMode,
-        entry: Option<SubagentRouteEntry>,
+        entry: Option<SubagentModeConfig>,
     ) {
-        match entry.and_then(SubagentRouteEntry::normalized) {
+        match entry.and_then(SubagentModeConfig::normalized) {
             Some(norm) => {
-                self.routes.insert(mode, norm);
+                self.modes.insert(mode, norm);
             }
             None => {
-                self.routes.remove(&mode);
+                self.modes.remove(&mode);
             }
         }
+    }
+
+    /// Updates only the routing fields (`account_id`, `model`, `thinking`) for `mode`
+    /// while preserving any per-mode limit overrides (`max_steps`, `idle_timeout_secs`, etc.).
+    pub fn set_mode_route(
+        &mut self,
+        mode: crate::tools::SubagentMode,
+        account_id: Option<String>,
+        model: Option<String>,
+        thinking: Option<String>,
+    ) {
+        let mut entry = self.modes.remove(&mode).unwrap_or_default();
+        entry.account_id = account_id;
+        entry.model = model;
+        entry.thinking = thinking;
+        self.set_mode_config(mode, Some(entry));
+    }
+
+    pub fn clear_mode(&mut self, mode: crate::tools::SubagentMode) {
+        self.modes.remove(&mode);
+    }
+
+    pub fn clear_defaults(&mut self) {
+        self.defaults = SubagentDefaults::default();
     }
 
     pub fn clear_all(&mut self) {
-        self.routes.clear();
+        *self = Self::default();
     }
 
-    pub fn to_proto(&self) -> crate::rpc::pb::SubagentRoutes {
-        let routes = self
-            .routes
-            .iter()
-            .map(|(mode, entry)| (mode.as_str().to_owned(), entry.to_proto()))
-            .collect();
-        crate::rpc::pb::SubagentRoutes {
-            routes,
-            fallback_to_parent: self.fallback_to_parent,
+    pub fn resolve_limits(&self, mode: crate::tools::SubagentMode) -> ResolvedSubagentLimits {
+        let m = self.modes.get(&mode);
+        let d = &self.defaults;
+        ResolvedSubagentLimits {
+            max_steps: m
+                .and_then(|c| c.max_steps)
+                .map(|v| v as usize)
+                .unwrap_or_else(|| mode.default_max_steps()),
+            idle_timeout_secs: m
+                .and_then(|c| c.idle_timeout_secs)
+                .or(d.idle_timeout_secs)
+                .unwrap_or(DEFAULT_SUBAGENT_IDLE_TIMEOUT_SECS),
+            grace_timeout_secs: m
+                .and_then(|c| c.grace_timeout_secs)
+                .or(d.grace_timeout_secs)
+                .unwrap_or(DEFAULT_SUBAGENT_GRACE_TIMEOUT_SECS),
+            stuck_repeat_limit: m
+                .and_then(|c| c.stuck_repeat_limit)
+                .or(d.stuck_repeat_limit)
+                .unwrap_or(DEFAULT_SUBAGENT_STUCK_REPEAT_LIMIT),
+            stuck_error_limit: m
+                .and_then(|c| c.stuck_error_limit)
+                .or(d.stuck_error_limit)
+                .unwrap_or(DEFAULT_SUBAGENT_STUCK_ERROR_LIMIT),
+            retention_secs: d.retention_secs.unwrap_or(DEFAULT_SUBAGENT_RETENTION_SECS),
         }
     }
 
-    pub fn from_proto(proto: crate::rpc::pb::SubagentRoutes) -> Self {
-        let mut routes = std::collections::BTreeMap::new();
-        for (key, entry) in proto.routes {
+    pub fn to_proto(&self) -> crate::rpc::pb::SubagentConfig {
+        let modes = self
+            .modes
+            .iter()
+            .map(|(mode, entry)| (mode.as_str().to_owned(), entry.to_proto()))
+            .collect();
+        crate::rpc::pb::SubagentConfig {
+            fallback_to_parent: self.fallback_to_parent,
+            defaults: Some(self.defaults.to_proto()),
+            modes,
+        }
+    }
+
+    pub fn from_proto(proto: crate::rpc::pb::SubagentConfig) -> Self {
+        let mut modes = std::collections::BTreeMap::new();
+        for (key, entry) in proto.modes {
             if let Some(mode) = crate::tools::SubagentMode::parse(&key) {
-                if let Some(norm) = SubagentRouteEntry::from_proto(entry) {
-                    routes.insert(mode, norm);
+                if let Some(norm) = SubagentModeConfig::from_proto(entry) {
+                    modes.insert(mode, norm);
                 }
             }
         }
         Self {
             fallback_to_parent: proto.fallback_to_parent,
-            routes,
+            defaults: proto
+                .defaults
+                .map(SubagentDefaults::from_proto)
+                .unwrap_or_default(),
+            modes,
         }
     }
 }
@@ -1414,23 +1664,20 @@ impl Store {
             &Some(account_id.to_owned()),
         )
     }
-    pub fn get_subagent_routes(&self) -> Result<SubagentRoutesConfig> {
-        match self.get::<SubagentRoutesConfig>("local", "runtime", "subagent_routes") {
+    pub fn get_subagent_config(&self) -> Result<SubagentConfig> {
+        match self.get::<SubagentConfig>("local", "runtime", "subagent") {
             Ok(cfg) => Ok(cfg.normalized()),
-            Err(error) if error.code == ErrorCode::NotFound => Ok(SubagentRoutesConfig::default()),
+            Err(error) if error.code == ErrorCode::NotFound => Ok(SubagentConfig::default()),
             Err(error) => Err(error),
         }
     }
-    pub fn set_subagent_routes(
-        &self,
-        routes: &SubagentRoutesConfig,
-    ) -> Result<SubagentRoutesConfig> {
-        let normalized = routes.clone().normalized();
-        self.put("local", "runtime", "subagent_routes", &normalized)?;
+    pub fn set_subagent_config(&self, config: &SubagentConfig) -> Result<SubagentConfig> {
+        let normalized = config.clone().normalized();
+        self.put("local", "runtime", "subagent", &normalized)?;
         Ok(normalized)
     }
-    pub fn delete_subagent_routes(&self) -> Result<bool> {
-        self.delete("local", "runtime", "subagent_routes")
+    pub fn delete_subagent_config(&self) -> Result<bool> {
+        self.delete("local", "runtime", "subagent")
     }
     /// Looks up the saved `(model, thinking)` default preference for `account_id`,
     /// checking `<VOLVOXCODE_HOME>/settings.json` (`model_selection`) first and

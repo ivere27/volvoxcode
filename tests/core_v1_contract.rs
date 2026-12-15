@@ -833,24 +833,20 @@ async fn phase6_proto_hardening_and_multi_provider_delegate() {
     });
 
     // Configure user-owned per-mode multi-provider routing in settings.json.
-    let mut routes = volvoxcode::store::SubagentRoutesConfig::default();
-    routes.set_mode(
+    let mut cfg = volvoxcode::store::SubagentConfig::default();
+    cfg.set_mode_route(
         volvoxcode::tools::SubagentMode::Explore,
-        Some(volvoxcode::store::SubagentRouteEntry {
-            account_id: "provider_alpha".into(),
-            model: Some("alpha-1".into()),
-            thinking: None,
-        }),
+        Some("provider_alpha".into()),
+        Some("alpha-1".into()),
+        None,
     );
-    routes.set_mode(
+    cfg.set_mode_route(
         volvoxcode::tools::SubagentMode::Review,
-        Some(volvoxcode::store::SubagentRouteEntry {
-            account_id: "provider_beta".into(),
-            model: Some("beta-2".into()),
-            thinking: None,
-        }),
+        Some("provider_beta".into()),
+        Some("beta-2".into()),
+        None,
     );
-    store.set_subagent_routes(&routes).unwrap();
+    store.set_subagent_config(&cfg).unwrap();
 
     let core = VolvoxCore::new(store.clone(), factory);
     let session = core

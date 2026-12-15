@@ -251,18 +251,38 @@ impl Backend for Relay {
         turn_ref.run_id = Some(run.id.clone());
         self.store.put(&session.id, "remote", "turn", &turn_ref)?;
         let result = self.runtime.block_on(async {
-            let idle_timeout = Duration::from_secs(request.timeout_secs + 15);
-            let effective_base = request
-                .timeout_secs
-                .max(self.first_byte_timeout_secs(&account.provider).unwrap_or(0));
-            let hard_cap = tokio::time::Instant::now()
-                + Duration::from_secs(
-                    crate::domain::max_turn_timeout_secs(effective_base) + 15,
-                );
-            let mut deadline =
-                (tokio::time::Instant::now() + Duration::from_secs(effective_base + 15))
-                    .min(hard_cap);
+            async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
+                match deadline {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }
+            let idle_unlimited = request.timeout_secs == 0;
+            let first_byte_unlimited = request.first_byte_timeout_secs == Some(0);
+            let idle_timeout =
+                (!idle_unlimited).then(|| Duration::from_secs(request.timeout_secs + 15));
+            let first_byte_secs = if first_byte_unlimited {
+                None
+            } else {
+                request
+                    .first_byte_timeout_secs
+                    .or_else(|| self.first_byte_timeout_secs(&account.provider))
+                    .or_else(|| (!idle_unlimited).then_some(request.timeout_secs))
+            };
+            let effective_base = request.timeout_secs.max(first_byte_secs.unwrap_or(0));
+            let hard_cap = (!idle_unlimited && !first_byte_unlimited).then(|| {
+                tokio::time::Instant::now()
+                    + Duration::from_secs(
+                        crate::domain::max_turn_timeout_secs(effective_base) + 15,
+                    )
+            });
+            let mut deadline = first_byte_secs.map(|fb| {
+                let d = tokio::time::Instant::now()
+                    + Duration::from_secs(fb.max(request.timeout_secs) + 15);
+                hard_cap.map_or(d, |cap| d.min(cap))
+            });
             let mut cancel_deadline: Option<tokio::time::Instant> = None;
+            let mut received_first_stream_signal = false;
             let mut last_seq: i64 = 0;
             let mut stream: Option<super::client::TurnEventStream> = None;
             let mut reconnect_backoff = WATCH_RECONNECT_INITIAL;
@@ -278,7 +298,7 @@ impl Backend for Relay {
                                 "remote cancellation outcome is unknown",
                             ));
                         }
-                    } else if cancel.is_cancelled() || now >= deadline {
+                    } else if cancel.is_cancelled() || deadline.is_some_and(|d| now >= d) {
                         request_remote_cancel(&self.client, run.clone()).await?;
                         cancel_deadline =
                             Some(tokio::time::Instant::now() + REMOTE_CANCEL_TIMEOUT);
@@ -286,9 +306,10 @@ impl Backend for Relay {
                         reconnect_backoff = WATCH_RECONNECT_INITIAL;
                         continue;
                     }
-                    let active_deadline = cancel_deadline.unwrap_or(deadline);
+                    let active_deadline = cancel_deadline.or(deadline);
                     if now < next_reconnect_at {
-                        let wake = next_reconnect_at.min(active_deadline);
+                        let wake = active_deadline
+                            .map_or(next_reconnect_at, |d| next_reconnect_at.min(d));
                         tokio::select! {
                             _ = tokio::time::sleep_until(wake) => continue,
                             _ = cancel.cancelled(), if cancel_deadline.is_none() => continue,
@@ -300,7 +321,7 @@ impl Backend for Relay {
                     };
                     let opened = tokio::select! {
                         res = self.client.watch_turn_events(cursor) => Some(res),
-                        _ = tokio::time::sleep_until(active_deadline) => None,
+                        _ = sleep_until_opt(active_deadline) => None,
                         _ = cancel.cancelled(), if cancel_deadline.is_none() => None,
                     };
                     match opened {
@@ -311,7 +332,7 @@ impl Backend for Relay {
                         Some(Err(err))
                             if is_transient_transport(&err)
                                 && (cancel_deadline.is_some() || !cancel.is_cancelled())
-                                && tokio::time::Instant::now() < active_deadline =>
+                                && active_deadline.is_none_or(|d| tokio::time::Instant::now() < d) =>
                         {
                             next_reconnect_at = tokio::time::Instant::now() + reconnect_backoff;
                             reconnect_backoff =
@@ -322,7 +343,7 @@ impl Backend for Relay {
                     }
                     continue;
                 }
-                let active_deadline = cancel_deadline.unwrap_or(deadline);
+                let active_deadline = cancel_deadline.or(deadline);
                 let active_stream = stream.as_mut().expect("checked above");
                 tokio::select! {
                     biased;
@@ -331,7 +352,7 @@ impl Backend for Relay {
                         cancel_deadline =
                             Some(tokio::time::Instant::now() + REMOTE_CANCEL_TIMEOUT);
                     }
-                    _ = tokio::time::sleep_until(active_deadline) => {
+                    _ = sleep_until_opt(active_deadline) => {
                         if cancel_deadline.is_some() {
                             return Err(ServiceError::new(
                                 ErrorCode::SubmissionOutcomeUnknown,
@@ -360,6 +381,7 @@ impl Backend for Relay {
                                 "text_delta",
                                 "thought_delta",
                                 "thought_redacted",
+                                "stream_alive",
                                 "model_info",
                                 "submitted",
                                 "uploading",
@@ -372,17 +394,43 @@ impl Backend for Relay {
                             {
                                 let mut data = event.data;
                                 if data.get("session_id").is_some() { data["session_id"] = json!(session.id); }
+                                let is_stream_signal = matches!(
+                                    event.kind.as_str(),
+                                    "text_delta"
+                                        | "thought_delta"
+                                        | "thought_redacted"
+                                        | "stream_alive"
+                                ) || (event.kind == "browser_stage"
+                                    && matches!(
+                                        data.get("stage").and_then(serde_json::Value::as_str),
+                                        Some("thinking" | "generating")
+                                    ));
                                 emit(&event.kind, data)?;
-                                let extended = (tokio::time::Instant::now() + idle_timeout).min(hard_cap);
-                                if extended > deadline {
-                                    deadline = extended;
+                                if is_stream_signal {
+                                    let first_transition = !received_first_stream_signal;
+                                    received_first_stream_signal = true;
+                                    match idle_timeout {
+                                        Some(idle) => {
+                                            let extended = tokio::time::Instant::now() + idle;
+                                            let extended = hard_cap
+                                                .map_or(extended, |cap| extended.min(cap));
+                                            if first_transition
+                                                || deadline.is_none_or(|d| extended > d)
+                                            {
+                                                deadline = Some(extended);
+                                            }
+                                        }
+                                        None => {
+                                            deadline = None;
+                                        }
+                                    }
                                 }
                             }
                         }
                         Some(Err(err)) => {
                             if is_transient_transport(&err)
                                 && (cancel_deadline.is_some() || !cancel.is_cancelled())
-                                && tokio::time::Instant::now() < active_deadline
+                                && active_deadline.is_none_or(|d| tokio::time::Instant::now() < d)
                             {
                                 stream = None;
                                 next_reconnect_at =
@@ -397,11 +445,13 @@ impl Backend for Relay {
                     },
                 }
             }
-            let get_deadline = cancel_deadline.unwrap_or(deadline);
+            let get_deadline = cancel_deadline.or(deadline);
             let mut get_backoff = WATCH_RECONNECT_INITIAL;
             let raw_turn = loop {
                 let now = tokio::time::Instant::now();
-                if now >= get_deadline || (cancel_deadline.is_none() && cancel.is_cancelled()) {
+                if get_deadline.is_some_and(|d| now >= d)
+                    || (cancel_deadline.is_none() && cancel.is_cancelled())
+                {
                     return Err(ServiceError::new(
                         ErrorCode::SubmissionOutcomeUnknown,
                         "relay",
@@ -411,7 +461,7 @@ impl Backend for Relay {
                 let fetched = tokio::select! {
                     biased;
                     _ = cancel.cancelled(), if cancel_deadline.is_none() => None,
-                    _ = tokio::time::sleep_until(get_deadline) => None,
+                    _ = sleep_until_opt(get_deadline) => None,
                     res = self.client.get_turn(run.clone()) => Some(res),
                 };
                 match fetched {
@@ -419,9 +469,10 @@ impl Backend for Relay {
                     Some(Err(err))
                         if is_transient_transport(&err)
                             && (cancel_deadline.is_some() || !cancel.is_cancelled())
-                            && tokio::time::Instant::now() < get_deadline =>
+                            && get_deadline.is_none_or(|d| tokio::time::Instant::now() < d) =>
                     {
-                        let wake = (tokio::time::Instant::now() + get_backoff).min(get_deadline);
+                        let next = tokio::time::Instant::now() + get_backoff;
+                        let wake = get_deadline.map_or(next, |d| next.min(d));
                         get_backoff = (get_backoff * 2).min(WATCH_RECONNECT_MAX);
                         tokio::select! {
                             biased;

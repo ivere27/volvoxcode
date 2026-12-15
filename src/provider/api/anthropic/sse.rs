@@ -9,6 +9,9 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+const PING_EMIT_MIN_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default)]
 struct PartialToolUse {
@@ -44,6 +47,7 @@ pub struct AnthropicSseAccumulator {
     model: Option<String>,
     finish_reason: Option<String>,
     usage: Option<TokenUsage>,
+    last_ping_emit: Option<Instant>,
     done: bool,
 }
 
@@ -355,7 +359,16 @@ impl AnthropicSseAccumulator {
                 };
                 return Err(ServiceError::new(code, "sse", msg.to_owned()));
             }
-            "ping" | "content_block_stop" => {}
+            "ping" => {
+                if self
+                    .last_ping_emit
+                    .is_none_or(|t| t.elapsed() >= PING_EMIT_MIN_INTERVAL)
+                {
+                    self.last_ping_emit = Some(Instant::now());
+                    emit("stream_alive", json!({}))?;
+                }
+            }
+            "content_block_stop" => {}
             _ => {}
         }
         Ok(())
@@ -646,5 +659,23 @@ mod tests {
         assert_eq!(events[0].0, "thought_delta");
         assert_eq!(events[1].0, "thought_redacted");
         assert_eq!(events[1].1["bytes"], 14);
+    }
+
+    #[test]
+    fn ping_event_emits_throttled_stream_alive() {
+        let mut events = Vec::new();
+        let mut acc = AnthropicSseAccumulator::new();
+        let mut emit = |kind: &str, data: Value| {
+            events.push((kind.to_owned(), data));
+            Ok(())
+        };
+
+        acc.feed_data(&json!({"type": "ping"}).to_string(), &mut emit)
+            .unwrap();
+        // Immediate second ping within the 5s throttle window must not spam run_events.
+        acc.feed_data(&json!({"type": "ping"}).to_string(), &mut emit)
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "stream_alive");
     }
 }

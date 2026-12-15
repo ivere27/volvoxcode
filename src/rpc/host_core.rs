@@ -545,19 +545,19 @@ impl Host {
                 self.core.store.revoke_principal(&req.id)?;
                 pb::Empty {}.encode_to_vec()
             }
-            "/volvox.v1.PlatformService/GetSubagentRoutes" => self
+            "/volvox.v1.PlatformService/GetSubagentConfig" => self
                 .core
                 .store
-                .get_subagent_routes()?
+                .get_subagent_config()?
                 .to_proto()
                 .encode_to_vec(),
-            "/volvox.v1.PlatformService/SetSubagentRoutes" => {
-                caller.require_admin("SetSubagentRoutes")?;
-                let req: pb::SubagentRoutes = decode(bytes)?;
-                let cfg = crate::store::SubagentRoutesConfig::from_proto(req);
+            "/volvox.v1.PlatformService/SetSubagentConfig" => {
+                caller.require_admin("SetSubagentConfig")?;
+                let req: pb::SubagentConfig = decode(bytes)?;
+                let cfg = crate::store::SubagentConfig::from_proto(req);
                 self.core
                     .store
-                    .set_subagent_routes(&cfg)?
+                    .set_subagent_config(&cfg)?
                     .to_proto()
                     .encode_to_vec()
             }

@@ -347,7 +347,7 @@ impl Host {
             "/volvox.v1.PlatformService/GetInfo"
             | "/volvox.v1.PlatformService/GetStatus"
             | "/volvox.v1.PlatformService/GetUsage"
-            | "/volvox.v1.PlatformService/GetSubagentRoutes"
+            | "/volvox.v1.PlatformService/GetSubagentConfig"
             | "/volvox.v1.ProviderService/ListProviders"
             | "/volvox.v1.ProviderService/GetProvider"
             | "/volvox.v1.AccountService/ListAccounts"

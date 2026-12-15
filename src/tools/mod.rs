@@ -35,7 +35,8 @@ pub mod testing;
 
 pub use builtin::{
     assemble_for_policy, connect_workspace_servers, BrowserFetchRequest, BrowserRuntime,
-    BuiltinRuntime, McpConnections, SubagentMode, SubagentOutcome, SubagentRequest, SubagentRunner,
+    BuiltinRuntime, McpConnections, ResumeSubagentRequest, SavedSubagentMeta, SubagentMode,
+    SubagentOutcome, SubagentRequest, SubagentRunner,
 };
 pub use codec::{
     parse, parse_response, parse_response_with_tools, parse_tool_calls, parse_with_tools,

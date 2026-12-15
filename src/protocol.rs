@@ -14,8 +14,15 @@ pub fn validate(request: &TurnRequest) -> Result<()> {
     }) {
         return Err(ServiceError::invalid("invalid reuse scope"));
     }
-    if request.timeout_secs == 0 || request.timeout_secs > 900 {
-        return Err(ServiceError::invalid("timeout_secs must be 1..900"));
+    if request.timeout_secs > 7200 {
+        return Err(ServiceError::invalid(
+            "timeout_secs must be 0 (unlimited) or 1..=7200",
+        ));
+    }
+    if request.first_byte_timeout_secs.is_some_and(|v| v > 7200) {
+        return Err(ServiceError::invalid(
+            "first_byte_timeout_secs must be 0 (unlimited) or 1..=7200",
+        ));
     }
     if request.tools.len() > 128 || request.artifacts.len() > crate::input::MAX_FILES {
         return Err(ServiceError::invalid("too many tools or artifacts"));
@@ -305,5 +312,23 @@ mod tests {
     fn plain_single_user_still_enforces_context_budget() {
         let req = TurnRequest::text("x".repeat(100_001));
         assert!(prompt(&req).is_err());
+    }
+
+    #[test]
+    fn validate_accepts_unlimited_and_long_timeouts_up_to_7200() {
+        for secs in [0u64, 1, 300, 1800, 7200] {
+            let mut req = TurnRequest::text("hi");
+            req.timeout_secs = secs;
+            req.first_byte_timeout_secs = Some(secs);
+            validate(&req).unwrap_or_else(|e| panic!("secs={secs} should be valid: {e}"));
+        }
+        let mut too_long = TurnRequest::text("hi");
+        too_long.timeout_secs = 7201;
+        assert!(validate(&too_long).is_err());
+
+        let mut fb_too_long = TurnRequest::text("hi");
+        fb_too_long.timeout_secs = 300;
+        fb_too_long.first_byte_timeout_secs = Some(7201);
+        assert!(validate(&fb_too_long).is_err());
     }
 }
