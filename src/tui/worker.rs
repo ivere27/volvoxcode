@@ -1433,7 +1433,7 @@ async fn fetch_all_usage(
                 .await
                 {
                     Ok(Ok(RpcResponse::GetAccountUsage(usage))) => {
-                        super::usage::AllUsageOutcome::Usage(usage)
+                        super::usage::AllUsageOutcome::Usage(Box::new(usage))
                     }
                     Ok(Ok(_)) => {
                         super::usage::AllUsageOutcome::Error("unexpected usage response".into())

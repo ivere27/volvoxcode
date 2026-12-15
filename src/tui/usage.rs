@@ -383,7 +383,7 @@ pub(super) fn api_alert(
 
 #[derive(Clone, Debug)]
 pub(in crate::tui) enum AllUsageOutcome {
-    Usage(pb::AccountUsage),
+    Usage(Box<pb::AccountUsage>),
     Skipped(String),
     Error(String),
 }
@@ -900,7 +900,7 @@ mod tests {
                 account_label: "DeepSeek Main".into(),
                 provider_id: "deepseek".into(),
                 provider_name: "DeepSeek".into(),
-                outcome: AllUsageOutcome::Usage(pb::AccountUsage {
+                outcome: AllUsageOutcome::Usage(Box::new(pb::AccountUsage {
                     account_id: "deepseek-acct".into(),
                     provider_id: "deepseek".into(),
                     quota: Some(pb::account_usage::Quota::Api(pb::ApiQuota {
@@ -923,14 +923,14 @@ mod tests {
                         }),
                     }],
                     ..Default::default()
-                }),
+                })),
             },
             AllUsageEntry {
                 account_id: "claude-main".into(),
                 account_label: "work@example.com".into(),
                 provider_id: "claude-web".into(),
                 provider_name: "Claude Web".into(),
-                outcome: AllUsageOutcome::Usage(pb::AccountUsage {
+                outcome: AllUsageOutcome::Usage(Box::new(pb::AccountUsage {
                     account_id: "claude-main".into(),
                     provider_id: "claude-web".into(),
                     quota: Some(pb::account_usage::Quota::Web(pb::WebUsage {
@@ -953,7 +953,7 @@ mod tests {
                         ..Default::default()
                     })),
                     ..Default::default()
-                }),
+                })),
             },
         ];
 

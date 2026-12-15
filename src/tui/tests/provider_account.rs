@@ -2959,7 +2959,7 @@ fn usage_all_dispatches_fetch_renders_table_updates_main_footer_and_supports_can
                 account_label: "claude@work".into(),
                 provider_id: "claude-web".into(),
                 provider_name: "Claude Web".into(),
-                outcome: crate::tui::usage::AllUsageOutcome::Usage(pb::AccountUsage {
+                outcome: crate::tui::usage::AllUsageOutcome::Usage(Box::new(pb::AccountUsage {
                     account_id: "claude".into(),
                     provider_id: "claude-web".into(),
                     quota: Some(pb::account_usage::Quota::Web(pb::WebUsage {
@@ -2972,7 +2972,7 @@ fn usage_all_dispatches_fetch_renders_table_updates_main_footer_and_supports_can
                         ..Default::default()
                     })),
                     ..Default::default()
-                }),
+                })),
             },
             crate::tui::usage::AllUsageEntry {
                 account_id: "deepseek".into(),
