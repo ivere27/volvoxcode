@@ -1655,6 +1655,10 @@ pub struct CacheStats {
     pub pruned_thoughts: u64,
     pub thoughts_retention_days: u32,
     pub pruned_worktrees: u64,
+    pub pruned_provider_runs: u64,
+    pub compacted_provider_runs: u64,
+    pub pruned_provider_sessions: u64,
+    pub compacted_provider_sessions: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

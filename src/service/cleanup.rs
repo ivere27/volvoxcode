@@ -315,6 +315,7 @@ impl Service {
                 session.target_id = None;
             }
             session.state = SessionState::Deleted;
+            crate::service::clear_unneeded_session_history(&mut session);
             service.store.put("local", "session", &session.id, &session)
         })
         .await

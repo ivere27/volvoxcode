@@ -200,20 +200,7 @@ struct ServiceAgentBackend {
 impl Drop for ServiceAgentBackend {
     fn drop(&mut self) {
         self.release_ephemeral_leases();
-        if self.lifecycle == ProviderSessionLifecycle::OneShotSubagent {
-            if let Some(sid) = self.provider_session_id.take() {
-                let service = Arc::clone(&self.service);
-                if let Some(rt) = self
-                    .runtime
-                    .clone()
-                    .or_else(|| tokio::runtime::Handle::try_current().ok())
-                {
-                    rt.spawn(async move {
-                        let _ = service.close_session(&sid).await;
-                    });
-                }
-            }
-        }
+        self.close_ephemeral_provider_session();
     }
 }
 
@@ -222,6 +209,24 @@ impl ServiceAgentBackend {
         self.provider_info
             .as_ref()
             .is_some_and(|p| p.transport == ProviderTransport::Api)
+    }
+
+    fn close_ephemeral_provider_session(&mut self) {
+        if self.lifecycle != ProviderSessionLifecycle::OneShotSubagent && !self.is_api_transport() {
+            return;
+        }
+        if let Some(sid) = self.provider_session_id.take() {
+            let service = Arc::clone(&self.service);
+            if let Some(rt) = self
+                .runtime
+                .clone()
+                .or_else(|| tokio::runtime::Handle::try_current().ok())
+            {
+                rt.spawn(async move {
+                    let _ = service.close_session(&sid).await;
+                });
+            }
+        }
     }
 
     /// Holds an in-flight lease on the current `provider_session_id` in both the local
@@ -495,6 +500,7 @@ impl AgentBackend for ServiceAgentBackend {
         Ok(())
     }
     fn reset_session(&mut self) -> Result<(), String> {
+        self.close_ephemeral_provider_session();
         self.provider_session_id = None;
         self.sync_ephemeral_lease();
         if self.lifecycle == ProviderSessionLifecycle::RetainForSession && !self.is_api_transport()
@@ -558,7 +564,11 @@ impl AgentBackend for ServiceAgentBackend {
         let mut turn_req = TurnRequest {
             account_id: self.account_id.clone(),
             session_id: self.provider_session_id.clone(),
-            mode: SessionMode::from_temporary(self.temporary),
+            mode: if self.is_api_transport() {
+                SessionMode::Temporary
+            } else {
+                SessionMode::from_temporary(self.temporary)
+            },
             retention: SessionRetention::Retain,
             // Retained TUI sessions track `provider_session_id` explicitly in Core DB.
             // Never set `reuse_scope` here so the HTTP `/v1` prefix-cache 2-session cap
@@ -646,10 +656,7 @@ impl AgentBackend for ServiceAgentBackend {
             match run.state.as_str() {
                 "completed" => {
                     // Drain any final events written right before completion.
-                    loop {
-                        let Ok(tail) = self.service.read_events(&turn_id, after_seq) else {
-                            break;
-                        };
+                    while let Ok(tail) = self.service.read_events(&turn_id, after_seq) {
                         let count = tail.len();
                         for ev in tail {
                             after_seq = ev.sequence;
@@ -895,5 +902,143 @@ mod tests {
         // 3. Subsequent API turns on the already-cleared session must not trigger redundant lease recomputes.
         let _retained2 = factory(&make_spec(ProviderSessionLifecycle::RetainForSession)).unwrap();
         assert_eq!(bridge.retained_changes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn api_retained_turn_uses_temporary_mode_and_closes_provider_session_on_drop() {
+        use crate::domain::{SessionState, StepTiming};
+
+        struct RecordingApiBackend;
+        impl Backend for RecordingApiBackend {
+            fn provider_info(&self, provider_id: &str) -> Option<ProviderInfo> {
+                ApiStubBackend.provider_info(provider_id)
+            }
+            fn generate(
+                &self,
+                _: &Account,
+                session: &mut Session,
+                request: &TurnRequest,
+                _: CancelToken,
+                _: Emit<'_>,
+            ) -> crate::domain::Result<TurnResult> {
+                assert_eq!(
+                    request.mode,
+                    SessionMode::Temporary,
+                    "run-scoped API turns must use Temporary provider sessions"
+                );
+                session.remote_turns += 1;
+                Ok(TurnResult {
+                    session_id: session.id.clone(),
+                    text: "ok".into(),
+                    thoughts: vec![],
+                    timing: StepTiming::default(),
+                    tool_calls: vec![],
+                    artifacts: vec![],
+                    elapsed_ms: 1,
+                    model: Some("deepseek-chat".into()),
+                    finish_reason: Some("stop".into()),
+                    usage: None,
+                })
+            }
+            fn close(&self, _: &Account, _: &Session) -> crate::domain::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .put(
+                "local",
+                "account",
+                "deepseek",
+                &Account {
+                    id: "deepseek".into(),
+                    provider: "deepseek".into(),
+                    state: "ready".into(),
+                    identity: None,
+                    label: None,
+                    browser: None,
+                    api_key_env: None,
+                    user_field: None,
+                    header_names: Vec::new(),
+                    credentials_configured: true,
+                },
+            )
+            .unwrap();
+        let ws = store
+            .create_workspace(pb::CreateWorkspaceRequest {
+                name: "api-drop-ws".into(),
+                root_path: Some(dir.path().to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        let core_ses = store
+            .create_session(
+                pb::CreateSessionRequest {
+                    workspace_id: ws.id.clone(),
+                    title: Some("api-drop".into()),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .unwrap();
+
+        let service = Service::new(store.clone(), Arc::new(RecordingApiBackend)).unwrap();
+        let factory = service_backend_factory(service);
+        let spec = RunBackendSpec {
+            workspace: ws,
+            session: core_ses.clone(),
+            profile: pb::AgentProfile {
+                id: "coding".into(),
+                ..Default::default()
+            },
+            model_selection: Some(pb::ModelSelection {
+                account_id: "deepseek".into(),
+                model: Some("deepseek-chat".into()),
+                thinking: None,
+            }),
+            temporary: false,
+            lifecycle: ProviderSessionLifecycle::RetainForSession,
+        };
+
+        let store_for_blocking = store.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut backend = factory(&spec).unwrap();
+            let mut out = String::new();
+            let reply = backend
+                .ask_step("hello api", true, &mut |chunk| out.push_str(chunk))
+                .unwrap();
+            assert_eq!(reply, "ok");
+            assert_eq!(
+                store_for_blocking
+                    .get_session_provider_session_id(&core_ses.id)
+                    .unwrap(),
+                None
+            );
+            drop(backend);
+        })
+        .await
+        .unwrap();
+
+        // Wait briefly for Drop's spawned close_session task to complete.
+        let mut closed = false;
+        for _ in 0..40 {
+            let sessions = store.list::<Session>("local", "session").unwrap();
+            if sessions.len() == 1
+                && sessions[0].state == SessionState::Closed
+                && sessions[0].history.is_empty()
+            {
+                closed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            closed,
+            "dropping API ServiceAgentBackend must close its temporary provider session and clear history: {:?}",
+            store.list::<Session>("local", "session").unwrap()
+        );
     }
 }

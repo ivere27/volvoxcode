@@ -1217,7 +1217,7 @@ pub(in crate::tui) async fn worker(
                         had_status = true;
                         consecutive_status_timeouts = 0;
                         status_fast = status_needs_fast_poll(&status);
-                        Some(Update::Status(status))
+                        Some(Update::Status(*status))
                     }
                     other => {
                         status_fast = true;
@@ -1791,7 +1791,7 @@ mod tests {
 
         // A successful poll resets the timeout streak.
         assert!(!should_emit_status_disconnected(
-            &StatusPollOutcome::Ok(pb::HostStatus::default()),
+            &StatusPollOutcome::Ok(Box::default()),
             true,
             &mut timeouts
         ));

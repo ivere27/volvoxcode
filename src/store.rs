@@ -569,15 +569,15 @@ impl Store {
               ON CONFLICT(id) DO UPDATE SET
                 provider=excluded.provider,
                 account=excluded.account,
-                model=excluded.model,
+                model=coalesce(excluded.model, run_stats.model),
                 mode=excluded.mode,
                 state=excluded.state,
-                input_chars=excluded.input_chars,
-                output_chars=excluded.output_chars,
-                input_tokens=excluded.input_tokens,
-                output_tokens=excluded.output_tokens,
-                cached_tokens=excluded.cached_tokens,
-                reasoning_tokens=excluded.reasoning_tokens,
+                input_chars=CASE WHEN excluded.input_chars > 0 THEN excluded.input_chars ELSE run_stats.input_chars END,
+                output_chars=CASE WHEN excluded.output_chars > 0 THEN excluded.output_chars ELSE run_stats.output_chars END,
+                input_tokens=CASE WHEN excluded.input_tokens > 0 THEN excluded.input_tokens ELSE run_stats.input_tokens END,
+                output_tokens=CASE WHEN excluded.output_tokens > 0 THEN excluded.output_tokens ELSE run_stats.output_tokens END,
+                cached_tokens=CASE WHEN excluded.cached_tokens > 0 THEN excluded.cached_tokens ELSE run_stats.cached_tokens END,
+                reasoning_tokens=CASE WHEN excluded.reasoning_tokens > 0 THEN excluded.reasoning_tokens ELSE run_stats.reasoning_tokens END,
                 updated_at=excluded.updated_at;
             END;
             CREATE TRIGGER IF NOT EXISTS run_stats_update AFTER UPDATE ON objects WHEN NEW.kind='run' BEGIN
@@ -599,19 +599,16 @@ impl Store {
               ON CONFLICT(id) DO UPDATE SET
                 provider=excluded.provider,
                 account=excluded.account,
-                model=excluded.model,
+                model=coalesce(excluded.model, run_stats.model),
                 mode=excluded.mode,
                 state=excluded.state,
-                input_chars=excluded.input_chars,
-                output_chars=excluded.output_chars,
-                input_tokens=excluded.input_tokens,
-                output_tokens=excluded.output_tokens,
-                cached_tokens=excluded.cached_tokens,
-                reasoning_tokens=excluded.reasoning_tokens,
+                input_chars=CASE WHEN excluded.input_chars > 0 THEN excluded.input_chars ELSE run_stats.input_chars END,
+                output_chars=CASE WHEN excluded.output_chars > 0 THEN excluded.output_chars ELSE run_stats.output_chars END,
+                input_tokens=CASE WHEN excluded.input_tokens > 0 THEN excluded.input_tokens ELSE run_stats.input_tokens END,
+                output_tokens=CASE WHEN excluded.output_tokens > 0 THEN excluded.output_tokens ELSE run_stats.output_tokens END,
+                cached_tokens=CASE WHEN excluded.cached_tokens > 0 THEN excluded.cached_tokens ELSE run_stats.cached_tokens END,
+                reasoning_tokens=CASE WHEN excluded.reasoning_tokens > 0 THEN excluded.reasoning_tokens ELSE run_stats.reasoning_tokens END,
                 updated_at=excluded.updated_at;
-            END;
-            CREATE TRIGGER IF NOT EXISTS run_stats_delete AFTER DELETE ON objects WHEN OLD.kind='run' BEGIN
-              DELETE FROM run_stats WHERE id=OLD.id;
             END;
             CREATE TABLE IF NOT EXISTS session_stats(
               id TEXT PRIMARY KEY,
@@ -776,10 +773,19 @@ impl Store {
                 altered = true;
             }
         }
-        if altered {
+        let needs_trigger_upgrade: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='run_stats_delete')
+                 OR NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='run_stats_update' AND instr(sql, 'CASE WHEN excluded.input_chars') > 0)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(ServiceError::storage)?;
+        if altered || needs_trigger_upgrade {
             conn.execute_batch(
                 "DROP TRIGGER IF EXISTS run_stats_insert;
                 DROP TRIGGER IF EXISTS run_stats_update;
+                DROP TRIGGER IF EXISTS run_stats_delete;
                 CREATE TRIGGER run_stats_insert AFTER INSERT ON objects WHEN NEW.kind='run' BEGIN
                   INSERT INTO run_stats(id,provider,account,model,mode,state,input_chars,output_chars,input_tokens,output_tokens,cached_tokens,reasoning_tokens,updated_at) VALUES(
                     NEW.id,
@@ -799,15 +805,15 @@ impl Store {
                   ON CONFLICT(id) DO UPDATE SET
                     provider=excluded.provider,
                     account=excluded.account,
-                    model=excluded.model,
+                    model=coalesce(excluded.model, run_stats.model),
                     mode=excluded.mode,
                     state=excluded.state,
-                    input_chars=excluded.input_chars,
-                    output_chars=excluded.output_chars,
-                    input_tokens=excluded.input_tokens,
-                    output_tokens=excluded.output_tokens,
-                    cached_tokens=excluded.cached_tokens,
-                    reasoning_tokens=excluded.reasoning_tokens,
+                    input_chars=CASE WHEN excluded.input_chars > 0 THEN excluded.input_chars ELSE run_stats.input_chars END,
+                    output_chars=CASE WHEN excluded.output_chars > 0 THEN excluded.output_chars ELSE run_stats.output_chars END,
+                    input_tokens=CASE WHEN excluded.input_tokens > 0 THEN excluded.input_tokens ELSE run_stats.input_tokens END,
+                    output_tokens=CASE WHEN excluded.output_tokens > 0 THEN excluded.output_tokens ELSE run_stats.output_tokens END,
+                    cached_tokens=CASE WHEN excluded.cached_tokens > 0 THEN excluded.cached_tokens ELSE run_stats.cached_tokens END,
+                    reasoning_tokens=CASE WHEN excluded.reasoning_tokens > 0 THEN excluded.reasoning_tokens ELSE run_stats.reasoning_tokens END,
                     updated_at=excluded.updated_at;
                 END;
                 CREATE TRIGGER run_stats_update AFTER UPDATE ON objects WHEN NEW.kind='run' BEGIN
@@ -829,18 +835,23 @@ impl Store {
                   ON CONFLICT(id) DO UPDATE SET
                     provider=excluded.provider,
                     account=excluded.account,
-                    model=excluded.model,
+                    model=coalesce(excluded.model, run_stats.model),
                     mode=excluded.mode,
                     state=excluded.state,
-                    input_chars=excluded.input_chars,
-                    output_chars=excluded.output_chars,
-                    input_tokens=excluded.input_tokens,
-                    output_tokens=excluded.output_tokens,
-                    cached_tokens=excluded.cached_tokens,
-                    reasoning_tokens=excluded.reasoning_tokens,
+                    input_chars=CASE WHEN excluded.input_chars > 0 THEN excluded.input_chars ELSE run_stats.input_chars END,
+                    output_chars=CASE WHEN excluded.output_chars > 0 THEN excluded.output_chars ELSE run_stats.output_chars END,
+                    input_tokens=CASE WHEN excluded.input_tokens > 0 THEN excluded.input_tokens ELSE run_stats.input_tokens END,
+                    output_tokens=CASE WHEN excluded.output_tokens > 0 THEN excluded.output_tokens ELSE run_stats.output_tokens END,
+                    cached_tokens=CASE WHEN excluded.cached_tokens > 0 THEN excluded.cached_tokens ELSE run_stats.cached_tokens END,
+                    reasoning_tokens=CASE WHEN excluded.reasoning_tokens > 0 THEN excluded.reasoning_tokens ELSE run_stats.reasoning_tokens END,
                     updated_at=excluded.updated_at;
-                END;
-                UPDATE run_stats SET
+                END;",
+            )
+            .map_err(ServiceError::storage)?;
+        }
+        if altered {
+            conn.execute_batch(
+                "UPDATE run_stats SET
                   input_tokens=coalesce((SELECT json_extract(o.payload,'$.result.usage.input_tokens') FROM objects o WHERE o.scope='local' AND o.kind='run' AND o.id=run_stats.id),0),
                   output_tokens=coalesce((SELECT json_extract(o.payload,'$.result.usage.output_tokens') FROM objects o WHERE o.scope='local' AND o.kind='run' AND o.id=run_stats.id),0),
                   cached_tokens=coalesce((SELECT json_extract(o.payload,'$.result.usage.cached_tokens') FROM objects o WHERE o.scope='local' AND o.kind='run' AND o.id=run_stats.id),0),
@@ -2097,6 +2108,8 @@ impl Store {
             [account_id],
         )
         .map_err(ServiceError::storage)?;
+        tx.execute("DELETE FROM run_stats WHERE account=?1", [account_id])
+            .map_err(ServiceError::storage)?;
         tx.commit().map_err(ServiceError::storage)?;
         drop(conn);
         json_config::delete(&self.root, json_config::ConfigTarget::Account, account_id)

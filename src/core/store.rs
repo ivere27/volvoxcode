@@ -722,8 +722,26 @@ impl Store {
                 "cannot delete the default personal workspace",
             ));
         }
-        let conn = self.lock_conn();
-        let affected = conn
+        let mut conn = self.lock_conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(ServiceError::storage)?;
+        tx.execute(
+            "DELETE FROM thoughts WHERE conversation_id IN (SELECT id FROM sessions WHERE workspace_id = ?1)",
+            params![workspace_id],
+        )
+        .map_err(ServiceError::storage)?;
+        tx.execute(
+            "DELETE FROM idempotency_keys WHERE session_id IN (SELECT id FROM sessions WHERE workspace_id = ?1)",
+            params![workspace_id],
+        )
+        .map_err(ServiceError::storage)?;
+        tx.execute(
+            "DELETE FROM channel_delivery_cursors WHERE session_id IN (SELECT id FROM sessions WHERE workspace_id = ?1)",
+            params![workspace_id],
+        )
+        .map_err(ServiceError::storage)?;
+        let affected = tx
             .execute(
                 "DELETE FROM workspaces WHERE id = ?1",
                 params![workspace_id],
@@ -734,6 +752,8 @@ impl Store {
                 "workspace not found: {workspace_id}"
             )));
         }
+        tx.commit().map_err(ServiceError::storage)?;
+        let _ = conn.execute_batch("PRAGMA incremental_vacuum(64);");
         Ok(())
     }
 
@@ -1110,14 +1130,29 @@ impl Store {
                 "cannot delete a session with an active run; cancel it first",
             ));
         }
-        let conn = self.lock_conn();
-        conn.execute(
+        let mut conn = self.lock_conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(ServiceError::storage)?;
+        tx.execute(
             "DELETE FROM thoughts WHERE conversation_id = ?1",
             params![session_id],
         )
         .map_err(ServiceError::storage)?;
-        conn.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])
+        tx.execute(
+            "DELETE FROM idempotency_keys WHERE session_id = ?1",
+            params![session_id],
+        )
+        .map_err(ServiceError::storage)?;
+        tx.execute(
+            "DELETE FROM channel_delivery_cursors WHERE session_id = ?1",
+            params![session_id],
+        )
+        .map_err(ServiceError::storage)?;
+        tx.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])
             .map_err(ServiceError::storage)?;
+        tx.commit().map_err(ServiceError::storage)?;
+        let _ = conn.execute_batch("PRAGMA incremental_vacuum(64);");
         Ok(())
     }
 
@@ -2285,5 +2320,120 @@ mod prompt_digest_tests {
         assert_eq!(store.get_session_prompt_digest(&ses.id).unwrap(), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_session_and_workspace_remove_idempotency_keys_and_delivery_cursors() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let ws = store
+            .create_workspace(pb::CreateWorkspaceRequest {
+                name: "cleanup-ws".into(),
+                root_path: Some(dir.path().display().to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        let make_ses = |title: &str| {
+            store
+                .create_session(
+                    pb::CreateSessionRequest {
+                        workspace_id: ws.id.clone(),
+                        title: Some(title.into()),
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                )
+                .unwrap()
+        };
+        let s1 = make_ses("s1");
+        let s2 = make_ses("s2");
+
+        // Register channel + binding + cursors + idempotency keys for both sessions.
+        store
+            .register_channel(pb::RegisterChannelRequest {
+                id: "ch1".into(),
+                kind: pb::ChannelKind::Telegram as i32,
+                display_name: "TG".into(),
+                capabilities: None,
+            })
+            .unwrap();
+        let binding = store
+            .upsert_binding(pb::UpsertBindingRequest {
+                id: None,
+                channel_id: "ch1".into(),
+                external_chat_id: "chat-1".into(),
+                external_thread_id: None,
+                routing_policy: pb::RoutingPolicy::FixedSession as i32,
+                workspace_id: ws.id.clone(),
+                session_id: Some(s1.id.clone()),
+                allowed_actor_ids: vec![],
+                allow_approvals: false,
+            })
+            .unwrap();
+        for sid in [&s1.id, &s2.id] {
+            store.ack_delivery(&binding.id, sid, 5).unwrap();
+            let conn = store.lock_conn();
+            conn.execute(
+                "INSERT INTO idempotency_keys(session_id,key,request_sha256,item_id,seq,run_id,created_at_ms)
+                 VALUES(?1,'k1','sha','itm1',1,NULL,100)",
+                params![sid],
+            )
+            .unwrap();
+        }
+
+        // Deleting s1 removes its idempotency_keys and channel_delivery_cursors while keeping s2's.
+        store.delete_session(&s1.id).unwrap();
+        {
+            let conn = store.lock_conn();
+            let s1_idem: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM idempotency_keys WHERE session_id = ?1",
+                    params![s1.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let s1_cur: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM channel_delivery_cursors WHERE session_id = ?1",
+                    params![s1.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let s2_idem: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM idempotency_keys WHERE session_id = ?1",
+                    params![s2.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let s2_cur: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM channel_delivery_cursors WHERE session_id = ?1",
+                    params![s2.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(s1_idem, 0);
+            assert_eq!(s1_cur, 0);
+            assert_eq!(s2_idem, 1);
+            assert_eq!(s2_cur, 1);
+        }
+
+        // Deleting the workspace removes s2's idempotency_keys and channel_delivery_cursors too.
+        store.delete_workspace(&ws.id).unwrap();
+        {
+            let conn = store.lock_conn();
+            let rem_idem: i64 = conn
+                .query_row("SELECT count(*) FROM idempotency_keys", [], |r| r.get(0))
+                .unwrap();
+            let rem_cur: i64 = conn
+                .query_row("SELECT count(*) FROM channel_delivery_cursors", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(rem_idem, 0);
+            assert_eq!(rem_cur, 0);
+        }
     }
 }

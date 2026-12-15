@@ -12,14 +12,14 @@ pub(super) const RUNTIME_STATUS_TIMEOUT: Duration = Duration::from_secs(6);
 pub(super) const CONSECUTIVE_TIMEOUT_DISCONNECT_THRESHOLD: u8 = 2;
 
 pub(super) enum StatusPollOutcome {
-    Ok(pb::HostStatus),
+    Ok(Box<pb::HostStatus>),
     TimedOut,
     Failed,
 }
 
 pub(super) async fn poll_runtime_status(client: &Client) -> StatusPollOutcome {
     match tokio::time::timeout(RUNTIME_STATUS_TIMEOUT, client.rpc.get_status(pb::Empty {})).await {
-        Ok(Ok(status)) => StatusPollOutcome::Ok(status),
+        Ok(Ok(status)) => StatusPollOutcome::Ok(Box::new(status)),
         Ok(Err(_)) => StatusPollOutcome::Failed,
         Err(_) => StatusPollOutcome::TimedOut,
     }
@@ -27,7 +27,7 @@ pub(super) async fn poll_runtime_status(client: &Client) -> StatusPollOutcome {
 
 pub(super) async fn runtime_status(client: &Client) -> Option<pb::HostStatus> {
     match poll_runtime_status(client).await {
-        StatusPollOutcome::Ok(status) => Some(status),
+        StatusPollOutcome::Ok(status) => Some(*status),
         StatusPollOutcome::TimedOut | StatusPollOutcome::Failed => None,
     }
 }

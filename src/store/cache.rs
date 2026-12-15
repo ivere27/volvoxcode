@@ -4,7 +4,7 @@ use crate::domain::*;
 use fs2::FileExt;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -336,6 +336,45 @@ fn compact_timeline_tool_item(item: &mut crate::rpc::pb::TimelineItem) -> bool {
     changed
 }
 
+fn compact_provider_run(run: &mut Run) -> bool {
+    let mut changed = false;
+    if !run.request.messages.is_empty() {
+        run.request.messages.clear();
+        changed = true;
+    }
+    if !run.request.tools.is_empty() {
+        run.request.tools.clear();
+        changed = true;
+    }
+    if !run.request.artifacts.is_empty() {
+        run.request.artifacts.clear();
+        changed = true;
+    }
+    if !run.request.ephemeral_artifacts.is_empty() {
+        run.request.ephemeral_artifacts.clear();
+        changed = true;
+    }
+    if let Some(res) = run.result.as_mut() {
+        if !res.text.is_empty() {
+            res.text.clear();
+            changed = true;
+        }
+        if !res.thoughts.is_empty() {
+            res.thoughts.clear();
+            changed = true;
+        }
+        if !res.tool_calls.is_empty() {
+            res.tool_calls.clear();
+            changed = true;
+        }
+        if !res.artifacts.is_empty() {
+            res.artifacts.clear();
+            changed = true;
+        }
+    }
+    changed
+}
+
 impl Store {
     pub fn cache_report(&self, options: Options) -> Result<CacheStats> {
         Ok(self.cache_at(options, now_ms(), None)?.unwrap())
@@ -393,23 +432,208 @@ impl Store {
             [], |row| row.get(0),
         ).map_err(ServiceError::storage)?;
         let cutoff = now - i64::from(options.days) * 86_400_000;
+        let compact_cutoff = now - TEMP_AGE_MS;
+        let mut referenced_provider_sessions: HashSet<String> = HashSet::new();
+        {
+            let mut query = tx
+                .prepare(
+                    "SELECT provider_session_id FROM sessions
+                     WHERE provider_session_id IS NOT NULL AND provider_session_id != ''",
+                )
+                .map_err(ServiceError::storage)?;
+            let rows = query
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(ServiceError::storage)?;
+            for row in rows {
+                referenced_provider_sessions.insert(row.map_err(ServiceError::storage)?);
+            }
+        }
+        let mut active_cleanup_payloads: Vec<String> = Vec::new();
+        {
+            let mut query = tx
+                .prepare(
+                    "SELECT payload FROM objects
+                     WHERE scope='local' AND kind='chat_cleanup'
+                       AND json_extract(payload,'$.state') IN ('pending','running')",
+                )
+                .map_err(ServiceError::storage)?;
+            let rows = query
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(ServiceError::storage)?;
+            for row in rows {
+                active_cleanup_payloads.push(row.map_err(ServiceError::storage)?);
+            }
+        }
+        let mut pruned_run_ids: HashSet<String> = HashSet::new();
+        let mut compacted_runs: HashMap<String, String> = HashMap::new();
+        {
+            let mut query = tx
+                .prepare(
+                    "SELECT id, payload, coalesce(json_extract(payload,'$.updated_at'), 0)
+                     FROM objects
+                     WHERE scope='local' AND kind='run'
+                       AND json_extract(payload,'$.state') IN ('completed','failed','cancelled','interrupted','outcome_unknown')
+                       AND coalesce(json_extract(payload,'$.updated_at'), 0) > 0",
+                )
+                .map_err(ServiceError::storage)?;
+            let rows = query
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(ServiceError::storage)?;
+            for row in rows {
+                let (id, payload, updated_at) = row.map_err(ServiceError::storage)?;
+                if active_cleanup_payloads.iter().any(|p| p.contains(&id)) {
+                    continue;
+                }
+                if updated_at < cutoff {
+                    pruned_run_ids.insert(id);
+                } else if updated_at < compact_cutoff {
+                    if let Ok(mut run) = serde_json::from_str::<Run>(&payload) {
+                        if compact_provider_run(&mut run) {
+                            let serialized =
+                                serde_json::to_string(&run).map_err(ServiceError::storage)?;
+                            compacted_runs.insert(id, serialized);
+                        }
+                    }
+                }
+            }
+        }
+        let mut pruned_session_ids: HashSet<String> = HashSet::new();
+        let mut compacted_sessions: HashMap<String, String> = HashMap::new();
+        {
+            let mut query = tx
+                .prepare(
+                    "SELECT id, payload, coalesce(json_extract(payload,'$.last_used'), 0)
+                     FROM objects
+                     WHERE scope='local' AND kind='session'",
+                )
+                .map_err(ServiceError::storage)?;
+            let rows = query
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(ServiceError::storage)?;
+            for row in rows {
+                let (id, payload, raw_last_used) = row.map_err(ServiceError::storage)?;
+                let Ok(mut session) = serde_json::from_str::<Session>(&payload) else {
+                    continue;
+                };
+                if matches!(
+                    session.state,
+                    SessionState::Running | SessionState::AwaitingHuman
+                ) {
+                    continue;
+                }
+                let referenced = referenced_provider_sessions.contains(&id)
+                    || active_cleanup_payloads.iter().any(|p| p.contains(&id));
+                let expirable = !session.can_reopen_saved_web_chat()
+                    && (matches!(
+                        session.state,
+                        SessionState::Closed
+                            | SessionState::Deleted
+                            | SessionState::Invalidated
+                            | SessionState::OutcomeUnknown
+                    ) || session.mode == SessionMode::Temporary
+                        || session.transport == ProviderTransport::Api);
+                if !referenced && raw_last_used > 0 && raw_last_used < cutoff && expirable {
+                    pruned_session_ids.insert(id);
+                } else if !session.history.is_empty()
+                    && (!session.is_continuable()
+                        || (session.state == SessionState::Closed
+                            && session.transport != ProviderTransport::Api)
+                        || (session.transport == ProviderTransport::Api
+                            && !referenced
+                            && raw_last_used > 0
+                            && raw_last_used < compact_cutoff))
+                {
+                    session.history.clear();
+                    let serialized =
+                        serde_json::to_string(&session).map_err(ServiceError::storage)?;
+                    compacted_sessions.insert(id, serialized);
+                }
+            }
+        }
         let mut candidates = Vec::new();
         // Protect both saved records and in-flight tool observations. An active
         // worker can also hold a reference that has not reached its journal yet.
         if !busy {
             let mut query = tx.prepare(
                 "SELECT a.scope,a.id FROM objects a WHERE a.kind='artifact' AND json_extract(a.payload,'$.created_at')<?1
-                 AND NOT EXISTS(SELECT 1 FROM objects r WHERE r.kind!='artifact' AND instr(r.payload,a.id)>0)
-                 AND NOT EXISTS(SELECT 1 FROM events e WHERE instr(e.data,a.id)>0)
+                 AND NOT EXISTS(
+                     SELECT 1 FROM events e
+                     WHERE instr(e.data,a.id)>0
+                       AND NOT (
+                           e.at < ?1
+                           AND e.kind NOT IN ('browser_turn','browser_session','subagent_browser_session')
+                           AND NOT EXISTS(SELECT 1 FROM runs t WHERE t.id = e.run_id AND t.state IN ('queued','running'))
+                           AND NOT EXISTS(SELECT 1 FROM run_stats r WHERE r.id = e.run_id AND r.state IN ('queued','preparing','submitted','running'))
+                       )
+                 )
                  AND NOT EXISTS(SELECT 1 FROM timeline_items ti WHERE instr(ti.payload_json,a.id)>0)"
             ).map_err(ServiceError::storage)?;
-            candidates = query
+            let raw_candidates: Vec<(String, String)> = query
                 .query_map([cutoff], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })
                 .map_err(ServiceError::storage)?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(ServiceError::storage)?;
+            let mut ref_query = tx
+                .prepare(
+                    "SELECT r.scope, r.kind, r.id FROM objects r
+                     WHERE r.kind != 'artifact' AND instr(r.payload, ?1) > 0",
+                )
+                .map_err(ServiceError::storage)?;
+            for (scope, art_id) in raw_candidates {
+                let refs = ref_query
+                    .query_map([&art_id], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(ServiceError::storage)?;
+                let mut still_referenced = false;
+                for r in refs {
+                    let (r_scope, r_kind, r_id) = r.map_err(ServiceError::storage)?;
+                    if r_scope == "local" && r_kind == "run" {
+                        if pruned_run_ids.contains(&r_id) {
+                            continue;
+                        }
+                        if let Some(compacted) = compacted_runs.get(&r_id) {
+                            if !compacted.contains(&art_id) {
+                                continue;
+                            }
+                        }
+                    } else if r_scope == "local" && r_kind == "session" {
+                        if pruned_session_ids.contains(&r_id) {
+                            continue;
+                        }
+                        if let Some(compacted) = compacted_sessions.get(&r_id) {
+                            if !compacted.contains(&art_id) {
+                                continue;
+                            }
+                        }
+                    } else if r_kind == "remote" && pruned_session_ids.contains(&r_scope) {
+                        continue;
+                    }
+                    still_referenced = true;
+                    break;
+                }
+                if !still_referenced {
+                    candidates.push((scope, art_id));
+                }
+            }
         }
         let candidate_ids: HashSet<_> = candidates.iter().cloned().collect();
         let mut all_hashes = HashSet::new();
@@ -526,6 +750,10 @@ impl Store {
                 thoughts_prune_stats.eligible_steps
             },
             thoughts_retention_days: thoughts_cfg.retention_days,
+            pruned_provider_runs: pruned_run_ids.len() as u64,
+            compacted_provider_runs: compacted_runs.len() as u64,
+            pruned_provider_sessions: pruned_session_ids.len() as u64,
+            compacted_provider_sessions: compacted_sessions.len() as u64,
             ..Default::default()
         };
         let mut removals = Vec::new();
@@ -669,6 +897,41 @@ impl Store {
                 )
                 .map_err(ServiceError::storage)?;
             }
+            for id in &pruned_run_ids {
+                tx.execute(
+                    "DELETE FROM objects WHERE scope='local' AND kind='run' AND id=?1",
+                    [id],
+                )
+                .map_err(ServiceError::storage)?;
+                tx.execute("DELETE FROM idempotency WHERE run_id=?1", [id])
+                    .map_err(ServiceError::storage)?;
+            }
+            for (id, payload) in &compacted_runs {
+                tx.execute(
+                    "UPDATE objects SET payload=?2 WHERE scope='local' AND kind='run' AND id=?1",
+                    params![id, payload],
+                )
+                .map_err(ServiceError::storage)?;
+            }
+            for id in &pruned_session_ids {
+                tx.execute(
+                    "DELETE FROM objects WHERE scope='local' AND kind='session' AND id=?1",
+                    [id],
+                )
+                .map_err(ServiceError::storage)?;
+                tx.execute(
+                    "DELETE FROM objects WHERE scope=?1 AND kind='remote' AND id='turn'",
+                    [id],
+                )
+                .map_err(ServiceError::storage)?;
+            }
+            for (id, payload) in &compacted_sessions {
+                tx.execute(
+                    "UPDATE objects SET payload=?2 WHERE scope='local' AND kind='session' AND id=?1",
+                    params![id, payload],
+                )
+                .map_err(ServiceError::storage)?;
+            }
             for (scope, id) in &candidates {
                 tx.execute(
                     "DELETE FROM objects WHERE scope=?1 AND kind='artifact' AND id=?2",
@@ -704,6 +967,10 @@ impl Store {
             if stats.pruned_events > 0
                 || stats.compacted_turns > 0
                 || stats.expired_cache > 0
+                || stats.pruned_provider_runs > 0
+                || stats.compacted_provider_runs > 0
+                || stats.pruned_provider_sessions > 0
+                || stats.compacted_provider_sessions > 0
                 || !candidates.is_empty()
             {
                 let _ = conn.execute_batch("PRAGMA incremental_vacuum(256); PRAGMA optimize;");
@@ -1609,5 +1876,358 @@ mod tests {
         let th = sub.thoughts[0].thought.as_ref().unwrap();
         assert!(th.blocks.is_empty());
         assert_eq!(th.status, pb::ThoughtStatus::Pruned as i32);
+    }
+
+    #[test]
+    fn cache_retention_compacts_and_prunes_provider_runs_and_sessions_preserving_run_stats_and_freeing_artifacts(
+    ) {
+        use crate::rpc::pb;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let now = now_ms();
+        let old_ts = now - 10 * 86_400_000;
+        let mid_ts = now - 2 * 86_400_000;
+        let fresh_ts = now - 3_600_000;
+
+        let old_run_art = artifact(&store, "old_run.png", b"old-run-bytes", old_ts);
+        let old_sess_art = artifact(&store, "old_sess.png", b"old-sess-bytes", old_ts);
+        let kept_sess_art = artifact(&store, "kept_sess.png", b"kept-sess-bytes", old_ts);
+
+        let make_run = |id: &str, updated_at: i64, art_id: Option<&str>| {
+            let mut req = TurnRequest::text("hello world prompt");
+            req.account_id = "deepseek".into();
+            req.model = Some("deepseek-chat".into());
+            req.tools = vec![ToolDefinition {
+                kind: ToolKind::Function,
+                name: "read_file".into(),
+                description: "Read a file".into(),
+                parameters: json!({"type": "object"}),
+            }];
+            if let Some(a) = art_id {
+                req.artifacts.push(a.into());
+            }
+            Run {
+                id: id.into(),
+                provider: "deepseek".into(),
+                state: "completed".into(),
+                request: req,
+                result: Some(TurnResult {
+                    session_id: "sess_any".into(),
+                    text: "assistant answer text".into(),
+                    thoughts: vec![],
+                    timing: StepTiming::default(),
+                    tool_calls: vec![],
+                    artifacts: vec![],
+                    elapsed_ms: 10,
+                    model: Some("deepseek-chat".into()),
+                    finish_reason: Some("stop".into()),
+                    usage: Some(TokenUsage {
+                        input_tokens: 100,
+                        output_tokens: 40,
+                        cached_tokens: Some(20),
+                        reasoning_tokens: Some(10),
+                    }),
+                }),
+                error: None,
+                created_at: updated_at,
+                updated_at,
+            }
+        };
+
+        // 1. Old run (10d): must be deleted (plus idempotency row), freeing old_run_art while keeping run_stats.
+        let old_run = make_run("run_old", old_ts, Some(&old_run_art.id));
+        store.put("local", "run", &old_run.id, &old_run).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO idempotency(scope,key,digest,run_id) VALUES('deepseek','k-old','d','run_old')",
+                [],
+            )
+            .unwrap();
+        }
+        // 2. Mid-age run (2d): must be compacted in-place while preserving run_stats.
+        let mid_run = make_run("run_mid", mid_ts, None);
+        store.put("local", "run", &mid_run.id, &mid_run).unwrap();
+        // 3. Fresh run (1h): must remain untouched.
+        let fresh_run = make_run("run_fresh", fresh_ts, None);
+        store
+            .put("local", "run", &fresh_run.id, &fresh_run)
+            .unwrap();
+
+        let make_session = |id: &str,
+                            provider: &str,
+                            transport: ProviderTransport,
+                            mode: SessionMode,
+                            state: SessionState,
+                            last_used: i64,
+                            art_id: Option<&str>| {
+            let mut blocks = vec![Block::Text {
+                text: "history payload".into(),
+            }];
+            if let Some(a) = art_id {
+                blocks.push(Block::Artifact {
+                    artifact_id: a.into(),
+                });
+            }
+            Session {
+                id: id.into(),
+                provider: provider.into(),
+                account_id: provider.into(),
+                mode,
+                target_id: None,
+                remote_url: (transport == ProviderTransport::Web)
+                    .then(|| format!("https://example.test/{id}")),
+                remote_session_id: None,
+                history: vec![Message {
+                    role: Role::User,
+                    blocks,
+                }],
+                state,
+                model: None,
+                thinking: None,
+                tool_digest: String::new(),
+                remote_turns: 1,
+                last_used,
+                reuse_scope: None,
+                transport,
+            }
+        };
+
+        // 4. Old closed API session (10d) + workspace remote/turn sidecar: must be deleted, freeing old_sess_art.
+        let old_api_sess = make_session(
+            "sess_old_api",
+            "deepseek",
+            ProviderTransport::Api,
+            SessionMode::Temporary,
+            SessionState::Closed,
+            old_ts,
+            Some(&old_sess_art.id),
+        );
+        store
+            .put("local", "session", &old_api_sess.id, &old_api_sess)
+            .unwrap();
+        store
+            .put(
+                &old_api_sess.id,
+                "remote",
+                "turn",
+                &RemoteTurnRef {
+                    server_id: "srv-1".into(),
+                    idempotency_key: "k1".into(),
+                    run_id: None,
+                },
+            )
+            .unwrap();
+
+        // 5. Old Web session referenced by Core `sessions.provider_session_id`: must be protected!
+        let core_ses = store
+            .create_session(
+                pb::CreateSessionRequest {
+                    workspace_id: crate::core::model::PERSONAL_WORKSPACE_ID.into(),
+                    title: Some("Referenced".into()),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let kept_web_sess = make_session(
+            "sess_kept_web",
+            "gemini-web",
+            ProviderTransport::Web,
+            SessionMode::Chat,
+            SessionState::Ready,
+            old_ts,
+            Some(&kept_sess_art.id),
+        );
+        store
+            .put("local", "session", &kept_web_sess.id, &kept_web_sess)
+            .unwrap();
+        store
+            .set_session_provider_session_id(&core_ses.id, Some(&kept_web_sess.id))
+            .unwrap();
+
+        // 6. Old closed Web chat session (10d) NOT in Core `sessions` (simulates Provider Host DB):
+        //    history must be cleared, but row & remote_url must be preserved so /resume can still reopen it!
+        let old_closed_web_sess = make_session(
+            "sess_old_closed_web",
+            "gemini-web",
+            ProviderTransport::Web,
+            SessionMode::Chat,
+            SessionState::Closed,
+            old_ts,
+            None,
+        );
+        store
+            .put(
+                "local",
+                "session",
+                &old_closed_web_sess.id,
+                &old_closed_web_sess,
+            )
+            .unwrap();
+
+        // 7. Mid-age leaked ready API session (2d): history cleared.
+        let leaked_api_sess = make_session(
+            "sess_leaked_api",
+            "deepseek",
+            ProviderTransport::Api,
+            SessionMode::Chat,
+            SessionState::Ready,
+            mid_ts,
+            None,
+        );
+        store
+            .put("local", "session", &leaked_api_sess.id, &leaked_api_sess)
+            .unwrap();
+
+        let usage_before = store.usage_record().unwrap();
+        assert_eq!(usage_before.completed, 3);
+        assert_eq!(
+            usage_before.input_chars,
+            3 * "hello world prompt".len() as u64
+        );
+        assert_eq!(
+            usage_before.output_chars,
+            3 * "assistant answer text".len() as u64
+        );
+        assert_eq!(usage_before.input_tokens, Some(300));
+        assert_eq!(usage_before.output_tokens, Some(120));
+
+        // Dry run preview matches real prune exactly without mutating DB.
+        let dry = store
+            .cache_at(
+                Options {
+                    days: 7,
+                    prune: true,
+                    dry_run: true,
+                },
+                now,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(dry.pruned_provider_runs, 1);
+        assert_eq!(dry.compacted_provider_runs, 1);
+        assert_eq!(dry.pruned_provider_sessions, 1);
+        assert_eq!(dry.compacted_provider_sessions, 2);
+        assert_eq!(dry.eligible_artifacts, 2);
+        assert_eq!(
+            dry.reclaimable_bytes,
+            (b"old-run-bytes".len() + b"old-sess-bytes".len()) as u64
+        );
+        assert!(store.get::<Run>("local", "run", "run_old").is_ok());
+
+        // Real prune applies compaction + deletion + unblocked artifact GC.
+        let cleaned = store
+            .cache_at(
+                Options {
+                    days: 7,
+                    prune: true,
+                    dry_run: false,
+                },
+                now,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleaned.pruned_provider_runs, 1);
+        assert_eq!(cleaned.compacted_provider_runs, 1);
+        assert_eq!(cleaned.pruned_provider_sessions, 1);
+        assert_eq!(cleaned.compacted_provider_sessions, 2);
+        assert_eq!(cleaned.eligible_artifacts, 2);
+        assert_eq!(cleaned.reclaimed_bytes, dry.reclaimable_bytes);
+
+        // Verify runs state.
+        assert!(store.get::<Run>("local", "run", "run_old").is_err());
+        {
+            let conn = store.conn.lock().unwrap();
+            let idem_left: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM idempotency WHERE run_id='run_old'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(idem_left, 0);
+        }
+        let mid_after: Run = store.get("local", "run", "run_mid").unwrap();
+        assert!(mid_after.request.messages.is_empty());
+        assert!(mid_after.request.tools.is_empty());
+        assert!(mid_after.result.as_ref().unwrap().text.is_empty());
+        assert_eq!(
+            mid_after
+                .result
+                .as_ref()
+                .unwrap()
+                .usage
+                .as_ref()
+                .unwrap()
+                .input_tokens,
+            100
+        );
+        let fresh_after: Run = store.get("local", "run", "run_fresh").unwrap();
+        assert_eq!(fresh_after.request.messages.len(), 1);
+        assert_eq!(fresh_after.request.tools.len(), 1);
+        assert_eq!(
+            fresh_after.result.as_ref().unwrap().text,
+            "assistant answer text"
+        );
+
+        // Verify run_stats / usage aggregates are 100% preserved across both compaction and deletion.
+        let usage_after = store.usage_record().unwrap();
+        assert_eq!(usage_after.completed, usage_before.completed);
+        assert_eq!(usage_after.input_chars, usage_before.input_chars);
+        assert_eq!(usage_after.output_chars, usage_before.output_chars);
+        assert_eq!(usage_after.input_tokens, usage_before.input_tokens);
+        assert_eq!(usage_after.output_tokens, usage_before.output_tokens);
+        assert_eq!(usage_after.cached_tokens, usage_before.cached_tokens);
+        assert_eq!(usage_after.reasoning_tokens, usage_before.reasoning_tokens);
+
+        // Verify sessions state.
+        assert!(store
+            .get::<Session>("local", "session", "sess_old_api")
+            .is_err());
+        assert!(store
+            .get::<RemoteTurnRef>("sess_old_api", "remote", "turn")
+            .is_err());
+        let kept_after: Session = store.get("local", "session", "sess_kept_web").unwrap();
+        assert_eq!(kept_after.history.len(), 1);
+        let old_web_after: Session = store
+            .get("local", "session", "sess_old_closed_web")
+            .unwrap();
+        assert!(old_web_after.history.is_empty());
+        assert!(old_web_after.can_reopen_closed());
+        assert!(old_web_after.can_reopen_saved_web_chat());
+        let leaked_after: Session = store.get("local", "session", "sess_leaked_api").unwrap();
+        assert!(leaked_after.history.is_empty());
+
+        // Verify artifacts: old_run_art & old_sess_art freed, kept_sess_art preserved.
+        assert!(store.artifact_path("default", &old_run_art.id).is_err());
+        assert!(store.artifact_path("default", &old_sess_art.id).is_err());
+        assert!(store.artifact_path("default", &kept_sess_art.id).is_ok());
+
+        // Second prune is idempotent.
+        let second = store
+            .cache_at(
+                Options {
+                    days: 7,
+                    prune: true,
+                    dry_run: false,
+                },
+                now,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.pruned_provider_runs, 0);
+        assert_eq!(second.compacted_provider_runs, 0);
+        assert_eq!(second.pruned_provider_sessions, 0);
+        assert_eq!(second.compacted_provider_sessions, 0);
+
+        // Explicit account deletion still wipes run_stats for that account.
+        store.delete_account_state("deepseek").unwrap();
+        assert_eq!(store.usage_record().unwrap().completed, 0);
     }
 }

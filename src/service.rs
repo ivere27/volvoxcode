@@ -312,6 +312,12 @@ struct RunEventLog {
     completed_bytes: usize,
 }
 
+pub(crate) fn clear_unneeded_session_history(session: &mut Session) {
+    if !session.is_continuable() || session.transport != ProviderTransport::Api {
+        session.history.clear();
+    }
+}
+
 #[derive(Default)]
 struct RunEventBus {
     channels: Mutex<HashMap<String, tokio::sync::watch::Sender<u64>>>,
@@ -1133,6 +1139,7 @@ impl Service {
                         self.backend.close(account, old)?;
                         old.target_id = None;
                         old.state = SessionState::Closed;
+                        clear_unneeded_session_history(old);
                         self.store.put("local", "session", &old.id, old)?;
                     } else {
                         // Both retained cache conversations are in use. Run this
@@ -1187,7 +1194,7 @@ impl Service {
         // retained contract before omitting it, just as for prefix reuse.
         if request.session_id.is_some()
             && session.tool_digest == tools
-            && !session.history.is_empty()
+            && (session.remote_turns > 0 || !session.history.is_empty())
         {
             request.omit_tool_contract = true;
         }
@@ -1286,6 +1293,7 @@ impl Service {
             {
                 session.state = SessionState::Invalidated;
                 session.target_id = None;
+                clear_unneeded_session_history(session);
             } else {
                 let unsubmitted_existing = session.remote_turns > 0
                     && worker_run.state != "submitted"
@@ -1337,6 +1345,7 @@ impl Service {
                 Ok(()) => {
                     session.target_id = None;
                     session.state = SessionState::Closed;
+                    clear_unneeded_session_history(session);
                 }
                 Err(e) => {
                     session.state = SessionState::CleanupPending;
@@ -1514,14 +1523,18 @@ impl Service {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(run.id.clone(), run.clone());
         }
-        let terminal_event = self
-            .store
-            .event(
-                &run.id,
-                &run.state,
-                json!({"result":run.result,"error":run.error}),
-            )
-            .ok();
+        let terminal_data = match (&run.result, &run.error) {
+            (Some(res), None) => json!({
+                "session_id": res.session_id,
+                "model": res.model,
+                "usage": res.usage,
+                "text_chars": res.text.len(),
+                "tool_calls": res.tool_calls.len(),
+            }),
+            (_, Some(err)) => json!({"error": err}),
+            (None, None) => json!({}),
+        };
+        let terminal_event = self.store.event(&run.id, &run.state, terminal_data).ok();
         self.controls.lock().unwrap().remove(&run.id);
         self.run_bus.finish(&run.id, terminal_event);
     }
@@ -1638,6 +1651,7 @@ impl Service {
             if session.state != SessionState::Deleted {
                 session.state = SessionState::Closed;
             }
+            clear_unneeded_session_history(&mut session);
             store.put("local", "session", &session.id, &session)
         })
         .await
@@ -3044,5 +3058,184 @@ mod tests {
         let (events, _) = bus.page_if_tracked(&latest, 0, 16).unwrap();
         assert_eq!(events.len(), 2);
         assert_eq!(bus.is_active(&latest), Some(false));
+    }
+
+    #[tokio::test]
+    async fn close_session_clears_unneeded_history_and_terminal_event_is_compact() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        for (id, provider) in [("api-acc", "deepseek"), ("web-acc", "gemini-web")] {
+            store
+                .put(
+                    "local",
+                    "account",
+                    id,
+                    &Account {
+                        id: id.into(),
+                        provider: provider.into(),
+                        state: "ready".into(),
+                        identity: None,
+                        label: None,
+                        browser: None,
+                        api_key_env: None,
+                        user_field: None,
+                        header_names: vec![],
+                        credentials_configured: true,
+                    },
+                )
+                .unwrap();
+        }
+
+        struct DualBackend {
+            last_omit_contract: Mutex<Vec<bool>>,
+        }
+        impl Backend for DualBackend {
+            fn provider_info(&self, provider_id: &str) -> Option<crate::provider::ProviderInfo> {
+                let is_api = provider_id == "deepseek";
+                Some(crate::provider::ProviderInfo {
+                    id: provider_id.into(),
+                    name: provider_id.into(),
+                    version: "v1".into(),
+                    transport: if is_api {
+                        ProviderTransport::Api
+                    } else {
+                        ProviderTransport::Web
+                    },
+                    kind: if is_api {
+                        "openai_compat".into()
+                    } else {
+                        "web_provider".into()
+                    },
+                    source: "runtime".into(),
+                    endpoint: None,
+                    default_model: "default".into(),
+                    capabilities: crate::provider::ProviderCapabilities::default(),
+                    auth_mode: if is_api {
+                        AuthMode::ApiKey
+                    } else {
+                        AuthMode::Browser
+                    },
+                    preset: None,
+                    context_window: None,
+                    warnings: vec![],
+                    inline_prompt_chars: crate::provider::DEFAULT_INLINE_PROMPT_CHARS,
+                    allow_anonymous: false,
+                    first_byte_timeout_secs: None,
+                })
+            }
+            fn generate(
+                &self,
+                _: &Account,
+                session: &mut Session,
+                request: &TurnRequest,
+                _: CancelToken,
+                _: Emit<'_>,
+            ) -> Result<TurnResult> {
+                self.last_omit_contract
+                    .lock()
+                    .unwrap()
+                    .push(request.omit_tool_contract);
+                session.remote_turns += 1;
+                if session.transport == ProviderTransport::Web {
+                    session.remote_url = Some("https://gemini.google.com/app/test123".into());
+                }
+                Ok(TurnResult {
+                    session_id: session.id.clone(),
+                    text: "LARGE_UNIQUE_SECRET_ANSWER_BODY".into(),
+                    thoughts: vec![],
+                    timing: StepTiming::default(),
+                    tool_calls: vec![],
+                    artifacts: vec![],
+                    elapsed_ms: 5,
+                    model: Some("default".into()),
+                    finish_reason: Some("stop".into()),
+                    usage: None,
+                })
+            }
+            fn close(&self, _: &Account, _: &Session) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let backend = Arc::new(DualBackend {
+            last_omit_contract: Mutex::new(Vec::new()),
+        });
+        let service = Service::new(store.clone(), backend.clone()).unwrap();
+
+        // 1. Temporary API session: history is cleared on close_session, and terminal event does not duplicate text.
+        let mut temp_api = TurnRequest::text("temp api turn");
+        temp_api.account_id = "api-acc".into();
+        temp_api.mode = SessionMode::Temporary;
+        temp_api.retention = SessionRetention::Retain;
+        let run_id = service.submit(temp_api).unwrap();
+        let finished = service.wait(&run_id).await.unwrap();
+        let temp_sid = finished.result.unwrap().session_id;
+        let terminal = store
+            .events(&run_id, 0)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.kind == "completed")
+            .unwrap();
+        assert!(
+            !terminal
+                .data
+                .to_string()
+                .contains("LARGE_UNIQUE_SECRET_ANSWER_BODY"),
+            "terminal event must not duplicate full result text: {}",
+            terminal.data
+        );
+        assert_eq!(
+            terminal.data["text_chars"],
+            "LARGE_UNIQUE_SECRET_ANSWER_BODY".len()
+        );
+        service.close_session(&temp_sid).await.unwrap();
+        let temp_after: Session = store.get("local", "session", &temp_sid).unwrap();
+        assert_eq!(temp_after.state, SessionState::Closed);
+        assert!(temp_after.history.is_empty());
+
+        // 2. Chat API session: history preserved on close_session so can_reopen_closed() stays true.
+        let mut chat_api = TurnRequest::text("chat api turn");
+        chat_api.account_id = "api-acc".into();
+        chat_api.mode = SessionMode::Chat;
+        chat_api.retention = SessionRetention::Retain;
+        let chat_api_run = service.submit(chat_api).unwrap();
+        let chat_api_sid = service
+            .wait(&chat_api_run)
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .session_id;
+        service.close_session(&chat_api_sid).await.unwrap();
+        let chat_api_after: Session = store.get("local", "session", &chat_api_sid).unwrap();
+        assert!(!chat_api_after.history.is_empty());
+        assert!(chat_api_after.can_reopen_closed());
+
+        // 3. Chat Web session: history cleared on close_session, still reopenable, and reopening omits tool contract.
+        let mut chat_web = TurnRequest::text("chat web turn 1");
+        chat_web.account_id = "web-acc".into();
+        chat_web.mode = SessionMode::Chat;
+        chat_web.retention = SessionRetention::Retain;
+        let web_run1 = service.submit(chat_web).unwrap();
+        let web_sid = service
+            .wait(&web_run1)
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .session_id;
+        service.close_session(&web_sid).await.unwrap();
+        let web_closed: Session = store.get("local", "session", &web_sid).unwrap();
+        assert!(web_closed.history.is_empty());
+        assert!(web_closed.can_reopen_closed());
+
+        let mut chat_web2 = TurnRequest::text("chat web turn 2");
+        chat_web2.account_id = "web-acc".into();
+        chat_web2.mode = SessionMode::Chat;
+        chat_web2.retention = SessionRetention::Retain;
+        chat_web2.session_id = Some(web_sid);
+        let web_run2 = service.submit(chat_web2).unwrap();
+        assert_eq!(service.wait(&web_run2).await.unwrap().state, "completed");
+        assert!(*backend.last_omit_contract.lock().unwrap().last().unwrap());
     }
 }
