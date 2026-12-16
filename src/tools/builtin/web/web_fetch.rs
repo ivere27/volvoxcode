@@ -46,7 +46,7 @@ impl TypedTool for WebFetchTool {
     }
 
     fn run(&self, args: WebFetchArgs, ctx: &ToolContext) -> ToolResult {
-        let policy = ctx.execution_policy.snapshot();
+        let policy = ctx.policy.effective();
         crate::web::validate_url_with_policy_sync(&args.url, &policy).map_err(ToolError::denied)?;
 
         let format = args.format.unwrap_or_default().as_str();

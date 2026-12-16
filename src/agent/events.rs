@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::approval::{SharedApprovalPolicy, ToolApprovalGate};
+use super::approval::{LivePolicy, ToolApprovalGate};
 use super::cancel::CancelToken;
 
 pub const DEFAULT_MAX_AGENT_STEPS: usize = usize::MAX;
@@ -359,7 +359,6 @@ pub struct RunControl {
     pub idle_triggered: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub inbox: SteerInbox,
     pub approvals: ToolApprovalGate,
-    pub approval_policy: SharedApprovalPolicy,
     pub events: EventSink,
 }
 
@@ -390,7 +389,6 @@ pub struct AgentConfig {
     pub workspace_root: std::path::PathBuf,
     pub max_steps: usize,
     pub temp_chat: bool,
-    pub allow_shell: bool,
     pub shell_timeout: Duration,
     /// Upper bound of tool calls executed from a single model reply (the rest is reported back).
     pub max_tool_calls_per_step: usize,
@@ -404,8 +402,6 @@ pub struct AgentConfig {
     pub prompts_dir: Option<std::path::PathBuf>,
     /// Whether to inject global and workspace `AGENTS.md` instruction files into the initial prompt.
     pub load_instructions: bool,
-    /// Authorization policy applied to each step's tool batch before execution.
-    pub approval_policy: SharedApprovalPolicy,
     /// Additional declarative instructions (e.g. `AgentProfile.system_instructions`,
     /// `Workspace.instructions`) appended alongside `AGENTS.md`.
     pub extra_instructions: Vec<(String, String)>,
@@ -415,8 +411,8 @@ pub struct AgentConfig {
     /// Skip prepending the non-native system prompt (`Workspace`, `Rules`, `[TOOLS]`)
     /// when the live remote session has already been seeded with the same prompt digest.
     pub omit_system_prompt: bool,
-    /// Shared active ExecutionPolicy driving WorkspaceJail, OS sandbox, and network checks.
-    pub execution_policy: super::sandbox::SharedExecutionPolicy,
+    /// Single live policy view driving approval evaluation, `WorkspaceJail`, OS sandbox, and network checks.
+    pub policy: LivePolicy,
     /// Daemon home directory (`<VOLVOXCODE_HOME>`) masked from agent reads except carve-outs.
     pub volvoxcode_home: Option<std::path::PathBuf>,
     /// Per-session writable temp directory (`<VOLVOXCODE_HOME>/tmp/<session_id>`).
@@ -455,20 +451,16 @@ impl Default for AgentConfig {
                 .unwrap_or_else(|_| std::path::PathBuf::from(".")),
             max_steps: DEFAULT_MAX_AGENT_STEPS,
             temp_chat: false,
-            allow_shell: true,
             shell_timeout: Duration::from_secs(DEFAULT_SHELL_TIMEOUT_SECS),
             max_tool_calls_per_step: 8,
             step_retries: 2,
             context_budget_chars: 60_000,
             prompts_dir: None,
             load_instructions: true,
-            approval_policy: SharedApprovalPolicy::default(),
             extra_instructions: Vec::new(),
             prior_history: Vec::new(),
             omit_system_prompt: false,
-            execution_policy: super::sandbox::SharedExecutionPolicy::new(
-                super::sandbox::ExecutionPolicy::default_coding(),
-            ),
+            policy: LivePolicy::new(super::sandbox::ExecutionPolicy::default_coding()),
             volvoxcode_home: None,
             session_tmp_dir: None,
             proxy_uds_path: None,

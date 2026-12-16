@@ -1,6 +1,5 @@
 use regex::Regex;
 
-use crate::agent::approval::PermissionDecision;
 use crate::agent::sandbox::policy::ShellCommandRules;
 
 use super::shell_parse::{parse_shell_command, ParsedShellCommand};
@@ -188,40 +187,6 @@ fn matches_all_segments(
     })
 }
 
-/// Evaluate a shell command (`run_shell` or `start_process`) using the precedence:
-/// 1. `bypass_all` (`--yolo` / `ApprovalMode::BypassAll`) -> Allow (ignores everything)
-/// 2. `shell_rules.deny` -> Deny
-/// 3. `shell_rules.ask` -> Ask (overrides `allow` and `shell_auto_approve`)
-/// 4. `shell_rules.allow` -> Allow
-/// 5. `shell_auto_approve` -> Allow
-/// 6. `Ask`
-pub fn evaluate_shell_command(
-    cmd: &str,
-    compiled: &CompiledShellRules,
-    bypass_all: bool,
-    shell_auto_approve: bool,
-) -> PermissionDecision {
-    if bypass_all {
-        return PermissionDecision::Allow;
-    }
-    let parsed = parse_shell_command(cmd);
-    if let Some(rule) = compiled.matches_deny(&parsed, cmd) {
-        return PermissionDecision::Deny {
-            reason: format!("matched shell deny rule: {rule}"),
-        };
-    }
-    if compiled.matches_ask(&parsed, cmd).is_some() {
-        return PermissionDecision::Ask;
-    }
-    if compiled.matches_allow(&parsed, cmd) {
-        return PermissionDecision::Allow;
-    }
-    if shell_auto_approve {
-        return PermissionDecision::Allow;
-    }
-    PermissionDecision::Ask
-}
-
 pub(crate) fn command_prefix_matches(cmd: &str, prefix: &str) -> bool {
     let trimmed_start = prefix.trim_start();
     let requires_arg_ws = trimmed_start.ends_with(char::is_whitespace);
@@ -246,6 +211,33 @@ pub(crate) fn command_prefix_matches(cmd: &str, prefix: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::approval::PermissionDecision;
+
+    fn eval_run_shell(
+        cmd: &str,
+        compiled: &CompiledShellRules,
+        bypass_all: bool,
+        shell_auto_approve: bool,
+    ) -> PermissionDecision {
+        let mut policy = if bypass_all {
+            crate::agent::sandbox::ExecutionPolicy::yolo()
+        } else {
+            crate::agent::sandbox::ExecutionPolicy::default_coding()
+        };
+        policy.set_pack_auto_approved(crate::core::model::PACK_SHELL, shell_auto_approve);
+        let call = crate::agent::ToolCallRequest {
+            call_id: None,
+            tool: "run_shell".into(),
+            args: serde_json::json!({ "command": cmd }),
+        };
+        crate::agent::evaluate_tool_call(
+            &policy,
+            compiled,
+            crate::agent::PolicyScope::Main,
+            &call,
+            None,
+        )
+    }
 
     #[test]
     fn precedence_is_bypass_all_then_deny_then_ask_then_allow() {
@@ -262,50 +254,50 @@ mod tests {
 
         // 1. BypassAll (--yolo) ignores deny rules too
         assert_eq!(
-            evaluate_shell_command("git push origin main", &compiled, true, false),
+            eval_run_shell("git push origin main", &compiled, true, false),
             PermissionDecision::Allow
         );
 
         // 2. Deny enforced when bypass_all == false (even if shell_auto_approve == true)
         assert!(matches!(
-            evaluate_shell_command("git push origin main", &compiled, false, true),
+            eval_run_shell("git push origin main", &compiled, false, true),
             PermissionDecision::Deny { .. }
         ));
         assert!(matches!(
-            evaluate_shell_command("git status && git push", &compiled, false, true),
+            eval_run_shell("git status && git push", &compiled, false, true),
             PermissionDecision::Deny { .. }
         ));
         assert!(matches!(
-            evaluate_shell_command(r#"FOO="a b" /usr/bin/git push"#, &compiled, false, true),
+            eval_run_shell(r#"FOO="a b" /usr/bin/git push"#, &compiled, false, true),
             PermissionDecision::Deny { .. }
         ));
         assert!(matches!(
-            evaluate_shell_command(r#"git -C repo commit -m "x""#, &compiled, false, true),
+            eval_run_shell(r#"git -C repo commit -m "x""#, &compiled, false, true),
             PermissionDecision::Deny { .. }
         ));
 
         // 3. Ask overrides allow and shell_auto_approve
         assert_eq!(
-            evaluate_shell_command("cargo publish --dry-run", &compiled, false, true),
+            eval_run_shell("cargo publish --dry-run", &compiled, false, true),
             PermissionDecision::Ask
         );
 
         // 4. Compound command matching two distinct allow rules (`&&` and `||`)
         assert_eq!(
-            evaluate_shell_command("git status && git diff", &compiled, false, false),
+            eval_run_shell("git status && git diff", &compiled, false, false),
             PermissionDecision::Allow
         );
         assert_eq!(
-            evaluate_shell_command("git status || git diff", &compiled, false, false),
+            eval_run_shell("git status || git diff", &compiled, false, false),
             PermissionDecision::Allow
         );
         // Compound command where one segment is not allowed must Ask for both `&&` and `||`
         assert_eq!(
-            evaluate_shell_command("git status && ls -la", &compiled, false, false),
+            eval_run_shell("git status && ls -la", &compiled, false, false),
             PermissionDecision::Ask
         );
         assert_eq!(
-            evaluate_shell_command("git status || ls -la", &compiled, false, false),
+            eval_run_shell("git status || ls -la", &compiled, false, false),
             PermissionDecision::Ask
         );
 
@@ -336,25 +328,25 @@ mod tests {
             unsandboxed_allow: vec![],
         });
         assert_eq!(
-            evaluate_shell_command("git status", &compiled, false, false),
+            eval_run_shell("git status", &compiled, false, false),
             PermissionDecision::Ask
         );
         assert_eq!(
-            evaluate_shell_command(r#"rg "foo bar""#, &compiled, false, false),
+            eval_run_shell(r#"rg "foo bar""#, &compiled, false, false),
             PermissionDecision::Ask
         );
         if cfg!(windows) {
             assert_eq!(
-                evaluate_shell_command("rg foo src/", &compiled, false, false),
+                eval_run_shell("rg foo src/", &compiled, false, false),
                 PermissionDecision::Ask
             );
             assert_eq!(
-                evaluate_shell_command("rg foo", &compiled, false, false),
+                eval_run_shell("rg foo", &compiled, false, false),
                 PermissionDecision::Allow
             );
         } else {
             assert_eq!(
-                evaluate_shell_command("rg foo src/", &compiled, false, false),
+                eval_run_shell("rg foo src/", &compiled, false, false),
                 PermissionDecision::Allow
             );
         }

@@ -1,5 +1,5 @@
 //! Lightweight host HTTP CONNECT + plain HTTP + SOCKS5 network proxy enforcing
-//! `NetworkRuleEvaluator` (`SharedExecutionPolicy`) with strict IP-pinned upstream connects.
+//! `NetworkRuleEvaluator` (`LivePolicy`) with strict IP-pinned upstream connects.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(unix)]
@@ -12,7 +12,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
 use super::net_policy::{resolve_and_authorize, NetworkChannel, NetworkVerdict};
-use super::policy::SharedExecutionPolicy;
+use super::LivePolicy;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEADER_BYTES: usize = 32 * 1024;
@@ -27,7 +27,7 @@ pub struct SandboxNetworkProxy {
 
 impl SandboxNetworkProxy {
     /// Starts the proxy on a loopback TCP port `127.0.0.1:0`.
-    pub async fn start_tcp(policy: SharedExecutionPolicy) -> std::io::Result<Self> {
+    pub async fn start_tcp(policy: LivePolicy) -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let task = tokio::spawn(async move {
@@ -47,7 +47,7 @@ impl SandboxNetworkProxy {
 
     /// Starts the proxy on a Unix Domain Socket (Linux `bwrap` + `vxc __sandbox-exec` relay).
     #[cfg(unix)]
-    pub async fn start_uds(path: &Path, policy: SharedExecutionPolicy) -> std::io::Result<Self> {
+    pub async fn start_uds(path: &Path, policy: LivePolicy) -> std::io::Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -82,7 +82,7 @@ impl SandboxNetworkProxy {
 pub struct LiveNetworkProxy {
     inner: std::sync::Arc<std::sync::Mutex<Option<SandboxNetworkProxy>>>,
     runtime: tokio::runtime::Handle,
-    policy: SharedExecutionPolicy,
+    policy: LivePolicy,
     #[cfg(target_os = "linux")]
     uds_path: Option<PathBuf>,
 }
@@ -99,7 +99,7 @@ impl std::fmt::Debug for LiveNetworkProxy {
 impl LiveNetworkProxy {
     pub fn new(
         runtime: tokio::runtime::Handle,
-        policy: SharedExecutionPolicy,
+        policy: LivePolicy,
         #[cfg(target_os = "linux")] uds_path: Option<PathBuf>,
     ) -> Self {
         Self {
@@ -156,7 +156,7 @@ impl Drop for SandboxNetworkProxy {
     }
 }
 
-async fn handle_client<S>(mut client: S, policy: SharedExecutionPolicy) -> std::io::Result<()>
+async fn handle_client<S>(mut client: S, policy: LivePolicy) -> std::io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -183,11 +183,7 @@ async fn connect_pinned(addrs: &[SocketAddr]) -> Result<TcpStream, String> {
     Err(last_err.unwrap_or_else(|| "no upstream addresses available".into()))
 }
 
-async fn handle_http<S>(
-    mut client: S,
-    first_byte: u8,
-    policy: SharedExecutionPolicy,
-) -> std::io::Result<()>
+async fn handle_http<S>(mut client: S, first_byte: u8, policy: LivePolicy) -> std::io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -223,7 +219,7 @@ where
         return Ok(());
     };
 
-    let pol = policy.snapshot();
+    let pol = policy.effective();
     if method.eq_ignore_ascii_case("CONNECT") {
         let Some((host, port)) = parse_host_port(target, 443) else {
             let _ = client
@@ -361,7 +357,7 @@ where
     }
 }
 
-async fn handle_socks5<S>(mut client: S, policy: SharedExecutionPolicy) -> std::io::Result<()>
+async fn handle_socks5<S>(mut client: S, policy: LivePolicy) -> std::io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -411,7 +407,7 @@ where
     client.read_exact(&mut port_bytes).await?;
     let port = u16::from_be_bytes(port_bytes);
 
-    let pol = policy.snapshot();
+    let pol = policy.effective();
     let pinned =
         match resolve_and_authorize(&pol, &host, port, NetworkChannel::Shell, "CONNECT", false)
             .await
@@ -493,7 +489,7 @@ mod tests {
         let mut pol = ExecutionPolicy::default_coding();
         pol.sandbox.network.shell_mode = NetworkMode::Allowlist;
         pol.sandbox.network.allowed_loopback_ports = vec![backend_port];
-        let shared = SharedExecutionPolicy::new(pol);
+        let shared = LivePolicy::new(pol);
         let proxy = SandboxNetworkProxy::start_tcp(shared).await.unwrap();
         let proxy_addr = proxy.tcp_addr.unwrap();
 

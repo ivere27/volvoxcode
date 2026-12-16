@@ -1,7 +1,5 @@
-use crate::agent::events::ToolCallRequest;
 use crate::agent::sandbox::policy::ShellCommandRules;
 
-use super::is_rememberable_shell_tool;
 use super::shell_policy::CompiledShellRules;
 
 /// 2-token subcommand tools: `[A] Always` extracts `"{cmd} {subcmd}"` ONLY when a valid
@@ -697,58 +695,6 @@ pub fn extract_shell_allow_prefixes(cmd: &str, rules: &ShellCommandRules) -> Vec
     }
 
     extracted
-}
-
-/// Extract deduplicated, rememberable `shell_rules.allow` prefixes across a pending `Ask` batch.
-/// Only `run_shell` calls are considered (`start_process` and non-shell tools are excluded).
-pub fn extract_rememberable_shell_prefixes(
-    calls: &[ToolCallRequest],
-    rules: &ShellCommandRules,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    for call in calls {
-        if !is_rememberable_shell_tool(&call.tool) {
-            continue;
-        }
-        let Some(cmd) = call.args.get("command").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        for prefix in extract_shell_allow_prefixes(cmd, rules) {
-            if !out.iter().any(|existing| existing == &prefix) {
-                out.push(prefix);
-            }
-        }
-    }
-    out
-}
-
-/// Extract deduplicated rememberable prefixes from raw JSON event call objects (used by TUI).
-pub fn extract_rememberable_shell_prefixes_from_json(
-    calls: &[serde_json::Value],
-    rules: &ShellCommandRules,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    for call in calls {
-        let Some(tool) = call.get("tool").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if !is_rememberable_shell_tool(tool) {
-            continue;
-        }
-        let Some(cmd) = call
-            .get("args")
-            .and_then(|a| a.get("command"))
-            .and_then(|v| v.as_str())
-        else {
-            continue;
-        };
-        for prefix in extract_shell_allow_prefixes(cmd, rules) {
-            if !out.iter().any(|existing| existing == &prefix) {
-                out.push(prefix);
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]

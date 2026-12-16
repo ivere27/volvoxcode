@@ -15,7 +15,10 @@ use auth::CallerIdentity;
 use event_bus::{GlobalEventBus, SessionEventBus};
 use interaction_gate::InteractionGate;
 use orchestrator::{BackendFactory, RuntimeToolBridges, SessionOrchestrator};
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
 use triggers::TriggerEngine;
 
 /// Single source of truth (SSOT) for the Volvox Core Daemon.
@@ -26,6 +29,7 @@ pub struct VolvoxCore {
     pub interactions: Arc<InteractionGate>,
     pub orchestrator: Arc<SessionOrchestrator>,
     pub triggers: Arc<TriggerEngine>,
+    policy_lock: Mutex<()>,
     shutdown: CancelToken,
 }
 
@@ -68,6 +72,7 @@ impl VolvoxCore {
             interactions,
             orchestrator,
             triggers,
+            policy_lock: Mutex::new(()),
             shutdown,
         })
     }
@@ -108,6 +113,9 @@ impl VolvoxCore {
     ) -> Result<()> {
         if candidate.requires_local_owner() || candidate.widens_sandbox_compared_to(baseline) {
             caller.require_local_owner(action)?;
+        }
+        if candidate.widens_approvals_compared_to(baseline) {
+            caller.require_approvals()?;
         }
         Ok(())
     }
@@ -154,31 +162,34 @@ impl VolvoxCore {
         req: pb::UpdateWorkspaceRequest,
     ) -> Result<pb::Workspace> {
         caller.require_workspace_access(&req.id)?;
-        let existing = self.store.get_workspace(&req.id)?;
-        let old_policy = self.resolve_policy_for_check(
-            &existing.default_profile_id,
-            existing.policy_override.as_ref(),
-            None,
-        );
-        let new_profile_id = req
-            .default_profile_id
-            .as_deref()
-            .unwrap_or(&existing.default_profile_id);
-        let new_override = if req.clear_policy_override {
-            None
-        } else if req.policy_override.is_some() {
-            req.policy_override.as_ref()
-        } else {
-            existing.policy_override.as_ref()
+        let ws = {
+            let _policy_guard = self.policy_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let existing = self.store.get_workspace(&req.id)?;
+            let old_policy = self.resolve_policy_for_check(
+                &existing.default_profile_id,
+                existing.policy_override.as_ref(),
+                None,
+            );
+            let new_profile_id = req
+                .default_profile_id
+                .as_deref()
+                .unwrap_or(&existing.default_profile_id);
+            let new_override = if req.clear_policy_override {
+                None
+            } else if req.policy_override.is_some() {
+                req.policy_override.as_ref()
+            } else {
+                existing.policy_override.as_ref()
+            };
+            let new_policy = self.resolve_policy_for_check(new_profile_id, new_override, None);
+            Self::enforce_policy_change_guard(
+                caller,
+                "UpdateWorkspace(policy_override)",
+                &old_policy,
+                &new_policy,
+            )?;
+            self.store.update_workspace(req)?
         };
-        let new_policy = self.resolve_policy_for_check(new_profile_id, new_override, None);
-        Self::enforce_policy_change_guard(
-            caller,
-            "UpdateWorkspace(policy_override)",
-            &old_policy,
-            &new_policy,
-        )?;
-        let ws = self.store.update_workspace(req)?;
         self.global_bus
             .publish(pb::global_event::Payload::WorkspaceChanged(ws.clone()));
         Ok(ws)
@@ -330,41 +341,318 @@ impl VolvoxCore {
         caller: &CallerIdentity,
         req: pb::UpdateSessionRequest,
     ) -> Result<pb::Session> {
-        let existing = self.store.get_session(&req.id)?;
-        caller.require_workspace_access(&existing.workspace_id)?;
-        let ws = self.store.get_workspace(&existing.workspace_id)?;
-        let old_policy = self.resolve_policy_for_check(
-            &existing.profile_id,
-            ws.policy_override.as_ref(),
-            existing.policy_override.as_ref(),
-        );
-        let new_profile_id = req.profile_id.as_deref().unwrap_or(&existing.profile_id);
-        let new_override = if req.clear_policy_override {
-            None
-        } else if req.policy_override.is_some() {
-            req.policy_override.as_ref()
-        } else {
-            existing.policy_override.as_ref()
+        let (updated, policy_changed) = {
+            let _policy_guard = self.policy_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let existing = self.store.get_session(&req.id)?;
+            caller.require_workspace_access(&existing.workspace_id)?;
+            let ws = self.store.get_workspace(&existing.workspace_id)?;
+            let old_policy = self.resolve_policy_for_check(
+                &existing.profile_id,
+                ws.policy_override.as_ref(),
+                existing.policy_override.as_ref(),
+            );
+            let new_profile_id = req.profile_id.as_deref().unwrap_or(&existing.profile_id);
+            let new_override = if req.clear_policy_override {
+                None
+            } else if req.policy_override.is_some() {
+                req.policy_override.as_ref()
+            } else {
+                existing.policy_override.as_ref()
+            };
+            let new_policy = self.resolve_policy_for_check(
+                new_profile_id,
+                ws.policy_override.as_ref(),
+                new_override,
+            );
+            Self::enforce_policy_change_guard(
+                caller,
+                "UpdateSession(policy_override)",
+                &old_policy,
+                &new_policy,
+            )?;
+            let updated = self.store.update_session(req)?;
+            let changed = new_policy != old_policy;
+            if changed {
+                self.orchestrator
+                    .update_active_policy(&updated.id, &new_policy);
+                self.session_bus.publish(pb::SessionEvent {
+                    session_id: updated.id.clone(),
+                    seq: updated.last_seq,
+                    at_ms: crate::domain::now_ms(),
+                    ephemeral: false,
+                    payload: Some(pb::session_event::Payload::SessionUpdated(updated.clone())),
+                });
+            }
+            (updated, changed)
         };
-        let new_policy = self.resolve_policy_for_check(
-            new_profile_id,
-            ws.policy_override.as_ref(),
-            new_override,
-        );
-        Self::enforce_policy_change_guard(
-            caller,
-            "UpdateSession(policy_override)",
-            &old_policy,
-            &new_policy,
-        )?;
-        let updated = self.store.update_session(req)?;
-        if new_policy != old_policy {
-            self.orchestrator
-                .update_active_policy(&updated.id, &new_policy.to_proto());
+        if policy_changed {
+            self.orchestrator.reevaluate_pending_approvals(&updated.id);
         }
         self.global_bus
             .publish(pb::global_event::Payload::SessionChanged(updated.clone()));
         Ok(updated)
+    }
+
+    /// Single policy-aware gateway for resolving Interactions across TUI, App, Telegram, and Slack.
+    ///
+    /// Enforces `CallerIdentity` auth/widening guards and `confirm_unsandboxed` BEFORE CAS,
+    /// persists and applies any `ALLOW_SESSION`/`ALLOW_WORKSPACE` grant atomically BEFORE waking
+    /// the suspended worker, broadcasts `SessionUpdated`/`SessionChanged`, and re-evaluates
+    /// any remaining pending approval prompts in the session.
+    pub fn respond_interaction(
+        &self,
+        caller: &CallerIdentity,
+        mut req: pb::RespondInteractionRequest,
+    ) -> Result<pb::Interaction> {
+        let ix = self.store.get_interaction(&req.interaction_id)?;
+        caller.require_workspace_access(&ix.workspace_id)?;
+
+        struct PendingGrantApply {
+            session_id: String,
+            workspace_id: String,
+            grant: pb::PolicyGrant,
+            apply_to_workspace: bool,
+        }
+
+        let mut pending_grant: Option<PendingGrantApply> = None;
+
+        if let Some(pb::respond_interaction_request::Decision::ToolApproval(ref mut decision)) =
+            req.decision
+        {
+            caller.require_approvals()?;
+            if decision.confirm_unsandboxed {
+                caller.require_local_owner("RespondInteraction(confirm_unsandboxed)")?;
+            }
+            let prompt = match ix.prompt.as_ref() {
+                Some(pb::interaction::Prompt::ToolApproval(p)) => p,
+                _ => {
+                    return Err(crate::domain::ServiceError::invalid(
+                        "interaction is not a tool approval prompt",
+                    ));
+                }
+            };
+
+            let is_allow_action = |act: i32| {
+                matches!(
+                    pb::ApprovalAction::try_from(act),
+                    Ok(pb::ApprovalAction::AllowOnce)
+                        | Ok(pb::ApprovalAction::AllowSession)
+                        | Ok(pb::ApprovalAction::AllowWorkspace)
+                )
+            };
+            let mut has_session_action = false;
+            let mut has_workspace_action = false;
+            for call in &prompt.calls {
+                let eff = decision
+                    .per_call_actions
+                    .get(&call.call_id)
+                    .copied()
+                    .unwrap_or(decision.action);
+                if eff == pb::ApprovalAction::AllowSession as i32 {
+                    has_session_action = true;
+                } else if eff == pb::ApprovalAction::AllowWorkspace as i32 {
+                    has_workspace_action = true;
+                }
+                if is_allow_action(eff)
+                    && call.escalation_kind == pb::EscalationKind::UnsandboxedCommand as i32
+                    && !decision.confirm_unsandboxed
+                {
+                    return Err(crate::domain::ServiceError::invalid(
+                        "approving an unsandboxed command requires confirm_unsandboxed=true",
+                    ));
+                }
+            }
+
+            if !has_session_action && !has_workspace_action {
+                // Invariant: ALLOW_ONCE / DENY (or empty calls / all per-call Deny) never mutates policy.
+                decision.grant = None;
+            } else {
+                if decision.grant.is_none() {
+                    decision.grant = prompt
+                        .always_allow
+                        .as_ref()
+                        .and_then(crate::agent::grant_from_always_allow_hint);
+                }
+
+                if let Some(grant) = decision.grant.clone() {
+                    // Pre-CAS validation so unauthorized/widening grants fail BEFORE CAS commits.
+                    let _policy_guard = self.policy_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let ws = self.store.get_workspace(&ix.workspace_id)?;
+                    let session = self.store.get_session(&ix.session_id)?;
+                    let old_session_policy = self.resolve_policy_for_check(
+                        &session.profile_id,
+                        ws.policy_override.as_ref(),
+                        session.policy_override.as_ref(),
+                    );
+                    let mut new_session_policy = old_session_policy.clone();
+                    if new_session_policy.apply_grant(&grant) {
+                        Self::enforce_policy_change_guard(
+                            caller,
+                            "RespondInteraction(policy_grant)",
+                            &old_session_policy,
+                            &new_session_policy,
+                        )?;
+                    }
+                    if has_workspace_action {
+                        let old_ws_policy = self.resolve_policy_for_check(
+                            &ws.default_profile_id,
+                            ws.policy_override.as_ref(),
+                            None,
+                        );
+                        let mut cand_ws = old_ws_policy.clone();
+                        if cand_ws.apply_grant(&grant) {
+                            Self::enforce_policy_change_guard(
+                                caller,
+                                "RespondInteraction(workspace_policy_grant)",
+                                &old_ws_policy,
+                                &cand_ws,
+                            )?;
+                        }
+                    }
+                    pending_grant = Some(PendingGrantApply {
+                        session_id: ix.session_id.clone(),
+                        workspace_id: ix.workspace_id.clone(),
+                        grant,
+                        apply_to_workspace: has_workspace_action,
+                    });
+                }
+            }
+        }
+
+        let mut policy_updated = false;
+        let resolved = self.interactions.respond_with(req, |_| {
+            let Some(pending) = pending_grant.take() else {
+                return;
+            };
+            // Serialize against concurrent UpdateSession/UpdateWorkspace/RespondInteraction
+            // and re-read latest DB state to prevent lost updates.
+            let _policy_guard = self.policy_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+            let Ok(ws) = self.store.get_workspace(&pending.workspace_id) else {
+                eprintln!(
+                    "warn: respond_interaction failed to reload workspace {} for policy grant",
+                    pending.workspace_id
+                );
+                return;
+            };
+            let ws_before_override = ws.policy_override.clone();
+            if pending.apply_to_workspace {
+                let old_ws_policy = self.resolve_policy_for_check(
+                    &ws.default_profile_id,
+                    ws.policy_override.as_ref(),
+                    None,
+                );
+                let mut new_ws_policy = old_ws_policy.clone();
+                if new_ws_policy.apply_grant(&pending.grant) {
+                    if let Err(err) = Self::enforce_policy_change_guard(
+                        caller,
+                        "RespondInteraction(workspace_policy_grant)",
+                        &old_ws_policy,
+                        &new_ws_policy,
+                    ) {
+                        eprintln!(
+                            "warn: respond_interaction skipped workspace grant after concurrent change: {err}"
+                        );
+                    } else {
+                        match self.store.update_workspace(pb::UpdateWorkspaceRequest {
+                            id: pending.workspace_id.clone(),
+                            name: None,
+                            description: None,
+                            default_profile_id: None,
+                            default_model: None,
+                            policy_override: Some(new_ws_policy.to_proto()),
+                            mcp_servers: Vec::new(),
+                            replace_mcp_servers: false,
+                            instructions: None,
+                            archived: None,
+                            clear_default_model: false,
+                            clear_policy_override: false,
+                        }) {
+                            Ok(updated_ws) => {
+                                self.global_bus
+                                    .publish(pb::global_event::Payload::WorkspaceChanged(updated_ws));
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "warn: respond_interaction failed to persist workspace policy grant: {err}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            let Ok(session) = self.store.get_session(&pending.session_id) else {
+                eprintln!(
+                    "warn: respond_interaction failed to reload session {} for policy grant",
+                    pending.session_id
+                );
+                return;
+            };
+            // Resolve `old_session_policy` against `ws_before_override` so that even when
+            // `session.policy_override` is `None` (inheriting workspace policy) and
+            // `AllowWorkspace` just updated the workspace, we still detect the delta and
+            // update LivePolicy, broadcast SessionUpdated, and re-evaluate pending approvals.
+            let old_session_policy = self.resolve_policy_for_check(
+                &session.profile_id,
+                ws_before_override.as_ref(),
+                session.policy_override.as_ref(),
+            );
+            let mut new_session_policy = old_session_policy.clone();
+            if !new_session_policy.apply_grant(&pending.grant) {
+                return;
+            }
+            if let Err(err) = Self::enforce_policy_change_guard(
+                caller,
+                "RespondInteraction(policy_grant)",
+                &old_session_policy,
+                &new_session_policy,
+            ) {
+                eprintln!(
+                    "warn: respond_interaction skipped session grant after concurrent change: {err}"
+                );
+                return;
+            }
+            match self.store.update_session(pb::UpdateSessionRequest {
+                id: pending.session_id.clone(),
+                title: None,
+                profile_id: None,
+                model: None,
+                policy_override: Some(new_session_policy.to_proto()),
+                archived: None,
+                clear_model: false,
+                clear_policy_override: false,
+            }) {
+                Ok(updated_session) => {
+                    self.orchestrator
+                        .update_active_policy(&pending.session_id, &new_session_policy);
+                    self.session_bus.publish(pb::SessionEvent {
+                        session_id: updated_session.id.clone(),
+                        seq: updated_session.last_seq,
+                        at_ms: crate::domain::now_ms(),
+                        ephemeral: false,
+                        payload: Some(pb::session_event::Payload::SessionUpdated(
+                            updated_session.clone(),
+                        )),
+                    });
+                    self.global_bus
+                        .publish(pb::global_event::Payload::SessionChanged(updated_session));
+                    policy_updated = true;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "warn: respond_interaction failed to persist session policy grant: {err}"
+                    );
+                }
+            }
+        })?;
+
+        if policy_updated {
+            self.orchestrator
+                .reevaluate_pending_approvals(&ix.session_id);
+        }
+
+        Ok(resolved)
     }
 
     pub fn fork_session(

@@ -155,15 +155,6 @@ impl Concurrency {
     }
 }
 
-/// Approval behavior under `ApprovalMode::AutoInSandbox`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SandboxApproval {
-    /// Auto-approved when running inside the configured sandbox boundary.
-    AutoInSandbox,
-    /// Prompts for explicit approval unless its pack is in `auto_approve_packs`.
-    RequireApproval,
-}
-
 /// How a tool's `command` argument interacts with `ShellCommandRules`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellPolicyClass {
@@ -182,7 +173,6 @@ pub struct ToolSpec {
     pub pack: BuiltinPack,
     pub description: &'static str,
     pub concurrency: Concurrency,
-    pub sandbox_approval: SandboxApproval,
     pub shell_policy: ShellPolicyClass,
     pub max_output_chars: usize,
 }
@@ -194,7 +184,6 @@ impl ToolSpec {
             pack: ToolPack::Builtin(self.pack),
             description: Cow::Borrowed(self.description),
             concurrency: self.concurrency,
-            sandbox_approval: self.sandbox_approval,
             shell_policy: self.shell_policy,
             max_output_chars: self.max_output_chars,
         }
@@ -208,7 +197,6 @@ pub struct ToolMeta {
     pub pack: ToolPack,
     pub description: Cow<'static, str>,
     pub concurrency: Concurrency,
-    pub sandbox_approval: SandboxApproval,
     pub shell_policy: ShellPolicyClass,
     pub max_output_chars: usize,
 }
@@ -224,7 +212,6 @@ impl ToolMeta {
             pack,
             description: description.into(),
             concurrency: Concurrency::Sequential,
-            sandbox_approval: SandboxApproval::RequireApproval,
             shell_policy: ShellPolicyClass::None,
             max_output_chars: DEFAULT_MAX_OUTPUT_CHARS,
         }
@@ -244,11 +231,6 @@ impl ToolMeta {
 
     pub fn sequential(mut self) -> Self {
         self.concurrency = Concurrency::Sequential;
-        self
-    }
-
-    pub fn auto_in_sandbox(mut self) -> Self {
-        self.sandbox_approval = SandboxApproval::AutoInSandbox;
         self
     }
 

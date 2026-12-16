@@ -9,11 +9,10 @@ use std::sync::Arc;
 
 use serde_json::json;
 use volvoxcode::agent::sandbox::{
-    authorize_with_resolved_ips, build_scrubbed_env, ensure_session_tmp_dir,
-    evaluate_shell_command, CompiledShellRules, EnvIsolationMode, ExecutionPolicy, JailError,
-    NetworkChannel, NetworkMode, NetworkVerdict, PathAccessMode, PathAccessVerdict,
-    PrivateNetworkPolicy, ReadBoundary, SandboxFallbackPolicy, SandboxMode, SharedExecutionPolicy,
-    ShellCommandRules, WorkspaceJail,
+    authorize_with_resolved_ips, build_scrubbed_env, ensure_session_tmp_dir, CompiledShellRules,
+    EnvIsolationMode, ExecutionPolicy, JailError, LivePolicy, NetworkChannel, NetworkMode,
+    NetworkVerdict, PathAccessMode, PathAccessVerdict, PrivateNetworkPolicy, ReadBoundary,
+    SandboxFallbackPolicy, SandboxMode, ShellCommandRules, WorkspaceJail,
 };
 #[cfg(target_os = "linux")]
 use volvoxcode::agent::sandbox::{
@@ -124,7 +123,7 @@ fn path_escape_hardlinks_and_sensitive_credentials_blocked_in_tools() {
     }
 
     // 4. Strict WORKSPACE_ONLY blocks ../ and external reads + walk leaks
-    ctx.execution_policy.replace(ExecutionPolicy::strict());
+    ctx.policy.replace_root(ExecutionPolicy::strict());
     let ext_read = outside.join("secret.txt").to_string_lossy().into_owned();
     let r_strict = reg.execute_call(&call("read_file", json!({"path": ext_read})), &ctx);
     assert!(!r_strict.ok);
@@ -136,7 +135,7 @@ fn path_escape_hardlinks_and_sensitive_credentials_blocked_in_tools() {
         .filesystem
         .deny_read_paths
         .push("**/.env*".into());
-    ctx.execution_policy.replace(with_deny);
+    ctx.policy.replace_root(with_deny);
     fs::write(ws.join(".env.local"), "SECRET_TOKEN=LEAKED_12345").unwrap();
     let grep_res = reg.execute_call(
         &call("grep_search", json!({"pattern": "LEAKED_12345"})),
@@ -187,7 +186,7 @@ fn vcs_metadata_and_worktree_dot_git_pointer_protected_in_jail_and_os_sandbox() 
     );
 
     let session_tmp = ensure_session_tmp_dir(&vxc_home, "ses_wt").unwrap();
-    let shared = SharedExecutionPolicy::new(ExecutionPolicy::default_coding());
+    let shared = LivePolicy::new(ExecutionPolicy::default_coding());
     let jail = WorkspaceJail::new(
         &wt.path,
         shared.clone(),
@@ -290,7 +289,7 @@ fn linux_bwrap_workspace_only_hides_home_and_blocks_network_off() {
     let mut ctx = ToolContext::new(ws.clone());
     ctx.volvoxcode_home = Some(vxc_home);
     ctx.session_tmp_dir = Some(session_tmp);
-    ctx.execution_policy.replace(ExecutionPolicy::strict());
+    ctx.policy.replace_root(ExecutionPolicy::strict());
     let reg = ToolRegistry::coding_defaults();
 
     // 1. Outside write returns EROFS (root tmpfs is remounted RO in WORKSPACE_ONLY)
@@ -358,7 +357,7 @@ async fn linux_bwrap_uds_proxy_relay_allows_configured_port_and_blocks_others() 
     let mut pol = ExecutionPolicy::default_coding();
     pol.sandbox.network.shell_mode = NetworkMode::Allowlist;
     pol.sandbox.network.allowed_loopback_ports = vec![port];
-    let shared = SharedExecutionPolicy::new(pol);
+    let shared = LivePolicy::new(pol);
 
     let uds_path = session_tmp.join("proxy.sock");
     let _proxy = SandboxNetworkProxy::start_uds(&uds_path, shared.clone())
@@ -368,7 +367,7 @@ async fn linux_bwrap_uds_proxy_relay_allows_configured_port_and_blocks_others() 
     let mut ctx = ToolContext::new(ws.clone());
     ctx.volvoxcode_home = Some(vxc_home);
     ctx.session_tmp_dir = Some(session_tmp);
-    ctx.execution_policy = shared;
+    ctx.policy = shared;
     ctx.proxy_uds_path = Some(uds_path);
 
     let reg = ToolRegistry::coding_defaults();
@@ -535,7 +534,17 @@ fn attenuation_remote_principal_guard_and_yolo_invariants() {
         unsandboxed_allow: vec![],
     });
     assert_eq!(
-        evaluate_shell_command("rm -rf /tmp/foo", &compiled, yolo.is_yolo(), false),
+        volvoxcode::agent::evaluate_tool_call(
+            &yolo,
+            &compiled,
+            volvoxcode::agent::PolicyScope::Main,
+            &volvoxcode::agent::ToolCallRequest {
+                call_id: None,
+                tool: "run_shell".into(),
+                args: serde_json::json!({ "command": "rm -rf /tmp/foo" }),
+            },
+            None,
+        ),
         volvoxcode::agent::PermissionDecision::Allow
     );
     let meta_ip = vec![SocketAddr::new(
@@ -610,7 +619,7 @@ fn linux_bwrap_masks_workspace_interior_deny_read_paths_and_protects_proxy_run_d
         ctx.volvoxcode_home = Some(vxc_home.clone());
         ctx.session_tmp_dir = Some(session_tmp.clone());
         ctx.proxy_uds_path = Some(fake_sock.clone());
-        ctx.execution_policy.replace(pol);
+        ctx.policy.replace_root(pol);
         let reg = ToolRegistry::coding_defaults();
 
         // Reading `.env` inside the workspace must NOT leak its contents!

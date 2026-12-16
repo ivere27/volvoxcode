@@ -780,6 +780,8 @@ impl State {
                 self.handle_thoughts_pruned(codec::prune_thoughts_result_from(res));
             }
             (RpcTag::SyncSessionPolicy { .. }, Ok(RpcResponse::UpdateSession(_))) => {
+                self.session.pending_policy_syncs =
+                    self.session.pending_policy_syncs.saturating_sub(1);
                 return false;
             }
             (
@@ -792,6 +794,8 @@ impl State {
                 },
                 Err(error),
             ) => {
+                self.session.pending_policy_syncs =
+                    self.session.pending_policy_syncs.saturating_sub(1);
                 if seq == self.session.policy_sync_seq
                     && (self.session.conversation_id.as_deref() == Some(session_id.as_str())
                         || self.turn.active.as_deref() == Some(session_id.as_str()))

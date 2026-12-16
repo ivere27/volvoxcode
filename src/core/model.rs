@@ -34,17 +34,13 @@ pub fn is_tool_auto_approved(policy: &pb::ExecutionPolicy, tool_name: &str) -> b
     if parsed.is_yolo() || parsed.approval.mode == crate::agent::sandbox::ApprovalMode::BypassAll {
         return true;
     }
-    if parsed.approval.mode == crate::agent::sandbox::ApprovalMode::AutoInSandbox
-        && crate::tools::catalog::is_auto_approved_in_sandbox(tool_name)
-    {
-        return true;
+    if parsed.is_tool_denied(tool_name) {
+        return false;
     }
     let pack = pack_for_tool(tool_name);
-    parsed
-        .approval
-        .auto_approve_packs
-        .iter()
-        .any(|p| p == &pack)
+    parsed.is_pack_auto_approved(&pack)
+        || (pack.starts_with("mcp:") && parsed.is_pack_auto_approved("mcp:*"))
+        || parsed.is_tool_auto_approved(tool_name)
 }
 
 /// Resolves the effective ExecutionPolicy by layering Profile -> Workspace override -> Session override.

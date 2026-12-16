@@ -39,7 +39,7 @@ Common flags: `--agent`, `--yolo`, `--chat`, `--temp`, `-m/--model`, `--thinking
 | `/model` / `/model refresh` | Pick model & thinking level, or refresh models from provider |
 | `/provider` | Add, edit, test, select, or remove API and web providers |
 | `/account [TARGET\|login\|view\|hide\|refresh\|status\|add\|rename\|remove\|clear-history]` | Switch or manage accounts and their web browser sessions (`1 Account = 1 Chrome Profile = 1 Port`) |
-| `/permissions [readonly\|strict\|default\|all\|rules\|allow\|deny\|rm-allow\|rm-deny]` | Toggle tool packs (`read`, `ast`, `edit`, `shell`, `browser`, `subagent`) and shell allow/deny rules (live mid-turn) |
+| `/permissions [readonly\|strict\|default\|auto\|all\|rules\|allow\|deny\|rm-allow\|rm-deny]` | Toggle tool packs (`read`, `ast`, `edit`, `shell`, `browser`, `subagent`), per-pack/tool `+/-auto:` & `+/-deny:`, and shell rules (live across main & subagents; aliases `/permission`, `/perm`) |
 | `/subagent` (`/sa`) `[status\|route\|limit\|fallback\|reset]` | Open the 4-mode subagent config overlay (`explore`/`review`/`verify`/`edit`) or configure per-mode routing, `max_steps`, `idle`/`grace` timeouts, stuck limits, and retention in `settings.json` |
 | `/thoughts [all\|search\|stats\|display\|retention\|prune]` | Browse, search, configure, or prune Chain-of-Thought records |
 | `/browser COMMAND` | Control external web pages interactively (`/browser help` lists commands) |

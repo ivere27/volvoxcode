@@ -6,8 +6,8 @@ In Agent mode, `volvoxcode` assembles the active tool registry from layered `Exe
 
 | Module | Responsibility |
 |---|---|
-| [`src/tools/contract.rs`](../src/tools/contract.rs) | Core traits (`Tool`, `TypedTool<Args>`), `ToolMeta`, `ToolPack`, `BuiltinPack`, `Concurrency`, `SandboxApproval`, `ShellPolicyClass`, `ToolResponse`, `ToolError` |
-| [`src/tools/catalog.rs`](../src/tools/catalog.rs) | **Single Source of Truth (SSOT)** for all 23 built-in `ToolSpec`s: pack membership, concurrency, `AutoInSandbox` eligibility, shell policy classification, and output caps |
+| [`src/tools/contract.rs`](../src/tools/contract.rs) | Core traits (`Tool`, `TypedTool<Args>`), `ToolMeta`, `ToolPack`, `BuiltinPack`, `Concurrency`, `ShellPolicyClass`, `ToolResponse`, `ToolError` |
+| [`src/tools/catalog.rs`](../src/tools/catalog.rs) | **Single Source of Truth (SSOT)** for all 23 built-in `ToolSpec`s: pack membership, concurrency, shell policy classification, and output caps |
 | [`src/tools/schema.rs`](../src/tools/schema.rs) | Automatic `schemars` → normalized LLM JSON Schema conversion, field-level argument validation diagnostics, and compact prompt signatures |
 | [`src/tools/context.rs`](../src/tools/context.rs) | Tool-agnostic `ToolContext` (workspace jail, cancellation, output streaming, read dedup cache, changed-file tracking, and per-run `RunState`) |
 | [`src/tools/registry.rs`](../src/tools/registry.rs) | `ToolRegistry`, `ToolRegistryBuilder`, parallel read-only batch scheduler, panic/cancel/schema/truncation pipeline, and `on_step_complete` lifecycle hooks |
@@ -17,7 +17,7 @@ In Agent mode, `volvoxcode` assembles the active tool registry from layered `Exe
 
 ## Adding a New Tool (3 Steps)
 
-1. **Declare metadata once** in [`src/tools/catalog.rs`](../src/tools/catalog.rs) (`BUILTIN_SPECS`) with its `pack`, `concurrency`, `sandbox_approval`, `shell_policy`, and `max_output_chars`. Policy, approval, shell rules, and contract tests all derive from this table automatically.
+1. **Declare metadata once** in [`src/tools/catalog.rs`](../src/tools/catalog.rs) (`BUILTIN_SPECS`) with its `pack`, `concurrency`, `shell_policy`, and `max_output_chars`. Policy, approval, shell rules, and contract tests all derive from this table automatically.
 2. **Implement `TypedTool`** in a small file under `src/tools/builtin/<pack>/`:
    ```rust
    #[derive(Debug, Deserialize, JsonSchema)]
@@ -52,38 +52,38 @@ Tool permissions are grouped by **`ToolPack`** and enforced across three orthogo
 
 1. **Capability Exposure (`capabilities.enabled_packs`)**:
    - Disabled packs are excluded during `assemble_for_policy()` and never registered in `ToolRegistry` (the model cannot see or invoke them).
-   - `ToolApprovalPolicy::from_execution_policy()` also explicitly denies any built-in tool whose pack is disabled, so live mid-turn `/permissions -<pack>` updates block tools immediately even when `ToolRegistry` was assembled at turn start.
-2. **Call Approval (`approval.mode`, `approval.auto_approve_packs`, `shell_rules`, `ToolPermissionRule`)**:
-   - `AskAll` (default in `coding`): packs listed in `auto_approve_packs` (`fs_read`, `interact`) auto-approve, plus read-only `spawn_agent` (`mode="explore"` or `mode="review"`) and `resume_agent` targeting read-only saved workers when `delegate` is enabled and `fs_read` is auto-approved; all other calls prompt for batch `Y/N` confirmation.
-   - `AutoInSandbox`: tools marked `SandboxApproval::AutoInSandbox` in [`catalog.rs`](../src/tools/catalog.rs) auto-approve inside sandbox boundaries, while high-impact tools marked `SandboxApproval::RequireApproval` (`start_process`, `browser_control`, `create_trigger`, `list_triggers`, `cancel_trigger`, and external MCP tools) still prompt unless their pack is in `auto_approve_packs`.
+   - `LivePolicy` (`evaluate_tool_call`) also enforces `enabled_packs` (for both built-in and `mcp:<server>` packs) and `PolicyScope::Subagent(mode)` exclusions on every call, so live mid-turn `/permissions -<pack>` updates block tools immediately in both the main agent and all running subagents.
+2. **Call Approval (`approval.mode`, `auto_approve_packs`, `auto_approve_tools`, `deny_tools`, `shell_rules`)**:
+   - `Ask` (default in `coding`, `notebook`, `assistant`, and `/sandbox auto`): zero hidden rules — only explicitly declared `auto_approve_packs`, `auto_approve_tools`, `shell_rules.allow`, and read-only `spawn_agent`/`resume_agent` (`explore`/`review` when `fs_read` is auto-approved) auto-approve; everything else prompts for batch `Y/N` confirmation (with server-computed `AlwaysAllowHint` for `[A] Always (...)` / `[A] Session (...)`).
    - `NeverAsk` (CI/headless): any call requiring approval is immediately denied.
-   - `BypassAll` (`--yolo`): bypasses all approval prompts.
-   - Fine-grained overrides are supported via `shell_rules` (`allow` / `ask` / `deny` command rules, with `[A] Always` prefix memory on `ShellPolicyClass::RememberableCommand` tools like `run_shell`) and `ToolPermissionRule` (`PathPrefix`, `CommandPrefix`, `UrlHost`, `FieldEquals`, `SubagentReadOnly`).
+   - `BypassAll` (`--yolo`, `LOCAL_OWNER` only): bypasses approval prompts and `deny_tools`/`shell_rules.deny` (while preserving immutable subagent scope exclusions and disabled packs).
+   - Fine-grained overrides are supported via `deny_tools`, `auto_approve_tools`, and `shell_rules` (`deny > unsandboxed > ask > allow`).
 3. **Runtime Sandbox Enforcement (`sandbox`)**:
    - Even when a tool call is approved, `WorkspaceJail` and the OS sandbox (`bwrap`/Seatbelt) still enforce `SandboxMode` (`ReadOnly` / `WorkspaceWrite` / `Unrestricted`), filesystem boundaries, secret env scrubbing, and network allowlists/SSRF blocks.
 
 ### Built-in Profile Defaults
 
-| Profile | Enabled Packs | Approval Mode | Auto-Approved Packs | Sandbox Mode |
+| Profile | Enabled Packs | Approval Mode | Auto-Approved Packs / Tools | Sandbox Mode |
 |---|---|---|---|---|
-| `coding` | `fs_read`, `fs_edit`, `shell`, `browser`, `delegate`, `interact` | `AskAll` | `fs_read`, `interact` | `WorkspaceWrite` |
-| `notebook` | `knowledge`, `browser`, `interact` | `AutoInSandbox` | `knowledge`, `interact` | `ReadOnly` |
-| `assistant` | `knowledge`, `browser`, `schedule`, `interact` | `AutoInSandbox` | `knowledge`, `interact`, `schedule` | `ReadOnly` |
-| `chat` | _(none)_ | `NeverAsk` / no tools | _(none)_ | `ReadOnly` |
+| `coding` | `fs_read`, `fs_edit`, `shell`, `browser`, `delegate`, `interact` | `Ask` | Packs: `fs_read`, `interact` | `WorkspaceWrite` |
+| `notebook` | `knowledge`, `browser`, `interact` | `Ask` | Packs: `knowledge`, `interact`; Tools: `web_fetch`, `browser_fetch` | `ReadOnly` |
+| `assistant` | `knowledge`, `browser`, `schedule`, `interact` | `Ask` | Packs: `knowledge`, `interact`, `schedule`; Tools: `web_fetch`, `browser_fetch` | `ReadOnly` |
+| `chat` | _(none)_ | `NeverAsk` | _(none)_ | `ReadOnly` |
 
 ### TUI `/permissions` Quick Reference
 
-Policies layer `AgentProfile → Workspace override → Session override` and can be adjusted interactively in the TUI ([`src/tui/features/policy.rs`](../src/tui/features/policy.rs)):
+Policies layer `AgentProfile → Workspace override → Session override` and can be adjusted interactively in the TUI ([`src/tui/features/policy.rs`](../src/tui/features/policy.rs); aliases `/permission`, `/perm`):
 
-- Presets: `/permissions readonly | strict | default | all`
+- Presets: `/permissions readonly | strict | default | auto | all`
 - Toggle packs: `/permissions +/-read +/-edit +/-shell +/-browser +/-subagent` (aliases: `ast`→`fs_read`, `write`→`fs_edit`, `web`→`browser`, `subagents`→`delegate`)
-- Toggle pack auto-approval: `/permissions +auto:edit`, `/permissions -auto:shell`
+- Toggle auto-approval (pack or individual tool): `/permissions +auto:edit`, `/permissions -auto:shell`, `/permissions +auto:web_fetch`, `/permissions +auto:mcp__github__list_issues`
+- Toggle explicit tool deny: `/permissions +deny:browser_control`, `/permissions -deny:browser_control`
 - Shell rules: `/permissions allow <prefix>`, `/permissions deny <prefix>`, `/permissions rm-allow <prefix>`, `/permissions rm-deny <prefix>`, `/permissions rules`
-- Live updates: changes via `/permissions` sync immediately to the active session/run (and roll back with a warning if rejected by a remote daemon).
+- Live updates: changes via `/permissions` sync immediately to the active session, all running subagents, and pending approval prompts (and roll back with a warning if rejected by a remote daemon).
 
 ## ToolPack Overview
 
-| Pack | TUI Alias | Tools | Default in `coding` (`AskAll`) | `AutoInSandbox` Behavior |
+| Pack | TUI Alias | Tools | Default in `coding` (`Ask`) | `/sandbox auto` Preset |
 |---|---|---|---|---|
 | `fs_read` | `read`, `ast` | `find_files`, `grep_search`, `read_file`, `code_outline`, `find_symbol`, `find_references` | Enabled & **auto-approved** | All auto-approved |
 | `fs_edit` | `edit`, `write` | `edit_file`, `write_file` | Enabled (requires `Y/N`) | All auto-approved |
@@ -140,7 +140,7 @@ Paths are relative to the session's workspace root (or isolated git worktree).
   - `resume_agent` (`ResumeAgentArgs`, `deny_unknown_fields`): `agent_id` (existing `sub_...` ID returned in the first line of a prior `spawn_agent`/`resume_agent` response) and `task` (follow-up instructions). Inherits the original worker's `mode`, `scope`, and model route immutably, re-attenuating the parent's latest `ExecutionPolicy`.
 - Concurrency (`Concurrency::{Parallel, Scoped, Sequential}`) & policy attenuation (`ExecutionPolicy::attenuate_for_subagent`):
   - Every subagent drops `delegate` (`spawn_agent` + `resume_agent`), `interact` (`ask_user`), and `schedule` (depth = 1 fixed; user interaction and triggers remain exclusive to the main agent) and inherits the parent's `volvoxcode_home` / `session_tmp_dir` sandbox boundaries.
-  - `explore` & `review`: execute in parallel, drop `fs_edit` and `shell`, exclude mutating `browser_control` and `save_note` (keeping read-only `web_fetch`/`browser_fetch`/`search_knowledge`/`list_notes`), lock `sandbox.mode` to `ReadOnly`, clear `extra_write_paths`, set `shell_mode = NetworkMode::Off` (no host proxy), disable escalation, and downgrade `BypassAll` to `AutoInSandbox`. Default `max_steps = 24` (`explore`) / `20` (`review`).
+  - `explore` & `review`: execute in parallel, drop `fs_edit` and `shell`, exclude mutating `browser_control` and `save_note` (keeping read-only `web_fetch`/`browser_fetch`/`search_knowledge`/`list_notes`), lock `sandbox.mode` to `ReadOnly`, clear `extra_write_paths`, set `shell_mode = NetworkMode::Off` (no host proxy), disable escalation, and downgrade `BypassAll` to `Ask`. Default `max_steps = 24` (`explore`) / `20` (`review`).
   - `verify`: executes sequentially, drops `fs_edit`, excludes `browser_control` and `save_note`, keeps the parent's sandbox mode, `shell` pack, and host network proxy so test/build/lint suites can write build artifacts. Detects shell-mutated files via pre/post workspace snapshot, invalidating parent `read_file` cache and attaching a `[WARNING: verify subagent modified workspace files via shell: ...]` header if any occurred. Default `max_steps = 20`.
   - `edit`: executes in parallel across pairwise-disjoint `scope` prefixes (`Concurrency::Scoped`), or sequentially when `scope` is omitted or overlaps. Enforces `write_scope` in `WorkspaceJail::authorize_path` (hard-denying writes outside the declared prefixes), merges direct file edits with shell-mutation snapshot diffs into `files_changed` to invalidate parent `read_file` cache. Default `max_steps = 40`.
 - Idle Watchdog, Stuck Detector & Unified Grace Synthesis:
@@ -153,7 +153,7 @@ Paths are relative to the session's workspace root (or isolated git worktree).
   - Pure 2-tier resolution: `subagent.modes[mode]` > `subagent.defaults` > built-in defaults (and parent session for model routing).
   - Switching accounts never leaks the parent session's `model` or `thinking` to the target account; omitted fields fall back to the target account's saved `model_selection` or provider default.
   - `fallback_to_parent` (default `true`) retries once with the parent model if the routed backend fails to initialize or fails before the first tool call, surfacing `fallback→parent` in live `SubagentStatus`.
-- Approval (`ToolArgMatcher::SubagentReadOnly`): whenever `delegate` is enabled and `fs_read` is auto-approved, `explore` and `review` `spawn_agent` calls and `resume_agent` calls targeting saved `explore`/`review` workers auto-approve under `AskAll` and `NeverAsk`. Invalid/unknown `mode` or unknown `agent_id` fail closed, and `verify`/`edit` calls require approval (with `scope` shown in the preview).
+- Approval (read-only delegation rule): whenever `delegate` is enabled and `fs_read` is auto-approved, `explore` and `review` `spawn_agent` calls and `resume_agent` calls targeting saved `explore`/`review` workers auto-approve under `Ask` and `NeverAsk`. Invalid/unknown `mode` or unknown `agent_id` fail closed, and `verify`/`edit` calls require approval (with `scope` shown in the preview).
 - Unified 2-level Inspector & `parent_call_id` binding: child `ToolStarted`/`ToolOutputDelta`/`ToolFinished`/`ThoughtDelta`/`ThoughtRedacted`/`ToolApprovalPrompt` events carry `parent_call_id` (and canonical `{parent_call_id}/s{step}_c{idx}` call IDs) to render directly under their parent `spawn_agent`/`resume_agent` tree in Inline/Side/Zoom (`Ctrl+O` Master-Detail) views. On completion (or failure/cancellation), the child trace is persisted on `ToolExecutionItem.subagent` (`SubagentTrace`, 24 KiB/child, 256 KiB/trace cap) for `/resume` and lazy `GetTimelineItem` hydration.
 - Worker instructions & context isolation: child subagents inherit `<VOLVOXCODE_HOME>/AGENTS.md` and workspace `AGENTS.md`, optional `<VOLVOXCODE_HOME>/prompts/subagent.md` as a shared base, plus mode-specific instructions (`EXPLORE_` / `REVIEW_` / `VERIFY_` / `EDIT_SUBAGENT_INSTRUCTIONS`). Only the worker's concise final response is returned to the parent as the `spawn_agent`/`resume_agent` tool output.
 

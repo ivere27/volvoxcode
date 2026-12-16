@@ -12,7 +12,8 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::rpc::pb::EscalationKind;
 
-use super::policy::{ExecutionPolicy, ReadBoundary, SandboxMode, SharedExecutionPolicy};
+use super::policy::{ExecutionPolicy, ReadBoundary, SandboxMode};
+use super::LivePolicy;
 
 /// Built-in sensitive credential paths relative to `$HOME` that are ALWAYS denied for reads
 /// unless `--yolo` is active.
@@ -125,7 +126,7 @@ pub fn user_home_dir() -> Option<PathBuf> {
 #[derive(Debug, Clone)]
 pub struct WorkspaceJail {
     canon_root: PathBuf,
-    policy: SharedExecutionPolicy,
+    policy: LivePolicy,
     volvoxcode_home: Option<PathBuf>,
     session_tmp_dir: Option<PathBuf>,
     builtin_deny_paths: Vec<PathBuf>,
@@ -163,7 +164,7 @@ impl WorkspaceJail {
     /// canonicalized or is not a directory.
     pub fn new(
         effective_root: &Path,
-        policy: SharedExecutionPolicy,
+        policy: LivePolicy,
         volvoxcode_home: Option<PathBuf>,
         session_tmp_dir: Option<PathBuf>,
     ) -> Result<Self, String> {
@@ -244,7 +245,7 @@ impl WorkspaceJail {
     }
 
     pub fn policy_snapshot(&self) -> ExecutionPolicy {
-        self.policy.snapshot()
+        self.policy.effective()
     }
 
     /// Evaluates whether `raw_path` may be accessed for `mode` (`Read` or `Write`).
@@ -255,7 +256,7 @@ impl WorkspaceJail {
                 reason: "path must not be empty".into(),
             };
         }
-        let policy = self.policy.snapshot();
+        let policy = self.policy.effective();
 
         let candidate = if Path::new(trimmed).is_absolute() {
             PathBuf::from(trimmed)
@@ -413,7 +414,7 @@ impl WorkspaceJail {
     /// Filter predicate for `WalkBuilder::new(dir).follow_links(false)` in `find_files`,
     /// `grep_search`, and AST tools so `deny_read` and sensitive paths never leak.
     pub fn allows_walk_entry(&self, path: &Path) -> bool {
-        let policy = self.policy.snapshot();
+        let policy = self.policy.effective();
         if policy.is_yolo() {
             return true;
         }
@@ -1175,7 +1176,7 @@ mod tests {
         fs::write(vxc_home.join("credentials.json"), "{\"token\":\"secret\"}").unwrap();
         fs::write(ws.join("hello.txt"), "world").unwrap();
 
-        let shared = SharedExecutionPolicy::new(ExecutionPolicy::default_coding());
+        let shared = LivePolicy::new(ExecutionPolicy::default_coding());
         let jail = WorkspaceJail::new(
             &ws,
             shared.clone(),
@@ -1222,7 +1223,7 @@ mod tests {
         }
 
         // Strict WORKSPACE_ONLY blocks external reads
-        shared.replace(ExecutionPolicy::strict());
+        shared.replace_root(ExecutionPolicy::strict());
         let outside = dir.path().join("outside.txt");
         fs::write(&outside, "ext").unwrap();
         assert!(matches!(
@@ -1238,7 +1239,7 @@ mod tests {
         fs::create_dir_all(&wt).unwrap();
         fs::write(wt.join(".git"), "gitdir: /some/main/.git/worktrees/wt1\n").unwrap();
 
-        let shared = SharedExecutionPolicy::new(ExecutionPolicy::default_coding());
+        let shared = LivePolicy::new(ExecutionPolicy::default_coding());
         let jail = WorkspaceJail::new(&wt, shared, None, None).unwrap();
         assert!(matches!(
             jail.authorize_path(".git", PathAccessMode::Write),

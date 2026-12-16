@@ -2,10 +2,10 @@
 //!
 //! # Architecture Map
 //! - [`contract`]: Core traits ([`Tool`], [`TypedTool`]), metadata ([`ToolMeta`], [`ToolPack`],
-//!   [`ToolSpec`], [`Concurrency`], [`SandboxApproval`], [`ShellPolicyClass`]), [`ToolResponse`],
+//!   [`ToolSpec`], [`Concurrency`], [`ShellPolicyClass`]), [`ToolResponse`],
 //!   and structured [`ToolError`].
 //! - [`catalog`]: Single Source of Truth (SSOT) for all built-in tool specs, pack membership,
-//!   `AutoInSandbox` rules, and shell policy classification.
+//!   and shell policy classification.
 //! - [`schema`]: Automatic `schemars` -> normalized LLM JSON Schema conversion, field-level
 //!   validation diagnostics, and compact signature formatting.
 //! - [`context`]: Tool-agnostic [`ToolContext`] (workspace jail, cancellation, output streaming,
@@ -44,9 +44,9 @@ pub use codec::{
 };
 pub use context::{RunState, ToolContext, ToolOutputFn};
 pub use contract::{
-    into_tool, BuiltinPack, Concurrency, SandboxApproval, ShellPolicyClass, Tool, ToolError,
-    ToolMeta, ToolPack, ToolResponse, ToolResult, ToolSpec, TypedTool, TypedToolAdapter,
-    DEFAULT_MAX_OUTPUT_CHARS, WEB_MAX_OUTPUT_CHARS,
+    into_tool, BuiltinPack, Concurrency, ShellPolicyClass, Tool, ToolError, ToolMeta, ToolPack,
+    ToolResponse, ToolResult, ToolSpec, TypedTool, TypedToolAdapter, DEFAULT_MAX_OUTPUT_CHARS,
+    WEB_MAX_OUTPUT_CHARS,
 };
 pub use registry::{truncate_tool_output, ToolRegistry, ToolRegistryBuilder};
 pub use schema::{

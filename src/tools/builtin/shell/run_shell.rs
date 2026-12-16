@@ -47,7 +47,7 @@ impl TypedTool for ShellTool {
             .map(|s| Duration::from_secs(s.clamp(1, MAX_SHELL_TIMEOUT_SECS)))
             .unwrap_or(ctx.shell_timeout);
 
-        let policy = ctx.execution_policy.snapshot();
+        let policy = ctx.policy.effective();
         let (proxy_uds_path, proxy_tcp_port) = ctx.resolve_proxy(&policy);
         let mut proc = CapturedProcess::spawn_sandboxed(
             command_str,

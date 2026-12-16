@@ -38,7 +38,7 @@ pub struct CodingAgent<B: AgentBackend> {
 impl<B: AgentBackend> CodingAgent<B> {
     pub fn new(backend: B, config: AgentConfig) -> Self {
         let mut registry = ToolRegistry::coding_defaults();
-        if !config.allow_shell {
+        if !config.policy.has_pack(crate::core::model::PACK_SHELL) {
             registry.remove_pack(&ToolPack::SHELL);
         }
         if config.temp_chat {
@@ -93,7 +93,9 @@ impl<B: AgentBackend> CodingAgent<B> {
         } else {
             ""
         };
-        let shell_note = if self.config.allow_shell && self.registry.has_pack(&ToolPack::SHELL) {
+        let shell_note = if self.config.policy.has_pack(crate::core::model::PACK_SHELL)
+            && self.registry.has_pack(&ToolPack::SHELL)
+        {
             " with run_shell (use start_process for long-running processes)"
         } else {
             " (shell access is disabled)"
@@ -208,10 +210,9 @@ impl<B: AgentBackend> CodingAgent<B> {
         let mut ctx = ToolContext::new(self.config.workspace_root.clone());
         ctx.environment = self.config.environment.clone();
         ctx.shell_timeout = self.config.shell_timeout;
-        ctx.allow_shell = self.config.allow_shell;
         ctx.cancel = control.cancel.clone();
         ctx.dedup_reads = !self.config.temp_chat;
-        ctx.execution_policy = self.config.execution_policy.clone();
+        ctx.policy = self.config.policy.clone();
         ctx.volvoxcode_home = self.config.volvoxcode_home.clone();
         ctx.session_tmp_dir = self.config.session_tmp_dir.clone();
         ctx.proxy_uds_path = self.config.proxy_uds_path.clone();
@@ -782,7 +783,8 @@ impl<B: AgentBackend> CodingAgent<B> {
                 ));
             }
 
-            let plan = self.config.approval_policy.evaluate_batch(&calls);
+            let pre_version = self.config.policy.version();
+            let plan = self.config.policy.evaluate_batch(&calls);
             let mut approval_outcome = super::approval::ApprovalOutcome::uniform(true);
             if plan.needs_user_approval() {
                 let prompt_calls = plan.prompt_calls(&calls);
@@ -843,6 +845,15 @@ impl<B: AgentBackend> CodingAgent<B> {
                 }
             }
 
+            // Defense-in-depth: if the live policy changed while waiting for approval
+            // (e.g. `/permissions -shell` or `/permissions +deny:...`), re-evaluate so
+            // any newly-denied call is NEVER executed even if the user clicked Approve.
+            let post_plan = if self.config.policy.version() != pre_version {
+                Some(self.config.policy.evaluate_batch(&calls))
+            } else {
+                None
+            };
+
             let mut prompt_pos_by_idx = std::collections::HashMap::new();
             for (pos, &idx) in plan.prompt_indices.iter().enumerate() {
                 prompt_pos_by_idx.insert(idx, pos);
@@ -855,15 +866,26 @@ impl<B: AgentBackend> CodingAgent<B> {
                         approval_outcome.is_position_approved(pos)
                     })
             };
+            let post_deny_reason = |i: usize| -> Option<&str> {
+                match post_plan.as_ref().and_then(|p| p.decisions.get(i)) {
+                    Some(PermissionDecision::Deny { reason }) => Some(reason.as_str()),
+                    _ => None,
+                }
+            };
 
             let exec_indices: Vec<usize> = plan
                 .decisions
                 .iter()
                 .enumerate()
-                .filter_map(|(i, decision)| match decision {
-                    PermissionDecision::Allow => Some(i),
-                    PermissionDecision::Ask if call_approved(i) => Some(i),
-                    PermissionDecision::Ask | PermissionDecision::Deny { .. } => None,
+                .filter_map(|(i, decision)| {
+                    if post_deny_reason(i).is_some() {
+                        return None;
+                    }
+                    match decision {
+                        PermissionDecision::Allow => Some(i),
+                        PermissionDecision::Ask if call_approved(i) => Some(i),
+                        PermissionDecision::Ask | PermissionDecision::Deny { .. } => None,
+                    }
                 })
                 .collect();
 
@@ -927,35 +949,45 @@ impl<B: AgentBackend> CodingAgent<B> {
                     .iter()
                     .enumerate()
                     .zip(plan.decisions.iter())
-                    .map(|((i, call), decision)| match decision {
-                        PermissionDecision::Allow => exec_iter.next().unwrap_or_else(|| {
-                            rejected_output(
-                                call.call_id.clone(),
-                                &call.tool,
-                                "Tool execution missing.",
-                            )
-                        }),
-                        PermissionDecision::Ask if call_approved(i) => {
-                            exec_iter.next().unwrap_or_else(|| {
+                    .map(|((i, call), decision)| {
+                        if let Some(reason) = post_deny_reason(i) {
+                            let msg = if reason.trim().is_empty() {
+                                "denied by updated policy".to_owned()
+                            } else {
+                                format!("denied by updated policy: {}", reason.trim())
+                            };
+                            return rejected_output(call.call_id.clone(), &call.tool, &msg);
+                        }
+                        match decision {
+                            PermissionDecision::Allow => exec_iter.next().unwrap_or_else(|| {
                                 rejected_output(
                                     call.call_id.clone(),
                                     &call.tool,
                                     "Tool execution missing.",
                                 )
-                            })
-                        }
-                        PermissionDecision::Ask => rejected_output(
-                            call.call_id.clone(),
-                            &call.tool,
-                            "Tool execution rejected by user.",
-                        ),
-                        PermissionDecision::Deny { reason } => {
-                            let msg = if reason.trim().is_empty() {
-                                "Tool execution denied by policy.".to_owned()
-                            } else {
-                                format!("Tool execution denied by policy: {}", reason.trim())
-                            };
-                            rejected_output(call.call_id.clone(), &call.tool, &msg)
+                            }),
+                            PermissionDecision::Ask if call_approved(i) => {
+                                exec_iter.next().unwrap_or_else(|| {
+                                    rejected_output(
+                                        call.call_id.clone(),
+                                        &call.tool,
+                                        "Tool execution missing.",
+                                    )
+                                })
+                            }
+                            PermissionDecision::Ask => rejected_output(
+                                call.call_id.clone(),
+                                &call.tool,
+                                "Tool execution rejected by user.",
+                            ),
+                            PermissionDecision::Deny { reason } => {
+                                let msg = if reason.trim().is_empty() {
+                                    "Tool execution denied by policy.".to_owned()
+                                } else {
+                                    format!("Tool execution denied by policy: {}", reason.trim())
+                                };
+                                rejected_output(call.call_id.clone(), &call.tool, &msg)
+                            }
                         }
                     })
                     .collect()

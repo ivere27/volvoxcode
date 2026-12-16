@@ -691,7 +691,7 @@ impl State {
                         .turn
                         .tool_approvals
                         .front()
-                        .is_some_and(|a| !a.shell_allow_prefixes.is_empty())
+                        .is_some_and(|a| a.always_allow.is_some())
                     {
                         self.respond_tool_approval_always(sink);
                     }
@@ -791,7 +791,7 @@ impl State {
                         .turn
                         .tool_approvals
                         .front()
-                        .is_some_and(|a| !a.shell_allow_prefixes.is_empty())
+                        .is_some_and(|a| a.always_allow.is_some())
                     {
                         self.respond_tool_approval_always(sink);
                     }
@@ -1025,7 +1025,7 @@ mod tests {
                 step: 1,
                 source: None,
                 call_count: 1,
-                shell_allow_prefixes: Vec::new(),
+                always_allow: None,
             });
 
         // 1. Menu/Picker overlay suppresses approval hint & hitbox and ignores approval clicks.

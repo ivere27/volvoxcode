@@ -33,7 +33,7 @@ impl TypedTool for StartProcessTool {
         require_shell(ctx)?;
         let command_str = non_empty_command(&args.command)?;
         let cwd = resolve_cwd(args.cwd.as_deref(), ctx)?;
-        let policy = ctx.execution_policy.snapshot();
+        let policy = ctx.policy.effective();
         let (proxy_uds_path, proxy_tcp_port) = ctx.resolve_proxy(&policy);
         let id = ctx
             .background

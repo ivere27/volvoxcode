@@ -79,6 +79,25 @@ impl SubagentMode {
             Self::Edit => "edit",
         }
     }
+
+    pub const fn to_proto(self) -> crate::rpc::pb::SubagentMode {
+        match self {
+            Self::Explore => crate::rpc::pb::SubagentMode::Explore,
+            Self::Review => crate::rpc::pb::SubagentMode::Review,
+            Self::Verify => crate::rpc::pb::SubagentMode::Verify,
+            Self::Edit => crate::rpc::pb::SubagentMode::Edit,
+        }
+    }
+
+    pub fn from_proto(raw: i32) -> Option<Self> {
+        match crate::rpc::pb::SubagentMode::try_from(raw).ok()? {
+            crate::rpc::pb::SubagentMode::Explore => Some(Self::Explore),
+            crate::rpc::pb::SubagentMode::Review => Some(Self::Review),
+            crate::rpc::pb::SubagentMode::Verify => Some(Self::Verify),
+            crate::rpc::pb::SubagentMode::Edit => Some(Self::Edit),
+            crate::rpc::pb::SubagentMode::Unspecified => None,
+        }
+    }
 }
 
 /// Validates and normalizes `edit` subagent `scope` entries into workspace-relative [`PathBuf`]s.

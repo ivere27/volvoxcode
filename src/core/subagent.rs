@@ -18,12 +18,11 @@ use serde_json::Value;
 use crate::agent::{
     events::{summarize_tool_result, AgentResumeState, SubagentTrace},
     AgentConfig, AgentEvent, AgentStatus, AgentStepRecord, CancelToken, CodingAgent, EventSink,
-    OutputStream, RunControl, SharedApprovalPolicy, ToolApprovalGate, ToolApprovalPolicy,
-    ToolCallRequest, ToolOutput,
+    LivePolicy, OutputStream, PolicyScope, RunControl, ToolApprovalGate, ToolCallRequest,
+    ToolOutput,
 };
 use crate::core::event_bus::SessionEventBus;
 use crate::core::interaction_gate::InteractionGate;
-use crate::core::model::PACK_SHELL;
 use crate::core::orchestrator::{
     spawn_approval_bridge, BackendFactory, BoxedBackend, ProviderSessionLifecycle, RunBackendSpec,
     RuntimeToolBridges,
@@ -366,7 +365,7 @@ pub struct CoreSubagentRunner {
     pub session: pb::Session,
     pub profile: pb::AgentProfile,
     pub parent_model: Option<pb::ModelSelection>,
-    pub parent_policy: crate::agent::sandbox::SharedExecutionPolicy,
+    pub parent_policy: LivePolicy,
     pub workspace_root: PathBuf,
     pub volvoxcode_home: Option<PathBuf>,
     pub session_tmp_dir: Option<PathBuf>,
@@ -1381,18 +1380,8 @@ impl CoreSubagentRunner {
         let mut did_fallback = false;
         let mut published_started = false;
 
-        // Monotonically attenuate live parent ExecutionPolicy for child subagents (`child <= parent`).
-        let child_exec_policy = self
-            .parent_policy
-            .snapshot()
-            .attenuate_for_subagent(spec.mode);
-        let child_policy = child_exec_policy.to_proto();
-        let allow_shell = matches!(spec.mode, SubagentMode::Verify | SubagentMode::Edit)
-            && child_exec_policy
-                .capabilities
-                .enabled_packs
-                .iter()
-                .any(|p| p == PACK_SHELL);
+        // O(1) live attenuated view sharing the parent's root policy lock (`child <= parent`).
+        let child_policy = self.parent_policy.scoped(PolicyScope::Subagent(spec.mode));
 
         let prompts_dir = self.volvoxcode_home.as_ref().map(|h| h.join("prompts"));
         let custom_subagent =
@@ -1516,14 +1505,13 @@ impl CoreSubagentRunner {
             });
 
             let child_account_id = model_selection.account_id.clone();
-            let child_shared_exec_policy =
-                crate::agent::sandbox::SharedExecutionPolicy::new(child_exec_policy.clone());
+            let initial_child_proto = child_policy.effective().to_proto();
             let child_browser = self
                 .bridges
                 .as_ref()
                 .map(|b| b.browser_runtime(child_account_id, format!("sub:{subagent_id}")));
             let mut child_registry = assemble_for_policy(
-                &child_policy,
+                &initial_child_proto,
                 BuiltinRuntime {
                     store: self.store.clone(),
                     gate: Arc::clone(&self.gate),
@@ -1536,13 +1524,8 @@ impl CoreSubagentRunner {
                     subagent: None,
                 },
             );
-            child_registry.remove_names(
-                crate::agent::sandbox::ExecutionPolicy::excluded_tools_for_subagent(spec.mode),
-            );
+            child_registry.remove_names(child_policy.scope().excluded_tools());
 
-            let child_approval_policy = SharedApprovalPolicy::new(
-                ToolApprovalPolicy::from_execution_policy(&child_exec_policy),
-            );
             let child_gate = ToolApprovalGate::default();
             let saw_tool_call = Arc::new(AtomicBool::new(false));
             let recorder = Arc::new(Mutex::new(SubagentTraceRecorder::default()));
@@ -1552,11 +1535,9 @@ impl CoreSubagentRunner {
             let child_events = {
                 let rt = self.runtime.clone();
                 let ix_gate = Arc::clone(&self.gate);
-                let store = self.store.clone();
                 let bus = Arc::clone(&self.session_bus);
                 let gate_c = child_gate.clone();
-                let policy_c = child_approval_policy.clone();
-                let exec_policy_c = child_shared_exec_policy.clone();
+                let policy_c = child_policy.clone();
                 let ws_id = self.workspace.id.clone();
                 let ses_id = self.session.id.clone();
                 let run_id = self.run_id.clone();
@@ -1842,10 +1823,8 @@ impl CoreSubagentRunner {
                             spawn_approval_bridge(
                                 &rt,
                                 &ix_gate,
-                                &store,
                                 &gate_c,
                                 &policy_c,
-                                &exec_policy_c,
                                 &ws_id,
                                 &ses_id,
                                 &run_id,
@@ -1887,12 +1866,10 @@ impl CoreSubagentRunner {
                 environment: self.environment.clone(),
                 workspace_root: self.workspace_root.clone(),
                 max_steps: spec.limits.max_steps,
-                allow_shell,
                 temp_chat: false,
                 prompts_dir: prompts_dir.clone(),
                 extra_instructions: extra_instructions.clone(),
-                execution_policy: child_shared_exec_policy,
-                approval_policy: child_approval_policy.clone(),
+                policy: child_policy.clone(),
                 volvoxcode_home: self.volvoxcode_home.clone(),
                 session_tmp_dir: self.session_tmp_dir.clone(),
                 // Read-only subagents attenuate `shell_mode` to `NetworkMode::Off`, so only
@@ -1918,7 +1895,6 @@ impl CoreSubagentRunner {
                 step_cancel: Some(step_cancel.clone()),
                 idle_triggered: Some(Arc::clone(&idle_triggered)),
                 approvals: child_gate,
-                approval_policy: child_approval_policy,
                 events: child_events,
                 ..RunControl::default()
             };

@@ -24,10 +24,12 @@ pub(crate) fn resolve_cwd(cwd: Option<&str>, ctx: &ToolContext) -> Result<PathBu
 }
 
 pub(crate) fn require_shell(ctx: &ToolContext) -> Result<(), ToolError> {
-    if ctx.allow_shell {
+    if ctx.policy.has_pack(crate::core::model::PACK_SHELL) {
         Ok(())
     } else {
-        Err(ToolError::denied("shell tools are disabled (--no-shell)"))
+        Err(ToolError::denied(
+            "shell tools are disabled by current policy",
+        ))
     }
 }
 
