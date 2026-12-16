@@ -401,15 +401,7 @@ impl Host {
             }
             "/volvox.v1.InteractionService/Respond" => {
                 let req: pb::RespondInteractionRequest = decode(bytes)?;
-                let ix = self.core.store.get_interaction(&req.interaction_id)?;
-                caller.require_workspace_access(&ix.workspace_id)?;
-                if matches!(
-                    req.decision,
-                    Some(pb::respond_interaction_request::Decision::ToolApproval(_))
-                ) {
-                    caller.require_approvals()?;
-                }
-                self.core.interactions.respond(req)?.encode_to_vec()
+                self.core.respond_interaction(caller, req)?.encode_to_vec()
             }
 
             // =================================================================

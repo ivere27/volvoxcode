@@ -229,9 +229,10 @@ fn tool_approval_batch_review_hint_input_scroll_and_repeat_guard() {
         ),
     );
     assert_eq!(state.turn.tool_approvals.len(), 1);
+    // Heterogeneous batch [edit_file, run_shell] intentionally disables [A] to prevent ambiguous side effects.
     assert_eq!(
         state.activity,
-        Activity::AwaitingApproval { has_always: true }
+        Activity::AwaitingApproval { has_always: false }
     );
     assert!(!state.needs_animation());
     assert!(
@@ -316,9 +317,10 @@ fn tool_approval_batch_review_hint_input_scroll_and_repeat_guard() {
     }
     assert!(state.composer.editor.text.is_empty());
     assert_eq!(state.turn.tool_approvals.len(), 1);
+    // ap-2 is a homogeneous write_file batch -> server offers [A] Session (edit).
     assert_eq!(
         state.activity,
-        Activity::AwaitingApproval { has_always: false }
+        Activity::AwaitingApproval { has_always: true }
     );
 
     // Replay of resolved event for ap-1 is suppressed via answered_approvals.

@@ -271,7 +271,11 @@ impl State {
             front.step.hash(&mut h);
             front.call_count.hash(&mut h);
             front.source.hash(&mut h);
-            front.shell_allow_prefixes.hash(&mut h);
+            front
+                .always_allow
+                .as_ref()
+                .map(|h| (h.kind, &h.label, &h.targets))
+                .hash(&mut h);
         }
         self.overlay
             .as_ref()
@@ -462,7 +466,7 @@ impl State {
         if let Some(front) = self.turn.tool_approvals.front() {
             front.id.hash(&mut h);
             front.call_count.hash(&mut h);
-            front.shell_allow_prefixes.len().hash(&mut h);
+            front.always_allow.is_some().hash(&mut h);
         }
         self.layout.zoomed_pane.hash(&mut h);
         self.inspector_zoom_scroll.hash(&mut h);

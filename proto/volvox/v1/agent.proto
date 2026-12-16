@@ -222,17 +222,15 @@ message SandboxPolicy {
 }
 
 enum ApprovalMode {
-  // Defaults to APPROVAL_MODE_AUTO_IN_SANDBOX when OS sandbox is active, else APPROVAL_MODE_ASK_ALL.
+  // Defaults to APPROVAL_MODE_ASK.
   APPROVAL_MODE_UNSPECIFIED = 0;
-  // Prompt for every tool call outside auto_approve_packs / shell_rules.allow.
-  APPROVAL_MODE_ASK_ALL = 1;
-  // Auto-approve in-boundary file reads/edits and sandboxed shell commands when OS sandbox is active;
-  // prompt for escalations, shell_rules.ask, background daemons (`start_process`), browser_control, and destructive MCP.
-  APPROVAL_MODE_AUTO_IN_SANDBOX = 2;
-  // Headless/CI: never prompt; execute auto-approved in-boundary actions and immediately DENY anything else.
-  APPROVAL_MODE_NEVER_ASK = 3;
+  // Interactive: auto-approve items explicitly listed in auto_approve_packs /
+  // auto_approve_tools / shell_rules.allow; prompt Y/N for everything else.
+  APPROVAL_MODE_ASK = 1;
+  // Headless/CI: execute auto-approved items and immediately DENY everything else.
+  APPROVAL_MODE_NEVER_ASK = 2;
   // --yolo (LOCAL_OWNER only): bypass ALL approval prompts, shell deny rules, path/CIDR denies, and sandbox checks.
-  APPROVAL_MODE_BYPASS_ALL = 4;
+  APPROVAL_MODE_BYPASS_ALL = 3;
 }
 
 // Precedence (when ApprovalMode != BYPASS_ALL): deny > ask > allow.
@@ -247,9 +245,14 @@ message ShellCommandRules {
 
 message ApprovalPolicy {
   ApprovalMode mode = 1;
-  // Tool packs auto-approved even under APPROVAL_MODE_ASK_ALL (e.g. ["fs_read", "interact", "knowledge"]).
+  // Whole packs auto-approved (e.g. ["fs_read", "interact", "fs_edit", "browser", "mcp:github"]).
   repeated string auto_approve_packs = 2;
-  ShellCommandRules shell_rules = 3;
+  // Individual tools auto-approved without widening their whole pack
+  // (e.g. ["web_fetch", "browser_fetch", "run_shell", "mcp__github__list_issues"]).
+  repeated string auto_approve_tools = 3;
+  // Individual tools explicitly denied (overrides auto_approve_*; ignored under BYPASS_ALL).
+  repeated string deny_tools = 4;
+  ShellCommandRules shell_rules = 5;
 }
 
 message McpServerConfig {
@@ -1060,6 +1063,27 @@ enum EscalationKind {
   ESCALATION_KIND_UNSANDBOXED_COMMAND = 6;
 }
 
+enum SubagentMode {
+  SUBAGENT_MODE_UNSPECIFIED = 0;
+  SUBAGENT_MODE_EXPLORE = 1;
+  SUBAGENT_MODE_REVIEW = 2;
+  SUBAGENT_MODE_VERIFY = 3;
+  SUBAGENT_MODE_EDIT = 4;
+}
+
+enum AlwaysAllowKind {
+  ALWAYS_ALLOW_KIND_UNSPECIFIED = 0;
+  ALWAYS_ALLOW_KIND_SHELL_PREFIX = 1;
+  ALWAYS_ALLOW_KIND_PACK_SESSION = 2;
+  ALWAYS_ALLOW_KIND_TOOL_SESSION = 3;
+}
+
+message AlwaysAllowHint {
+  AlwaysAllowKind kind = 1;
+  string label = 2;
+  repeated string targets = 3;
+}
+
 message ProposedToolCall {
   string call_id = 1;
   string tool_name = 2;
@@ -1070,7 +1094,6 @@ message ProposedToolCall {
   optional string target_resource = 6;
   // Mandatory warning text for UNSANDBOXED_COMMAND and PRIVATE_NETWORK escalations.
   optional string risk_warning = 7;
-  repeated string suggested_shell_allow = 8;
 }
 
 message ToolApprovalPrompt {
@@ -1079,6 +1102,8 @@ message ToolApprovalPrompt {
   optional string parent_call_id = 3;
   optional string subagent_id = 4;
   uint32 step = 5;
+  optional SubagentMode subagent_mode = 6;
+  optional AlwaysAllowHint always_allow = 7;
 }
 
 message QuestionOption {
@@ -1124,21 +1149,28 @@ enum ApprovalAction {
   APPROVAL_ACTION_DENY = 4;
 }
 
+// Explicit runtime permission grant attached to ALLOW_SESSION / ALLOW_WORKSPACE decisions.
+// When omitted (None), the server synthesizes it from the interaction's `prompt.always_allow`.
+message PolicyGrant {
+  repeated string auto_approve_packs = 1;
+  repeated string auto_approve_tools = 2;
+  repeated string shell_allow = 3;
+  repeated string read_paths = 4;
+  repeated string write_paths = 5;
+  repeated string network_domains = 6;
+  repeated string network_cidrs = 7;
+}
+
 message ToolApprovalDecision {
   ApprovalAction action = 1;
-  repeated string remember_shell_allow = 2;
-  // Scoped grants persisted to session/workspace policy when action is ALLOW_SESSION or ALLOW_WORKSPACE.
-  repeated string grant_read_paths = 3;
-  repeated string grant_write_paths = 4;
-  repeated string grant_network_domains = 5;
-  repeated string grant_network_cidrs = 6;
+  optional PolicyGrant grant = 2;
   // Must be explicitly true to approve an ESCALATION_KIND_UNSANDBOXED_COMMAND call.
-  bool confirm_unsandboxed = 7;
-  optional string note = 8;
+  bool confirm_unsandboxed = 3;
+  optional string note = 4;
   // Optional per-call override keyed by ProposedToolCall.call_id for parallel tool calls.
   // Precedence: per_call_actions[call_id] wins; missing call_ids fall back to `action`
   // (if `action` is APPROVAL_ACTION_UNSPECIFIED, missing call_ids are denied).
-  map<string, ApprovalAction> per_call_actions = 9;
+  map<string, ApprovalAction> per_call_actions = 5;
 }
 
 message UserQuestionAnswer {

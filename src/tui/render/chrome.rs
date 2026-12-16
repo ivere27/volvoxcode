@@ -334,7 +334,10 @@ impl State {
                 ("AGENT(unsandboxed)", Face::DANGER_BOLD)
             } else if policy.sandbox.mode == SandboxMode::ReadOnly {
                 ("AGENT(ro)", Face::HIGHLIGHT_BOLD)
-            } else if policy.approval.mode == ApprovalMode::AutoInSandbox {
+            } else if policy.approval.mode == ApprovalMode::Ask
+                && policy.is_pack_auto_approved(crate::core::model::PACK_FS_EDIT)
+                && policy.is_tool_auto_approved("run_shell")
+            {
                 ("AGENT(auto)", Face::HIGHLIGHT_BOLD)
             } else if policy.approval.mode == ApprovalMode::NeverAsk {
                 ("AGENT(ci)", Face::HIGHLIGHT_BOLD)
@@ -677,9 +680,8 @@ impl State {
             ("  ".into(), Face::MUTED),
             ("[N] Reject".into(), Face::DANGER_BOLD),
         ];
-        if !approval.shell_allow_prefixes.is_empty() {
-            let joined = approval.shell_allow_prefixes.join(", ");
-            let label = format!("[A] Always ({joined})");
+        if let Some(hint) = approval.always_allow.as_ref() {
+            let label = crate::tui::state::turn::format_always_allow_action(hint);
             parts.push(("  ".into(), Face::MUTED));
             parts.push((label, Face::ACCENT_BOLD));
         }

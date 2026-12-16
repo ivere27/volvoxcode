@@ -912,19 +912,28 @@ impl PromptOptions {
                 "--approval" => {
                     let raw = iter.next().ok_or_else(|| {
                         ServiceError::invalid(
-                            "missing value for --approval (ask-all|auto-in-sandbox|never-ask)",
+                            "missing value for --approval (ask|auto-in-sandbox|never-ask)",
                         )
                     })?;
-                    o.policy.approval.mode = match raw.as_str() {
-                        "ask-all" => crate::agent::sandbox::ApprovalMode::AskAll,
-                        "auto-in-sandbox" => crate::agent::sandbox::ApprovalMode::AutoInSandbox,
-                        "never-ask" => crate::agent::sandbox::ApprovalMode::NeverAsk,
+                    match raw.as_str() {
+                        "ask" | "ask-all" => {
+                            o.policy.approval.mode = crate::agent::sandbox::ApprovalMode::Ask;
+                        }
+                        "auto-in-sandbox" => {
+                            let auto = crate::agent::sandbox::ExecutionPolicy::auto_in_sandbox();
+                            let existing_rules = o.policy.approval.shell_rules.clone();
+                            o.policy.approval = auto.approval;
+                            o.policy.approval.shell_rules = existing_rules;
+                        }
+                        "never-ask" => {
+                            o.policy.approval.mode = crate::agent::sandbox::ApprovalMode::NeverAsk;
+                        }
                         _ => {
                             return Err(ServiceError::invalid(
-                                "--approval must be ask-all, auto-in-sandbox, or never-ask",
+                                "--approval must be ask, auto-in-sandbox, or never-ask",
                             ))
                         }
-                    };
+                    }
                     o.overrides.insert("policy".into());
                 }
                 "--net" => {

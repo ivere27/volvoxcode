@@ -52,7 +52,7 @@ impl TypedTool for BrowserFetchTool {
         };
         // Enforce active ExecutionPolicy (web_fetch_mode, allow/deny domains, CIDRs, private_network)
         // before dispatching to the browser runtime.
-        let policy = ctx.execution_policy.snapshot();
+        let policy = ctx.policy.effective();
         crate::web::validate_url_with_policy_sync(&args.url, &policy).map_err(ToolError::denied)?;
 
         let wait_ms = args.wait_ms.unwrap_or(1000).min(10_000) as u32;

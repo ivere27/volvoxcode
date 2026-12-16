@@ -6,13 +6,26 @@ use std::{
     time::Instant,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(in crate::tui) struct PendingToolApproval {
     pub id: String,
     pub step: usize,
     pub source: Option<String>,
     pub call_count: usize,
-    pub shell_allow_prefixes: Vec<String>,
+    pub always_allow: Option<crate::rpc::pb::AlwaysAllowHint>,
+}
+
+pub(in crate::tui) fn format_always_allow_action(hint: &crate::rpc::pb::AlwaysAllowHint) -> String {
+    match crate::rpc::pb::AlwaysAllowKind::try_from(hint.kind) {
+        Ok(crate::rpc::pb::AlwaysAllowKind::ShellPrefix) => {
+            format!("[A] Always ({})", hint.label)
+        }
+        Ok(crate::rpc::pb::AlwaysAllowKind::PackSession)
+        | Ok(crate::rpc::pb::AlwaysAllowKind::ToolSession) => {
+            format!("[A] Session ({})", hint.label)
+        }
+        _ => format!("[A] Allow ({})", hint.label),
+    }
 }
 
 #[derive(Clone, Debug)]

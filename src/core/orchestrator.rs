@@ -3,16 +3,14 @@
 //! per-call InteractionGate approvals, thoughts persistence, and dual EventBus publishing.
 use crate::{
     agent::{
-        sandbox, AgentBackend, AgentConfig, AgentEvent, ApprovalOutcome, CancelToken, CodingAgent,
-        EventSink, OutputStream, RunControl, SharedApprovalPolicy, SteerInbox, ToolApprovalGate,
-        ToolApprovalPolicy,
+        compute_always_allow_hint, sandbox, AgentBackend, AgentConfig, AgentEvent, ApprovalOutcome,
+        CancelToken, CodingAgent, EventSink, LivePolicy, OutputStream, PermissionDecision,
+        PolicyScope, RunControl, SteerInbox, ToolApprovalGate, ToolCallRequest,
     },
     core::{
         event_bus::{GlobalEventBus, SessionEventBus},
         interaction_gate::InteractionGate,
-        model::{
-            effective_policy, pack_for_tool, retry_hint_from_str, run_state_from_str, PACK_SHELL,
-        },
+        model::{effective_policy, retry_hint_from_str, run_state_from_str},
         subagent::{CoreSubagentRunner, SubagentRegistry},
     },
     domain::{
@@ -232,9 +230,8 @@ struct ActiveSessionRun {
     cancel: CancelToken,
     inbox: SteerInbox,
     queued: VecDeque<QueuedInput>,
-    exec_policy: Option<sandbox::SharedExecutionPolicy>,
-    approval_policy: Option<SharedApprovalPolicy>,
-    pending_policy: Option<pb::ExecutionPolicy>,
+    policy: Option<LivePolicy>,
+    pending_policy: Option<sandbox::ExecutionPolicy>,
 }
 
 struct QueuedInput {
@@ -312,31 +309,150 @@ impl SessionOrchestrator {
             .contains_key(session_id)
     }
 
-    /// Live-update the active run's `SharedExecutionPolicy` and `SharedApprovalPolicy`
-    /// when session policy changes mid-run (e.g. `/mode yolo`, `/sandbox`, `/permissions`).
-    /// If the run is still initializing (`run_blocking` has not yet attached its live handles),
+    pub fn active_policy(&self, session_id: &str) -> Option<LivePolicy> {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .and_then(|active| active.policy.clone())
+    }
+
+    /// Live-update the active run's root `LivePolicy` when session policy changes mid-run
+    /// (e.g. `/mode yolo`, `/sandbox`, `/permissions`, or `[A]` grant).
+    /// Immediately visible to the main agent AND all running subagent scoped views.
+    /// If the run is still initializing (`run_blocking` has not yet attached its live handle),
     /// buffers the policy in `pending_policy` so `run_blocking` applies it atomically on attach.
-    /// Returns `true` if an active run received or queued the live update.
-    pub fn update_active_policy(&self, session_id: &str, policy: &pb::ExecutionPolicy) -> bool {
+    pub fn update_active_policy(
+        &self,
+        session_id: &str,
+        policy: &sandbox::ExecutionPolicy,
+    ) -> bool {
         let mut active_map = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let Some(active) = active_map.get_mut(session_id) else {
             return false;
         };
-        let mut updated = false;
-        if let Some(shared_exec) = &active.exec_policy {
-            shared_exec.replace(sandbox::ExecutionPolicy::from_proto(policy));
-            updated = true;
-        }
-        if let Some(shared_approval) = &active.approval_policy {
-            shared_approval.replace(build_agent_approval_policy(policy));
-            updated = true;
-        }
-        if updated {
+        if let Some(live) = &active.policy {
+            live.replace_root(policy.clone());
             active.pending_policy = None;
             true
         } else {
             active.pending_policy = Some(policy.clone());
             true
+        }
+    }
+
+    /// Live-updates the active session's `LivePolicy` root and immediately re-evaluates
+    /// all pending `ToolApproval` prompts for this session (auto-approving newly allowed
+    /// prompts and auto-denying newly blocked ones).
+    pub fn apply_live_policy(&self, session_id: &str, policy: &sandbox::ExecutionPolicy) {
+        self.update_active_policy(session_id, policy);
+        self.reevaluate_pending_approvals(session_id);
+    }
+
+    /// Re-evaluates all pending `ToolApproval` interactions in `session_id` against the
+    /// current live policy (preserving each prompt's `PolicyScope::Subagent(mode)` if any).
+    pub fn reevaluate_pending_approvals(&self, session_id: &str) {
+        let Some(live_policy) = self.active_policy(session_id) else {
+            return;
+        };
+        let Ok(pending) = self.store.list_pending_interactions(None, Some(session_id)) else {
+            return;
+        };
+        for ix in pending {
+            let Some(pb::interaction::Prompt::ToolApproval(prompt)) = ix.prompt.as_ref() else {
+                continue;
+            };
+            if prompt.calls.is_empty() {
+                continue;
+            }
+            let scope = prompt
+                .subagent_mode
+                .and_then(crate::tools::SubagentMode::from_proto)
+                .map_or(PolicyScope::Main, PolicyScope::Subagent);
+            let scoped_policy = live_policy.scoped(scope);
+            let calls: Vec<ToolCallRequest> = prompt
+                .calls
+                .iter()
+                .map(|c| ToolCallRequest {
+                    call_id: Some(c.call_id.clone()),
+                    tool: c.tool_name.clone(),
+                    args: serde_json::from_str(&c.args_json).unwrap_or(serde_json::Value::Null),
+                })
+                .collect();
+            let plan = scoped_policy.evaluate_batch(&calls);
+
+            // If any call still requires user approval, keep the prompt pending
+            // (engine.rs post-wait defense-in-depth blocks any newly denied call).
+            if plan.needs_user_approval() {
+                continue;
+            }
+
+            let all_allow = plan
+                .decisions
+                .iter()
+                .all(|d| matches!(d, PermissionDecision::Allow));
+            let all_deny = plan
+                .decisions
+                .iter()
+                .all(|d| matches!(d, PermissionDecision::Deny { .. }));
+
+            let has_allowed_unsandboxed =
+                prompt
+                    .calls
+                    .iter()
+                    .zip(plan.decisions.iter())
+                    .any(|(c, d)| {
+                        matches!(d, PermissionDecision::Allow)
+                            && c.escalation_kind == pb::EscalationKind::UnsandboxedCommand as i32
+                    });
+
+            let decision = if all_allow {
+                pb::ToolApprovalDecision {
+                    action: pb::ApprovalAction::AllowOnce as i32,
+                    grant: None,
+                    confirm_unsandboxed: has_allowed_unsandboxed,
+                    note: Some("Auto-approved after live policy update".into()),
+                    per_call_actions: HashMap::new(),
+                }
+            } else if all_deny {
+                pb::ToolApprovalDecision {
+                    action: pb::ApprovalAction::Deny as i32,
+                    grant: None,
+                    confirm_unsandboxed: false,
+                    note: Some("Auto-denied after live policy update".into()),
+                    per_call_actions: HashMap::new(),
+                }
+            } else {
+                let mut per_call_actions = HashMap::new();
+                for (c, d) in prompt.calls.iter().zip(plan.decisions.iter()) {
+                    let act = match d {
+                        PermissionDecision::Allow => pb::ApprovalAction::AllowOnce as i32,
+                        _ => pb::ApprovalAction::Deny as i32,
+                    };
+                    per_call_actions.insert(c.call_id.clone(), act);
+                }
+                pb::ToolApprovalDecision {
+                    action: pb::ApprovalAction::Deny as i32,
+                    grant: None,
+                    confirm_unsandboxed: has_allowed_unsandboxed,
+                    note: Some("Partially resolved after live policy update".into()),
+                    per_call_actions,
+                }
+            };
+
+            // Silently ignore Conflict if a human responder won the CAS race first.
+            let _ = self.interactions.respond(pb::RespondInteractionRequest {
+                interaction_id: ix.id,
+                actor: Some(pb::InputOrigin {
+                    channel_id: "system:policy".into(),
+                    actor_id: "policy_update".into(),
+                    actor_name: "Policy Update".into(),
+                    external_message_id: None,
+                }),
+                decision: Some(pb::respond_interaction_request::Decision::ToolApproval(
+                    decision,
+                )),
+            });
         }
     }
 
@@ -475,8 +591,7 @@ impl SessionOrchestrator {
                 cancel: cancel.clone(),
                 inbox: inbox.clone(),
                 queued: VecDeque::new(),
-                exec_policy: None,
-                approval_policy: None,
+                policy: None,
                 pending_policy: None,
             },
         );
@@ -944,37 +1059,32 @@ impl SessionOrchestrator {
             let _ = backend.add_artifacts(artifacts);
         }
 
-        let approval_policy = build_agent_approval_policy(&policy);
-        let shared_policy = SharedApprovalPolicy::new(approval_policy);
+        let gate = ToolApprovalGate::default();
+        let initial_exec_policy = sandbox::ExecutionPolicy::from_proto(&policy);
+        let live_policy = LivePolicy::new(initial_exec_policy);
         {
             let reg = Arc::clone(&self.subagent_registry);
             let sid = session_id.to_string();
-            shared_policy
+            live_policy
                 .set_subagent_lookup(Some(Arc::new(move |agent_id| reg.mode_for(&sid, agent_id))));
         }
-        let gate = ToolApprovalGate::default();
 
-        let exec_policy = sandbox::ExecutionPolicy::from_proto(&policy);
-        let shared_exec_policy = sandbox::SharedExecutionPolicy::new(exec_policy.clone());
-
-        // Attach live policy handles to the active run so mid-turn UpdateSession
-        // changes (e.g. `/mode yolo`, `/sandbox`, `/permissions`) take effect immediately.
+        // Attach the single LivePolicy handle to the active run so mid-turn UpdateSession
+        // and RespondInteraction grants take effect immediately across main & all subagents.
         // Apply any policy update that raced in during backend initialization.
         {
             let mut active_map = self.active.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(active) = active_map.get_mut(session_id) {
                 if active.run_id == run_id {
                     if let Some(pending) = active.pending_policy.take() {
-                        shared_exec_policy.replace(sandbox::ExecutionPolicy::from_proto(&pending));
-                        shared_policy.replace(build_agent_approval_policy(&pending));
-                        policy = pending;
+                        policy = pending.to_proto();
+                        live_policy.replace_root(pending);
                     }
-                    active.exec_policy = Some(shared_exec_policy.clone());
-                    active.approval_policy = Some(shared_policy.clone());
+                    active.policy = Some(live_policy.clone());
                 }
             }
         }
-        let exec_policy = shared_exec_policy.snapshot();
+        let exec_policy = live_policy.effective();
         let enabled_packs = exec_policy.capabilities.enabled_packs.clone();
 
         let volvoxcode_home = self.store.root().to_path_buf();
@@ -987,7 +1097,7 @@ impl SessionOrchestrator {
         // mid-turn live policy update switches shell_mode from Off/Unrestricted to Allowlist/AllowPublic.
         let live_proxy = sandbox::LiveNetworkProxy::new(
             runtime.clone(),
-            shared_exec_policy.clone(),
+            live_policy.clone(),
             #[cfg(target_os = "linux")]
             session_run_dir.as_ref().map(|d| d.join("proxy.sock")),
         );
@@ -1027,7 +1137,7 @@ impl SessionOrchestrator {
             session: session.clone(),
             profile: profile.clone(),
             parent_model: resolved_parent_model,
-            parent_policy: shared_exec_policy.clone(),
+            parent_policy: live_policy.clone(),
             workspace_root: effective_root.clone(),
             volvoxcode_home: Some(volvoxcode_home.clone()),
             session_tmp_dir: session_tmp_dir.clone(),
@@ -1097,16 +1207,14 @@ impl SessionOrchestrator {
             None
         };
 
-        // Bridge AgentEvent -> SessionEventBus + InteractionGate (with per-call approvals & persistence)
+        // Bridge AgentEvent -> SessionEventBus + InteractionGate (with per-call approvals)
         let bus = Arc::clone(&self.session_bus);
         let ix_gate = Arc::clone(&self.interactions);
-        let store_for_events = self.store.clone();
         let ws_id = workspace.id.clone();
         let ses_id = session_id.to_string();
         let r_id = run_id.to_string();
         let gate_clone = gate.clone();
-        let policy_clone = shared_policy.clone();
-        let exec_policy_clone = shared_exec_policy.clone();
+        let policy_clone = live_policy.clone();
         let cancel_clone = cancel.clone();
         let rt_for_events = runtime.clone();
         let started_tool_args: Arc<
@@ -1274,10 +1382,8 @@ impl SessionOrchestrator {
                 spawn_approval_bridge(
                     &rt_for_events,
                     &ix_gate,
-                    &store_for_events,
                     &gate_clone,
                     &policy_clone,
-                    &exec_policy_clone,
                     &ws_id,
                     &ses_id,
                     &r_id,
@@ -1355,7 +1461,7 @@ impl SessionOrchestrator {
             workspace_root: effective_root.clone(),
             extra_instructions,
             prior_history,
-            execution_policy: shared_exec_policy,
+            policy: live_policy,
             volvoxcode_home: Some(volvoxcode_home),
             session_tmp_dir,
             proxy_uds_path,
@@ -1363,7 +1469,6 @@ impl SessionOrchestrator {
             live_proxy: Some(live_proxy),
             ..AgentConfig::default()
         };
-        config.allow_shell = enabled_packs.iter().any(|p| p == PACK_SHELL);
         // Provider sessions (including `/temp` browser tabs) are retained across steps and turns,
         // so `CodingAgent` always sends incremental deltas rather than replaying full transcripts.
         config.temp_chat = false;
@@ -1372,13 +1477,11 @@ impl SessionOrchestrator {
         } else {
             profile.default_max_steps as usize
         };
-        config.approval_policy = shared_policy.clone();
 
         let control = RunControl {
             cancel,
             inbox,
             approvals: gate,
-            approval_policy: shared_policy,
             events,
             ..RunControl::default()
         };
@@ -1597,24 +1700,12 @@ impl SessionOrchestrator {
     }
 }
 
-/// Result of evaluating a user's `ToolApprovalDecision` against proposed calls,
+/// Evaluates a resolved `ToolApprovalDecision` into an `ApprovalOutcome`,
 /// enforcing `confirm_unsandboxed` for any `UnsandboxedCommand` escalation.
-pub(crate) struct EvaluatedApprovalDecision {
-    pub outcome: ApprovalOutcome,
-    pub remember_shell_allow: Vec<String>,
-    pub session_tools: Vec<String>,
-    pub workspace_tools: Vec<String>,
-    pub grant_read_paths: Vec<String>,
-    pub grant_write_paths: Vec<String>,
-    pub grant_network_domains: Vec<String>,
-    pub grant_network_cidrs: Vec<String>,
-    pub any_workspace_grant: bool,
-}
-
 pub(crate) fn evaluate_tool_approval_decision(
     call_meta: &[(String, String, i32)],
     d: &pb::ToolApprovalDecision,
-) -> EvaluatedApprovalDecision {
+) -> ApprovalOutcome {
     let is_allow = |act: i32| {
         matches!(
             pb::ApprovalAction::try_from(act),
@@ -1628,101 +1719,30 @@ pub(crate) fn evaluate_tool_approval_decision(
         .any(|(_, _, kind)| *kind == pb::EscalationKind::UnsandboxedCommand as i32);
     let default_approved = is_allow(d.action) && (!has_unsandboxed || d.confirm_unsandboxed);
     let mut per_position = Vec::with_capacity(call_meta.len());
-    let mut ses_allow_tools = Vec::new();
-    let mut ws_allow_tools = Vec::new();
-    let mut any_approved = false;
-    let mut any_workspace_grant = d.action == pb::ApprovalAction::AllowWorkspace as i32;
 
-    for (cid, tname, kind) in call_meta {
+    for (cid, _tname, kind) in call_meta {
         let eff = d.per_call_actions.get(cid).copied().unwrap_or(d.action);
         let requires_unsandboxed_confirm = *kind == pb::EscalationKind::UnsandboxedCommand as i32;
         let approved = is_allow(eff) && (!requires_unsandboxed_confirm || d.confirm_unsandboxed);
         per_position.push(approved);
-        if approved {
-            any_approved = true;
-            if eff == pb::ApprovalAction::AllowSession as i32 {
-                ses_allow_tools.push(tname.clone());
-            } else if eff == pb::ApprovalAction::AllowWorkspace as i32 {
-                ws_allow_tools.push(tname.clone());
-                any_workspace_grant = true;
-            }
-        }
     }
 
-    if !any_approved {
-        return EvaluatedApprovalDecision {
-            outcome: ApprovalOutcome {
-                default_approved: false,
-                per_position,
-            },
-            remember_shell_allow: Vec::new(),
-            session_tools: Vec::new(),
-            workspace_tools: Vec::new(),
-            grant_read_paths: Vec::new(),
-            grant_write_paths: Vec::new(),
-            grant_network_domains: Vec::new(),
-            grant_network_cidrs: Vec::new(),
-            any_workspace_grant: false,
-        };
-    }
-
-    EvaluatedApprovalDecision {
-        outcome: ApprovalOutcome {
-            default_approved,
-            per_position,
-        },
-        remember_shell_allow: d.remember_shell_allow.clone(),
-        session_tools: ses_allow_tools,
-        workspace_tools: ws_allow_tools,
-        grant_read_paths: d.grant_read_paths.clone(),
-        grant_write_paths: d.grant_write_paths.clone(),
-        grant_network_domains: d.grant_network_domains.clone(),
-        grant_network_cidrs: d.grant_network_cidrs.clone(),
-        any_workspace_grant,
+    ApprovalOutcome {
+        default_approved,
+        per_position,
     }
 }
 
-/// Applies live runtime grants from an approved decision to both `SharedApprovalPolicy`
-/// and `SharedExecutionPolicy` so the current run sees them immediately.
-pub(crate) fn apply_live_approval_grants(
-    approval_policy: &SharedApprovalPolicy,
-    exec_policy: &sandbox::SharedExecutionPolicy,
-    eval: &EvaluatedApprovalDecision,
-) {
-    if !eval.remember_shell_allow.is_empty() {
-        approval_policy.remember_shell_allow(&eval.remember_shell_allow);
-        exec_policy.grant_shell_allow(&eval.remember_shell_allow);
-    }
-    let mut runtime_tools = eval.session_tools.clone();
-    runtime_tools.extend(eval.workspace_tools.iter().cloned());
-    if !runtime_tools.is_empty() {
-        approval_policy.allow_tools(&runtime_tools);
-    }
-    if !eval.grant_read_paths.is_empty() {
-        exec_policy.grant_read_paths(&eval.grant_read_paths);
-    }
-    if !eval.grant_write_paths.is_empty() {
-        exec_policy.grant_write_paths(&eval.grant_write_paths);
-    }
-    if !eval.grant_network_domains.is_empty() {
-        exec_policy.grant_network_domains(&eval.grant_network_domains);
-    }
-    if !eval.grant_network_cidrs.is_empty() {
-        exec_policy.grant_network_cidrs(&eval.grant_network_cidrs);
-    }
-}
-
-/// Shared async helper bridging a `ToolApprovalRequested` event to `InteractionGate`
-/// with per-call granularity, live `SharedExecutionPolicy` grant application,
-/// `confirm_unsandboxed` enforcement, and `AllowSession`/`AllowWorkspace` policy persistence.
+/// Thin async helper bridging a `ToolApprovalRequested` event to `InteractionGate`.
+///
+/// Policy persistence, live policy updates, auth guards, and pending re-evaluation
+/// are handled exclusively by the single gateway in `VolvoxCore::respond_interaction`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_approval_bridge(
     rt: &tokio::runtime::Handle,
     ix_gate: &Arc<InteractionGate>,
-    store: &Store,
     gate: &ToolApprovalGate,
-    policy: &SharedApprovalPolicy,
-    exec_policy: &sandbox::SharedExecutionPolicy,
+    policy: &LivePolicy,
     ws_id: &str,
     ses_id: &str,
     r_id: &str,
@@ -1736,32 +1756,21 @@ pub(crate) fn spawn_approval_bridge(
     cancel: &CancelToken,
 ) {
     let ix_gate = Arc::clone(ix_gate);
-    let store = store.clone();
     let gate_clone = gate.clone();
-    let policy_clone = policy.clone();
-    let exec_policy_clone = exec_policy.clone();
     let ws_id = ws_id.to_string();
     let ses_id = ses_id.to_string();
     let r_id = r_id.to_string();
     let cancel_clone = cancel.clone();
 
-    let active_rules = policy.snapshot().shell_rules;
-    let exec_snap = exec_policy.snapshot();
+    let eff_snap = policy.effective();
+    let subagent_mode = policy.scope().subagent_mode().map(|m| m.to_proto() as i32);
     let proposed: Vec<pb::ProposedToolCall> = calls
         .into_iter()
         .enumerate()
         .map(|(i, c)| {
-            let suggested_shell_allow = if sandbox::is_rememberable_shell_tool(&c.tool) {
-                sandbox::extract_rememberable_shell_prefixes(
-                    std::slice::from_ref(&c),
-                    &active_rules,
-                )
-            } else {
-                Vec::new()
-            };
             let is_unsandboxed_shell = c.tool == "run_shell"
                 && (c.args.get("unsandboxed").and_then(|v| v.as_bool()) == Some(true)
-                    || exec_snap.sandbox.mode == sandbox::SandboxMode::Unrestricted);
+                    || eff_snap.sandbox.mode == sandbox::SandboxMode::Unrestricted);
             let (escalation_kind, risk_warning) = if is_unsandboxed_shell {
                 (
                     pb::EscalationKind::UnsandboxedCommand as i32,
@@ -1786,10 +1795,10 @@ pub(crate) fn spawn_approval_bridge(
                 escalation_kind,
                 target_resource: None,
                 risk_warning,
-                suggested_shell_allow,
             }
         })
         .collect();
+    let always_allow = compute_always_allow_hint(&proposed, &eff_snap.approval.shell_rules);
     let call_meta: Vec<(String, String, i32)> = proposed
         .iter()
         .map(|c| (c.call_id.clone(), c.tool_name.clone(), c.escalation_kind))
@@ -1802,155 +1811,27 @@ pub(crate) fn spawn_approval_bridge(
             parent_call_id,
             subagent_id,
             step: step as u32,
+            subagent_mode,
+            always_allow,
         });
         match ix_gate
             .request_and_wait(&ws_id, &ses_id, &r_id, prompt, &cancel_clone)
             .await
         {
             Ok(resolved) => {
-                let eval = match resolved.resolution.and_then(|r| r.decision) {
+                let outcome = match resolved.resolution.and_then(|r| r.decision) {
                     Some(pb::interaction_resolution::Decision::ToolApproval(d)) => {
                         evaluate_tool_approval_decision(&call_meta, &d)
                     }
-                    _ => EvaluatedApprovalDecision {
-                        outcome: ApprovalOutcome::uniform(false),
-                        remember_shell_allow: Vec::new(),
-                        session_tools: Vec::new(),
-                        workspace_tools: Vec::new(),
-                        grant_read_paths: Vec::new(),
-                        grant_write_paths: Vec::new(),
-                        grant_network_domains: Vec::new(),
-                        grant_network_cidrs: Vec::new(),
-                        any_workspace_grant: false,
-                    },
+                    _ => ApprovalOutcome::uniform(false),
                 };
-
-                let outcome = eval.outcome.clone();
-                gate_clone.resolve_outcome_with(&approval_id, outcome, || {
-                    apply_live_approval_grants(&policy_clone, &exec_policy_clone, &eval);
-
-                    let has_grants = !eval.grant_read_paths.is_empty()
-                        || !eval.grant_write_paths.is_empty()
-                        || !eval.grant_network_domains.is_empty()
-                        || !eval.grant_network_cidrs.is_empty();
-                    if !eval.session_tools.is_empty()
-                        || !eval.remember_shell_allow.is_empty()
-                        || has_grants
-                    {
-                        persist_policy_allow(
-                            &store,
-                            &ws_id,
-                            Some(&ses_id),
-                            &eval.session_tools,
-                            &eval.remember_shell_allow,
-                            &eval.grant_read_paths,
-                            &eval.grant_write_paths,
-                            &eval.grant_network_domains,
-                            &eval.grant_network_cidrs,
-                        );
-                    }
-                    if !eval.workspace_tools.is_empty() || (eval.any_workspace_grant && has_grants)
-                    {
-                        persist_policy_allow(
-                            &store,
-                            &ws_id,
-                            None,
-                            &eval.workspace_tools,
-                            &eval.remember_shell_allow,
-                            &eval.grant_read_paths,
-                            &eval.grant_write_paths,
-                            &eval.grant_network_domains,
-                            &eval.grant_network_cidrs,
-                        );
-                    }
-                });
+                gate_clone.resolve_outcome_with(&approval_id, outcome, || {});
             }
             Err(_) => {
                 gate_clone.resolve(&approval_id, false);
             }
         }
     });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn persist_policy_allow(
-    store: &Store,
-    workspace_id: &str,
-    session_id: Option<&str>,
-    tools: &[String],
-    shell_allow: &[String],
-    grant_read: &[String],
-    grant_write: &[String],
-    grant_domains: &[String],
-    grant_cidrs: &[String],
-) {
-    let Ok(ws) = store.get_workspace(workspace_id) else {
-        return;
-    };
-    let merge_into = |base: pb::ExecutionPolicy| -> pb::ExecutionPolicy {
-        let mut p = sandbox::ExecutionPolicy::from_proto(&base);
-        for tool in tools {
-            let pack = pack_for_tool(tool);
-            if !p.approval.auto_approve_packs.contains(&pack) {
-                p.approval.auto_approve_packs.push(pack);
-            }
-        }
-        for prefix in shell_allow {
-            if !prefix.trim().is_empty() && !p.approval.shell_rules.allow.contains(prefix) {
-                p.approval.shell_rules.allow.push(prefix.clone());
-            }
-        }
-        for path in grant_read {
-            if !path.trim().is_empty() && !p.sandbox.filesystem.extra_read_paths.contains(path) {
-                p.sandbox.filesystem.extra_read_paths.push(path.clone());
-            }
-        }
-        for path in grant_write {
-            if !path.trim().is_empty() && !p.sandbox.filesystem.extra_write_paths.contains(path) {
-                p.sandbox.filesystem.extra_write_paths.push(path.clone());
-            }
-        }
-        for dom in grant_domains {
-            if !dom.trim().is_empty() && !p.sandbox.network.allow_domains.contains(dom) {
-                p.sandbox.network.allow_domains.push(dom.clone());
-            }
-        }
-        for cidr in grant_cidrs {
-            if !cidr.trim().is_empty() && !p.sandbox.network.allow_cidrs.contains(cidr) {
-                p.sandbox.network.allow_cidrs.push(cidr.clone());
-            }
-        }
-        p.to_proto()
-    };
-
-    if let Some(sid) = session_id {
-        if let Ok(ses) = store.get_session(sid) {
-            let profile = store.get_profile(&ses.profile_id).ok();
-            let base = ses
-                .policy_override
-                .or(ws.policy_override)
-                .or_else(|| profile.and_then(|pr| pr.default_policy))
-                .unwrap_or_else(|| sandbox::ExecutionPolicy::default_coding().to_proto());
-            let updated = merge_into(base);
-            let _ = store.update_session(pb::UpdateSessionRequest {
-                id: sid.to_string(),
-                policy_override: Some(updated),
-                ..Default::default()
-            });
-        }
-    } else {
-        let profile = store.get_profile(&ws.default_profile_id).ok();
-        let base = ws
-            .policy_override
-            .or_else(|| profile.and_then(|pr| pr.default_policy))
-            .unwrap_or_else(|| sandbox::ExecutionPolicy::default_coding().to_proto());
-        let updated = merge_into(base);
-        let _ = store.update_workspace(pb::UpdateWorkspaceRequest {
-            id: workspace_id.to_string(),
-            policy_override: Some(updated),
-            ..Default::default()
-        });
-    }
 }
 
 /// Loads bounded prior user/assistant conversation turns from durable `timeline_items`
@@ -2088,11 +1969,6 @@ fn extract_parts(parts: &[pb::ContentPart]) -> (String, Vec<String>) {
     (texts.join("\n"), artifacts)
 }
 
-pub(crate) fn build_agent_approval_policy(policy: &pb::ExecutionPolicy) -> ToolApprovalPolicy {
-    let exec = sandbox::ExecutionPolicy::from_proto(policy);
-    ToolApprovalPolicy::from_execution_policy(&exec)
-}
-
 fn convert_step_thought(t: &crate::domain::StepThought) -> pb::StepThought {
     let status = match t.status {
         crate::domain::ThoughtStatus::Available => pb::ThoughtStatus::Available as i32,
@@ -2134,44 +2010,42 @@ mod approval_bridge_tests {
     use super::*;
 
     #[test]
-    fn unsandboxed_escalation_requires_confirm_unsandboxed_and_live_grants_mutate_exec_policy() {
+    fn unsandboxed_escalation_requires_confirm_unsandboxed_and_live_policy_apply_grant() {
         let call_meta = vec![(
             "call_1".to_string(),
             "run_shell".to_string(),
             pb::EscalationKind::UnsandboxedCommand as i32,
         )];
 
-        // Without confirm_unsandboxed = true, AllowOnce must be rejected and grants NOT applied.
+        let grant = pb::PolicyGrant {
+            shell_allow: vec!["docker ps".into()],
+            read_paths: vec!["/data/ro".into()],
+            write_paths: vec!["/data/rw".into()],
+            network_domains: vec!["api.example.com".into()],
+            network_cidrs: vec!["10.0.0.0/24".into()],
+            ..Default::default()
+        };
+
+        // Without confirm_unsandboxed = true, AllowSession must be rejected.
         let unconfirmed = pb::ToolApprovalDecision {
             action: pb::ApprovalAction::AllowSession as i32,
+            grant: Some(grant.clone()),
+            confirm_unsandboxed: false,
             note: None,
             per_call_actions: HashMap::new(),
-            remember_shell_allow: vec!["docker ps".into()],
-            grant_read_paths: vec!["/data/ro".into()],
-            grant_write_paths: vec!["/data/rw".into()],
-            grant_network_domains: vec!["api.example.com".into()],
-            grant_network_cidrs: vec!["10.0.0.0/24".into()],
-            confirm_unsandboxed: false,
         };
-        let eval_rejected = evaluate_tool_approval_decision(&call_meta, &unconfirmed);
-        assert!(!eval_rejected.outcome.is_position_approved(0));
-        assert!(eval_rejected.grant_read_paths.is_empty());
-        assert!(eval_rejected.grant_network_domains.is_empty());
+        let outcome_rejected = evaluate_tool_approval_decision(&call_meta, &unconfirmed);
+        assert!(!outcome_rejected.is_position_approved(0));
 
-        // With confirm_unsandboxed = true, call is approved and live SharedExecutionPolicy is updated.
+        // With confirm_unsandboxed = true, call is approved.
         let mut confirmed = unconfirmed;
         confirmed.confirm_unsandboxed = true;
-        let eval_ok = evaluate_tool_approval_decision(&call_meta, &confirmed);
-        assert!(eval_ok.outcome.is_position_approved(0));
+        let outcome_ok = evaluate_tool_approval_decision(&call_meta, &confirmed);
+        assert!(outcome_ok.is_position_approved(0));
 
-        let exec_pol =
-            sandbox::SharedExecutionPolicy::new(sandbox::ExecutionPolicy::default_coding());
-        let appr_pol = SharedApprovalPolicy::new(ToolApprovalPolicy::from_execution_policy(
-            &exec_pol.snapshot(),
-        ));
-        apply_live_approval_grants(&appr_pol, &exec_pol, &eval_ok);
-
-        let snap = exec_pol.snapshot();
+        let live = LivePolicy::new(sandbox::ExecutionPolicy::default_coding());
+        live.mutate_root(|p| p.apply_grant(&grant));
+        let snap = live.effective();
         assert!(snap
             .sandbox
             .filesystem
@@ -2200,37 +2074,28 @@ mod approval_bridge_tests {
     }
 
     #[test]
-    fn shared_policy_replace_switches_live_run_to_yolo_for_web_and_approvals() {
-        let exec_pol =
-            sandbox::SharedExecutionPolicy::new(sandbox::ExecutionPolicy::default_coding());
-        let appr_pol = SharedApprovalPolicy::new(ToolApprovalPolicy::from_execution_policy(
-            &exec_pol.snapshot(),
-        ));
+    fn live_policy_replace_switches_live_run_to_yolo_for_web_and_approvals() {
+        let live = LivePolicy::new(sandbox::ExecutionPolicy::default_coding());
 
         let shell_call = crate::agent::ToolCallRequest {
             call_id: Some("call_shell".into()),
             tool: "run_shell".into(),
             args: serde_json::json!({"command": "echo hi"}),
         };
-        assert!(!appr_pol
+        assert!(!live
             .evaluate_batch(std::slice::from_ref(&shell_call))
             .prompt_indices
             .is_empty());
-        assert!(!exec_pol.snapshot().is_yolo());
+        assert!(!live.effective().is_yolo());
 
-        let yolo_pb = sandbox::ExecutionPolicy::yolo().to_proto();
-        exec_pol.replace(sandbox::ExecutionPolicy::from_proto(&yolo_pb));
-        appr_pol.replace(build_agent_approval_policy(&yolo_pb));
+        live.replace_root(sandbox::ExecutionPolicy::yolo());
 
-        assert!(exec_pol.snapshot().is_yolo());
+        assert!(live.effective().is_yolo());
         assert_eq!(
-            exec_pol.snapshot().sandbox.network.web_fetch_mode,
+            live.effective().sandbox.network.web_fetch_mode,
             sandbox::NetworkMode::Unrestricted
         );
-        assert!(appr_pol
-            .evaluate_batch(&[shell_call])
-            .prompt_indices
-            .is_empty());
+        assert!(live.evaluate_batch(&[shell_call]).prompt_indices.is_empty());
     }
 
     #[test]
@@ -2279,10 +2144,10 @@ mod approval_bridge_tests {
             ..Default::default()
         };
 
-        let eval = evaluate_tool_approval_decision(&call_meta, &decision);
-        assert!(eval.outcome.any_approved());
-        assert_eq!(eval.outcome.per_position, vec![true, false]);
-        assert!(eval.outcome.is_position_approved(0));
-        assert!(!eval.outcome.is_position_approved(1));
+        let outcome = evaluate_tool_approval_decision(&call_meta, &decision);
+        assert!(outcome.any_approved());
+        assert_eq!(outcome.per_position, vec![true, false]);
+        assert!(outcome.is_position_approved(0));
+        assert!(!outcome.is_position_approved(1));
     }
 }

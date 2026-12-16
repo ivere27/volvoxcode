@@ -33,7 +33,7 @@ impl State {
         if let Some(front) = self.turn.tool_approvals.front() {
             front.id.hash(&mut h);
             front.call_count.hash(&mut h);
-            front.shell_allow_prefixes.len().hash(&mut h);
+            front.always_allow.is_some().hash(&mut h);
         }
         (self.layout.inspector.mode as u8).hash(&mut h);
         self.layout.inspector.width_pct.hash(&mut h);

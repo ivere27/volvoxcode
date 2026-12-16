@@ -149,6 +149,17 @@ impl InteractionGate {
     /// Resolves a pending interaction atomically via SQLite CAS.
     /// Concurrent responders receive `ErrorCode::Conflict`.
     pub fn respond(&self, req: pb::RespondInteractionRequest) -> Result<pb::Interaction> {
+        self.respond_with(req, |_| {})
+    }
+
+    /// Resolves a pending interaction atomically via SQLite CAS, invoking `on_before_wake`
+    /// AFTER CAS succeeds and BEFORE publishing `InteractionResolved` or waking suspended
+    /// agent workers (so policy updates/grants are guaranteed visible on wake).
+    pub fn respond_with(
+        &self,
+        req: pb::RespondInteractionRequest,
+        on_before_wake: impl FnOnce(&pb::Interaction),
+    ) -> Result<pb::Interaction> {
         let decision = match req.decision {
             Some(pb::respond_interaction_request::Decision::ToolApproval(d)) => {
                 pb::interaction_resolution::Decision::ToolApproval(d)
@@ -173,6 +184,9 @@ impl InteractionGate {
         let resolved = self
             .store
             .resolve_interaction_cas(&req.interaction_id, resolution)?;
+
+        // Run caller hook (e.g. persist & apply live policy grant) BEFORE waking workers.
+        on_before_wake(&resolved);
 
         // Append durable InteractionItem to the session timeline
         if let Ok(item) = self.store.append_timeline_item(pb::TimelineItem {

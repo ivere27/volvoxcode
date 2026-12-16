@@ -43,7 +43,7 @@ impl State {
             .turn
             .tool_approvals
             .front()
-            .is_some_and(|a| !a.shell_allow_prefixes.is_empty())
+            .is_some_and(|a| a.always_allow.is_some())
         {
             return false;
         }
@@ -53,7 +53,7 @@ impl State {
     fn respond_tool_approval_inner(
         &mut self,
         approved: bool,
-        always_allow_shell: bool,
+        use_always_allow: bool,
         sink: &mut dyn EffectSink,
     ) -> bool {
         if self.turn.active.is_none() {
@@ -63,63 +63,74 @@ impl State {
         let Some(approval) = self.turn.tool_approvals.pop_front() else {
             return false;
         };
-        let remember_shell_allow = if approved && always_allow_shell {
-            let prefixes = approval.shell_allow_prefixes;
-            let mut added = Vec::new();
-            for prefix in &prefixes {
-                if !self
-                    .session
-                    .options
-                    .policy
-                    .approval
-                    .shell_rules
-                    .allow
-                    .iter()
-                    .any(|existing| existing == prefix)
-                {
-                    self.session
-                        .options
-                        .policy
-                        .approval
-                        .shell_rules
-                        .allow
-                        .push(prefix.clone());
-                    added.push(prefix.clone());
-                }
-            }
-            if !added.is_empty() {
-                if let Some(data) = &self.session.preferences {
-                    if let Err(e) = data
-                        .set_shell_rules(self.session.options.policy.approval.shell_rules.clone())
-                    {
-                        self.log_error(&format!("Shell allow rule could not be saved: {e}"));
+        let (action, grant) = if !approved {
+            (pb::ApprovalAction::Deny as i32, None)
+        } else if use_always_allow {
+            if let Some(hint) = approval.always_allow.as_ref() {
+                let grant = crate::agent::grant_from_always_allow_hint(hint);
+                match pb::AlwaysAllowKind::try_from(hint.kind) {
+                    Ok(pb::AlwaysAllowKind::ShellPrefix) => {
+                        let mut added = Vec::new();
+                        for prefix in &hint.targets {
+                            if !self
+                                .session
+                                .options
+                                .policy
+                                .approval
+                                .shell_rules
+                                .allow
+                                .iter()
+                                .any(|existing| existing == prefix)
+                            {
+                                self.session
+                                    .options
+                                    .policy
+                                    .approval
+                                    .shell_rules
+                                    .allow
+                                    .push(prefix.clone());
+                                added.push(prefix.clone());
+                            }
+                        }
+                        if !added.is_empty() {
+                            if let Some(data) = &self.session.preferences {
+                                if let Err(e) = data.set_shell_rules(
+                                    self.session.options.policy.approval.shell_rules.clone(),
+                                ) {
+                                    self.log_error(&format!(
+                                        "Shell allow rule could not be saved: {e}"
+                                    ));
+                                }
+                            }
+                            let joined = added.join(", ");
+                            if approval.call_count > 1 {
+                                self.log(&format!(
+                                    "Always allowed shell: {joined} (approved batch of {} tools).",
+                                    approval.call_count
+                                ));
+                            } else {
+                                self.log(&format!("Always allowed shell: {joined}."));
+                            }
+                        }
                     }
+                    Ok(pb::AlwaysAllowKind::PackSession) | Ok(pb::AlwaysAllowKind::ToolSession) => {
+                        self.log(&format!("Session auto-approved: {}.", hint.label));
+                    }
+                    _ => {}
                 }
-                for queued in &mut self.turn.tool_approvals {
-                    queued
-                        .shell_allow_prefixes
-                        .retain(|p| !added.iter().any(|a| a == p));
-                }
-                let joined = added.join(", ");
-                if approval.call_count > 1 {
-                    self.log(&format!(
-                        "Always allowed shell: {joined} (approved batch of {} tools once).",
-                        approval.call_count
-                    ));
-                } else {
-                    self.log(&format!("Always allowed shell: {joined}."));
-                }
+                (pb::ApprovalAction::AllowSession as i32, grant)
+            } else {
+                (pb::ApprovalAction::AllowOnce as i32, None)
             }
-            prefixes
         } else {
-            Vec::new()
+            (pb::ApprovalAction::AllowOnce as i32, None)
         };
         self.turn.answered_approvals.insert(approval.id.clone());
         self.tool_blocks
             .on_approval_resolved(&approval.id, approved);
         self.activity = if let Some(next) = self.turn.tool_approvals.front() {
             Activity::AwaitingApproval {
-                has_always: !next.shell_allow_prefixes.is_empty(),
+                has_always: next.always_allow.is_some(),
             }
         } else if approved {
             Activity::Working
@@ -140,12 +151,8 @@ impl State {
                     }),
                     decision: Some(pb::respond_interaction_request::Decision::ToolApproval(
                         pb::ToolApprovalDecision {
-                            action: if approved {
-                                pb::ApprovalAction::AllowOnce as i32
-                            } else {
-                                pb::ApprovalAction::Deny as i32
-                            },
-                            remember_shell_allow,
+                            action,
+                            grant,
                             ..Default::default()
                         },
                     )),
@@ -321,8 +328,31 @@ impl State {
             }
             pb::session_event::Payload::ToolFinished(t) => self.handle_tool_finished(t),
             pb::session_event::Payload::SubagentStatus(s) => self.handle_subagent_status(s),
-            pb::session_event::Payload::SessionUpdated(_)
-            | pb::session_event::Payload::GapNotice(_) => {}
+            pb::session_event::Payload::SessionUpdated(session) => {
+                let is_active_session = self.session.conversation_id.as_deref()
+                    == Some(session.id.as_str())
+                    || self.turn.active.as_deref() == Some(session.id.as_str());
+                // Skip applying remote SessionUpdated while a local SyncSessionPolicy RPC is
+                // in-flight so stale server echoes cannot overwrite newer local policy edits.
+                // Also ignore `policy_override == None` because status-only SessionUpdated events
+                // (e.g. WaitingInteraction -> Running) carry `None` when inheriting workspace policy.
+                if is_active_session
+                    && self.session.options.agent
+                    && self.session.pending_policy_syncs == 0
+                {
+                    if let Some(pol_pb) = session.policy_override.as_ref() {
+                        let next_pol = crate::agent::sandbox::ExecutionPolicy::from_proto(pol_pb);
+                        self.session.options.no_shell =
+                            !next_pol.has_pack(crate::core::model::PACK_SHELL);
+                        self.session.options.yolo = next_pol.is_yolo();
+                        if !next_pol.is_yolo() {
+                            self.session.yolo_toggle_armed = false;
+                        }
+                        self.session.options.policy = next_pol;
+                    }
+                }
+            }
+            pb::session_event::Payload::GapNotice(_) => {}
         }
     }
 
@@ -554,17 +584,13 @@ impl State {
                         })
                     })
                     .collect();
-                let shell_allow_prefixes =
-                    crate::agent::sandbox::shell_parse::extract_rememberable_shell_prefixes_from_json(
-                        &calls,
-                        &self.session.options.policy.approval.shell_rules,
-                    );
+                let always_allow = p.always_allow;
                 self.turn.tool_approvals.push_back(PendingToolApproval {
                     id: approval_id.clone(),
                     step,
                     source: source.clone(),
                     call_count: calls.len(),
-                    shell_allow_prefixes,
+                    always_allow,
                 });
                 self.tool_blocks.on_approval_requested(
                     approval_id,
@@ -580,7 +606,7 @@ impl State {
                         .turn
                         .tool_approvals
                         .front()
-                        .is_some_and(|a| !a.shell_allow_prefixes.is_empty()),
+                        .is_some_and(|a| a.always_allow.is_some()),
                 };
                 if self.debug.level >= 1 {
                     self.log_debug(
@@ -594,13 +620,23 @@ impl State {
     }
 
     fn handle_interaction_resolved(&mut self, ix: pb::Interaction) {
-        let approved = match ix.resolution.and_then(|r| r.decision) {
-            Some(pb::interaction_resolution::Decision::ToolApproval(d)) => matches!(
-                pb::ApprovalAction::try_from(d.action),
+        let resolved_by_policy = ix
+            .resolution
+            .as_ref()
+            .and_then(|r| r.resolved_by.as_ref())
+            .is_some_and(|origin| origin.channel_id == "system:policy");
+        let is_allow = |act: i32| {
+            matches!(
+                pb::ApprovalAction::try_from(act),
                 Ok(pb::ApprovalAction::AllowOnce)
                     | Ok(pb::ApprovalAction::AllowSession)
                     | Ok(pb::ApprovalAction::AllowWorkspace)
-            ),
+            )
+        };
+        let approved = match ix.resolution.and_then(|r| r.decision) {
+            Some(pb::interaction_resolution::Decision::ToolApproval(d)) => {
+                is_allow(d.action) || d.per_call_actions.values().copied().any(is_allow)
+            }
             _ => true,
         };
         if let Some(idx) = self
@@ -612,15 +648,30 @@ impl State {
             self.turn.tool_approvals.remove(idx);
         }
         self.tool_blocks.on_approval_resolved(&ix.id, approved);
-        if !self.turn.answered_approvals.remove(&ix.id)
-            && self.turn.active.is_some()
-            && self.turn.tool_approvals.is_empty()
-        {
-            self.activity = if approved {
-                Activity::Working
+        let was_local = self.turn.answered_approvals.remove(&ix.id);
+        if self.turn.active.is_some() {
+            if let Some(front) = self.turn.tool_approvals.front() {
+                self.activity = Activity::AwaitingApproval {
+                    has_always: front.always_allow.is_some(),
+                };
+            } else if !was_local {
+                self.activity = if approved {
+                    Activity::Working
+                } else {
+                    Activity::Thinking(None)
+                };
+            }
+        }
+        if resolved_by_policy && self.debug.level >= 1 {
+            let verdict = if approved {
+                "auto-approved"
             } else {
-                Activity::Thinking(None)
+                "auto-denied"
             };
+            self.log_debug(
+                "approval",
+                &format!("pending prompt {} {verdict} by live policy update", ix.id),
+            );
         }
     }
 

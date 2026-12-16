@@ -287,9 +287,7 @@ fn workspace_escape_is_blocked_lexically_and_via_symlink() {
         assert!(h.ctx.resolve_workspace_path("link/new.txt").is_err());
         h.call_err("read_file", json!({"path": "link/secret.txt"}));
 
-        h.ctx
-            .execution_policy
-            .replace(ExecutionPolicy::default_coding());
+        h.ctx.policy.replace_root(ExecutionPolicy::default_coding());
         h.call_err(
             "write_file",
             json!({"path": "link/pwn.txt", "content": "x"}),

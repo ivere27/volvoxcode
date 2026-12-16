@@ -124,14 +124,15 @@ pub fn format_interaction_prompt(ix: &pb::Interaction) -> (String, Vec<(String, 
             for call in &p.calls {
                 lines.push(format!("• {}", call.summary));
             }
-            let buttons = vec![
-                (format!("ix:{}:allow_once", ix.id), "Allow Once".into()),
-                (
-                    format!("ix:{}:allow_session", ix.id),
-                    "Allow Session".into(),
-                ),
-                (format!("ix:{}:deny", ix.id), "Deny".into()),
-            ];
+            let mut buttons = vec![(format!("ix:{}:allow_once", ix.id), "Allow Once".into())];
+            if let Some(hint) = &p.always_allow {
+                let label = match pb::AlwaysAllowKind::try_from(hint.kind) {
+                    Ok(pb::AlwaysAllowKind::ShellPrefix) => format!("Always: {}", hint.label),
+                    _ => format!("Session: {}", hint.label),
+                };
+                buttons.push((format!("ix:{}:allow_session", ix.id), label));
+            }
+            buttons.push((format!("ix:{}:deny", ix.id), "Deny".into()));
             (lines.join("\n"), buttons)
         }
         Some(pb::interaction::Prompt::UserQuestion(q)) => {

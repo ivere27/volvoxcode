@@ -109,6 +109,7 @@ fn test_execution_policy() -> crate::agent::sandbox::ExecutionPolicy {
     let mut policy = crate::agent::sandbox::ExecutionPolicy::default_coding();
     policy.sandbox.fallback =
         crate::agent::sandbox::SandboxFallbackPolicy::AllowUnsandboxedWithWarning;
+    policy.approval.auto_approve_packs = policy.capabilities.enabled_packs.clone();
     policy
 }
 
@@ -118,7 +119,7 @@ fn cfg(ws: &Path) -> AgentConfig {
         max_steps: 6,
         step_retries: 1,
         prompts_dir: Some(ws.join(".test-no-prompts")),
-        execution_policy: crate::agent::sandbox::SharedExecutionPolicy::new(test_execution_policy()),
+        policy: LivePolicy::new(test_execution_policy()),
         ..Default::default()
     }
 }
@@ -329,14 +330,18 @@ fn shell_tools_hidden_when_disabled() {
         tool_block("run_shell", json!({"command": "echo hi"})),
         "ok".into(),
     ]);
-    let mut c = cfg(&ws);
-    c.allow_shell = false;
+    let c = cfg(&ws);
+    c.policy
+        .mutate_root(|p| p.set_pack(crate::core::model::PACK_SHELL, false));
     let mut agent = CodingAgent::new(mock, c);
     let res = agent.run("x", &RunControl::default()).unwrap();
     let p = prompts.lock().unwrap();
     assert!(!p[0].contains("start_process") && !p[0].contains("- run_shell"));
     assert!(!res.steps[0].observations[0].ok);
-    assert!(res.steps[0].observations[0].output.contains("unknown tool"));
+    assert!(
+        res.steps[0].observations[0].output.contains("unknown tool")
+            || res.steps[0].observations[0].output.contains("disabled")
+    );
     let _ = fs::remove_dir_all(&ws);
 }
 
@@ -420,8 +425,8 @@ fn timeout_survives_shell_exit_with_descendant_holding_pipes() {
     ctx.shell_timeout = Duration::from_millis(150);
     // Test CapturedProcess's pipe-holder timeout directly (under Linux `bwrap --unshare-pid`,
     // PID 1 exit immediately reaps `sleep 30 &` so no orphan survives to hold pipes).
-    ctx.execution_policy
-        .replace(crate::agent::sandbox::ExecutionPolicy::yolo());
+    ctx.policy
+        .replace_root(crate::agent::sandbox::ExecutionPolicy::yolo());
     let registry = ToolRegistry::coding_defaults();
     let start = std::time::Instant::now();
     let result = registry.execute_call(&call("run_shell", json!({"command":"sleep 30 &"})), &ctx);
@@ -581,9 +586,12 @@ fn web_tools_browser_runtime_integrates_with_agent_and_progressive_browser_contr
         "Done".into(),
     ]);
     let agent_cfg = cfg(&ws);
-    agent_cfg
-        .execution_policy
-        .grant_network_domains(&["spa.example".to_string()]);
+    agent_cfg.policy.mutate_root(|p| {
+        p.sandbox
+            .network
+            .allow_domains
+            .push("spa.example".to_string());
+    });
     let browser = Arc::new(
         crate::tools::testing::MockBrowserRuntime::new()
             .on_fetch(move |req, _cancel| {
@@ -908,8 +916,10 @@ fn ask_all_prompts_entire_tool_batch_once_and_runs_all_on_approve() {
         ),
         "both written".into(),
     ]);
-    let mut c = cfg(&ws);
-    c.approval_policy = ToolApprovalPolicy::ask_all().into();
+    let c = cfg(&ws);
+    c.policy.mutate_root(|p| {
+        p.approval.auto_approve_packs.clear();
+    });
     let mut agent = CodingAgent::new(mock, c);
 
     let gate = ToolApprovalGate::default();
@@ -928,7 +938,6 @@ fn ask_all_prompts_entire_tool_batch_once_and_runs_all_on_approve() {
         idle_triggered: None,
         inbox: SteerInbox::default(),
         approvals: gate,
-        approval_policy: SharedApprovalPolicy::default(),
         events: EventSink::new(move |ev| {
             if let AgentEvent::ToolApprovalRequested { id, .. } = &ev {
                 let _ = req_tx.send(id.clone());
@@ -999,8 +1008,10 @@ fn ask_all_skips_entire_batch_on_reject_and_returns_rejection_feedback() {
         ),
         "stopped safely".into(),
     ]);
-    let mut c = cfg(&ws);
-    c.approval_policy = ToolApprovalPolicy::ask_all().into();
+    let c = cfg(&ws);
+    c.policy.mutate_root(|p| {
+        p.approval.auto_approve_packs.clear();
+    });
     let mut agent = CodingAgent::new(mock, c);
 
     let gate = ToolApprovalGate::default();
@@ -1020,7 +1031,6 @@ fn ask_all_skips_entire_batch_on_reject_and_returns_rejection_feedback() {
         idle_triggered: None,
         inbox: SteerInbox::default(),
         approvals: gate,
-        approval_policy: SharedApprovalPolicy::default(),
         events: EventSink::new(move |ev| {
             if let AgentEvent::ToolApprovalRequested { id, .. } = &ev {
                 let _ = req_tx.send(id.clone());
@@ -1062,8 +1072,10 @@ fn approval_wait_cancels_cleanly_when_cancel_token_fires() {
         tool_block("write_file", json!({"path": "c.txt", "content": "x"})),
         "never".into(),
     ]);
-    let mut c = cfg(&ws);
-    c.approval_policy = ToolApprovalPolicy::ask_all().into();
+    let c = cfg(&ws);
+    c.policy.mutate_root(|p| {
+        p.approval.auto_approve_packs.clear();
+    });
     let mut agent = CodingAgent::new(mock, c);
 
     let cancel = CancelToken::new();
@@ -1078,7 +1090,6 @@ fn approval_wait_cancels_cleanly_when_cancel_token_fires() {
         idle_triggered: None,
         inbox: SteerInbox::default(),
         approvals: gate,
-        approval_policy: SharedApprovalPolicy::default(),
         events: EventSink::new(move |ev| {
             if matches!(ev, AgentEvent::ToolApprovalRequested { .. }) {
                 cancel_trigger.cancel();
@@ -1117,38 +1128,21 @@ fn structured_permission_rules_prompt_only_for_unapproved_calls_in_mixed_batch()
         ),
         "done after mixed policy".into(),
     ]);
-    let mut c = cfg(&ws);
-    c.approval_policy = ToolApprovalPolicy {
-        default_decision: PermissionDecision::Ask,
-        rules: vec![
-            ToolPermissionRule {
-                tool: "read_file".into(),
-                matcher: ToolArgMatcher::PathPrefix {
-                    prefix: "src/".into(),
-                },
-                decision: PermissionDecision::Allow,
-            },
-            ToolPermissionRule {
-                tool: "run_shell".into(),
-                matcher: ToolArgMatcher::CommandPrefix {
-                    prefix: "rm ".into(),
-                },
-                decision: PermissionDecision::Deny {
-                    reason: "destructive command blocked by policy".into(),
-                },
-            },
-            ToolPermissionRule {
-                tool: "run_shell".into(),
-                matcher: ToolArgMatcher::CommandPrefix {
-                    prefix: "echo ".into(),
-                },
-                decision: PermissionDecision::Allow,
-            },
-        ],
-        bypass_all: false,
-        shell_rules: crate::agent::sandbox::ShellCommandRules::default(),
-    }
-    .into();
+    let c = cfg(&ws);
+    c.policy.mutate_root(|p| {
+        p.approval.auto_approve_packs = vec![crate::core::model::PACK_FS_READ.into()];
+        let allow_echo = if cfg!(windows) {
+            "echo safe-ok"
+        } else {
+            "echo"
+        };
+        p.approval.shell_rules = crate::agent::sandbox::ShellCommandRules {
+            deny: vec!["rm".into()],
+            ask: vec![],
+            allow: vec![allow_echo.into()],
+            unsandboxed_allow: vec![],
+        };
+    });
     let mut agent = CodingAgent::new(mock, c);
 
     let gate = ToolApprovalGate::default();
@@ -1163,7 +1157,6 @@ fn structured_permission_rules_prompt_only_for_unapproved_calls_in_mixed_batch()
         idle_triggered: None,
         inbox: SteerInbox::default(),
         approvals: gate,
-        approval_policy: SharedApprovalPolicy::default(),
         events: EventSink::new(move |ev| match ev {
             AgentEvent::ToolApprovalRequested { id, calls, .. } => {
                 *prompted_ref.lock().unwrap() = calls.iter().map(|c| c.tool.clone()).collect();
@@ -1190,61 +1183,37 @@ fn structured_permission_rules_prompt_only_for_unapproved_calls_in_mixed_batch()
     let step1_prompt = &prompts.lock().unwrap()[1];
     assert!(step1_prompt.contains("hello-src"));
     assert!(step1_prompt.contains("safe-ok"));
-    assert!(step1_prompt.contains("destructive command blocked by policy"));
+    assert!(step1_prompt.contains("matched shell deny rule"));
     assert!(step1_prompt.contains("Tool execution rejected by user."));
     let _ = fs::remove_dir_all(&ws);
 }
 
 #[test]
 fn permission_matchers_block_path_traversal_prefix_boundary_and_shell_chaining() {
-    let policy = ToolApprovalPolicy {
-        default_decision: PermissionDecision::Ask,
-        bypass_all: false,
-        shell_rules: crate::agent::sandbox::ShellCommandRules::default(),
-        rules: vec![
-            ToolPermissionRule {
-                tool: "read_file".into(),
-                matcher: ToolArgMatcher::PathPrefix {
-                    prefix: "src".into(),
-                },
-                decision: PermissionDecision::Allow,
-            },
-            ToolPermissionRule {
-                tool: "run_shell".into(),
-                matcher: ToolArgMatcher::CommandPrefix {
-                    prefix: "rm ".into(),
-                },
-                decision: PermissionDecision::Deny {
-                    reason: "blocked".into(),
-                },
-            },
-            ToolPermissionRule {
-                tool: "run_shell".into(),
-                matcher: ToolArgMatcher::CommandPrefix {
-                    prefix: "echo".into(),
-                },
-                decision: PermissionDecision::Allow,
-            },
-        ],
+    let mut exec = crate::agent::sandbox::ExecutionPolicy::default_coding();
+    exec.approval.shell_rules = crate::agent::sandbox::ShellCommandRules {
+        deny: vec!["rm".into()],
+        ask: vec![],
+        allow: vec!["echo".into()],
+        unsandboxed_allow: vec![],
     };
+    let policy = LivePolicy::new(exec);
 
-    assert_eq!(
-        policy.evaluate_call(&call("read_file", json!({"path": "./src/lib.rs"}))),
-        PermissionDecision::Allow
-    );
-    assert_eq!(
-        policy.evaluate_call(&call("read_file", json!({"path": "src/../.env"}))),
-        PermissionDecision::Ask
-    );
-    assert_eq!(
-        policy.evaluate_call(&call("read_file", json!({"path": "src_secrets/key.txt"}))),
-        PermissionDecision::Ask
-    );
-
-    assert_eq!(
-        policy.evaluate_call(&call("run_shell", json!({"command": "echo hello"}))),
-        PermissionDecision::Allow
-    );
+    if cfg!(windows) {
+        assert_eq!(
+            policy.evaluate_call(&call("run_shell", json!({"command": "echo"}))),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            policy.evaluate_call(&call("run_shell", json!({"command": "echo hello"}))),
+            PermissionDecision::Ask
+        );
+    } else {
+        assert_eq!(
+            policy.evaluate_call(&call("run_shell", json!({"command": "echo hello"}))),
+            PermissionDecision::Allow
+        );
+    }
     assert_eq!(
         policy.evaluate_call(&call("run_shell", json!({"command": "echo_evil"}))),
         PermissionDecision::Ask
@@ -1314,7 +1283,6 @@ fn shell_tool_streams_output_chunks_with_coalescing_and_64kib_cap() {
         idle_triggered: None,
         inbox: SteerInbox::default(),
         approvals: ToolApprovalGate::default(),
-        approval_policy: SharedApprovalPolicy::default(),
         events: EventSink::new(move |ev| {
             if let AgentEvent::ToolOutputChunk {
                 step,
@@ -1376,18 +1344,10 @@ fn partial_approval_batch_emits_exact_original_call_indices() {
         ),
         "finished".into(),
     ]);
-    let mut c = cfg(&ws);
-    c.approval_policy = ToolApprovalPolicy {
-        default_decision: PermissionDecision::Ask,
-        rules: vec![ToolPermissionRule {
-            tool: "read_file".into(),
-            matcher: ToolArgMatcher::Any,
-            decision: PermissionDecision::Allow,
-        }],
-        bypass_all: false,
-        shell_rules: crate::agent::sandbox::ShellCommandRules::default(),
-    }
-    .into();
+    let c = cfg(&ws);
+    c.policy.mutate_root(|p| {
+        p.approval.auto_approve_packs = vec![crate::core::model::PACK_FS_READ.into()];
+    });
     let mut agent = CodingAgent::new(mock, c);
     let gate = ToolApprovalGate::default();
     let gate_ref = gate.clone();
@@ -1399,7 +1359,6 @@ fn partial_approval_batch_emits_exact_original_call_indices() {
         idle_triggered: None,
         inbox: SteerInbox::default(),
         approvals: gate,
-        approval_policy: SharedApprovalPolicy::default(),
         events: EventSink::new(move |ev| {
             if let AgentEvent::ToolApprovalRequested {
                 id, call_indices, ..
@@ -1446,21 +1405,22 @@ fn shell_rules_mixed_batch_and_runtime_remember_allow_applies_immediately() {
         "all done".into(),
     ]);
     let mut exec_policy = crate::agent::sandbox::ExecutionPolicy::strict();
+    exec_policy.sandbox.fallback =
+        crate::agent::sandbox::SandboxFallbackPolicy::AllowUnsandboxedWithWarning;
     exec_policy.approval.shell_rules = crate::agent::sandbox::ShellCommandRules {
         deny: vec!["git push".into()],
         ask: vec![],
         allow: vec!["pwd".into(), "ls".into()],
         unsandboxed_allow: vec![],
     };
-    let shared_policy =
-        SharedApprovalPolicy::new(ToolApprovalPolicy::from_execution_policy(&exec_policy));
+    let live_policy = LivePolicy::new(exec_policy);
     let mut c = cfg(&ws);
-    c.approval_policy = shared_policy.clone();
+    c.policy = live_policy.clone();
     let mut agent = CodingAgent::new(mock, c);
 
     let gate = ToolApprovalGate::default();
     let gate_ref = gate.clone();
-    let policy_ref = shared_policy.clone();
+    let policy_ref = live_policy.clone();
     let prompt_batches = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
     let prompt_batches_ref = Arc::clone(&prompt_batches);
     let control = RunControl {
@@ -1469,7 +1429,6 @@ fn shell_rules_mixed_batch_and_runtime_remember_allow_applies_immediately() {
         idle_triggered: None,
         inbox: SteerInbox::default(),
         approvals: gate,
-        approval_policy: shared_policy,
         events: EventSink::new(move |ev| {
             if let AgentEvent::ToolApprovalRequested { id, calls, .. } = ev {
                 let names: Vec<String> = calls
@@ -1483,7 +1442,9 @@ fn shell_rules_mixed_batch_and_runtime_remember_allow_applies_immediately() {
                     } else {
                         "echo"
                     };
-                    policy_ref.remember_shell_allow(&[rule.to_owned()]);
+                    policy_ref.mutate_root(|p| {
+                        p.approval.shell_rules.allow.push(rule.to_owned());
+                    });
                 }));
             }
         }),
@@ -1499,7 +1460,10 @@ fn shell_rules_mixed_batch_and_runtime_remember_allow_applies_immediately() {
     assert_eq!(batches[0], vec!["run_shell:echo step-one".to_owned()]);
     let step1_obs = &prompts.lock().unwrap()[1];
     assert!(step1_obs.contains("matched shell deny rule: git push"));
-    assert!(step1_obs.contains("step-one"));
+    assert!(
+        step1_obs.contains("step-one"),
+        "expected step-one in step1_obs, got:\n{step1_obs}"
+    );
     let _ = fs::remove_dir_all(&ws);
 }
 
@@ -1515,8 +1479,10 @@ fn omit_system_prompt_sends_only_user_task_and_digest_tracks_changes() {
     let d1 = a1.system_prompt_digest().expect("coding agent has digest");
     assert_eq!(Some(d1.clone()), a2.system_prompt_digest());
 
-    let mut no_shell = cfg(&ws);
-    no_shell.allow_shell = false;
+    let no_shell = cfg(&ws);
+    no_shell
+        .policy
+        .mutate_root(|p| p.set_pack(crate::core::model::PACK_SHELL, false));
     let (m3, _) = MockBackend::replies(vec![]);
     let d_no_shell = CodingAgent::new(m3, no_shell)
         .system_prompt_digest()
@@ -1574,7 +1540,7 @@ fn omit_system_prompt_sends_only_user_task_and_digest_tracks_changes() {
 #[test]
 fn core_subagent_runner_injects_instructions_and_enforces_mode_tools() {
     use crate::agent::prompts::VERIFY_SUBAGENT_INSTRUCTIONS;
-    use crate::agent::sandbox::{ExecutionPolicy, SharedExecutionPolicy};
+    use crate::agent::sandbox::{ExecutionPolicy, LivePolicy};
     use crate::core::event_bus::{GlobalEventBus, SessionEventBus};
     use crate::core::interaction_gate::InteractionGate;
     use crate::core::subagent::CoreSubagentRunner;
@@ -1653,7 +1619,7 @@ fn core_subagent_runner_injects_instructions_and_enforces_mode_tools() {
         session,
         profile: pb::AgentProfile::default(),
         parent_model: None,
-        parent_policy: SharedExecutionPolicy::new(ExecutionPolicy::default_coding()),
+        parent_policy: LivePolicy::new(ExecutionPolicy::default_coding()),
         workspace_root: ws.path.clone(),
         volvoxcode_home: Some(home_dir.clone()),
         session_tmp_dir: None,
@@ -1800,7 +1766,7 @@ fn core_subagent_runner_injects_instructions_and_enforces_mode_tools() {
 
 #[test]
 fn core_subagent_runner_routes_by_mode_prevents_model_leak_and_falls_back() {
-    use crate::agent::sandbox::{ExecutionPolicy, SharedExecutionPolicy};
+    use crate::agent::sandbox::{ExecutionPolicy, LivePolicy};
     use crate::core::event_bus::{GlobalEventBus, SessionEventBus};
     use crate::core::interaction_gate::InteractionGate;
     use crate::core::orchestrator::RunBackendSpec;
@@ -1939,7 +1905,7 @@ fn core_subagent_runner_routes_by_mode_prevents_model_leak_and_falls_back() {
         session,
         profile: pb::AgentProfile::default(),
         parent_model: Some(parent_model.clone()),
-        parent_policy: SharedExecutionPolicy::new(ExecutionPolicy::default_coding()),
+        parent_policy: LivePolicy::new(ExecutionPolicy::default_coding()),
         workspace_root: ws.clone(),
         volvoxcode_home: Some(home_dir),
         session_tmp_dir: None,
@@ -2132,7 +2098,7 @@ fn core_subagent_runner_routes_by_mode_prevents_model_leak_and_falls_back() {
 #[test]
 fn subagent_grace_synthesis_turn_and_write_scope_jail_enforced() {
     use crate::agent::sandbox::{
-        ExecutionPolicy, PathAccessMode, PathAccessVerdict, SharedExecutionPolicy, WorkspaceJail,
+        ExecutionPolicy, LivePolicy, PathAccessMode, PathAccessVerdict, WorkspaceJail,
     };
     use crate::core::event_bus::{GlobalEventBus, SessionEventBus};
     use crate::core::interaction_gate::InteractionGate;
@@ -2151,7 +2117,7 @@ fn subagent_grace_synthesis_turn_and_write_scope_jail_enforced() {
     // 1. WorkspaceJail enforces `write_scope` even under --yolo / WorkspaceWrite.
     let jail = WorkspaceJail::new(
         &ws,
-        SharedExecutionPolicy::new(ExecutionPolicy::default_coding()),
+        LivePolicy::new(ExecutionPolicy::default_coding()),
         None,
         None,
     )
@@ -2240,7 +2206,7 @@ fn subagent_grace_synthesis_turn_and_write_scope_jail_enforced() {
         session,
         profile: pb::AgentProfile::default(),
         parent_model: None,
-        parent_policy: SharedExecutionPolicy::new(ExecutionPolicy::default_coding()),
+        parent_policy: LivePolicy::new(ExecutionPolicy::default_coding()),
         workspace_root: ws.clone(),
         volvoxcode_home: Some(home_dir),
         session_tmp_dir: None,
@@ -2452,7 +2418,7 @@ fn subagent_grace_synthesis_turn_and_write_scope_jail_enforced() {
         std::os::unix::fs::symlink(ws.join("frontend"), ws.join("fe_link")).unwrap();
         let sym_jail = WorkspaceJail::new(
             &ws,
-            SharedExecutionPolicy::new(ExecutionPolicy::default_coding()),
+            LivePolicy::new(ExecutionPolicy::default_coding()),
             None,
             None,
         )
@@ -2474,7 +2440,7 @@ fn subagent_grace_synthesis_turn_and_write_scope_jail_enforced() {
         std::os::unix::fs::symlink(ws.join(".git"), ws.join("git_link")).unwrap();
         let root_link_jail = WorkspaceJail::new(
             &ws,
-            SharedExecutionPolicy::new(ExecutionPolicy::default_coding()),
+            LivePolicy::new(ExecutionPolicy::default_coding()),
             None,
             None,
         )
@@ -2507,7 +2473,7 @@ fn subagent_grace_synthesis_turn_and_write_scope_jail_enforced() {
 
 #[test]
 fn subagent_review_fixes_grace_native_tools_thinking_git_subdir_and_err_cache() {
-    use crate::agent::sandbox::{ExecutionPolicy, SharedExecutionPolicy};
+    use crate::agent::sandbox::{ExecutionPolicy, LivePolicy};
     use crate::core::event_bus::{GlobalEventBus, SessionEventBus};
     use crate::core::interaction_gate::InteractionGate;
     use crate::core::orchestrator::RunBackendSpec;
@@ -2774,7 +2740,7 @@ fn subagent_review_fixes_grace_native_tools_thinking_git_subdir_and_err_cache() 
         session,
         profile: pb::AgentProfile::default(),
         parent_model: None,
-        parent_policy: SharedExecutionPolicy::new(ExecutionPolicy::default_coding()),
+        parent_policy: LivePolicy::new(ExecutionPolicy::default_coding()),
         workspace_root: ws.clone(),
         volvoxcode_home: Some(home_dir),
         session_tmp_dir: None,
@@ -2811,7 +2777,7 @@ fn subagent_review_fixes_grace_native_tools_thinking_git_subdir_and_err_cache() 
 
 #[test]
 fn subagent_wall_clock_timeout_returns_partial_findings_without_cancelling_parent() {
-    use crate::agent::sandbox::{ExecutionPolicy, SharedExecutionPolicy};
+    use crate::agent::sandbox::{ExecutionPolicy, LivePolicy};
     use crate::core::event_bus::{GlobalEventBus, SessionEventBus};
     use crate::core::interaction_gate::InteractionGate;
     use crate::core::orchestrator::RunBackendSpec;
@@ -2904,7 +2870,7 @@ fn subagent_wall_clock_timeout_returns_partial_findings_without_cancelling_paren
         session,
         profile: pb::AgentProfile::default(),
         parent_model: None,
-        parent_policy: SharedExecutionPolicy::new(ExecutionPolicy::default_coding()),
+        parent_policy: LivePolicy::new(ExecutionPolicy::default_coding()),
         workspace_root: ws.clone(),
         volvoxcode_home: Some(home_dir),
         session_tmp_dir: None,
@@ -3097,7 +3063,7 @@ fn stuck_detector_stops_on_repeated_calls_and_consecutive_errors_with_grace_synt
 
 #[test]
 fn idle_timeout_runs_grace_synthesis_and_falls_back_to_observations() {
-    use crate::agent::sandbox::{ExecutionPolicy, SharedExecutionPolicy};
+    use crate::agent::sandbox::{ExecutionPolicy, LivePolicy};
     use crate::core::event_bus::{GlobalEventBus, SessionEventBus};
     use crate::core::interaction_gate::InteractionGate;
     use crate::core::orchestrator::RunBackendSpec;
@@ -3201,7 +3167,7 @@ fn idle_timeout_runs_grace_synthesis_and_falls_back_to_observations() {
         session: session.clone(),
         profile: pb::AgentProfile::default(),
         parent_model: None,
-        parent_policy: SharedExecutionPolicy::new(ExecutionPolicy::default_coding()),
+        parent_policy: LivePolicy::new(ExecutionPolicy::default_coding()),
         workspace_root: ws.clone(),
         volvoxcode_home: Some(home_dir.clone()),
         session_tmp_dir: None,
@@ -3271,7 +3237,7 @@ fn idle_timeout_runs_grace_synthesis_and_falls_back_to_observations() {
 
 #[test]
 fn resume_agent_preserves_state_enforces_mode_scope_concurrency_session_and_retention() {
-    use crate::agent::sandbox::{ExecutionPolicy, SharedExecutionPolicy};
+    use crate::agent::sandbox::{ExecutionPolicy, LivePolicy};
     use crate::core::event_bus::{GlobalEventBus, SessionEventBus};
     use crate::core::interaction_gate::InteractionGate;
     use crate::core::orchestrator::RunBackendSpec;
@@ -3387,7 +3353,7 @@ fn resume_agent_preserves_state_enforces_mode_scope_concurrency_session_and_rete
         session: session_a.clone(),
         profile: pb::AgentProfile::default(),
         parent_model: None,
-        parent_policy: SharedExecutionPolicy::new(ExecutionPolicy::default_coding()),
+        parent_policy: LivePolicy::new(ExecutionPolicy::default_coding()),
         workspace_root: ws.clone(),
         volvoxcode_home: Some(home_dir.clone()),
         session_tmp_dir: None,
@@ -3506,12 +3472,12 @@ fn resume_agent_preserves_state_enforces_mode_scope_concurrency_session_and_rete
 
 #[test]
 fn resume_agent_approval_auto_approves_readonly_and_fail_closes_mutating_or_unknown() {
-    use crate::agent::approval::{PermissionDecision, SharedApprovalPolicy, ToolApprovalPolicy};
+    use crate::agent::approval::{LivePolicy, PermissionDecision};
     use crate::agent::sandbox::ExecutionPolicy;
     use crate::tools::SubagentMode;
 
     let policy = ExecutionPolicy::default_coding();
-    let shared = SharedApprovalPolicy::new(ToolApprovalPolicy::from_execution_policy(&policy));
+    let shared = LivePolicy::new(policy);
     shared.set_subagent_lookup(Some(Arc::new(|id: &str| match id {
         "sub_explore" => Some(SubagentMode::Explore),
         "sub_review" => Some(SubagentMode::Review),
@@ -3772,7 +3738,7 @@ fn activity_watchdog_generating_and_step_reset_and_live_stream_survival() {
 
 #[test]
 fn subagent_watchdog_survives_past_idle_timeout_when_stream_alive_and_thoughts_arrive() {
-    use crate::agent::sandbox::{ExecutionPolicy, SharedExecutionPolicy};
+    use crate::agent::sandbox::{ExecutionPolicy, LivePolicy};
     use crate::agent::CancelToken;
     use crate::core::event_bus::{GlobalEventBus, SessionEventBus};
     use crate::core::interaction_gate::InteractionGate;
@@ -3881,7 +3847,7 @@ fn subagent_watchdog_survives_past_idle_timeout_when_stream_alive_and_thoughts_a
         session,
         profile: pb::AgentProfile::default(),
         parent_model: None,
-        parent_policy: SharedExecutionPolicy::new(ExecutionPolicy::default_coding()),
+        parent_policy: LivePolicy::new(ExecutionPolicy::default_coding()),
         workspace_root: ws.clone(),
         volvoxcode_home: Some(home_dir),
         session_tmp_dir: None,
@@ -4285,10 +4251,10 @@ fn native_selective_approval_by_position_ignores_mismatched_call_ids() {
         }
     }
 
-    let mut config = cfg(&ws);
-    config.approval_policy = SharedApprovalPolicy::new(ToolApprovalPolicy::from_execution_policy(
-        &test_execution_policy(),
-    ));
+    let config = cfg(&ws);
+    config.policy.mutate_root(|p| {
+        p.approval.auto_approve_packs = vec![crate::core::model::PACK_FS_READ.into()];
+    });
     let gate = ToolApprovalGate::default();
     let gate_cb = gate.clone();
     let events = EventSink::new(move |ev| {
@@ -4316,5 +4282,66 @@ fn native_selective_approval_by_position_ignores_mismatched_call_ids() {
     assert_eq!(res.status, AgentStatus::Completed);
     assert_eq!(fs::read_to_string(ws.join("keep.txt")).unwrap(), "APPROVED");
     assert_eq!(fs::read_to_string(ws.join("skip.txt")).unwrap(), "before");
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn post_wait_defense_in_depth_blocks_newly_denied_call_even_when_user_approves() {
+    let ws = temp_ws("post_wait_defense");
+    let (mock, prompts) = MockBackend::replies(vec![
+        format!(
+            "```json\n{}\n```",
+            json!({
+                "tool_calls": [
+                    {"tool": "write_file", "args": {"path": "allowed.txt", "content": "ok"}},
+                    {"tool": "run_shell", "args": {"command": "echo should-not-run"}}
+                ]
+            })
+        ),
+        "done".into(),
+    ]);
+    let c = cfg(&ws);
+    // Both write_file and run_shell prompt for Y/N initially.
+    c.policy.mutate_root(|p| {
+        p.approval.auto_approve_packs = vec![crate::core::model::PACK_FS_READ.into()];
+    });
+    let live_policy = c.policy.clone();
+    let mut agent = CodingAgent::new(mock, c);
+
+    let gate = ToolApprovalGate::default();
+    let gate_cb = gate.clone();
+    let started_tools = Arc::new(Mutex::new(Vec::<String>::new()));
+    let started_ref = Arc::clone(&started_tools);
+    let control = RunControl {
+        approvals: gate,
+        events: EventSink::new(move |ev| match ev {
+            AgentEvent::ToolApprovalRequested { id, .. } => {
+                // Simulate mid-wait tightening (`/permissions -shell`) right before user clicks Y.
+                live_policy.mutate_root(|p| {
+                    p.set_pack(crate::core::model::PACK_SHELL, false);
+                });
+                assert!(gate_cb.resolve(&id, true));
+            }
+            AgentEvent::ToolStarted { tool, .. } => {
+                started_ref.lock().unwrap().push(tool);
+            }
+            _ => {}
+        }),
+        ..RunControl::default()
+    };
+
+    let res = agent.run("Test post-wait defense", &control).unwrap();
+    assert_eq!(res.status, AgentStatus::Completed);
+    // write_file ran, run_shell was NEVER started!
+    assert_eq!(
+        *started_tools.lock().unwrap(),
+        vec!["write_file".to_string()]
+    );
+    assert_eq!(fs::read_to_string(ws.join("allowed.txt")).unwrap(), "ok");
+    assert!(
+        prompts.lock().unwrap()[1].contains("denied by updated policy"),
+        "expected post-wait denial observation, got: {}",
+        prompts.lock().unwrap()[1]
+    );
     let _ = fs::remove_dir_all(&ws);
 }

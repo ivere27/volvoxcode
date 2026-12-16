@@ -351,26 +351,34 @@ pub(super) fn ev_approval(
     source: Option<&str>,
     calls: &[(&str, serde_json::Value)],
 ) -> Update {
+    let proposed: Vec<pb::ProposedToolCall> = calls
+        .iter()
+        .enumerate()
+        .map(|(idx, (tool, args))| pb::ProposedToolCall {
+            call_id: format!("s{step}_c{idx}"),
+            tool_name: (*tool).into(),
+            args_json: args.to_string(),
+            escalation_kind: pb::EscalationKind::ToolExecution as i32,
+            ..Default::default()
+        })
+        .collect();
+    let always_allow = crate::agent::compute_always_allow_hint(
+        &proposed,
+        &crate::agent::sandbox::ShellCommandRules::default(),
+    );
     ev(
         seq,
         pb::session_event::Payload::InteractionRequested(pb::Interaction {
             id: id.into(),
             prompt: Some(pb::interaction::Prompt::ToolApproval(
                 pb::ToolApprovalPrompt {
-                    calls: calls
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, (tool, args))| pb::ProposedToolCall {
-                            call_id: format!("s{step}_c{idx}"),
-                            tool_name: (*tool).into(),
-                            args_json: args.to_string(),
-                            ..Default::default()
-                        })
-                        .collect(),
+                    calls: proposed,
                     source_label: source.map(str::to_owned),
                     parent_call_id: None,
                     subagent_id: None,
                     step: step as u32,
+                    subagent_mode: None,
+                    always_allow,
                 },
             )),
             ..Default::default()

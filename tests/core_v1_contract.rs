@@ -2,7 +2,6 @@
 use futures_util::StreamExt;
 use serde_json::json;
 use std::sync::Arc;
-use tokio::sync::Notify;
 use volvoxcode::{
     agent::{AgentBackend, AgentStepRequest, AgentStepResponse},
     channels::{
@@ -29,7 +28,7 @@ struct MockEchoBackend {
     ask_user_first: bool,
     asked: bool,
     emit_thought: bool,
-    gate: Option<Arc<Notify>>,
+    gate: Option<volvoxcode::agent::CancelToken>,
 }
 
 impl AgentBackend for MockEchoBackend {
@@ -53,7 +52,7 @@ impl AgentBackend for MockEchoBackend {
     ) -> Result<AgentStepResponse, String> {
         if let Some(gate) = &self.gate {
             let rt = tokio::runtime::Handle::current();
-            rt.block_on(gate.notified());
+            rt.block_on(gate.cancelled());
         }
         if self.ask_user_first && !self.asked {
             self.asked = true;
@@ -205,12 +204,13 @@ async fn phase1_store_profiles_notes_idempotency_and_atomic_cas() {
                         escalation_kind: pb::EscalationKind::ToolExecution as i32,
                         target_resource: None,
                         risk_warning: None,
-                        suggested_shell_allow: vec![],
                     }],
                     source_label: None,
                     parent_call_id: None,
                     subagent_id: None,
                     step: 1,
+                    subagent_mode: None,
+                    always_allow: None,
                 },
             )),
             resolution: None,
@@ -1528,8 +1528,9 @@ async fn phase7_per_call_partial_approval_and_policy_persistence() {
                         pb::ApprovalAction::AllowSession as i32,
                     );
                     per_call.insert("call_deny".to_string(), pb::ApprovalAction::Deny as i32);
-                    core.interactions
-                        .respond(pb::RespondInteractionRequest {
+                    core.respond_interaction(
+                        &CallerIdentity::LocalOwner,
+                        pb::RespondInteractionRequest {
                             interaction_id: ix.id,
                             actor: None,
                             decision: Some(
@@ -1541,8 +1542,9 @@ async fn phase7_per_call_partial_approval_and_policy_persistence() {
                                     },
                                 ),
                             ),
-                        })
-                        .unwrap();
+                        },
+                    )
+                    .unwrap();
                     resolved_ix = true;
                 }
                 Some(pb::session_event::Payload::RunChanged(r))
@@ -3017,4 +3019,1054 @@ async fn spawn_agent_explore_with_service_backend_runs_without_tokio_context_pan
         1,
         "one-shot subagent provider session must be closed on drop"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_permission_gateway_remote_guard_pending_reeval_and_mcp_persistence() {
+    use volvoxcode::agent::{
+        compute_always_allow_hint,
+        sandbox::{ExecutionPolicy, LivePolicy},
+        PermissionDecision, PolicyScope, ToolCallRequest,
+    };
+    use volvoxcode::core::model::{PACK_BROWSER, PACK_SHELL};
+    use volvoxcode::tools::SubagentMode;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let store = Store::open(&tmp.path().join("home")).unwrap();
+
+    let factory: BackendFactory = Arc::new(|_spec: &RunBackendSpec| {
+        Ok(Box::new(MockEchoBackend {
+            reply: "ok".into(),
+            ask_user_first: false,
+            asked: false,
+            emit_thought: false,
+            gate: None,
+        }))
+    });
+    let core = VolvoxCore::new(store.clone(), factory);
+
+    let ws = core
+        .create_workspace(
+            &CallerIdentity::LocalOwner,
+            pb::CreateWorkspaceRequest {
+                name: "perm-test".into(),
+                kind: pb::WorkspaceKind::Coding as i32,
+                description: String::new(),
+                root_path: Some(ws_dir.to_string_lossy().into_owned()),
+                default_profile_id: "coding".into(),
+                default_model: None,
+                policy_override: None,
+                instructions: String::new(),
+            },
+        )
+        .unwrap();
+    let session = core
+        .create_session(
+            &CallerIdentity::LocalOwner,
+            pb::CreateSessionRequest {
+                workspace_id: ws.id.clone(),
+                title: Some("perm".into()),
+                profile_id: Some("coding".into()),
+                model: None,
+                isolation: pb::SessionIsolation::SharedDir as i32,
+                policy_override: None,
+                temporary: false,
+            },
+        )
+        .unwrap();
+
+    let run = store
+        .create_run(&session.id, "test", &pb::InputOrigin::default())
+        .unwrap();
+
+    // --- Scenario 6: Remote non-LocalOwner guard on RespondInteraction ---
+    let unsandboxed_call = pb::ProposedToolCall {
+        call_id: "s1_c0".into(),
+        tool_name: "run_shell".into(),
+        args_json: json!({"command": "docker ps", "unsandboxed": true}).to_string(),
+        summary: "run_shell docker ps".into(),
+        escalation_kind: pb::EscalationKind::UnsandboxedCommand as i32,
+        target_resource: None,
+        risk_warning: Some("unsandboxed".into()),
+    };
+    let ix_unsand = store
+        .create_interaction(pb::Interaction {
+            id: "ix_unsand_1".into(),
+            workspace_id: ws.id.clone(),
+            session_id: session.id.clone(),
+            run_id: run.id.clone(),
+            state: pb::InteractionState::Pending as i32,
+            created_at_ms: 1,
+            expires_at_ms: None,
+            prompt: Some(pb::interaction::Prompt::ToolApproval(
+                pb::ToolApprovalPrompt {
+                    calls: vec![unsandboxed_call],
+                    source_label: None,
+                    parent_call_id: None,
+                    subagent_id: None,
+                    step: 1,
+                    subagent_mode: None,
+                    always_allow: None,
+                },
+            )),
+            resolution: None,
+        })
+        .unwrap();
+
+    let remote_caller = CallerIdentity::Principal(pb::Principal {
+        id: "p_remote".into(),
+        label: "remote".into(),
+        kind: pb::PrincipalKind::PairedDevice as i32,
+        scopes: Some(pb::PrincipalScopes {
+            workspace_ids: vec![ws.id.clone()],
+            allow_approvals: true,
+            allow_admin: false,
+            allow_all_workspaces: false,
+        }),
+        ..Default::default()
+    });
+
+    // Remote caller attempting confirm_unsandboxed=true must be rejected BEFORE CAS.
+    let err = core
+        .respond_interaction(
+            &remote_caller,
+            pb::RespondInteractionRequest {
+                interaction_id: ix_unsand.id.clone(),
+                actor: None,
+                decision: Some(pb::respond_interaction_request::Decision::ToolApproval(
+                    pb::ToolApprovalDecision {
+                        action: pb::ApprovalAction::AllowOnce as i32,
+                        confirm_unsandboxed: true,
+                        ..Default::default()
+                    },
+                )),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::PermissionDenied);
+    assert_eq!(
+        store.get_interaction(&ix_unsand.id).unwrap().state,
+        pb::InteractionState::Pending as i32,
+        "failed auth guard must not mutate CAS state"
+    );
+
+    // Remote caller attempting grant.write_paths must also be rejected BEFORE CAS.
+    let edit_call = pb::ProposedToolCall {
+        call_id: "s1_c0".into(),
+        tool_name: "edit_file".into(),
+        args_json: json!({"path": "/etc/hosts"}).to_string(),
+        summary: "edit_file /etc/hosts".into(),
+        escalation_kind: pb::EscalationKind::ExternalWritePath as i32,
+        target_resource: Some("/etc/hosts".into()),
+        risk_warning: None,
+    };
+    let ix_write = store
+        .create_interaction(pb::Interaction {
+            id: "ix_write_1".into(),
+            workspace_id: ws.id.clone(),
+            session_id: session.id.clone(),
+            run_id: run.id.clone(),
+            state: pb::InteractionState::Pending as i32,
+            created_at_ms: 2,
+            expires_at_ms: None,
+            prompt: Some(pb::interaction::Prompt::ToolApproval(
+                pb::ToolApprovalPrompt {
+                    calls: vec![edit_call],
+                    source_label: None,
+                    parent_call_id: None,
+                    subagent_id: None,
+                    step: 1,
+                    subagent_mode: None,
+                    always_allow: None,
+                },
+            )),
+            resolution: None,
+        })
+        .unwrap();
+    let err_write = core
+        .respond_interaction(
+            &remote_caller,
+            pb::RespondInteractionRequest {
+                interaction_id: ix_write.id.clone(),
+                actor: None,
+                decision: Some(pb::respond_interaction_request::Decision::ToolApproval(
+                    pb::ToolApprovalDecision {
+                        action: pb::ApprovalAction::AllowSession as i32,
+                        grant: Some(pb::PolicyGrant {
+                            write_paths: vec!["/etc".into()],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err_write.code, ErrorCode::PermissionDenied);
+    assert_eq!(
+        store.get_interaction(&ix_write.id).unwrap().state,
+        pb::InteractionState::Pending as i32
+    );
+
+    // --- Scenario 7: MCP tool AllowSession persists to auto_approve_tools ---
+    let mut with_mcp = ExecutionPolicy::default_coding();
+    with_mcp.set_pack("mcp:github", true);
+    core.update_session(
+        &CallerIdentity::LocalOwner,
+        pb::UpdateSessionRequest {
+            id: session.id.clone(),
+            policy_override: Some(with_mcp.to_proto()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mcp_call = pb::ProposedToolCall {
+        call_id: "s1_c0".into(),
+        tool_name: "mcp__github__list_issues".into(),
+        args_json: json!({"repo": "volvox/code"}).to_string(),
+        summary: "mcp__github__list_issues".into(),
+        escalation_kind: pb::EscalationKind::ToolExecution as i32,
+        target_resource: None,
+        risk_warning: None,
+    };
+    let mcp_hint = compute_always_allow_hint(std::slice::from_ref(&mcp_call), &Default::default());
+    assert!(mcp_hint.is_some());
+    let ix_mcp = store
+        .create_interaction(pb::Interaction {
+            id: "ix_mcp_1".into(),
+            workspace_id: ws.id.clone(),
+            session_id: session.id.clone(),
+            run_id: run.id.clone(),
+            state: pb::InteractionState::Pending as i32,
+            created_at_ms: 3,
+            expires_at_ms: None,
+            prompt: Some(pb::interaction::Prompt::ToolApproval(
+                pb::ToolApprovalPrompt {
+                    calls: vec![mcp_call],
+                    source_label: None,
+                    parent_call_id: None,
+                    subagent_id: None,
+                    step: 1,
+                    subagent_mode: None,
+                    always_allow: mcp_hint,
+                },
+            )),
+            resolution: None,
+        })
+        .unwrap();
+
+    // Respond with AllowSession and grant=None -> server synthesizes from always_allow!
+    core.respond_interaction(
+        &CallerIdentity::LocalOwner,
+        pb::RespondInteractionRequest {
+            interaction_id: ix_mcp.id.clone(),
+            actor: None,
+            decision: Some(pb::respond_interaction_request::Decision::ToolApproval(
+                pb::ToolApprovalDecision {
+                    action: pb::ApprovalAction::AllowSession as i32,
+                    grant: None,
+                    ..Default::default()
+                },
+            )),
+        },
+    )
+    .unwrap();
+
+    // Reload session from SQLite (next turn!) and verify mcp__github__list_issues is auto-approved.
+    let reloaded_session = store.get_session(&session.id).unwrap();
+    let persisted_pol =
+        ExecutionPolicy::from_proto(reloaded_session.policy_override.as_ref().unwrap());
+    assert!(persisted_pol.is_tool_auto_approved("mcp__github__list_issues"));
+    assert!(!persisted_pol.is_tool_auto_approved("mcp__github__delete_repo"));
+    let next_turn_live = LivePolicy::new(persisted_pol);
+    assert_eq!(
+        next_turn_live.evaluate_call(&ToolCallRequest {
+            call_id: None,
+            tool: "mcp__github__list_issues".into(),
+            args: json!({}),
+        }),
+        PermissionDecision::Allow
+    );
+    assert_eq!(
+        next_turn_live.evaluate_call(&ToolCallRequest {
+            call_id: None,
+            tool: "mcp__github__delete_repo".into(),
+            args: json!({}),
+        }),
+        PermissionDecision::Ask
+    );
+
+    // --- Scenarios 1, 2, 5: Live subagent relaxation, tightening, and yolo invariant ---
+    let parent_live = LivePolicy::new(ExecutionPolicy::default_coding());
+    let explore_view = parent_live.scoped(PolicyScope::Subagent(SubagentMode::Explore));
+    let verify_view = parent_live.scoped(PolicyScope::Subagent(SubagentMode::Verify));
+
+    // Scenario 1: parent +auto:browser -> explore's browser_fetch auto-allows, browser_control denied
+    let mut pol_relax = parent_live.root_snapshot();
+    pol_relax.set_pack_auto_approved(PACK_BROWSER, true);
+    parent_live.replace_root(pol_relax);
+    assert_eq!(
+        explore_view.evaluate_call(&ToolCallRequest {
+            call_id: None,
+            tool: "browser_fetch".into(),
+            args: json!({"url": "https://example.com"}),
+        }),
+        PermissionDecision::Allow
+    );
+    assert!(matches!(
+        explore_view.evaluate_call(&ToolCallRequest {
+            call_id: None,
+            tool: "browser_control".into(),
+            args: json!({"action": "help"}),
+        }),
+        PermissionDecision::Deny { .. }
+    ));
+
+    // Scenario 2: parent -shell -> verify's run_shell immediately denied
+    let mut pol_tight = parent_live.root_snapshot();
+    pol_tight.set_pack(PACK_SHELL, false);
+    parent_live.replace_root(pol_tight);
+    assert!(matches!(
+        verify_view.evaluate_call(&ToolCallRequest {
+            call_id: None,
+            tool: "run_shell".into(),
+            args: json!({"command": "cargo test"}),
+        }),
+        PermissionDecision::Deny { .. }
+    ));
+
+    // Scenario 5: parent switches to yolo -> explore remains ReadOnly / NetOff / no edit/shell/browser_control
+    parent_live.replace_root(ExecutionPolicy::yolo());
+    let eff_explore = explore_view.effective();
+    assert_eq!(
+        eff_explore.sandbox.mode,
+        volvoxcode::agent::sandbox::SandboxMode::ReadOnly
+    );
+    assert_eq!(
+        eff_explore.sandbox.network.shell_mode,
+        volvoxcode::agent::sandbox::NetworkMode::Off
+    );
+    assert!(matches!(
+        explore_view.evaluate_call(&ToolCallRequest {
+            call_id: None,
+            tool: "edit_file".into(),
+            args: json!({}),
+        }),
+        PermissionDecision::Deny { .. }
+    ));
+    assert!(matches!(
+        explore_view.evaluate_call(&ToolCallRequest {
+            call_id: None,
+            tool: "browser_control".into(),
+            args: json!({}),
+        }),
+        PermissionDecision::Deny { .. }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_approvals_auto_resolve_on_live_relaxation_and_tightening() {
+    use std::time::Duration;
+    use volvoxcode::agent::sandbox::ExecutionPolicy;
+    use volvoxcode::core::model::{PACK_BROWSER, PACK_SHELL};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let store = Store::open(&tmp.path().join("home")).unwrap();
+
+    // Hold the active run open with a sticky CancelToken gate so orchestrator has an active LivePolicy.
+    let gate = volvoxcode::agent::CancelToken::new();
+    let gate_clone = gate.clone();
+    let factory: BackendFactory = Arc::new(move |_spec: &RunBackendSpec| {
+        Ok(Box::new(MockEchoBackend {
+            reply: "done".into(),
+            ask_user_first: false,
+            asked: false,
+            emit_thought: false,
+            gate: Some(gate_clone.clone()),
+        }))
+    });
+    let core = VolvoxCore::new(store.clone(), factory);
+
+    let ws = core
+        .create_workspace(
+            &CallerIdentity::LocalOwner,
+            pb::CreateWorkspaceRequest {
+                name: "reeval-test".into(),
+                kind: pb::WorkspaceKind::Coding as i32,
+                description: String::new(),
+                root_path: Some(ws_dir.to_string_lossy().into_owned()),
+                default_profile_id: "coding".into(),
+                default_model: None,
+                policy_override: None,
+                instructions: String::new(),
+            },
+        )
+        .unwrap();
+    let session = core
+        .create_session(
+            &CallerIdentity::LocalOwner,
+            pb::CreateSessionRequest {
+                workspace_id: ws.id.clone(),
+                title: Some("reeval".into()),
+                profile_id: Some("coding".into()),
+                model: None,
+                isolation: pb::SessionIsolation::SharedDir as i32,
+                policy_override: None,
+                temporary: false,
+            },
+        )
+        .unwrap();
+
+    // Start an active run so `orchestrator.active_policy(&session.id)` is live.
+    let send_resp = core
+        .orchestrator
+        .send_input(
+            pb::SendInputRequest {
+                session_id: session.id.clone(),
+                idempotency_key: "k1".into(),
+                origin: None,
+                parts: vec![pb::ContentPart {
+                    kind: Some(pb::content_part::Kind::Text("hold".into())),
+                }],
+                busy_policy: pb::BusyPolicy::Reject as i32,
+                model_override: None,
+            },
+            "test",
+        )
+        .unwrap();
+    let run_id = send_resp.run_id.unwrap();
+
+    // Wait briefly for `run_blocking` to attach `LivePolicy` to `active`.
+    for _ in 0..50 {
+        if core.orchestrator.active_policy(&session.id).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(core.orchestrator.active_policy(&session.id).is_some());
+
+    // Scenario 3: Two parallel explore subagents waiting on browser_fetch.
+    let mk_browser_ix = |id: &str| {
+        let call = pb::ProposedToolCall {
+            call_id: "s1_c0".into(),
+            tool_name: "browser_fetch".into(),
+            args_json: json!({"url": "https://example.com"}).to_string(),
+            summary: "browser_fetch".into(),
+            escalation_kind: pb::EscalationKind::ToolExecution as i32,
+            target_resource: None,
+            risk_warning: None,
+        };
+        let hint = volvoxcode::agent::compute_always_allow_hint(
+            std::slice::from_ref(&call),
+            &Default::default(),
+        );
+        store
+            .create_interaction(pb::Interaction {
+                id: id.into(),
+                workspace_id: ws.id.clone(),
+                session_id: session.id.clone(),
+                run_id: run_id.clone(),
+                state: pb::InteractionState::Pending as i32,
+                created_at_ms: 10,
+                expires_at_ms: None,
+                prompt: Some(pb::interaction::Prompt::ToolApproval(
+                    pb::ToolApprovalPrompt {
+                        calls: vec![call],
+                        source_label: Some("subagent: worker".into()),
+                        parent_call_id: Some("s1_c0".into()),
+                        subagent_id: Some("sub_1".into()),
+                        step: 1,
+                        subagent_mode: Some(pb::SubagentMode::Explore as i32),
+                        always_allow: hint,
+                    },
+                )),
+                resolution: None,
+            })
+            .unwrap()
+    };
+    let ix1 = mk_browser_ix("ix_sub_b1");
+    let ix2 = mk_browser_ix("ix_sub_b2");
+
+    // Respond [A] Session (web fetch) on ix1 -> ix2 must be auto-approved immediately!
+    core.respond_interaction(
+        &CallerIdentity::LocalOwner,
+        pb::RespondInteractionRequest {
+            interaction_id: ix1.id.clone(),
+            actor: None,
+            decision: Some(pb::respond_interaction_request::Decision::ToolApproval(
+                pb::ToolApprovalDecision {
+                    action: pb::ApprovalAction::AllowSession as i32,
+                    grant: None,
+                    ..Default::default()
+                },
+            )),
+        },
+    )
+    .unwrap();
+
+    let ix2_after = store.get_interaction(&ix2.id).unwrap();
+    assert_eq!(ix2_after.state, pb::InteractionState::Resolved as i32);
+    let res2 = ix2_after.resolution.unwrap();
+    assert_eq!(res2.resolved_by.unwrap().channel_id, "system:policy");
+    match res2.decision {
+        Some(pb::interaction_resolution::Decision::ToolApproval(d)) => {
+            assert_eq!(d.action, pb::ApprovalAction::AllowOnce as i32);
+        }
+        other => panic!("expected auto-approved ToolApproval, got {other:?}"),
+    }
+
+    // Scenario 4: Pending shell prompt is auto-denied when parent calls update_session(-shell).
+    let ix_shell = store
+        .create_interaction(pb::Interaction {
+            id: "ix_shell_tight".into(),
+            workspace_id: ws.id.clone(),
+            session_id: session.id.clone(),
+            run_id: run_id.clone(),
+            state: pb::InteractionState::Pending as i32,
+            created_at_ms: 11,
+            expires_at_ms: None,
+            prompt: Some(pb::interaction::Prompt::ToolApproval(
+                pb::ToolApprovalPrompt {
+                    calls: vec![pb::ProposedToolCall {
+                        call_id: "s2_c0".into(),
+                        tool_name: "run_shell".into(),
+                        args_json: json!({"command": "cargo test"}).to_string(),
+                        summary: "run_shell cargo test".into(),
+                        escalation_kind: pb::EscalationKind::ToolExecution as i32,
+                        target_resource: None,
+                        risk_warning: None,
+                    }],
+                    source_label: None,
+                    parent_call_id: None,
+                    subagent_id: None,
+                    step: 2,
+                    subagent_mode: Some(pb::SubagentMode::Verify as i32),
+                    always_allow: None,
+                },
+            )),
+            resolution: None,
+        })
+        .unwrap();
+
+    let mut no_shell = ExecutionPolicy::default_coding();
+    no_shell.set_pack_auto_approved(PACK_BROWSER, true);
+    no_shell.set_pack(PACK_SHELL, false);
+    core.update_session(
+        &CallerIdentity::LocalOwner,
+        pb::UpdateSessionRequest {
+            id: session.id.clone(),
+            policy_override: Some(no_shell.to_proto()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let ix_shell_after = store.get_interaction(&ix_shell.id).unwrap();
+    assert_eq!(ix_shell_after.state, pb::InteractionState::Resolved as i32);
+    let res_sh = ix_shell_after.resolution.unwrap();
+    assert_eq!(res_sh.resolved_by.unwrap().channel_id, "system:policy");
+    match res_sh.decision {
+        Some(pb::interaction_resolution::Decision::ToolApproval(d)) => {
+            assert_eq!(d.action, pb::ApprovalAction::Deny as i32);
+        }
+        other => panic!("expected auto-denied ToolApproval, got {other:?}"),
+    }
+
+    // Release the held run cleanly.
+    gate.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_permission_regressions_all_deny_no_grant_mixed_unsandboxed_waiter_wakeup_and_update_guard(
+) {
+    use std::time::Duration;
+    use volvoxcode::agent::sandbox::ExecutionPolicy;
+    use volvoxcode::core::model::{PACK_BROWSER, PACK_FS_EDIT, PACK_SHELL};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let store = Store::open(&tmp.path().join("home")).unwrap();
+    let gate = volvoxcode::agent::CancelToken::new();
+    let gate_clone = gate.clone();
+    let factory: BackendFactory = Arc::new(move |_spec: &RunBackendSpec| {
+        Ok(Box::new(MockEchoBackend {
+            reply: "done".into(),
+            ask_user_first: false,
+            asked: false,
+            emit_thought: false,
+            gate: Some(gate_clone.clone()),
+        }))
+    });
+    let core = VolvoxCore::new(store.clone(), factory);
+
+    let ws = core
+        .create_workspace(
+            &CallerIdentity::LocalOwner,
+            pb::CreateWorkspaceRequest {
+                name: "perm-reg-ws".into(),
+                kind: pb::WorkspaceKind::Coding as i32,
+                description: String::new(),
+                root_path: Some(ws_dir.to_string_lossy().into_owned()),
+                default_profile_id: "coding".into(),
+                default_model: None,
+                policy_override: None,
+                instructions: String::new(),
+            },
+        )
+        .unwrap();
+    let session = core
+        .create_session(
+            &CallerIdentity::LocalOwner,
+            pb::CreateSessionRequest {
+                workspace_id: ws.id.clone(),
+                profile_id: Some("coding".into()),
+                title: Some("perm-reg-ses".into()),
+                model: None,
+                isolation: pb::SessionIsolation::SharedDir as i32,
+                policy_override: None,
+                temporary: false,
+            },
+        )
+        .unwrap();
+
+    // Start an active session run so LivePolicy is registered in orchestrator.
+    let send_resp = core
+        .orchestrator
+        .send_input(
+            pb::SendInputRequest {
+                session_id: session.id.clone(),
+                idempotency_key: "perm-reg-1".into(),
+                origin: None,
+                parts: vec![pb::ContentPart {
+                    kind: Some(pb::content_part::Kind::Text("hold".into())),
+                }],
+                busy_policy: pb::BusyPolicy::Reject as i32,
+                model_override: None,
+            },
+            "test",
+        )
+        .unwrap();
+    let run_id = send_resp.run_id.unwrap();
+    for _ in 0..50 {
+        if core.orchestrator.active_policy(&session.id).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(core.orchestrator.active_policy(&session.id).is_some());
+
+    // 1. Regression #8: Remote principal with allow_approvals=false cannot widen auto_approve_* via UpdateSession.
+    let no_approval_remote = CallerIdentity::Principal(pb::Principal {
+        id: "pr_no_app".into(),
+        label: "reader-only".into(),
+        kind: pb::PrincipalKind::PairedDevice as i32,
+        scopes: Some(pb::PrincipalScopes {
+            allow_all_workspaces: true,
+            workspace_ids: vec![ws.id.clone()],
+            allow_approvals: false,
+            allow_admin: false,
+        }),
+        ..Default::default()
+    });
+    let mut widened = ExecutionPolicy::default_coding();
+    widened.set_pack_auto_approved(PACK_FS_EDIT, true);
+    let err = core
+        .update_session(
+            &no_approval_remote,
+            pb::UpdateSessionRequest {
+                id: session.id.clone(),
+                policy_override: Some(widened.to_proto()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, volvoxcode::domain::ErrorCode::PermissionDenied);
+
+    // 2. Regression #2: Top-level AllowSession with all per_call_actions=Deny must NOT apply any grant.
+    let ix_deny_all = store
+        .create_interaction(pb::Interaction {
+            id: "ix_all_deny_no_grant".into(),
+            workspace_id: ws.id.clone(),
+            session_id: session.id.clone(),
+            run_id: run_id.clone(),
+            state: pb::InteractionState::Pending as i32,
+            created_at_ms: 1,
+            expires_at_ms: None,
+            prompt: Some(pb::interaction::Prompt::ToolApproval(
+                pb::ToolApprovalPrompt {
+                    calls: vec![pb::ProposedToolCall {
+                        call_id: "c_edit_0".into(),
+                        tool_name: "edit_file".into(),
+                        args_json: json!({"path": "a.rs"}).to_string(),
+                        summary: "edit_file a.rs".into(),
+                        escalation_kind: pb::EscalationKind::ToolExecution as i32,
+                        target_resource: None,
+                        risk_warning: None,
+                    }],
+                    step: 1,
+                    always_allow: Some(pb::AlwaysAllowHint {
+                        kind: pb::AlwaysAllowKind::PackSession as i32,
+                        targets: vec![PACK_FS_EDIT.into()],
+                        label: "edit".into(),
+                    }),
+                    ..Default::default()
+                },
+            )),
+            resolution: None,
+        })
+        .unwrap();
+    let mut per_call = std::collections::HashMap::new();
+    per_call.insert("c_edit_0".to_string(), pb::ApprovalAction::Deny as i32);
+    core.respond_interaction(
+        &CallerIdentity::LocalOwner,
+        pb::RespondInteractionRequest {
+            interaction_id: ix_deny_all.id.clone(),
+            actor: None,
+            decision: Some(pb::respond_interaction_request::Decision::ToolApproval(
+                pb::ToolApprovalDecision {
+                    action: pb::ApprovalAction::AllowSession as i32,
+                    grant: Some(pb::PolicyGrant {
+                        auto_approve_packs: vec![PACK_FS_EDIT.into()],
+                        ..Default::default()
+                    }),
+                    per_call_actions: per_call,
+                    ..Default::default()
+                },
+            )),
+        },
+    )
+    .unwrap();
+    let ses_after = store.get_session(&session.id).unwrap();
+    assert!(
+        ses_after
+            .policy_override
+            .as_ref()
+            .map(ExecutionPolicy::from_proto)
+            .is_none_or(|p| !p.is_pack_auto_approved(PACK_FS_EDIT)),
+        "all-Deny per_call_actions must not apply AllowSession grant"
+    );
+
+    // 3. Regression #5: Mixed Allow+Deny batch where allowed call is UnsandboxedCommand sets confirm_unsandboxed=true.
+    let ix_mixed = store
+        .create_interaction(pb::Interaction {
+            id: "ix_mixed_unsandboxed".into(),
+            workspace_id: ws.id.clone(),
+            session_id: session.id.clone(),
+            run_id: run_id.clone(),
+            state: pb::InteractionState::Pending as i32,
+            created_at_ms: 2,
+            expires_at_ms: None,
+            prompt: Some(pb::interaction::Prompt::ToolApproval(
+                pb::ToolApprovalPrompt {
+                    calls: vec![
+                        pb::ProposedToolCall {
+                            call_id: "c_unsandboxed".into(),
+                            tool_name: "run_shell".into(),
+                            args_json: json!({"command": "docker ps", "unsandboxed": true})
+                                .to_string(),
+                            summary: "run_shell docker ps".into(),
+                            escalation_kind: pb::EscalationKind::UnsandboxedCommand as i32,
+                            target_resource: None,
+                            risk_warning: None,
+                        },
+                        pb::ProposedToolCall {
+                            call_id: "c_browser".into(),
+                            tool_name: "web_fetch".into(),
+                            args_json: json!({"url": "https://example.com"}).to_string(),
+                            summary: "web_fetch".into(),
+                            escalation_kind: pb::EscalationKind::ToolExecution as i32,
+                            target_resource: None,
+                            risk_warning: None,
+                        },
+                    ],
+                    step: 2,
+                    ..Default::default()
+                },
+            )),
+            resolution: None,
+        })
+        .unwrap();
+
+    // Update policy: allow unsandboxed "docker ps" and disable browser pack -> mixed Allow + Deny.
+    let mut mixed_pol = ExecutionPolicy::default_coding();
+    mixed_pol.sandbox.allow_escalation = true;
+    mixed_pol
+        .approval
+        .shell_rules
+        .unsandboxed_allow
+        .push("docker ps".into());
+    mixed_pol.set_pack(PACK_BROWSER, false);
+    core.update_session(
+        &CallerIdentity::LocalOwner,
+        pb::UpdateSessionRequest {
+            id: session.id.clone(),
+            policy_override: Some(mixed_pol.to_proto()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let ix_mixed_after = store.get_interaction(&ix_mixed.id).unwrap();
+    assert_eq!(ix_mixed_after.state, pb::InteractionState::Resolved as i32);
+    match ix_mixed_after.resolution.unwrap().decision {
+        Some(pb::interaction_resolution::Decision::ToolApproval(d)) => {
+            assert!(
+                d.confirm_unsandboxed,
+                "mixed Allow+Deny with allowed UnsandboxedCommand must set confirm_unsandboxed=true"
+            );
+            assert_eq!(
+                d.per_call_actions.get("c_unsandboxed").copied(),
+                Some(pb::ApprovalAction::AllowOnce as i32)
+            );
+            assert_eq!(
+                d.per_call_actions.get("c_browser").copied(),
+                Some(pb::ApprovalAction::Deny as i32)
+            );
+        }
+        other => panic!("expected mixed ToolApproval decision, got {other:?}"),
+    }
+
+    // 4. Regression #10: Real InteractionGate::request_and_wait waiter wakes up via system:policy
+    // and session_bus delivers SessionUpdated.
+    let mut bus_rx = core
+        .session_bus
+        .subscribe(pb::SubscribeSessionRequest {
+            session_id: session.id.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    let ix_gate = Arc::clone(&core.interactions);
+    let cancel = volvoxcode::agent::CancelToken::new();
+    let ws_id_c = ws.id.clone();
+    let ses_id_c = session.id.clone();
+    let run_id_c = run_id.clone();
+    let waiter = tokio::spawn(async move {
+        ix_gate
+            .request_and_wait(
+                &ws_id_c,
+                &ses_id_c,
+                &run_id_c,
+                pb::interaction::Prompt::ToolApproval(pb::ToolApprovalPrompt {
+                    calls: vec![pb::ProposedToolCall {
+                        call_id: "c_wait_edit".into(),
+                        tool_name: "edit_file".into(),
+                        args_json: json!({"path": "lib.rs"}).to_string(),
+                        summary: "edit_file lib.rs".into(),
+                        escalation_kind: pb::EscalationKind::ToolExecution as i32,
+                        target_resource: None,
+                        risk_warning: None,
+                    }],
+                    step: 3,
+                    ..Default::default()
+                }),
+                &cancel,
+            )
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+    let mut relax = ExecutionPolicy::default_coding();
+    relax.set_pack_auto_approved(PACK_FS_EDIT, true);
+    relax.set_pack(PACK_SHELL, true);
+    core.update_session(
+        &CallerIdentity::LocalOwner,
+        pb::UpdateSessionRequest {
+            id: session.id.clone(),
+            policy_override: Some(relax.to_proto()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let resolved_ix = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+        .await
+        .expect("waiter must wake up on live policy relaxation")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        resolved_ix
+            .resolution
+            .as_ref()
+            .and_then(|r| r.resolved_by.as_ref())
+            .map(|o| o.channel_id.as_str()),
+        Some("system:policy")
+    );
+
+    let mut saw_session_updated = false;
+    while let Ok(Ok(ev)) = bus_rx.try_recv() {
+        if let Some(pb::session_event::Payload::SessionUpdated(s)) = ev.payload {
+            if s.policy_override
+                .as_ref()
+                .map(ExecutionPolicy::from_proto)
+                .is_some_and(|p| p.is_pack_auto_approved(PACK_FS_EDIT))
+            {
+                saw_session_updated = true;
+            }
+        }
+    }
+    assert!(
+        saw_session_updated,
+        "session_bus must broadcast SessionUpdated with updated policy"
+    );
+
+    // 5. Regression: AllowWorkspace on a session with `policy_override == None`
+    // must still update workspace, LivePolicy, broadcast SessionUpdated, and re-evaluate pending approvals.
+    let ws2_dir = tmp.path().join("repo2");
+    std::fs::create_dir_all(&ws2_dir).unwrap();
+    let ws2 = core
+        .create_workspace(
+            &CallerIdentity::LocalOwner,
+            pb::CreateWorkspaceRequest {
+                name: "allow-ws-inherit".into(),
+                kind: pb::WorkspaceKind::Coding as i32,
+                description: String::new(),
+                root_path: Some(ws2_dir.to_string_lossy().into_owned()),
+                default_profile_id: "coding".into(),
+                default_model: None,
+                policy_override: None,
+                instructions: String::new(),
+            },
+        )
+        .unwrap();
+    let ses2 = core
+        .create_session(
+            &CallerIdentity::LocalOwner,
+            pb::CreateSessionRequest {
+                workspace_id: ws2.id.clone(),
+                profile_id: Some("coding".into()),
+                title: Some("inherit-ses".into()),
+                model: None,
+                isolation: pb::SessionIsolation::SharedDir as i32,
+                policy_override: None,
+                temporary: false,
+            },
+        )
+        .unwrap();
+    assert!(ses2.policy_override.is_none());
+    let send2 = core
+        .orchestrator
+        .send_input(
+            pb::SendInputRequest {
+                session_id: ses2.id.clone(),
+                idempotency_key: "allow-ws-1".into(),
+                origin: None,
+                parts: vec![pb::ContentPart {
+                    kind: Some(pb::content_part::Kind::Text("hold2".into())),
+                }],
+                busy_policy: pb::BusyPolicy::Reject as i32,
+                model_override: None,
+            },
+            "test",
+        )
+        .unwrap();
+    let run2 = send2.run_id.unwrap();
+    for _ in 0..50 {
+        if core.orchestrator.active_policy(&ses2.id).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut bus2_rx = core
+        .session_bus
+        .subscribe(pb::SubscribeSessionRequest {
+            session_id: ses2.id.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mk_edit_ix = |id: &str| {
+        store
+            .create_interaction(pb::Interaction {
+                id: id.into(),
+                workspace_id: ws2.id.clone(),
+                session_id: ses2.id.clone(),
+                run_id: run2.clone(),
+                state: pb::InteractionState::Pending as i32,
+                created_at_ms: 20,
+                expires_at_ms: None,
+                prompt: Some(pb::interaction::Prompt::ToolApproval(
+                    pb::ToolApprovalPrompt {
+                        calls: vec![pb::ProposedToolCall {
+                            call_id: format!("c_{id}"),
+                            tool_name: "edit_file".into(),
+                            args_json: json!({"path": "a.rs"}).to_string(),
+                            summary: "edit_file a.rs".into(),
+                            escalation_kind: pb::EscalationKind::ToolExecution as i32,
+                            target_resource: None,
+                            risk_warning: None,
+                        }],
+                        step: 1,
+                        always_allow: Some(pb::AlwaysAllowHint {
+                            kind: pb::AlwaysAllowKind::PackSession as i32,
+                            targets: vec![PACK_FS_EDIT.into()],
+                            label: "edit".into(),
+                        }),
+                        ..Default::default()
+                    },
+                )),
+                resolution: None,
+            })
+            .unwrap()
+    };
+    let ix_ws1 = mk_edit_ix("ix_ws_allow_1");
+    let ix_ws2 = mk_edit_ix("ix_ws_allow_2");
+
+    core.respond_interaction(
+        &CallerIdentity::LocalOwner,
+        pb::RespondInteractionRequest {
+            interaction_id: ix_ws1.id.clone(),
+            actor: None,
+            decision: Some(pb::respond_interaction_request::Decision::ToolApproval(
+                pb::ToolApprovalDecision {
+                    action: pb::ApprovalAction::AllowWorkspace as i32,
+                    grant: None,
+                    ..Default::default()
+                },
+            )),
+        },
+    )
+    .unwrap();
+
+    // Workspace policy updated
+    let ws2_after = store.get_workspace(&ws2.id).unwrap();
+    assert!(
+        ExecutionPolicy::from_proto(ws2_after.policy_override.as_ref().unwrap())
+            .is_pack_auto_approved(PACK_FS_EDIT)
+    );
+    // LivePolicy updated
+    let live2 = core.orchestrator.active_policy(&ses2.id).unwrap();
+    assert!(live2.root_snapshot().is_pack_auto_approved(PACK_FS_EDIT));
+    // Pending sibling interaction auto-approved by system:policy
+    let ix_ws2_after = store.get_interaction(&ix_ws2.id).unwrap();
+    assert_eq!(ix_ws2_after.state, pb::InteractionState::Resolved as i32);
+    assert_eq!(
+        ix_ws2_after
+            .resolution
+            .as_ref()
+            .and_then(|r| r.resolved_by.as_ref())
+            .map(|o| o.channel_id.as_str()),
+        Some("system:policy")
+    );
+    // SessionUpdated broadcast delivered
+    let mut saw_ses2_updated = false;
+    while let Ok(Ok(ev)) = bus2_rx.try_recv() {
+        if let Some(pb::session_event::Payload::SessionUpdated(s)) = ev.payload {
+            if s.policy_override
+                .as_ref()
+                .map(ExecutionPolicy::from_proto)
+                .is_some_and(|p| p.is_pack_auto_approved(PACK_FS_EDIT))
+            {
+                saw_ses2_updated = true;
+            }
+        }
+    }
+    assert!(saw_ses2_updated);
+
+    gate.cancel();
 }

@@ -670,7 +670,7 @@ fn handle_key_event(
                     .turn
                     .tool_approvals
                     .front()
-                    .is_some_and(|a| !a.shell_allow_prefixes.is_empty()) =>
+                    .is_some_and(|a| a.always_allow.is_some()) =>
             {
                 if key.kind == event::KeyEventKind::Press {
                     state.respond_tool_approval_always(sink);
@@ -695,7 +695,7 @@ fn handle_key_event(
                     .turn
                     .tool_approvals
                     .front()
-                    .is_some_and(|a| !a.shell_allow_prefixes.is_empty())
+                    .is_some_and(|a| a.always_allow.is_some())
                     && key.kind == event::KeyEventKind::Press =>
             {
                 state.respond_tool_approval_always(sink);

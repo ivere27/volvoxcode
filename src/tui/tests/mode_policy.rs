@@ -2107,22 +2107,16 @@ fn tui_shell_rules_always_key_click_persistence_and_permissions_subcommands() {
     state.respond_tool_approval(false, &mut tx);
     let _ = rx.try_recv().unwrap();
 
-    // 4. Mixed Ask batch [edit_file, run_shell("cargo test")] offers [A] Always (cargo test)
-    //    and clicking [A] persists "cargo test" + sends remember_shell_allow.
+    // 4. Homogeneous shell batch [run_shell("cargo test --lib")] offers [A] Always (cargo test)
+    //    and clicking [A] persists "cargo test" + sends AllowSession with PolicyGrant.shell_allow.
     apply(
         &mut state,
         ev_approval(
             2,
-            "ap-mixed",
+            "ap-shell",
             2,
             None,
-            &[
-                (
-                    "edit_file",
-                    json!({"path": "a.rs", "old_text": "a", "new_text": "b"}),
-                ),
-                ("run_shell", json!({"command": "cargo test --lib"})),
-            ],
+            &[("run_shell", json!({"command": "cargo test --lib"}))],
         ),
     );
     out.clear();
@@ -2149,11 +2143,14 @@ fn tui_shell_rules_always_key_click_persistence_and_permissions_subcommands() {
             decision: Some(pb::respond_interaction_request::Decision::ToolApproval(d)),
             ..
         }) => {
-            assert_eq!(interaction_id, "ap-mixed");
-            assert_eq!(d.action, pb::ApprovalAction::AllowOnce as i32);
-            assert_eq!(d.remember_shell_allow, vec!["cargo test".to_owned()]);
+            assert_eq!(interaction_id, "ap-shell");
+            assert_eq!(d.action, pb::ApprovalAction::AllowSession as i32);
+            assert_eq!(
+                d.grant.as_ref().map(|g| g.shell_allow.clone()),
+                Some(vec!["cargo test".to_owned()])
+            );
         }
-        _ => panic!("expected Respond AllowOnce with remember_shell_allow"),
+        _ => panic!("expected Respond AllowSession with PolicyGrant.shell_allow"),
     }
     assert!(state
         .session
@@ -2431,4 +2428,265 @@ fn mid_turn_yolo_syncs_session_policy_and_warns_with_rollback_on_daemon_rejectio
             .contains("rejected by daemon: UpdateSession(policy_override) is restricted to local IPC (LOCAL_OWNER)"),
         "TUI must surface warning when daemon rejects policy update"
     );
+}
+
+#[test]
+fn permissions_modal_four_state_display_isolated_toggle_and_session_updated_sync() {
+    use crate::agent::sandbox::ExecutionPolicy;
+    use crate::core::model::{PACK_BROWSER, PACK_DELEGATE, PACK_FS_EDIT, PACK_FS_READ, PACK_SHELL};
+    use crate::tui::features::policy::{pack_auto_state, PackAutoState, PermissionsOverlay};
+
+    // 1. auto_in_sandbox() displays shell and browser honestly as Partial `[~]`.
+    let auto_pol = ExecutionPolicy::auto_in_sandbox();
+    assert_eq!(
+        pack_auto_state(&auto_pol, PACK_FS_READ),
+        PackAutoState::Full
+    );
+    assert_eq!(
+        pack_auto_state(&auto_pol, PACK_FS_EDIT),
+        PackAutoState::Full
+    );
+    assert_eq!(
+        pack_auto_state(&auto_pol, PACK_SHELL),
+        PackAutoState::Partial
+    );
+    assert_eq!(
+        pack_auto_state(&auto_pol, PACK_BROWSER),
+        PackAutoState::Partial
+    );
+    assert_eq!(
+        pack_auto_state(&auto_pol, PACK_DELEGATE),
+        PackAutoState::Full
+    );
+
+    let mut overlay = PermissionsOverlay::new(auto_pol, 3); // row 3 = browser
+    let labels_before = overlay.row_labels();
+    assert!(
+        labels_before[2].contains("[~] auto"),
+        "{}",
+        labels_before[2]
+    );
+    assert!(
+        labels_before[3].contains("[~] auto"),
+        "{}",
+        labels_before[3]
+    );
+    assert!(labels_before[3].contains("auto: web_fetch, browser_fetch; ask: browser_control"));
+
+    // 2. Toggling browser [~] -> [x] -> [ ] has ZERO side effects on shell ([~] preserved!).
+    overlay.toggle_auto();
+    assert_eq!(
+        pack_auto_state(&overlay.policy, PACK_BROWSER),
+        PackAutoState::Full
+    );
+    assert_eq!(
+        pack_auto_state(&overlay.policy, PACK_SHELL),
+        PackAutoState::Partial,
+        "toggling browser must not mutate shell's partial auto state"
+    );
+    overlay.toggle_auto();
+    assert_eq!(
+        pack_auto_state(&overlay.policy, PACK_BROWSER),
+        PackAutoState::Manual
+    );
+    assert_eq!(
+        pack_auto_state(&overlay.policy, PACK_SHELL),
+        PackAutoState::Partial
+    );
+
+    // 3. SessionUpdated event syncs TUI in-memory session policy so /permissions reflects it.
+    let mut state = State::new(PromptOptions {
+        agent: true,
+        ..Default::default()
+    });
+    apply(
+        &mut state,
+        Update::Started {
+            id: "run-sync".into(),
+            conversation_id: "ses-sync".into(),
+        },
+    );
+    let mut updated_pol = ExecutionPolicy::default_coding();
+    updated_pol.set_tool_auto_approved("web_fetch", true);
+    updated_pol.set_tool_auto_approved("browser_fetch", true);
+    apply(
+        &mut state,
+        ev(
+            1,
+            pb::session_event::Payload::SessionUpdated(pb::Session {
+                id: "ses-sync".into(),
+                policy_override: Some(updated_pol.to_proto()),
+                ..Default::default()
+            }),
+        ),
+    );
+    assert_eq!(
+        pack_auto_state(&state.session.options.policy, PACK_BROWSER),
+        PackAutoState::Partial
+    );
+
+    // 4. InteractionResolved updates Activity::AwaitingApproval.has_always for remaining queue item.
+    apply(
+        &mut state,
+        ev_approval(
+            2,
+            "ap-1",
+            1,
+            None,
+            &[("browser_fetch", json!({"url": "https://example.com"}))],
+        ),
+    );
+    apply(
+        &mut state,
+        ev_approval(
+            3,
+            "ap-2",
+            1,
+            None,
+            &[
+                (
+                    "edit_file",
+                    json!({"path": "a.rs", "old_text": "a", "new_text": "b"}),
+                ),
+                ("run_shell", json!({"command": "echo hi"})),
+            ],
+        ),
+    );
+    assert_eq!(
+        state.activity,
+        Activity::AwaitingApproval { has_always: true }
+    );
+    apply(
+        &mut state,
+        ev(
+            4,
+            pb::session_event::Payload::InteractionResolved(pb::Interaction {
+                id: "ap-1".into(),
+                resolution: Some(pb::InteractionResolution {
+                    resolved_by: Some(pb::InputOrigin {
+                        channel_id: "system:policy".into(),
+                        actor_id: "policy_update".into(),
+                        actor_name: "Policy Update".into(),
+                        external_message_id: None,
+                    }),
+                    resolved_at_ms: 1,
+                    decision: Some(pb::interaction_resolution::Decision::ToolApproval(
+                        pb::ToolApprovalDecision {
+                            action: pb::ApprovalAction::AllowOnce as i32,
+                            ..Default::default()
+                        },
+                    )),
+                }),
+                ..Default::default()
+            }),
+        ),
+    );
+    // Front is now ap-2 (heterogeneous mix -> always_allow = None -> has_always = false).
+    assert_eq!(
+        state.activity,
+        Activity::AwaitingApproval { has_always: false }
+    );
+
+    // 5. Regression #7: pack_auto_state & row_labels reflect deny_tools even when pack is auto-approved,
+    // and toggle_auto cleanly turns off pack auto-approval instead of getting stuck in Partial.
+    let mut denied_pol = ExecutionPolicy::default_coding();
+    denied_pol.set_pack_auto_approved(PACK_BROWSER, true);
+    denied_pol.set_tool_denied("browser_control", true);
+    assert_eq!(
+        pack_auto_state(&denied_pol, PACK_BROWSER),
+        PackAutoState::Partial
+    );
+    let mut ov_deny = PermissionsOverlay::new(denied_pol, 0);
+    let browser_row = ov_deny
+        .row_labels()
+        .into_iter()
+        .find(|r| r.contains("browser"))
+        .expect("browser row");
+    assert!(browser_row.contains("[~] auto"), "got: {browser_row}");
+    assert!(
+        browser_row.contains("deny: browser_control"),
+        "got: {browser_row}"
+    );
+    let browser_idx = ov_deny
+        .row_labels()
+        .iter()
+        .position(|r| r.contains("browser"))
+        .unwrap();
+    ov_deny.selected = browser_idx;
+    ov_deny.toggle_auto();
+    assert!(
+        !ov_deny.policy.is_pack_auto_approved(PACK_BROWSER),
+        "toggling auto on pack-auto+deny Partial row must turn pack auto off"
+    );
+
+    // 6. Regression #4: in-flight SyncSessionPolicy blocks stale SessionUpdated, and settled
+    // SessionUpdated synchronizes no_shell and yolo flags alongside policy.
+    state.session.pending_policy_syncs = 1;
+    let mut stale_pol = ExecutionPolicy::default_coding();
+    stale_pol.set_pack(PACK_SHELL, false);
+    apply(
+        &mut state,
+        ev(
+            5,
+            pb::session_event::Payload::SessionUpdated(pb::Session {
+                id: "ses-sync".into(),
+                policy_override: Some(stale_pol.to_proto()),
+                ..Default::default()
+            }),
+        ),
+    );
+    assert!(
+        state.session.options.policy.has_pack(PACK_SHELL),
+        "stale SessionUpdated must be ignored while SyncSessionPolicy is in-flight"
+    );
+
+    state.session.pending_policy_syncs = 0;
+    state.session.options.yolo = true;
+    apply(
+        &mut state,
+        ev(
+            6,
+            pb::session_event::Payload::SessionUpdated(pb::Session {
+                id: "ses-sync".into(),
+                policy_override: Some(stale_pol.to_proto()),
+                ..Default::default()
+            }),
+        ),
+    );
+    assert!(!state.session.options.policy.has_pack(PACK_SHELL));
+    assert!(state.session.options.no_shell);
+    assert!(!state.session.options.yolo);
+
+    // 7. Regression #5: mixed InteractionResolved (action: Deny + per_call_actions AllowOnce)
+    // transitions activity to Working rather than Thinking(None).
+    let mut mixed_per_call = std::collections::HashMap::new();
+    mixed_per_call.insert("s1_c0".to_string(), pb::ApprovalAction::AllowOnce as i32);
+    mixed_per_call.insert("s1_c1".to_string(), pb::ApprovalAction::Deny as i32);
+    apply(
+        &mut state,
+        ev(
+            7,
+            pb::session_event::Payload::InteractionResolved(pb::Interaction {
+                id: "ap-2".into(),
+                resolution: Some(pb::InteractionResolution {
+                    resolved_by: Some(pb::InputOrigin {
+                        channel_id: "system:policy".into(),
+                        actor_id: "policy_update".into(),
+                        actor_name: "Policy Update".into(),
+                        external_message_id: None,
+                    }),
+                    resolved_at_ms: 2,
+                    decision: Some(pb::interaction_resolution::Decision::ToolApproval(
+                        pb::ToolApprovalDecision {
+                            action: pb::ApprovalAction::Deny as i32,
+                            per_call_actions: mixed_per_call,
+                            ..Default::default()
+                        },
+                    )),
+                }),
+                ..Default::default()
+            }),
+        ),
+    );
+    assert_eq!(state.activity, Activity::Working);
 }

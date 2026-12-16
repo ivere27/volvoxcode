@@ -15,6 +15,7 @@ pub mod proxy;
 pub mod shell_parse;
 pub mod shell_policy;
 
+pub use crate::agent::approval::{LivePolicy, PolicyScope};
 pub use driver::{
     prepare_sandboxed_command, probe_host_sandbox, probe_host_sandbox_fresh, PreparedCommand,
     SandboxLaunchSpec,
@@ -30,15 +31,14 @@ pub use net_policy::{
 pub use policy::{
     ApprovalMode, ApprovalPolicy, BuiltinWebAllowlistMode, CapabilityPolicy, EnvIsolationMode,
     EnvPolicy, ExecutionPolicy, FilesystemPolicy, NetworkMode, NetworkPolicy, PrivateNetworkPolicy,
-    ReadBoundary, SandboxFallbackPolicy, SandboxMode, SandboxPolicy, SharedExecutionPolicy,
-    ShellCommandRules, ToolchainMountMode,
+    ReadBoundary, SandboxFallbackPolicy, SandboxMode, SandboxPolicy, ShellCommandRules,
+    ToolchainMountMode,
 };
 pub use proxy::{LiveNetworkProxy, SandboxNetworkProxy};
 pub use shell_parse::{
-    extract_rememberable_shell_prefixes, extract_shell_allow_prefixes, parse_shell_command,
-    ParsedShellCommand, ShellSegment,
+    extract_shell_allow_prefixes, parse_shell_command, ParsedShellCommand, ShellSegment,
 };
-pub use shell_policy::{evaluate_shell_command, CompiledShellRules};
+pub use shell_policy::CompiledShellRules;
 
 /// True for tools whose `command` argument is subject to `shell_rules` (`deny` and `allow`).
 /// Derived from `tools::catalog` SSOT (`ShellPolicyClass`).

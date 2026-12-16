@@ -104,12 +104,12 @@ impl ToolHarness {
     pub fn with_unsandboxed_shell(self) -> Self {
         let mut policy = ExecutionPolicy::default_coding();
         policy.sandbox.fallback = SandboxFallbackPolicy::AllowUnsandboxedWithWarning;
-        self.ctx.execution_policy.replace(policy);
+        self.ctx.policy.replace_root(policy);
         self
     }
 
     pub fn with_policy(self, policy: ExecutionPolicy) -> Self {
-        self.ctx.execution_policy.replace(policy);
+        self.ctx.policy.replace_root(policy);
         self
     }
 

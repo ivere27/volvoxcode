@@ -3899,8 +3899,22 @@ pub(super) fn render_block_left(
             let line = clip_line_spans(&parts, w);
             lines.push(line);
             row_kinds.push(BlockRowKind::ApprovalFooter);
-            if !front.shell_allow_prefixes.is_empty() {
-                for always_line in wrap_always_allow_footer_lines(&front.shell_allow_prefixes, w) {
+            if let Some(hint) = front.always_allow.as_ref() {
+                let is_shell_prefix = matches!(
+                    crate::rpc::pb::AlwaysAllowKind::try_from(hint.kind),
+                    Ok(crate::rpc::pb::AlwaysAllowKind::ShellPrefix)
+                );
+                let prefix_label = if is_shell_prefix {
+                    " always: "
+                } else {
+                    " session: "
+                };
+                let items = if is_shell_prefix && !hint.targets.is_empty() {
+                    hint.targets.clone()
+                } else {
+                    vec![hint.label.clone()]
+                };
+                for always_line in wrap_always_allow_footer_lines(&items, prefix_label, w) {
                     lines.push(always_line);
                     row_kinds.push(BlockRowKind::ApprovalFooter);
                 }
@@ -4837,7 +4851,11 @@ pub(super) fn inspector_footer_line(
     (line, hit)
 }
 
-fn wrap_always_allow_footer_lines(prefixes: &[String], max_width: usize) -> Vec<markdown::Line> {
+fn wrap_always_allow_footer_lines(
+    prefixes: &[String],
+    prefix_label: &str,
+    max_width: usize,
+) -> Vec<markdown::Line> {
     use unicode_width::UnicodeWidthChar;
     if prefixes.is_empty() || max_width == 0 {
         return Vec::new();
@@ -4850,14 +4868,15 @@ fn wrap_always_allow_footer_lines(prefixes: &[String], max_width: usize) -> Vec<
     let full_header = [
         ("  ", Face::MUTED),
         ("[A]", Face::ACCENT_BOLD),
-        (" always: ", Face::MUTED),
+        (prefix_label, Face::MUTED),
     ];
     let compact_header = [
         ("  ", Face::MUTED),
         ("[A]", Face::ACCENT_BOLD),
         (" ", Face::MUTED),
     ];
-    let header: &[(&str, Face)] = if 14 <= max_width {
+    let full_header_w = 5 + prefix_label.width();
+    let header: &[(&str, Face)] = if full_header_w <= max_width {
         &full_header
     } else if 6 <= max_width {
         &compact_header
@@ -8083,7 +8102,7 @@ mod tests {
         ];
         // Test exact boundary widths: tiny (8, 10), header-exact (14, 15), item-exact (17), normal (36)
         for max_w in [6, 8, 10, 14, 15, 17, 20, 36] {
-            let lines = wrap_always_allow_footer_lines(&prefixes, max_w);
+            let lines = wrap_always_allow_footer_lines(&prefixes, " always: ", max_w);
             assert!(!lines.is_empty(), "max_w={max_w}");
             for (i, line) in lines.iter().enumerate() {
                 let text: String = line.iter().map(|s| s.text.as_str()).collect();

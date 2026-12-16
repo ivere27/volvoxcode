@@ -13,8 +13,9 @@ pub use crate::tools::{
     ToolOutputFn, ToolPack, ToolRegistry, ToolRegistryBuilder, ToolResponse, ToolResult, TypedTool,
 };
 pub use approval::{
-    ApprovalGuard, ApprovalOutcome, BatchApprovalPlan, PermissionDecision, SharedApprovalPolicy,
-    ToolApprovalGate, ToolApprovalPolicy, ToolArgMatcher, ToolPermissionRule,
+    compute_always_allow_hint, evaluate_batch, evaluate_tool_call, grant_from_always_allow_hint,
+    ApprovalGuard, ApprovalOutcome, BatchApprovalPlan, LivePolicy, PermissionDecision, PolicyScope,
+    SubagentModeLookup, ToolApprovalGate,
 };
 pub use backend::{AgentBackend, AgentStepRequest, AgentStepResponse};
 pub use cancel::CancelToken;

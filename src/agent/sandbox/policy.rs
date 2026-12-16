@@ -2,7 +2,6 @@
 //! subagent attenuation, and monotonic widening checks.
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -131,8 +130,7 @@ pub struct SandboxPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalMode {
-    AskAll,
-    AutoInSandbox,
+    Ask,
     NeverAsk,
     BypassAll,
 }
@@ -157,7 +155,13 @@ impl ShellCommandRules {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalPolicy {
     pub mode: ApprovalMode,
+    #[serde(default)]
     pub auto_approve_packs: Vec<String>,
+    #[serde(default)]
+    pub auto_approve_tools: Vec<String>,
+    #[serde(default)]
+    pub deny_tools: Vec<String>,
+    #[serde(default)]
     pub shell_rules: ShellCommandRules,
 }
 
@@ -217,8 +221,10 @@ impl Default for SandboxPolicy {
 impl Default for ApprovalPolicy {
     fn default() -> Self {
         Self {
-            mode: ApprovalMode::AskAll,
+            mode: ApprovalMode::Ask,
             auto_approve_packs: vec![PACK_FS_READ.into(), PACK_INTERACT.into()],
+            auto_approve_tools: Vec::new(),
+            deny_tools: Vec::new(),
             shell_rules: ShellCommandRules::default(),
         }
     }
@@ -234,7 +240,7 @@ impl ExecutionPolicy {
     /// Default coding preset:
     /// `WORKSPACE_WRITE` + `HOST_EXCEPT_DENIED` + `AUTO_READ_ONLY` +
     /// `shell_mode=ALLOW_PUBLIC` + `web_fetch_mode=ALLOW_PUBLIC` + `private_network=ASK` +
-    /// `SEARCH_AND_DEV_DOCS` + `SCRUBBED` + `ASK_ALL` (with `fs_read`/`interact` auto-approved) +
+    /// `SEARCH_AND_DEV_DOCS` + `SCRUBBED` + `ASK` (with `fs_read`/`interact` auto-approved) +
     /// `FAIL_CLOSED` + `allow_escalation=true`.
     pub fn default_coding() -> Self {
         Self {
@@ -257,11 +263,39 @@ impl ExecutionPolicy {
                 allow_escalation: true,
             },
             approval: ApprovalPolicy {
-                mode: ApprovalMode::AskAll,
+                mode: ApprovalMode::Ask,
                 auto_approve_packs: vec![PACK_FS_READ.into(), PACK_INTERACT.into()],
+                auto_approve_tools: Vec::new(),
+                deny_tools: Vec::new(),
                 shell_rules: ShellCommandRules::default(),
             },
         }
+    }
+
+    /// Auto-in-sandbox preset (`/sandbox auto`):
+    /// Explicitly declares all auto-approved packs and tools with zero hidden mode rules.
+    pub fn auto_in_sandbox() -> Self {
+        let mut policy = Self::default_coding();
+        policy.approval = ApprovalPolicy {
+            mode: ApprovalMode::Ask,
+            auto_approve_packs: vec![
+                PACK_FS_READ.into(),
+                PACK_FS_EDIT.into(),
+                PACK_DELEGATE.into(),
+                PACK_INTERACT.into(),
+                PACK_KNOWLEDGE.into(),
+            ],
+            auto_approve_tools: vec![
+                "run_shell".into(),
+                "process_output".into(),
+                "stop_process".into(),
+                "web_fetch".into(),
+                "browser_fetch".into(),
+            ],
+            deny_tools: Vec::new(),
+            shell_rules: ShellCommandRules::default(),
+        };
+        policy
     }
 
     /// Read-only preset: no writes inside or outside the workspace.
@@ -277,7 +311,7 @@ impl ExecutionPolicy {
 
     /// Strict preset for untrusted repositories:
     /// `WORKSPACE_WRITE` + `WORKSPACE_ONLY` + `NetOff` + `web_fetch_mode=Off` +
-    /// `private_network=Deny` + `builtin_web_allowlist=Disabled` + `ASK_ALL` + `allow_escalation=false`.
+    /// `private_network=Deny` + `builtin_web_allowlist=Disabled` + `ASK` + `allow_escalation=false`.
     pub fn strict() -> Self {
         let mut policy = Self::default_coding();
         policy.sandbox.mode = SandboxMode::WorkspaceWrite;
@@ -289,7 +323,7 @@ impl ExecutionPolicy {
         policy.sandbox.env.mode = EnvIsolationMode::Scrubbed;
         policy.sandbox.fallback = SandboxFallbackPolicy::FailClosed;
         policy.sandbox.allow_escalation = false;
-        policy.approval.mode = ApprovalMode::AskAll;
+        policy.approval.mode = ApprovalMode::Ask;
         policy
     }
 
@@ -357,6 +391,8 @@ impl ExecutionPolicy {
                     PACK_INTERACT.into(),
                     PACK_SCHEDULE.into(),
                 ],
+                auto_approve_tools: Vec::new(),
+                deny_tools: Vec::new(),
                 shell_rules: ShellCommandRules::default(),
             },
         }
@@ -376,8 +412,10 @@ impl ExecutionPolicy {
                 ..SandboxPolicy::default()
             },
             approval: ApprovalPolicy {
-                mode: ApprovalMode::AutoInSandbox,
+                mode: ApprovalMode::Ask,
                 auto_approve_packs: vec![PACK_KNOWLEDGE.into(), PACK_INTERACT.into()],
+                auto_approve_tools: vec!["web_fetch".into(), "browser_fetch".into()],
+                deny_tools: Vec::new(),
                 shell_rules: ShellCommandRules::default(),
             },
         }
@@ -398,12 +436,14 @@ impl ExecutionPolicy {
                 ..SandboxPolicy::default()
             },
             approval: ApprovalPolicy {
-                mode: ApprovalMode::AutoInSandbox,
+                mode: ApprovalMode::Ask,
                 auto_approve_packs: vec![
                     PACK_KNOWLEDGE.into(),
                     PACK_INTERACT.into(),
                     PACK_SCHEDULE.into(),
                 ],
+                auto_approve_tools: vec!["web_fetch".into(), "browser_fetch".into()],
+                deny_tools: Vec::new(),
                 shell_rules: ShellCommandRules::default(),
             },
         }
@@ -427,8 +467,10 @@ impl ExecutionPolicy {
                 ..SandboxPolicy::default()
             },
             approval: ApprovalPolicy {
-                mode: ApprovalMode::AutoInSandbox,
+                mode: ApprovalMode::NeverAsk,
                 auto_approve_packs: Vec::new(),
+                auto_approve_tools: Vec::new(),
+                deny_tools: Vec::new(),
                 shell_rules: ShellCommandRules::default(),
             },
         }
@@ -468,6 +510,79 @@ impl ExecutionPolicy {
         }
     }
 
+    pub fn is_tool_auto_approved(&self, tool: &str) -> bool {
+        self.approval.auto_approve_tools.iter().any(|t| t == tool)
+    }
+
+    pub fn set_tool_auto_approved(&mut self, tool: &str, enabled: bool) {
+        let trimmed = tool.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if enabled {
+            if !self.is_tool_auto_approved(trimmed) {
+                self.approval.auto_approve_tools.push(trimmed.to_string());
+            }
+        } else {
+            self.approval.auto_approve_tools.retain(|t| t != trimmed);
+        }
+    }
+
+    pub fn is_tool_denied(&self, tool: &str) -> bool {
+        self.approval.deny_tools.iter().any(|t| t == tool)
+    }
+
+    pub fn set_tool_denied(&mut self, tool: &str, denied: bool) {
+        let trimmed = tool.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if denied {
+            if !self.is_tool_denied(trimmed) {
+                self.approval.deny_tools.push(trimmed.to_string());
+            }
+        } else {
+            self.approval.deny_tools.retain(|t| t != trimmed);
+        }
+    }
+
+    /// Applies a `pb::PolicyGrant` to this policy in place.
+    /// Returns `true` if any field was modified.
+    pub fn apply_grant(&mut self, grant: &pb::PolicyGrant) -> bool {
+        let mut changed = false;
+        changed |= push_unique(
+            &mut self.approval.auto_approve_packs,
+            &grant.auto_approve_packs,
+        );
+        changed |= push_unique(
+            &mut self.approval.auto_approve_tools,
+            &grant.auto_approve_tools,
+        );
+        if !grant.shell_allow.is_empty() {
+            let mut compiled =
+                super::shell_policy::CompiledShellRules::new(self.approval.shell_rules.clone());
+            let added = compiled.add_allow_prefixes(&grant.shell_allow);
+            if !added.is_empty() {
+                self.approval.shell_rules = compiled.raw().clone();
+                changed = true;
+            }
+        }
+        changed |= push_unique(
+            &mut self.sandbox.filesystem.extra_read_paths,
+            &grant.read_paths,
+        );
+        changed |= push_unique(
+            &mut self.sandbox.filesystem.extra_write_paths,
+            &grant.write_paths,
+        );
+        changed |= push_unique(
+            &mut self.sandbox.network.allow_domains,
+            &grant.network_domains,
+        );
+        changed |= push_unique(&mut self.sandbox.network.allow_cidrs, &grant.network_cidrs);
+        changed
+    }
+
     pub fn summary(&self) -> String {
         if self.is_yolo() {
             return "yolo (unrestricted, bypass-all)".to_string();
@@ -488,8 +603,7 @@ impl ExecutionPolicy {
             NetworkMode::Unrestricted => "net:unrestricted",
         };
         let approval = match self.approval.mode {
-            ApprovalMode::AskAll => "ask-all",
-            ApprovalMode::AutoInSandbox => "auto-in-sandbox",
+            ApprovalMode::Ask => "ask",
             ApprovalMode::NeverAsk => "never-ask",
             ApprovalMode::BypassAll => "bypass-all",
         };
@@ -530,7 +644,7 @@ impl ExecutionPolicy {
                 child.sandbox.network.shell_mode = NetworkMode::Off;
                 child.sandbox.allow_escalation = false;
                 if child.approval.mode == ApprovalMode::BypassAll {
-                    child.approval.mode = ApprovalMode::AutoInSandbox;
+                    child.approval.mode = ApprovalMode::Ask;
                 }
             }
             crate::tools::SubagentMode::Verify => {
@@ -702,6 +816,64 @@ impl ExecutionPolicy {
         ) {
             return true;
         }
+        if removes_entry(&self.approval.deny_tools, &baseline.approval.deny_tools) {
+            return true;
+        }
+
+        false
+    }
+
+    /// True if `self` relaxes interactive approval requirements compared to `baseline`
+    /// (adding auto-approve packs/tools/shell allow rules, removing shell ask rules,
+    /// or moving from `NeverAsk` to `Ask`/`BypassAll`).
+    ///
+    /// Used by `VolvoxCore` to enforce `CallerIdentity::require_approvals()` on remote
+    /// `UpdateSession` / `UpdateWorkspace` calls so principals with `allow_approvals = false`
+    /// cannot bypass approval restrictions by mutating session/workspace policy.
+    pub fn widens_approvals_compared_to(&self, baseline: &Self) -> bool {
+        let adds_entry = |curr: &[String], base: &[String]| {
+            let base_set: BTreeSet<&str> = base.iter().map(String::as_str).collect();
+            curr.iter().any(|x| !base_set.contains(x.as_str()))
+        };
+        let removes_entry = |curr: &[String], base: &[String]| {
+            let curr_set: BTreeSet<&str> = curr.iter().map(String::as_str).collect();
+            base.iter().any(|x| !curr_set.contains(x.as_str()))
+        };
+
+        if self.approval.mode == ApprovalMode::BypassAll
+            && baseline.approval.mode != ApprovalMode::BypassAll
+        {
+            return true;
+        }
+        if baseline.approval.mode == ApprovalMode::NeverAsk
+            && self.approval.mode != ApprovalMode::NeverAsk
+        {
+            return true;
+        }
+        if adds_entry(
+            &self.approval.auto_approve_packs,
+            &baseline.approval.auto_approve_packs,
+        ) {
+            return true;
+        }
+        if adds_entry(
+            &self.approval.auto_approve_tools,
+            &baseline.approval.auto_approve_tools,
+        ) {
+            return true;
+        }
+        if adds_entry(
+            &self.approval.shell_rules.allow,
+            &baseline.approval.shell_rules.allow,
+        ) {
+            return true;
+        }
+        if removes_entry(
+            &self.approval.shell_rules.ask,
+            &baseline.approval.shell_rules.ask,
+        ) {
+            return true;
+        }
 
         false
     }
@@ -792,12 +964,13 @@ impl ExecutionPolicy {
             }),
             approval: Some(pb::ApprovalPolicy {
                 mode: match self.approval.mode {
-                    ApprovalMode::AskAll => pb::ApprovalMode::AskAll as i32,
-                    ApprovalMode::AutoInSandbox => pb::ApprovalMode::AutoInSandbox as i32,
+                    ApprovalMode::Ask => pb::ApprovalMode::Ask as i32,
                     ApprovalMode::NeverAsk => pb::ApprovalMode::NeverAsk as i32,
                     ApprovalMode::BypassAll => pb::ApprovalMode::BypassAll as i32,
                 },
                 auto_approve_packs: self.approval.auto_approve_packs.clone(),
+                auto_approve_tools: self.approval.auto_approve_tools.clone(),
+                deny_tools: self.approval.deny_tools.clone(),
                 shell_rules: Some(pb::ShellCommandRules {
                     deny: self.approval.shell_rules.deny.clone(),
                     ask: self.approval.shell_rules.ask.clone(),
@@ -951,10 +1124,7 @@ impl ExecutionPolicy {
                 let mode = match pb::ApprovalMode::try_from(a.mode)
                     .unwrap_or(pb::ApprovalMode::Unspecified)
                 {
-                    pb::ApprovalMode::AskAll => ApprovalMode::AskAll,
-                    pb::ApprovalMode::AutoInSandbox | pb::ApprovalMode::Unspecified => {
-                        ApprovalMode::AutoInSandbox
-                    }
+                    pb::ApprovalMode::Ask | pb::ApprovalMode::Unspecified => ApprovalMode::Ask,
                     pb::ApprovalMode::NeverAsk => ApprovalMode::NeverAsk,
                     pb::ApprovalMode::BypassAll => ApprovalMode::BypassAll,
                 };
@@ -971,6 +1141,8 @@ impl ExecutionPolicy {
                 ApprovalPolicy {
                     mode,
                     auto_approve_packs: a.auto_approve_packs.clone(),
+                    auto_approve_tools: a.auto_approve_tools.clone(),
+                    deny_tools: a.deny_tools.clone(),
                     shell_rules,
                 }
             })
@@ -984,65 +1156,16 @@ impl ExecutionPolicy {
     }
 }
 
-/// Thread-safe shared handle to the active session's `ExecutionPolicy`, allowing runtime
-/// escalation grants (`AllowSession` / `AllowWorkspace`) to update paths/domains/CIDRs/shell rules
-/// atomically across `WorkspaceJail`, `NetworkRuleEvaluator`, `SandboxDriver`, and `ApprovalGate`.
-#[derive(Debug, Clone)]
-pub struct SharedExecutionPolicy {
-    inner: Arc<RwLock<ExecutionPolicy>>,
-}
-
-impl SharedExecutionPolicy {
-    pub fn new(policy: ExecutionPolicy) -> Self {
-        Self {
-            inner: Arc::new(RwLock::new(policy)),
-        }
-    }
-
-    pub fn snapshot(&self) -> ExecutionPolicy {
-        self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    pub fn replace(&self, policy: ExecutionPolicy) {
-        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = policy;
-    }
-
-    pub fn mutate<F, R>(&self, f: F) -> R
-    where
-        F: FnOnce(&mut ExecutionPolicy) -> R,
-    {
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        f(&mut guard)
-    }
-
-    pub fn grant_read_paths(&self, paths: &[String]) {
-        self.mutate(|p| push_unique(&mut p.sandbox.filesystem.extra_read_paths, paths));
-    }
-
-    pub fn grant_write_paths(&self, paths: &[String]) {
-        self.mutate(|p| push_unique(&mut p.sandbox.filesystem.extra_write_paths, paths));
-    }
-
-    pub fn grant_network_domains(&self, domains: &[String]) {
-        self.mutate(|p| push_unique(&mut p.sandbox.network.allow_domains, domains));
-    }
-
-    pub fn grant_network_cidrs(&self, cidrs: &[String]) {
-        self.mutate(|p| push_unique(&mut p.sandbox.network.allow_cidrs, cidrs));
-    }
-
-    pub fn grant_shell_allow(&self, prefixes: &[String]) {
-        self.mutate(|p| push_unique(&mut p.approval.shell_rules.allow, prefixes));
-    }
-}
-
-fn push_unique(target: &mut Vec<String>, items: &[String]) {
+fn push_unique(target: &mut Vec<String>, items: &[String]) -> bool {
+    let mut changed = false;
     for raw in items {
         let trimmed = raw.trim();
         if !trimmed.is_empty() && !target.iter().any(|existing| existing == trimmed) {
             target.push(trimmed.to_string());
+            changed = true;
         }
     }
+    changed
 }
 
 fn net_mode_to_proto(mode: NetworkMode) -> i32 {
@@ -1112,6 +1235,7 @@ mod tests {
     fn proto_roundtrip_preserves_all_presets() {
         for preset in [
             ExecutionPolicy::default_coding(),
+            ExecutionPolicy::auto_in_sandbox(),
             ExecutionPolicy::read_only(),
             ExecutionPolicy::strict(),
             ExecutionPolicy::ci_headless(),

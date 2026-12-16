@@ -27,10 +27,12 @@ use crossterm::event::{self, KeyCode};
 
 pub(super) const SPEC_PERMISSIONS: CommandSpec = CommandSpec {
     name: "/permissions",
-    aliases: &[],
-    summary: "Configure tool permissions and shell rules (rules|allow|deny|rm-allow|rm-deny)",
+    aliases: &["/permission", "/perm"],
+    summary:
+        "Configure tool permissions and shell rules (readonly|strict|default|auto|rules|allow|deny)",
     subcommands: &[
-        "readonly", "strict", "default", "all", "rules", "allow", "deny", "rm-allow", "rm-deny",
+        "readonly", "strict", "default", "auto", "all", "rules", "allow", "deny", "rm-allow",
+        "rm-deny",
     ],
     run: run_permissions,
 };
@@ -110,25 +112,56 @@ impl PermissionsOverlay {
 
     pub(in crate::tui) fn row_labels(&self) -> Vec<String> {
         let use_mark = |on: bool| if on { "[x]" } else { "[ ]" };
-        let auto_mark = |on: bool, auto: bool| {
-            if !on {
-                "[-]"
-            } else if auto {
-                "[x]"
-            } else {
-                "[ ]"
-            }
-        };
         PERMISSION_ORDER
             .iter()
             .map(|&(_, pack, desc)| {
                 let on = self.policy.has_pack(pack);
-                let auto = is_pack_effectively_auto_approved(&self.policy, pack);
-                format!(
-                    "{} use  {} auto   {desc}",
-                    use_mark(on),
-                    auto_mark(on, auto)
-                )
+                let state = pack_auto_state(&self.policy, pack);
+                let auto_mark = match state {
+                    PackAutoState::Disabled => "[-]",
+                    PackAutoState::Manual => "[ ]",
+                    PackAutoState::Partial => "[~]",
+                    PackAutoState::Full => "[x]",
+                };
+                let label_desc = if on
+                    && !self.policy.is_yolo()
+                    && self.policy.approval.mode != ApprovalMode::BypassAll
+                {
+                    let tools = crate::tools::catalog::tool_names_for_pack(pack);
+                    let mut auto_list = Vec::new();
+                    let mut ask_list = Vec::new();
+                    let mut deny_list = Vec::new();
+                    for t in tools {
+                        if self.policy.is_tool_denied(t) {
+                            deny_list.push(t);
+                        } else if self.policy.is_pack_auto_approved(pack)
+                            || self.policy.is_tool_auto_approved(t)
+                        {
+                            auto_list.push(t);
+                        } else {
+                            ask_list.push(t);
+                        }
+                    }
+                    if state == PackAutoState::Partial || !deny_list.is_empty() {
+                        let base = desc.split(" (").next().unwrap_or(desc);
+                        let mut sections = Vec::new();
+                        if !auto_list.is_empty() {
+                            sections.push(format!("auto: {}", auto_list.join(", ")));
+                        }
+                        if !ask_list.is_empty() {
+                            sections.push(format!("ask: {}", ask_list.join(", ")));
+                        }
+                        if !deny_list.is_empty() {
+                            sections.push(format!("deny: {}", deny_list.join(", ")));
+                        }
+                        format!("{base} ({})", sections.join("; "))
+                    } else {
+                        desc.to_owned()
+                    }
+                } else {
+                    desc.to_owned()
+                };
+                format!("{} use  {auto_mark} auto   {label_desc}", use_mark(on))
             })
             .collect()
     }
@@ -145,13 +178,26 @@ impl PermissionsOverlay {
 
     pub(in crate::tui) fn toggle_auto(&mut self) {
         let pack = PERMISSION_ORDER[self.selected].1;
-        materialize_auto_in_sandbox_to_ask_all(&mut self.policy);
-        if !self.policy.has_pack(pack) {
-            self.policy.set_pack(pack, true);
-            self.policy.set_pack_auto_approved(pack, true);
-        } else {
-            let cur = self.policy.is_pack_auto_approved(pack);
-            self.policy.set_pack_auto_approved(pack, !cur);
+        match pack_auto_state(&self.policy, pack) {
+            PackAutoState::Disabled => {
+                self.policy.set_pack(pack, true);
+                set_pack_auto_clean(&mut self.policy, pack, true);
+            }
+            PackAutoState::Manual => {
+                set_pack_auto_clean(&mut self.policy, pack, true);
+            }
+            PackAutoState::Partial => {
+                // If the pack itself is already auto-approved (Partial due to `deny_tools`),
+                // toggle auto off so the row does not get stuck in Partial.
+                if self.policy.is_pack_auto_approved(pack) {
+                    set_pack_auto_clean(&mut self.policy, pack, false);
+                } else {
+                    set_pack_auto_clean(&mut self.policy, pack, true);
+                }
+            }
+            PackAutoState::Full => {
+                set_pack_auto_clean(&mut self.policy, pack, false);
+            }
         }
     }
 
@@ -182,44 +228,51 @@ impl PermissionsOverlay {
     }
 }
 
-fn is_pack_effectively_auto_approved(policy: &ExecutionPolicy, pack: &str) -> bool {
-    if policy.is_yolo() || policy.approval.mode == ApprovalMode::BypassAll {
-        return true;
-    }
-    if policy.is_pack_auto_approved(pack) {
-        return true;
-    }
-    policy.approval.mode == ApprovalMode::AutoInSandbox
-        && matches!(
-            pack,
-            PACK_FS_READ
-                | PACK_FS_EDIT
-                | PACK_SHELL
-                | PACK_BROWSER
-                | PACK_DELEGATE
-                | PACK_INTERACT
-                | PACK_KNOWLEDGE
-        )
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum PackAutoState {
+    Disabled,
+    Manual,
+    Partial,
+    Full,
 }
 
-fn materialize_auto_in_sandbox_to_ask_all(policy: &mut ExecutionPolicy) {
-    if policy.approval.mode != ApprovalMode::AutoInSandbox {
-        return;
+pub(in crate::tui) fn pack_auto_state(policy: &ExecutionPolicy, pack: &str) -> PackAutoState {
+    if !policy.has_pack(pack) {
+        return PackAutoState::Disabled;
     }
-    for pack in [
-        PACK_FS_READ,
-        PACK_FS_EDIT,
-        PACK_SHELL,
-        PACK_BROWSER,
-        PACK_DELEGATE,
-        PACK_INTERACT,
-        PACK_KNOWLEDGE,
-    ] {
-        if policy.has_pack(pack) || pack == PACK_INTERACT {
-            policy.set_pack_auto_approved(pack, true);
-        }
+    if policy.is_yolo() || policy.approval.mode == ApprovalMode::BypassAll {
+        return PackAutoState::Full;
     }
-    policy.approval.mode = ApprovalMode::AskAll;
+    let tools = crate::tools::catalog::tool_names_for_pack(pack);
+    if policy.is_pack_auto_approved(pack) {
+        let has_denied = tools.iter().any(|&t| policy.is_tool_denied(t));
+        return if has_denied {
+            PackAutoState::Partial
+        } else {
+            PackAutoState::Full
+        };
+    }
+    if tools.is_empty() {
+        return PackAutoState::Manual;
+    }
+    let auto_count = tools
+        .iter()
+        .filter(|&&t| policy.is_tool_auto_approved(t) && !policy.is_tool_denied(t))
+        .count();
+    if auto_count == 0 {
+        PackAutoState::Manual
+    } else if auto_count == tools.len() {
+        PackAutoState::Full
+    } else {
+        PackAutoState::Partial
+    }
+}
+
+fn set_pack_auto_clean(policy: &mut ExecutionPolicy, pack: &str, enabled: bool) {
+    policy.set_pack_auto_approved(pack, enabled);
+    for tool in crate::tools::catalog::tool_names_for_pack(pack) {
+        policy.set_tool_auto_approved(tool, false);
+    }
 }
 
 fn run_sandbox(state: &mut State, arg: &str, sink: &mut dyn EffectSink) -> bool {
@@ -287,8 +340,7 @@ fn run_sandbox(state: &mut State, arg: &str, sink: &mut dyn EffectSink) -> bool 
             state.apply_policy(pol, sink);
         }
         "auto" | "auto-in-sandbox" => {
-            let mut pol = ExecutionPolicy::default_coding();
-            pol.approval.mode = ApprovalMode::AutoInSandbox;
+            let mut pol = ExecutionPolicy::auto_in_sandbox();
             pol.approval.shell_rules = state.session.options.policy.approval.shell_rules.clone();
             state.apply_policy(pol, sink);
         }
@@ -504,6 +556,11 @@ fn run_permissions(state: &mut State, arg: &str, sink: &mut dyn EffectSink) -> b
                 pol.approval.shell_rules = existing_rules;
                 state.apply_policy(pol, sink);
             }
+            "auto" | "auto-in-sandbox" => {
+                let mut pol = ExecutionPolicy::auto_in_sandbox();
+                pol.approval.shell_rules = existing_rules;
+                state.apply_policy(pol, sink);
+            }
             "default" | "all" | "full" => {
                 let mut pol = ExecutionPolicy::default_coding();
                 pol.approval.shell_rules = existing_rules;
@@ -521,19 +578,41 @@ fn run_permissions(state: &mut State, arg: &str, sink: &mut dyn EffectSink) -> b
                         (true, token)
                     };
                     if let Some(auto_name) = name.strip_prefix("auto:") {
-                        materialize_auto_in_sandbox_to_ask_all(&mut pol);
                         match auto_name {
-                            "read" | "ast" => pol.set_pack_auto_approved(PACK_FS_READ, enable),
-                            "edit" | "write" => pol.set_pack_auto_approved(PACK_FS_EDIT, enable),
-                            "shell" => pol.set_pack_auto_approved(PACK_SHELL, enable),
-                            "browser" | "web" => pol.set_pack_auto_approved(PACK_BROWSER, enable),
+                            "read" | "ast" => set_pack_auto_clean(&mut pol, PACK_FS_READ, enable),
+                            "edit" | "write" => set_pack_auto_clean(&mut pol, PACK_FS_EDIT, enable),
+                            "shell" => set_pack_auto_clean(&mut pol, PACK_SHELL, enable),
+                            "browser" | "web" => {
+                                set_pack_auto_clean(&mut pol, PACK_BROWSER, enable)
+                            }
                             "subagent" | "subagents" => {
-                                pol.set_pack_auto_approved(PACK_DELEGATE, enable)
+                                set_pack_auto_clean(&mut pol, PACK_DELEGATE, enable)
+                            }
+                            "knowledge" => set_pack_auto_clean(&mut pol, PACK_KNOWLEDGE, enable),
+                            "interact" => set_pack_auto_clean(&mut pol, PACK_INTERACT, enable),
+                            other if other.starts_with("mcp:") => {
+                                pol.set_pack_auto_approved(other, enable);
+                            }
+                            other
+                                if crate::tools::catalog::find_spec(other).is_some()
+                                    || other.starts_with("mcp__") =>
+                            {
+                                pol.set_tool_auto_approved(other, enable);
                             }
                             _ => {
                                 ok = false;
                                 break;
                             }
+                        }
+                    } else if let Some(deny_name) = name.strip_prefix("deny:") {
+                        if !deny_name.is_empty()
+                            && (crate::tools::catalog::find_spec(deny_name).is_some()
+                                || deny_name.starts_with("mcp__"))
+                        {
+                            pol.set_tool_denied(deny_name, enable);
+                        } else {
+                            ok = false;
+                            break;
                         }
                     } else {
                         match name {
@@ -552,7 +631,7 @@ fn run_permissions(state: &mut State, arg: &str, sink: &mut dyn EffectSink) -> b
                 if ok {
                     state.apply_policy(pol, sink);
                 } else {
-                    state.log("Usage: /permissions [readonly|strict|default|all | rules | allow <pat> | deny <pat> | rm-allow <pat> | rm-deny <pat> | +/-read +/-edit +/-shell +/-browser +/-subagent | +/-auto:<cap>]");
+                    state.log("Usage: /permissions [readonly|strict|default|auto|all | rules | allow <pat> | deny <pat> | rm-allow <pat> | rm-deny <pat> | +/-read +/-edit +/-shell +/-browser +/-subagent | +/-auto:<pack|tool> | +/-deny:<tool>]");
                 }
             }
         }
@@ -629,8 +708,7 @@ impl State {
         let mut default_pol = ExecutionPolicy::default_coding();
         default_pol.approval.shell_rules = existing_rules.clone();
 
-        let mut auto_pol = ExecutionPolicy::default_coding();
-        auto_pol.approval.mode = ApprovalMode::AutoInSandbox;
+        let mut auto_pol = ExecutionPolicy::auto_in_sandbox();
         auto_pol.approval.shell_rules = existing_rules.clone();
 
         let mut ro_pol = ExecutionPolicy::read_only();
@@ -657,8 +735,13 @@ impl State {
         let is_strict = !is_ro
             && current.sandbox.filesystem.read_boundary == ReadBoundary::WorkspaceOnly
             && !current.sandbox.allow_escalation;
-        let is_auto = !is_ro && !is_strict && current.approval.mode == ApprovalMode::AutoInSandbox;
-        let is_default = !is_ro && !is_strict && current.approval.mode == ApprovalMode::AskAll;
+        let is_auto = !is_ro
+            && !is_strict
+            && current.approval.mode == ApprovalMode::Ask
+            && current.is_pack_auto_approved(PACK_FS_EDIT)
+            && current.is_tool_auto_approved("run_shell");
+        let is_default =
+            !is_ro && !is_strict && !is_auto && current.approval.mode == ApprovalMode::Ask;
 
         let mark = |active: bool| if active { "●" } else { " " };
         let entries = [
@@ -755,6 +838,7 @@ impl State {
             return;
         };
         self.session.policy_sync_seq = self.session.policy_sync_seq.wrapping_add(1);
+        self.session.pending_policy_syncs = self.session.pending_policy_syncs.saturating_add(1);
         let seq = self.session.policy_sync_seq;
         let requested_summary = if !self.session.options.agent {
             "chat".to_owned()

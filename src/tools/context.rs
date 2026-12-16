@@ -16,7 +16,7 @@ use crate::agent::cancel::CancelToken;
 use crate::agent::events::{OutputStream, DEFAULT_SHELL_TIMEOUT_SECS};
 use crate::agent::process::BackgroundProcesses;
 use crate::agent::sandbox::{
-    ExecutionPolicy, PathAccessMode, PathAccessVerdict, SharedExecutionPolicy, WorkspaceJail,
+    ExecutionPolicy, LivePolicy, PathAccessMode, PathAccessVerdict, WorkspaceJail,
 };
 
 use super::contract::ToolError;
@@ -68,7 +68,6 @@ pub struct ToolContext {
     pub environment: Option<BTreeMap<String, String>>,
     pub workspace_root: PathBuf,
     pub shell_timeout: Duration,
-    pub allow_shell: bool,
     /// Triggered when the surrounding agent run is cancelled; long tools must honour it.
     pub cancel: CancelToken,
     /// Processes started by `start_process` (killed when the last reference is dropped).
@@ -77,8 +76,8 @@ pub struct ToolContext {
     pub on_output: Option<ToolOutputFn>,
     /// Whether `read_file` should elide repeated reads of unchanged file ranges in persistent sessions.
     pub dedup_reads: bool,
-    /// Shared active `ExecutionPolicy` driving `WorkspaceJail`, OS sandbox, and network checks.
-    pub execution_policy: SharedExecutionPolicy,
+    /// Single live policy view driving `WorkspaceJail`, OS sandbox, pack gates, and network checks.
+    pub policy: LivePolicy,
     /// Daemon home directory (`<VOLVOXCODE_HOME>`) masked from agent reads except worktree/tmp carve-outs.
     pub volvoxcode_home: Option<PathBuf>,
     /// Per-session writable temp directory (`<VOLVOXCODE_HOME>/tmp/<session_id>`).
@@ -106,12 +105,11 @@ impl ToolContext {
             environment: None,
             workspace_root,
             shell_timeout: Duration::from_secs(DEFAULT_SHELL_TIMEOUT_SECS),
-            allow_shell: true,
             cancel: CancelToken::new(),
             background: Arc::default(),
             on_output: None,
             dedup_reads: false,
-            execution_policy: SharedExecutionPolicy::new(ExecutionPolicy::default_coding()),
+            policy: LivePolicy::new(ExecutionPolicy::default_coding()),
             volvoxcode_home: None,
             session_tmp_dir: None,
             proxy_uds_path: None,
@@ -126,7 +124,7 @@ impl ToolContext {
     }
 
     /// O(1) shallow clone sharing mutable per-run state (`read_cache`, `changed_files`,
-    /// `run_state`, `background`, `cancel`, `execution_policy`) with a call-scoped stream callback.
+    /// `run_state`, `background`, `cancel`, `policy`) with a call-scoped stream callback.
     pub fn with_output_callback(&self, cb: ToolOutputFn) -> Self {
         self.with_call_context(self.call_id.clone(), cb)
     }
@@ -137,12 +135,11 @@ impl ToolContext {
             environment: self.environment.clone(),
             workspace_root: self.workspace_root.clone(),
             shell_timeout: self.shell_timeout,
-            allow_shell: self.allow_shell,
             cancel: self.cancel.clone(),
             background: Arc::clone(&self.background),
             on_output: self.on_output.clone(),
             dedup_reads: self.dedup_reads,
-            execution_policy: self.execution_policy.clone(),
+            policy: self.policy.clone(),
             volvoxcode_home: self.volvoxcode_home.clone(),
             session_tmp_dir: self.session_tmp_dir.clone(),
             proxy_uds_path: self.proxy_uds_path.clone(),
@@ -162,12 +159,11 @@ impl ToolContext {
             environment: self.environment.clone(),
             workspace_root: self.workspace_root.clone(),
             shell_timeout: self.shell_timeout,
-            allow_shell: self.allow_shell,
             cancel: self.cancel.clone(),
             background: Arc::clone(&self.background),
             on_output: Some(cb),
             dedup_reads: self.dedup_reads,
-            execution_policy: self.execution_policy.clone(),
+            policy: self.policy.clone(),
             volvoxcode_home: self.volvoxcode_home.clone(),
             session_tmp_dir: self.session_tmp_dir.clone(),
             proxy_uds_path: self.proxy_uds_path.clone(),
@@ -228,7 +224,7 @@ impl ToolContext {
     pub fn jail(&self) -> Result<WorkspaceJail, ToolError> {
         WorkspaceJail::new(
             &self.workspace_root,
-            self.execution_policy.clone(),
+            self.policy.clone(),
             self.volvoxcode_home.clone(),
             self.session_tmp_dir.clone(),
         )
