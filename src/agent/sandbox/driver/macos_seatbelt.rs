@@ -43,8 +43,8 @@ pub fn generate_sbpl_profile(spec: &SandboxLaunchSpec) -> String {
     );
     sbpl.push_str("(allow ipc-posix-sem)\n");
     sbpl.push_str("(allow ipc-posix-shm)\n");
-    sbpl.push_str("(allow file-read* file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\"))\n");
-    sbpl.push_str("(allow file-read* (literal \"/dev/random\") (literal \"/dev/urandom\"))\n");
+    sbpl.push_str("(allow file-read* file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))\n");
+    sbpl.push_str("(allow file-read* (literal \"/dev/random\") (literal \"/dev/urandom\") (subpath \"/dev/fd\"))\n");
 
     // 1. Read boundary
     let user_deny_paths: Vec<PathBuf> = policy
@@ -92,15 +92,22 @@ pub fn generate_sbpl_profile(spec: &SandboxLaunchSpec) -> String {
             }
         }
         ReadBoundary::WorkspaceOnly => {
+            // Allow stat/lstat/readlink so dyld, shells, and getcwd() can resolve symlinks
+            // (`/var -> /private/var`, `/tmp -> /private/tmp`, `/etc -> /private/etc`) and
+            // traverse ancestor directories without granting `file-read-data`.
+            sbpl.push_str("(allow file-read-metadata)\n");
             for sys_dir in [
                 "/usr",
                 "/bin",
                 "/sbin",
                 "/System/Library",
+                "/System/Cryptexes",
+                "/System/Volumes/Preboot/Cryptexes",
                 "/Library/Developer",
                 "/opt/homebrew",
                 "/private/etc",
                 "/private/var/db",
+                "/private/var/select",
             ] {
                 sbpl.push_str(&format!(
                     "(allow file-read* (subpath \"{}\"))\n",
@@ -278,7 +285,9 @@ mod tests {
         let spec = sample_spec(pol);
         let sbpl = generate_sbpl_profile(&spec);
         assert!(!sbpl.contains("(allow file-read*)\n"));
+        assert!(sbpl.contains("(allow file-read-metadata)\n"));
         assert!(sbpl.contains("/System/Library"));
+        assert!(sbpl.contains("/System/Volumes/Preboot/Cryptexes"));
         assert!(sbpl.contains("(allow network-outbound (remote ip \"localhost:18080\"))"));
     }
 

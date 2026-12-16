@@ -1131,10 +1131,15 @@ fn structured_permission_rules_prompt_only_for_unapproved_calls_in_mixed_batch()
     let c = cfg(&ws);
     c.policy.mutate_root(|p| {
         p.approval.auto_approve_packs = vec![crate::core::model::PACK_FS_READ.into()];
+        let allow_echo = if cfg!(windows) {
+            "echo safe-ok"
+        } else {
+            "echo"
+        };
         p.approval.shell_rules = crate::agent::sandbox::ShellCommandRules {
             deny: vec!["rm".into()],
             ask: vec![],
-            allow: vec!["echo".into()],
+            allow: vec![allow_echo.into()],
             unsandboxed_allow: vec![],
         };
     });
@@ -1194,10 +1199,21 @@ fn permission_matchers_block_path_traversal_prefix_boundary_and_shell_chaining()
     };
     let policy = LivePolicy::new(exec);
 
-    assert_eq!(
-        policy.evaluate_call(&call("run_shell", json!({"command": "echo hello"}))),
-        PermissionDecision::Allow
-    );
+    if cfg!(windows) {
+        assert_eq!(
+            policy.evaluate_call(&call("run_shell", json!({"command": "echo"}))),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            policy.evaluate_call(&call("run_shell", json!({"command": "echo hello"}))),
+            PermissionDecision::Ask
+        );
+    } else {
+        assert_eq!(
+            policy.evaluate_call(&call("run_shell", json!({"command": "echo hello"}))),
+            PermissionDecision::Allow
+        );
+    }
     assert_eq!(
         policy.evaluate_call(&call("run_shell", json!({"command": "echo_evil"}))),
         PermissionDecision::Ask
@@ -1444,7 +1460,10 @@ fn shell_rules_mixed_batch_and_runtime_remember_allow_applies_immediately() {
     assert_eq!(batches[0], vec!["run_shell:echo step-one".to_owned()]);
     let step1_obs = &prompts.lock().unwrap()[1];
     assert!(step1_obs.contains("matched shell deny rule: git push"));
-    assert!(step1_obs.contains("step-one"));
+    assert!(
+        step1_obs.contains("step-one"),
+        "expected step-one in step1_obs, got:\n{step1_obs}"
+    );
     let _ = fs::remove_dir_all(&ws);
 }
 
