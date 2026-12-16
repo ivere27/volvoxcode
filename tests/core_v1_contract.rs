@@ -2,7 +2,6 @@
 use futures_util::StreamExt;
 use serde_json::json;
 use std::sync::Arc;
-use tokio::sync::Notify;
 use volvoxcode::{
     agent::{AgentBackend, AgentStepRequest, AgentStepResponse},
     channels::{
@@ -29,7 +28,7 @@ struct MockEchoBackend {
     ask_user_first: bool,
     asked: bool,
     emit_thought: bool,
-    gate: Option<Arc<Notify>>,
+    gate: Option<volvoxcode::agent::CancelToken>,
 }
 
 impl AgentBackend for MockEchoBackend {
@@ -53,7 +52,7 @@ impl AgentBackend for MockEchoBackend {
     ) -> Result<AgentStepResponse, String> {
         if let Some(gate) = &self.gate {
             let rt = tokio::runtime::Handle::current();
-            rt.block_on(gate.notified());
+            rt.block_on(gate.cancelled());
         }
         if self.ask_user_first && !self.asked {
             self.asked = true;
@@ -3379,16 +3378,16 @@ async fn pending_approvals_auto_resolve_on_live_relaxation_and_tightening() {
     std::fs::create_dir_all(&ws_dir).unwrap();
     let store = Store::open(&tmp.path().join("home")).unwrap();
 
-    // Hold the active run open with a Notify gate so orchestrator has an active LivePolicy.
-    let gate = Arc::new(Notify::new());
-    let gate_clone = Arc::clone(&gate);
+    // Hold the active run open with a sticky CancelToken gate so orchestrator has an active LivePolicy.
+    let gate = volvoxcode::agent::CancelToken::new();
+    let gate_clone = gate.clone();
     let factory: BackendFactory = Arc::new(move |_spec: &RunBackendSpec| {
         Ok(Box::new(MockEchoBackend {
             reply: "done".into(),
             ask_user_first: false,
             asked: false,
             emit_thought: false,
-            gate: Some(Arc::clone(&gate_clone)),
+            gate: Some(gate_clone.clone()),
         }))
     });
     let core = VolvoxCore::new(store.clone(), factory);
@@ -3579,7 +3578,7 @@ async fn pending_approvals_auto_resolve_on_live_relaxation_and_tightening() {
     }
 
     // Release the held run cleanly.
-    gate.notify_waiters();
+    gate.cancel();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3593,15 +3592,15 @@ async fn live_permission_regressions_all_deny_no_grant_mixed_unsandboxed_waiter_
     let ws_dir = tmp.path().join("repo");
     std::fs::create_dir_all(&ws_dir).unwrap();
     let store = Store::open(&tmp.path().join("home")).unwrap();
-    let gate = Arc::new(Notify::new());
-    let gate_clone = Arc::clone(&gate);
+    let gate = volvoxcode::agent::CancelToken::new();
+    let gate_clone = gate.clone();
     let factory: BackendFactory = Arc::new(move |_spec: &RunBackendSpec| {
         Ok(Box::new(MockEchoBackend {
             reply: "done".into(),
             ask_user_first: false,
             asked: false,
             emit_thought: false,
-            gate: Some(Arc::clone(&gate_clone)),
+            gate: Some(gate_clone.clone()),
         }))
     });
     let core = VolvoxCore::new(store.clone(), factory);
@@ -4069,5 +4068,5 @@ async fn live_permission_regressions_all_deny_no_grant_mixed_unsandboxed_waiter_
     }
     assert!(saw_ses2_updated);
 
-    gate.notify_waiters();
+    gate.cancel();
 }

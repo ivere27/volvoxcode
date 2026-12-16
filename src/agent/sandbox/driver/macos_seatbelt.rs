@@ -36,6 +36,7 @@ pub fn generate_sbpl_profile(spec: &SandboxLaunchSpec) -> String {
     sbpl.push_str("(deny default)\n");
     sbpl.push_str("(allow process-exec)\n");
     sbpl.push_str("(allow process-fork)\n");
+    sbpl.push_str("(allow process-info* (target same-sandbox))\n");
     sbpl.push_str("(allow signal (target same-sandbox))\n");
     sbpl.push_str("(allow sysctl-read)\n");
     sbpl.push_str(
@@ -96,14 +97,21 @@ pub fn generate_sbpl_profile(spec: &SandboxLaunchSpec) -> String {
             // (`/var -> /private/var`, `/tmp -> /private/tmp`, `/etc -> /private/etc`) and
             // traverse ancestor directories without granting `file-read-data`.
             sbpl.push_str("(allow file-read-metadata)\n");
+            // dyld and getcwd() require reading the root inode itself (`literal "/"` only,
+            // never `subpath "/"`); without this macOS 15 dyld aborts with SIGABRT before exec.
+            sbpl.push_str("(allow file-read* (literal \"/\"))\n");
             for sys_dir in [
                 "/usr",
                 "/bin",
                 "/sbin",
+                "/etc",
+                "/var/db",
                 "/System/Library",
                 "/System/Cryptexes",
                 "/System/Volumes/Preboot/Cryptexes",
+                "/Library/Apple",
                 "/Library/Developer",
+                "/Library/Preferences",
                 "/opt/homebrew",
                 "/private/etc",
                 "/private/var/db",
@@ -112,6 +120,20 @@ pub fn generate_sbpl_profile(spec: &SandboxLaunchSpec) -> String {
                 sbpl.push_str(&format!(
                     "(allow file-read* (subpath \"{}\"))\n",
                     escape_sbpl_str(sys_dir)
+                ));
+            }
+            for exec_dir in [
+                "/usr/lib",
+                "/System/Library",
+                "/System/Cryptexes",
+                "/System/Volumes/Preboot/Cryptexes",
+                "/Library/Apple",
+                "/opt/homebrew",
+                "/usr/local/lib",
+            ] {
+                sbpl.push_str(&format!(
+                    "(allow file-map-executable (subpath \"{}\"))\n",
+                    escape_sbpl_str(exec_dir)
                 ));
             }
             if policy.sandbox.filesystem.toolchain_mounts == ToolchainMountMode::AutoReadOnly {
@@ -286,6 +308,9 @@ mod tests {
         let sbpl = generate_sbpl_profile(&spec);
         assert!(!sbpl.contains("(allow file-read*)\n"));
         assert!(sbpl.contains("(allow file-read-metadata)\n"));
+        assert!(sbpl.contains("(allow file-read* (literal \"/\"))\n"));
+        assert!(sbpl.contains("(allow file-read* (subpath \"/etc\"))\n"));
+        assert!(sbpl.contains("(allow file-map-executable (subpath \"/usr/lib\"))\n"));
         assert!(sbpl.contains("/System/Library"));
         assert!(sbpl.contains("/System/Volumes/Preboot/Cryptexes"));
         assert!(sbpl.contains("(allow network-outbound (remote ip \"localhost:18080\"))"));
