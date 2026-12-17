@@ -1,4 +1,4 @@
-use super::{ScrollBottomBadge, SelectionTarget, State};
+use super::{step_scroll_offset, ScrollAnchor, ScrollBottomBadge, SelectionTarget, State};
 use crate::tui::{
     dirty::DirtyFlags,
     inspector,
@@ -127,9 +127,7 @@ impl State {
             .as_ref()
             .and_then(|(solved, _, _)| solved.pane(PaneId::Transcript));
         let viewport = transcript_rect.map_or(1, |r| usize::from(r.h).max(1));
-        if self.frame.selection.is_some()
-            && self.frame.selection_target == SelectionTarget::Transcript
-        {
+        if self.frame.is_selecting(SelectionTarget::Transcript) {
             self.scroll_selection(up, lines, viewport);
             return;
         }
@@ -167,13 +165,7 @@ impl State {
         self.frame.all_transcript = all;
         self.sync_scroll_anchor(total_lines, evicted_lines, anchor_w, visible_stream_len);
         let maximum = total_lines.saturating_sub(viewport);
-        let current = self.scroll.offset.min(maximum);
-        let next = if up {
-            current.saturating_add(lines)
-        } else {
-            current.saturating_sub(lines)
-        }
-        .min(maximum);
+        let next = step_scroll_offset(self.scroll.offset, up, lines, maximum, ScrollAnchor::Bottom);
         self.set_scroll_relative(next);
     }
 }

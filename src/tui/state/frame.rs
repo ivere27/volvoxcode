@@ -23,15 +23,22 @@ pub(in crate::tui) enum FocusTarget {
     Pane(PaneId),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::tui) enum InspectorSelectionKind {
+    Zoomed(BlockId),
+    Side(BlockId),
+    Inline(BlockId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::tui) enum SelectionTarget {
     Transcript,
-    Inspector,
+    Inspector(InspectorSelectionKind),
     Hint,
     Composer,
     Subagents,
     Footer,
-    Overlay,
+    Overlay(Rect),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -44,6 +51,16 @@ pub(in crate::tui) struct SelectionDrag {
     pub last_autoscroll: Instant,
 }
 
+pub(in crate::tui) struct ActiveSelection {
+    pub selection: selection::Selection,
+    pub target: SelectionTarget,
+    pub drag: Option<SelectionDrag>,
+    /// Frozen scroll offset (interpreted via the viewport's `ScrollAnchor`) for
+    /// non-Transcript scrollable targets so background resets (e.g. `follow_tool`)
+    /// cannot yank the viewport mid-drag.
+    pub scroll_offset: Option<usize>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::tui) enum ActiveDividerDrag {
     Split(DividerHitbox),
@@ -54,6 +71,7 @@ pub(in crate::tui) enum ActiveDividerDrag {
 ///
 /// Stores ZERO per-frame `Vec<markdown::Line>` copies; text selection builds
 /// its `Selection` snapshot on demand once upon mouse-down.
+#[derive(Default)]
 pub(in crate::tui) struct FrameState {
     pub renderer: FrameRenderer,
     /// O(1) `Rc` reference to `Transcript`'s incremental wrap cache (zero copying).
@@ -63,40 +81,12 @@ pub(in crate::tui) struct FrameState {
     pub editor_from: usize,
     pub blocks: Vec<InlineBlockMeta>,
     pub inspector: Option<InspectorPaneMeta>,
-    pub inline_inspector_target: Option<BlockId>,
     pub size: (u16, u16),
     pub active_drag: Option<ActiveDividerDrag>,
-    pub selection: Option<selection::Selection>,
-    pub selection_target: SelectionTarget,
-    pub overlay_selection_rect: Option<Rect>,
-    pub selection_drag: Option<SelectionDrag>,
+    pub active_selection: Option<ActiveSelection>,
     pub selection_rev: u64,
     pub last_click: Option<LastClick>,
     pub clipboard_notice: Option<String>,
-}
-
-impl Default for FrameState {
-    fn default() -> Self {
-        Self {
-            renderer: FrameRenderer::default(),
-            all_transcript: TranscriptLines::default(),
-            transcript_start: 0,
-            effective_scroll: 0,
-            editor_from: 0,
-            blocks: Vec::new(),
-            inspector: None,
-            inline_inspector_target: None,
-            size: (0, 0),
-            active_drag: None,
-            selection: None,
-            selection_target: SelectionTarget::Transcript,
-            overlay_selection_rect: None,
-            selection_drag: None,
-            selection_rev: 0,
-            last_click: None,
-            clipboard_notice: None,
-        }
-    }
 }
 
 impl FrameState {
@@ -111,22 +101,55 @@ impl FrameState {
     }
 
     #[inline]
+    pub(in crate::tui) fn selection(&self) -> Option<&selection::Selection> {
+        self.active_selection.as_ref().map(|a| &a.selection)
+    }
+
+    #[inline]
+    pub(in crate::tui) fn selection_mut(&mut self) -> Option<&mut selection::Selection> {
+        self.active_selection.as_mut().map(|a| &mut a.selection)
+    }
+
+    #[inline]
+    pub(in crate::tui) fn selection_target(&self) -> Option<SelectionTarget> {
+        self.active_selection.as_ref().map(|a| a.target)
+    }
+
+    #[inline]
+    pub(in crate::tui) fn has_selection(&self) -> bool {
+        self.active_selection.is_some()
+    }
+
+    #[inline]
+    pub(in crate::tui) fn is_dragging(&self) -> bool {
+        self.active_selection
+            .as_ref()
+            .is_some_and(|a| a.drag.is_some())
+    }
+
+    #[inline]
+    pub(in crate::tui) fn is_selecting(&self, target: SelectionTarget) -> bool {
+        self.active_selection
+            .as_ref()
+            .is_some_and(|a| a.target == target)
+    }
+
+    #[inline]
+    pub(in crate::tui) fn selection_drag_mut(&mut self) -> Option<&mut SelectionDrag> {
+        self.active_selection.as_mut().and_then(|a| a.drag.as_mut())
+    }
+
+    #[inline]
     pub(in crate::tui) fn bump_selection_rev(&mut self) {
         self.selection_rev = self.selection_rev.wrapping_add(1);
     }
 
-    pub(in crate::tui) fn clear_selection(&mut self) {
-        let had = self.selection.is_some()
-            || self.selection_drag.is_some()
-            || self.inline_inspector_target.is_some()
-            || self.overlay_selection_rect.is_some();
-        self.selection = None;
-        self.selection_drag = None;
-        self.inline_inspector_target = None;
-        self.overlay_selection_rect = None;
-        if had {
+    pub(in crate::tui) fn clear_selection(&mut self) -> Option<SelectionTarget> {
+        let cleared = self.active_selection.take().map(|a| a.target);
+        if cleared.is_some() {
             self.bump_selection_rev();
         }
+        cleared
     }
 
     pub(in crate::tui) fn clear_regions(&mut self) {
@@ -136,7 +159,6 @@ impl FrameState {
         self.editor_from = 0;
         self.blocks.clear();
         self.inspector = None;
-        self.inline_inspector_target = None;
         self.active_drag = None;
         self.renderer.reset();
     }

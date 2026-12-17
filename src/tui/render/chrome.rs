@@ -725,27 +725,26 @@ impl State {
                 Some(crate::tui::ui::overlay::Overlay::Resume(r)) if r.confirm_delete.is_none()
             )
         });
-        let right_badge =
-            if let Some(selected) = self.frame.selection.as_ref().and_then(|s| s.text()) {
-                Some((
-                    format!("{} chars selected ", selected.chars().count()),
-                    Face::ACCENT,
-                ))
-            } else {
-                self.frame.clipboard_notice.as_ref().map(|notice| {
-                    let face = if notice.starts_with("Could not") {
-                        Face::DANGER
-                    } else {
-                        Face::HIGHLIGHT
-                    };
-                    (format!("✓ {notice} "), face)
-                })
-            };
+        let right_badge = if let Some(selected) = self.frame.selection().and_then(|s| s.text()) {
+            Some((
+                format!("{} chars selected ", selected.chars().count()),
+                Face::ACCENT,
+            ))
+        } else {
+            self.frame.clipboard_notice.as_ref().map(|notice| {
+                let face = if notice.starts_with("Could not") {
+                    Face::DANGER
+                } else {
+                    Face::HIGHLIGHT
+                };
+                (format!("✓ {notice} "), face)
+            })
+        };
 
         if has_transcript
             && self.frame.effective_scroll > 0
             && !self.blocking_overlay()
-            && self.frame.selection.is_none()
+            && !self.frame.has_selection()
             && resume_notice.is_none()
             && safe_w > 0
         {
@@ -855,8 +854,7 @@ impl State {
             }
         }
 
-        if self.allows_tool_approval() && self.frame.selection.is_none() && resume_notice.is_none()
-        {
+        if self.allows_tool_approval() && !self.frame.has_selection() && resume_notice.is_none() {
             if let Some(approval) = self.turn.tool_approvals.front() {
                 let parts = self.approval_hint_parts(approval, true);
                 let mut line = Vec::new();
@@ -902,7 +900,7 @@ impl State {
             .and_then(crate::tui::ui::overlay::Overlay::hint_line)
         {
             Some(overlay_hint.into())
-        } else if self.frame.selection.is_some() {
+        } else if self.frame.has_selection() {
             Some(" Drag to select · Release to copy · Esc cancels".into())
         } else if let Some(notice) = resume_notice {
             Some(format!(" {notice}"))
@@ -1088,13 +1086,11 @@ impl State {
         }
         canvas.clear(self.theme.text.into(), self.theme.background.into());
         let safe_w = safe_row_width(rect.y, screen.w, screen.h).min(usize::from(rect.w));
-        let hint_selected =
-            self.frame.selection.is_some() && self.frame.selection_target == SelectionTarget::Hint;
+        let hint_selected = self.frame.is_selecting(SelectionTarget::Hint);
         let (line, scroll_btn) = if hint_selected {
             (
                 self.frame
-                    .selection
-                    .as_ref()
+                    .selection()
                     .and_then(|s| s.lines.first())
                     .cloned()
                     .unwrap_or_default(),
@@ -1148,8 +1144,7 @@ impl State {
         if hint_selected {
             if let Some((column, selected)) = self
                 .frame
-                .selection
-                .as_ref()
+                .selection()
                 .and_then(|selection| selection.fragment_spans(0))
             {
                 if !selected.is_empty() && column < safe_w {
@@ -1186,12 +1181,10 @@ impl State {
             .min(rows_clamped.saturating_sub(visible));
         self.frame.editor_from = editor_from;
 
-        let composer_selected = self.frame.selection.is_some()
-            && self.frame.selection_target == SelectionTarget::Composer;
+        let composer_selected = self.frame.is_selecting(SelectionTarget::Composer);
         let selected_slice: Vec<markdown::Line> = if composer_selected {
             self.frame
-                .selection
-                .as_ref()
+                .selection()
                 .map(|s| s.lines.iter().take(visible).cloned().collect())
                 .unwrap_or_default()
         } else {
@@ -1220,8 +1213,7 @@ impl State {
             if composer_selected {
                 if let Some((column, selected)) = self
                     .frame
-                    .selection
-                    .as_ref()
+                    .selection()
                     .and_then(|selection| selection.fragment_spans(i))
                 {
                     if !selected.is_empty() && 2 + column < w {
@@ -1528,12 +1520,10 @@ impl State {
         canvas.clear(self.theme.text.into(), self.theme.background.into());
         let w = usize::from(rect.w);
         let count = usize::from(rect.h);
-        let subagents_selected = self.frame.selection.is_some()
-            && self.frame.selection_target == SelectionTarget::Subagents;
+        let subagents_selected = self.frame.is_selecting(SelectionTarget::Subagents);
         let lines: Vec<markdown::Line> = if subagents_selected {
             self.frame
-                .selection
-                .as_ref()
+                .selection()
                 .map(|s| s.lines.iter().take(count).cloned().collect())
                 .unwrap_or_default()
         } else {
@@ -1545,8 +1535,7 @@ impl State {
             if subagents_selected {
                 if let Some((column, selected)) = self
                     .frame
-                    .selection
-                    .as_ref()
+                    .selection()
                     .and_then(|selection| selection.fragment_spans(idx))
                 {
                     if !selected.is_empty() && column < w {
@@ -1586,12 +1575,10 @@ impl State {
 
         canvas.clear(self.theme.text.into(), self.theme.background.into());
         let safe_w = safe_row_width(rect.y, screen.w, screen.h).min(usize::from(rect.w));
-        let footer_selected = self.frame.selection.is_some()
-            && self.frame.selection_target == SelectionTarget::Footer;
+        let footer_selected = self.frame.is_selecting(SelectionTarget::Footer);
         let status_line = if footer_selected {
             self.frame
-                .selection
-                .as_ref()
+                .selection()
                 .and_then(|s| s.lines.first())
                 .cloned()
                 .unwrap_or_default()
@@ -1622,8 +1609,7 @@ impl State {
         if footer_selected {
             if let Some((column, selected)) = self
                 .frame
-                .selection
-                .as_ref()
+                .selection()
                 .and_then(|selection| selection.fragment_spans(0))
             {
                 if !selected.is_empty() && column < safe_w {

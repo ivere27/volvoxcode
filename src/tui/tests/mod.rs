@@ -15,7 +15,8 @@ pub(super) use crate::tui::markdown;
 pub(super) use crate::tui::model_picker::ModelChoice;
 pub(super) use crate::tui::preferences::Preferences;
 pub(super) use crate::tui::reducer::{
-    Activity, EffectSink, ScrollBottomBadge, SelectionTarget, State, SubagentView,
+    ActiveSelection, Activity, EffectSink, InspectorSelectionKind, ScrollBottomBadge,
+    SelectionTarget, State, SubagentView,
 };
 pub(super) use crate::tui::render::SPINNER_FRAMES;
 pub(super) use crate::tui::theme;

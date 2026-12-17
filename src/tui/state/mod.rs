@@ -13,8 +13,11 @@ pub(in crate::tui) use composer::ComposerState;
 pub(in crate::tui) use daemon::WorkspaceAlert;
 pub(in crate::tui) use daemon::{DaemonState, WorkspaceAlertKind};
 pub(in crate::tui) use frame::{
-    ActiveDividerDrag, FocusTarget, FrameState, LastClick, SelectionDrag, SelectionTarget,
+    ActiveDividerDrag, ActiveSelection, FocusTarget, FrameState, InspectorSelectionKind, LastClick,
+    SelectionDrag, SelectionTarget,
 };
-pub(in crate::tui) use scroll::{ScrollBottomBadge, ScrollState};
+pub(in crate::tui) use scroll::{
+    step_scroll_offset, viewport_line_range, ScrollAnchor, ScrollBottomBadge, ScrollState,
+};
 pub(in crate::tui) use session::SessionState;
 pub(in crate::tui) use turn::{PendingToolApproval, SubagentView, TurnState};

@@ -7,7 +7,7 @@ use crate::tui::{
     inspector::{self, BlockId, BlockRowKind, InlineBlockMeta},
     layout::{preset, Axis, InspectorMode, PaneId, Rect},
     markdown,
-    reducer::{SelectionTarget, State},
+    reducer::{viewport_line_range, InspectorSelectionKind, ScrollAnchor, SelectionTarget, State},
     transcript::BlockSpan,
 };
 use std::hash::{Hash, Hasher};
@@ -42,14 +42,11 @@ impl State {
         self.layout.inspector.min_split_width.hash(&mut h);
         (self.thoughts_config.display as u8).hash(&mut h);
         self.frame.selection_rev.hash(&mut h);
-        self.frame.selection.is_some().hash(&mut h);
         self.frame
-            .selection
+            .active_selection
             .as_ref()
-            .map(|s| s.lines.len())
+            .map(|a| (a.target, a.selection.lines.len(), a.scroll_offset))
             .hash(&mut h);
-        (self.frame.selection_target as u8).hash(&mut h);
-        self.frame.inline_inspector_target.hash(&mut h);
         if self.tool_blocks.has_running_tools() {
             self.spinner_tick().hash(&mut h);
         }
@@ -89,15 +86,20 @@ impl State {
 
         let transcript_selection = self
             .frame
-            .selection
+            .active_selection
             .as_ref()
-            .filter(|_| self.frame.selection_target == SelectionTarget::Transcript);
+            .filter(|a| a.target == SelectionTarget::Transcript)
+            .map(|a| &a.selection);
 
         let (start, effective_scroll, painted, all_snapshot, block_spans) = if let Some(selection) =
             transcript_selection
         {
-            let (start, end) = self.selection_view_range(selection.lines.len(), viewport);
-            let eff = selection.lines.len().saturating_sub(end);
+            let (start, end, eff) = viewport_line_range(
+                selection.lines.len(),
+                viewport,
+                self.scroll.offset,
+                ScrollAnchor::Bottom,
+            );
             let spans: Vec<BlockSpan> = self.frame.all_transcript.block_spans().cloned().collect();
             (
                 start,
@@ -111,8 +113,12 @@ impl State {
             self.frame.all_transcript.clear();
             let (all, _, _) = self.transcript_lines_for_rect(rect, side_split, spinner);
             self.sync_scroll_anchor(all.len(), all.evicted_lines(), w, all.visible_stream_len());
-            let (start, end) = self.selection_view_range(all.len(), viewport);
-            let eff = all.len().saturating_sub(end);
+            let (start, end, eff) = viewport_line_range(
+                all.len(),
+                viewport,
+                self.scroll.offset,
+                ScrollAnchor::Bottom,
+            );
             let painted = all.slice(start, end);
             let spans: Vec<BlockSpan> = all.block_spans().cloned().collect();
             (start, eff, painted, Some(all), spans)
@@ -221,8 +227,7 @@ impl State {
         }
 
         // Paint transcript rows (left column when inline split owns the row).
-        let transcript_sel_active = self.frame.selection.is_some()
-            && self.frame.selection_target == SelectionTarget::Transcript;
+        let transcript_sel_active = self.frame.is_selecting(SelectionTarget::Transcript);
         for (row, cached_line) in painted.iter().enumerate() {
             let local_y = row as u16;
             let abs_y = rect.y + local_y;
@@ -278,8 +283,7 @@ impl State {
             if transcript_sel_active {
                 if let Some((column, selected)) = self
                     .frame
-                    .selection
-                    .as_ref()
+                    .selection()
                     .and_then(|selection| selection.fragment_spans(start + row))
                 {
                     if !selected.is_empty() && column < col_limit {
@@ -296,7 +300,6 @@ impl State {
         }
 
         // Paint inline sticky split dividers & right Inspector sub-views via Canvas::sub_abs().
-        let active_inline_sel = self.frame.inline_inspector_target;
         for (meta_idx, block_id, div_rect, insp_rect) in pending_inline {
             let local_div_x = div_rect.x.saturating_sub(rect.x);
             let local_div_y = div_rect.y.saturating_sub(rect.y);
@@ -311,7 +314,6 @@ impl State {
             hit_map.push_divider(div_rect, Axis::Horizontal, HitAction::ResizeInlineInspector);
             hit_map.push_wheel(insp_rect, WheelTarget::InlineInspector(block_id));
 
-            let sel_matches = active_inline_sel == Some(block_id);
             let mut insp_canvas = canvas.sub_abs(insp_rect);
             if let Some(meta) = self.paint_inspector_block(
                 &mut insp_canvas,
@@ -321,7 +323,7 @@ impl State {
                 None,
                 false,
                 spinner,
-                sel_matches,
+                InspectorSelectionKind::Inline(block_id),
                 hit_map,
             ) {
                 if let Some(pb) = self.frame.blocks.get_mut(meta_idx) {

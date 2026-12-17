@@ -989,7 +989,6 @@ pub(in crate::tui) struct InspectorPaneMeta {
     pub rect: Rect,
     pub header_rows: u16,
     pub body_rows: usize,
-    pub body_start: usize,
     pub total_lines: usize,
 }
 
@@ -3214,6 +3213,19 @@ impl ToolBlockStore {
         false
     }
 
+    /// Set a block's right Inspector scroll offset directly without touching `follow_tool`.
+    pub(super) fn set_block_scroll(&mut self, block_id: BlockId, next: usize) -> bool {
+        let Some(block) = self.blocks.get_mut(&block_id) else {
+            return false;
+        };
+        if block.scroll_from_bottom == next {
+            return false;
+        }
+        block.scroll_from_bottom = next;
+        self.content_rev = self.content_rev.wrapping_add(1);
+        true
+    }
+
     /// Scroll a block's right Inspector pane without touching `follow_tool`.
     pub(super) fn scroll_block(
         &mut self,
@@ -3222,22 +3234,17 @@ impl ToolBlockStore {
         lines: usize,
         max_scroll: usize,
     ) -> bool {
-        let Some(block) = self.blocks.get_mut(&block_id) else {
+        let Some(block) = self.blocks.get(&block_id) else {
             return false;
         };
-        let current = block.scroll_from_bottom.min(max_scroll);
-        let next = if up {
-            current.saturating_add(lines).min(max_scroll)
-        } else {
-            current.saturating_sub(lines)
-        };
-        block.scroll_from_bottom = next;
-        if next != current {
-            self.content_rev = self.content_rev.wrapping_add(1);
-            true
-        } else {
-            false
-        }
+        let next = crate::tui::state::step_scroll_offset(
+            block.scroll_from_bottom,
+            up,
+            lines,
+            max_scroll,
+            crate::tui::state::ScrollAnchor::Bottom,
+        );
+        self.set_block_scroll(block_id, next)
     }
 
     pub(super) fn jump_to_live(&mut self, block_id: BlockId) {
@@ -4762,10 +4769,11 @@ pub(super) fn inspector_footer_line(
     has_active_block: bool,
     total_lines: usize,
     body_rows: usize,
+    eff_scroll: usize,
     width: usize,
 ) -> (markdown::Line, Option<(usize, usize, InspectorBadgeAction)>) {
-    let max_scroll = total_lines.saturating_sub(body_rows);
-    let eff_scroll = block.scroll_from_bottom.min(max_scroll);
+    let max_scroll = total_lines.saturating_sub(body_rows.max(1));
+    let eff_scroll = eff_scroll.min(max_scroll);
     let pct = if max_scroll == 0 {
         100
     } else {

@@ -13,9 +13,10 @@ mod updates;
 #[cfg(test)]
 pub(in crate::tui) use super::state::WorkspaceAlert;
 pub(in crate::tui) use super::state::{
-    ActiveDividerDrag, Activity, ComposerState, DaemonState, FocusTarget, FrameState, LastClick,
-    PendingToolApproval, ScrollBottomBadge, ScrollState, SelectionDrag, SelectionTarget,
-    SessionState, SubagentView, TurnState, WorkspaceAlertKind,
+    step_scroll_offset, viewport_line_range, ActiveDividerDrag, ActiveSelection, Activity,
+    ComposerState, DaemonState, FocusTarget, FrameState, InspectorSelectionKind, LastClick,
+    PendingToolApproval, ScrollAnchor, ScrollBottomBadge, ScrollState, SelectionDrag,
+    SelectionTarget, SessionState, SubagentView, TurnState, WorkspaceAlertKind,
 };
 use super::{
     alerts::{AlertLevel, AlertStore},

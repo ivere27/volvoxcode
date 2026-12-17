@@ -22,7 +22,10 @@ use crate::{
         },
         layout::{self, Axis, PaneId, Rect, SolvedLayout},
         markdown,
-        reducer::{EffectSink, FocusTarget, ScrollBottomBadge, SelectionTarget, State},
+        reducer::{
+            EffectSink, FocusTarget, InspectorSelectionKind, ScrollBottomBadge, SelectionTarget,
+            State,
+        },
         ui::overlay::Overlay,
         usage,
     },
@@ -253,8 +256,7 @@ impl State {
     fn compute_hint_key(&self) -> u64 {
         let mut h = FnvHasher::new();
         self.frame.selection_rev.hash(&mut h);
-        (self.frame.selection_target as u8).hash(&mut h);
-        self.frame.selection.is_some().hash(&mut h);
+        self.frame.selection_target().hash(&mut h);
         self.frame.clipboard_notice.hash(&mut h);
         self.layout.zoomed_pane.hash(&mut h);
         (self.frame.effective_scroll > 0).hash(&mut h);
@@ -332,9 +334,9 @@ impl State {
         self.composer.editor.text.len().hash(&mut h);
         self.composer.editor.text.as_bytes().first().hash(&mut h);
         self.composer.editor.text.as_bytes().last().hash(&mut h);
-        if self.frame.selection_target == SelectionTarget::Composer {
+        if self.frame.is_selecting(SelectionTarget::Composer) {
             self.frame.selection_rev.hash(&mut h);
-            self.frame.selection.is_some().hash(&mut h);
+            true.hash(&mut h);
         }
         h.finish()
     }
@@ -369,9 +371,9 @@ impl State {
             sub.detail.hash(&mut h);
             ((sub.started.elapsed().as_millis() / 100) as u64).hash(&mut h);
         }
-        if self.frame.selection_target == SelectionTarget::Subagents {
+        if self.frame.is_selecting(SelectionTarget::Subagents) {
             self.frame.selection_rev.hash(&mut h);
-            self.frame.selection.is_some().hash(&mut h);
+            true.hash(&mut h);
         }
         h.finish()
     }
@@ -443,9 +445,9 @@ impl State {
             alert.workspace.hash(&mut h);
             (alert.kind as u8).hash(&mut h);
         }
-        if self.frame.selection_target == SelectionTarget::Footer {
+        if self.frame.is_selecting(SelectionTarget::Footer) {
             self.frame.selection_rev.hash(&mut h);
-            self.frame.selection.is_some().hash(&mut h);
+            true.hash(&mut h);
         }
         h.finish()
     }
@@ -477,18 +479,16 @@ impl State {
         self.layout.inspector.min_split_width.hash(&mut h);
         (self.thoughts_config.display as u8).hash(&mut h);
         self.focus.hash(&mut h);
-        if matches!(
-            self.frame.selection_target,
-            SelectionTarget::Transcript | SelectionTarget::Inspector
-        ) {
+        if let Some(active) = self.frame.active_selection.as_ref().filter(|a| {
+            matches!(
+                a.target,
+                SelectionTarget::Transcript | SelectionTarget::Inspector(_)
+            )
+        }) {
             self.frame.selection_rev.hash(&mut h);
-            self.frame.selection.is_some().hash(&mut h);
-            self.frame
-                .selection
-                .as_ref()
-                .map(|s| s.lines.len())
-                .hash(&mut h);
-            self.frame.inline_inspector_target.hash(&mut h);
+            active.target.hash(&mut h);
+            active.selection.lines.len().hash(&mut h);
+            active.scroll_offset.hash(&mut h);
         }
         if self.tool_blocks.has_running_tools() {
             self.spinner_tick().hash(&mut h);
@@ -684,9 +684,9 @@ impl State {
                 ((self.turn.started.elapsed().as_millis() / 120) as u64).hash(&mut h);
                 self.daemon.status_disconnected.hash(&mut h);
                 self.daemon_label().hash(&mut h);
-                if self.frame.selection_target == SelectionTarget::Overlay {
+                if let Some(target @ SelectionTarget::Overlay(_)) = self.frame.selection_target() {
                     self.frame.selection_rev.hash(&mut h);
-                    self.frame.selection.is_some().hash(&mut h);
+                    target.hash(&mut h);
                 }
             }
             Some(Overlay::Alerts(panel)) => {
@@ -694,9 +694,9 @@ impl State {
                 panel.selected.hash(&mut h);
                 panel.detail_scroll.hash(&mut h);
                 self.alerts.rev().hash(&mut h);
-                if self.frame.selection_target == SelectionTarget::Overlay {
+                if let Some(target @ SelectionTarget::Overlay(_)) = self.frame.selection_target() {
                     self.frame.selection_rev.hash(&mut h);
-                    self.frame.selection.is_some().hash(&mut h);
+                    target.hash(&mut h);
                 }
             }
         }
@@ -827,9 +827,11 @@ impl State {
                 if self.is_inspector_zoom() {
                     self.scroll_zoom_overlay(up, 3, None);
                 } else if let Some(meta) = self.frame.inspector {
-                    let max_scroll = meta.total_lines.saturating_sub(meta.body_rows.max(1));
-                    self.tool_blocks
-                        .scroll_block(meta.block_id, up, 3, max_scroll);
+                    self.scroll_inspector_target(
+                        InspectorSelectionKind::Side(meta.block_id),
+                        up,
+                        3,
+                    );
                 }
             }
             PaneId::Drawer | PaneId::SideTab(_) => {}

@@ -555,13 +555,16 @@ pub(super) fn handle_input(
 ) -> Result<bool> {
     match input {
         Input::Key(key) if key.kind != event::KeyEventKind::Release => {
-            let had_selection = state.frame.selection.is_some();
+            let had_selection = state.frame.has_selection();
+            if had_selection && key.code == KeyCode::Esc {
+                state.cancel_selection();
+                state.frame.last_click = None;
+                state.frame.clipboard_notice = None;
+                return Ok(false);
+            }
             state.clear_selection();
             state.frame.last_click = None;
             state.frame.clipboard_notice = None;
-            if had_selection && key.code == KeyCode::Esc {
-                return Ok(false);
-            }
             let editor_rev_before = state.composer.editor.rev;
             let result = handle_key_event(state, key, sink);
             if state.composer.editor.rev != editor_rev_before {
@@ -1154,7 +1157,7 @@ pub fn run_with_client(mut options: PromptOptions, client: Client) -> Result<()>
             }
 
             let now = Instant::now();
-            let dragging = state.frame.selection_drag.is_some();
+            let dragging = state.frame.is_dragging();
             let anim_flags = state.animated_dirty_flags();
             let animating = !anim_flags.is_empty();
             let toast_expiry = state.alerts.next_toast_expiry();

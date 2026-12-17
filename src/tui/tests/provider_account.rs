@@ -939,7 +939,7 @@ fn switch_provider_resets_scroll_anchor_and_selection() {
         },
         &mut NoopSink,
     );
-    assert!(state.frame.selection.is_some());
+    assert!(state.frame.has_selection());
     assert_eq!(state.scroll.offset, 8);
 
     state.switch_provider("work", "claude-web", "Claude Web");
@@ -948,7 +948,7 @@ fn switch_provider_resets_scroll_anchor_and_selection() {
     assert_eq!(state.scroll.anchor_width, 0);
     assert_eq!(state.scroll.anchor_total_lines, 0);
     assert_eq!(state.scroll.anchor_evicted_lines, 0);
-    assert!(state.frame.selection.is_none());
+    assert!(!state.frame.has_selection());
     assert!(state.frame.all_transcript.is_empty());
 }
 
@@ -2594,7 +2594,7 @@ fn shortcuts_and_alerts_overlays_support_mouse_drag_clipboard_copy() {
             &mut tx,
         );
         assert!(outside.is_none());
-        assert!(state.frame.selection.is_none());
+        assert!(!state.frame.has_selection());
     }
 
     // Drag across the first body row inside Shortcuts overlay.
@@ -2610,7 +2610,10 @@ fn shortcuts_and_alerts_overlays_support_mouse_drag_clipboard_copy() {
         },
         &mut tx,
     );
-    assert_eq!(state.frame.selection_target, SelectionTarget::Overlay);
+    assert!(matches!(
+        state.frame.selection_target(),
+        Some(SelectionTarget::Overlay(_))
+    ));
     state.transcript_mouse(
         event::MouseEvent {
             kind: event::MouseEventKind::Drag(event::MouseButton::Left),
@@ -2665,7 +2668,10 @@ fn shortcuts_and_alerts_overlays_support_mouse_drag_clipboard_copy() {
         },
         &mut tx,
     );
-    assert_eq!(state.frame.selection_target, SelectionTarget::Overlay);
+    assert!(matches!(
+        state.frame.selection_target(),
+        Some(SelectionTarget::Overlay(_))
+    ));
     state.transcript_mouse(
         event::MouseEvent {
             kind: event::MouseEventKind::Drag(event::MouseButton::Left),
