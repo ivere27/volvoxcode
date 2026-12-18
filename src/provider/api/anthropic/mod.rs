@@ -256,6 +256,7 @@ impl Provider for AnthropicApiProvider {
 
         let completed = acc.finish()?;
         session.transport = ProviderTransport::Api;
+        session.model = Some(model.clone());
         session.remote_turns += 1;
         Ok(TurnResult {
             session_id: session.id.clone(),

@@ -1273,7 +1273,30 @@ impl Service {
                 role: Role::Assistant,
                 blocks,
             });
-            if let Some(model) = value.model.as_ref().or(request.model.as_ref()) {
+            if transport == ProviderTransport::Api {
+                // Direct API providers and Relay persist the resolved/normalized API model ID
+                // onto `session.model` during `generate()`. Only fall back here when a backend
+                // did not populate `session.model`, avoiding overwriting normalized IDs (e.g.
+                // Gemini `models/` stripping) or gateway aliases (`volvox-default`), and never
+                // letting an upstream SSE echo alias replace the requested model.
+                if session.model.is_none() {
+                    if let Some(model) = request
+                        .model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !is_gateway_default_model(s))
+                        .or_else(|| {
+                            value
+                                .model
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty() && !is_gateway_default_model(s))
+                        })
+                    {
+                        session.model = Some(model.to_owned());
+                    }
+                }
+            } else if let Some(model) = value.model.as_ref().or(request.model.as_ref()) {
                 session.model = Some(model.clone());
             }
             if let Some(thinking) = request.thinking.as_ref() {
@@ -3237,5 +3260,272 @@ mod tests {
         let web_run2 = service.submit(chat_web2).unwrap();
         assert_eq!(service.wait(&web_run2).await.unwrap().state, "completed");
         assert!(*backend.last_omit_contract.lock().unwrap().last().unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn api_session_preserves_requested_model_when_upstream_echoes_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let account = Account {
+            id: "deepseek".into(),
+            provider: "deepseek".into(),
+            state: "ready".into(),
+            identity: None,
+            label: None,
+            browser: None,
+            api_key_env: None,
+            user_field: None,
+            header_names: vec![],
+            credentials_configured: true,
+        };
+        store
+            .put("local", "account", &account.id, &account)
+            .unwrap();
+
+        struct AliasEchoApiBackend {
+            requested_models: Arc<Mutex<Vec<String>>>,
+        }
+        impl Backend for AliasEchoApiBackend {
+            fn provider_info(&self, provider_id: &str) -> Option<crate::provider::ProviderInfo> {
+                Some(crate::provider::ProviderInfo {
+                    id: provider_id.into(),
+                    name: "DeepSeek".into(),
+                    version: "v1".into(),
+                    transport: ProviderTransport::Api,
+                    kind: "openai_compat".into(),
+                    source: "runtime".into(),
+                    endpoint: None,
+                    default_model: "deepseek-chat".into(),
+                    capabilities: crate::provider::ProviderCapabilities {
+                        native_tools: true,
+                        streaming: true,
+                        ..Default::default()
+                    },
+                    auth_mode: AuthMode::ApiKey,
+                    preset: Some("deepseek".into()),
+                    context_window: None,
+                    warnings: vec![],
+                    inline_prompt_chars: crate::provider::DEFAULT_INLINE_PROMPT_CHARS,
+                    allow_anonymous: false,
+                    first_byte_timeout_secs: None,
+                })
+            }
+            fn generate(
+                &self,
+                _: &Account,
+                session: &mut Session,
+                request: &TurnRequest,
+                _: CancelToken,
+                _: Emit<'_>,
+            ) -> Result<TurnResult> {
+                let resolved = request
+                    .model
+                    .clone()
+                    .or_else(|| session.model.clone())
+                    .unwrap_or_else(|| "deepseek-chat".into());
+                self.requested_models.lock().unwrap().push(resolved.clone());
+                session.transport = ProviderTransport::Api;
+                session.model = Some(resolved);
+                session.remote_turns += 1;
+                Ok(TurnResult {
+                    session_id: session.id.clone(),
+                    text: "ok".into(),
+                    thoughts: vec![],
+                    timing: StepTiming::default(),
+                    tool_calls: vec![],
+                    artifacts: vec![],
+                    elapsed_ms: 1,
+                    // Upstream SSE echoes a different alias (e.g. deepseek-flash)
+                    model: Some("deepseek-flash".into()),
+                    finish_reason: Some("stop".into()),
+                    usage: None,
+                })
+            }
+            fn close(&self, _: &Account, _: &Session) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let requested_models = Arc::new(Mutex::new(Vec::new()));
+        let service = Service::new(
+            store.clone(),
+            Arc::new(AliasEchoApiBackend {
+                requested_models: Arc::clone(&requested_models),
+            }),
+        )
+        .unwrap();
+
+        // Step 1: default model (`request.model = None`) resolves to `deepseek-chat`.
+        let mut req1 = TurnRequest::text("step 1");
+        req1.account_id = "deepseek".into();
+        req1.mode = SessionMode::Temporary;
+        req1.retention = SessionRetention::Retain;
+        let run1_id = service.submit_async(req1).await.unwrap();
+        let run1 = service.wait(&run1_id).await.unwrap();
+        let res1 = run1.result.unwrap();
+        assert_eq!(res1.model.as_deref(), Some("deepseek-flash"));
+        let sess1: Session = store.get("local", "session", &res1.session_id).unwrap();
+        assert_eq!(sess1.model.as_deref(), Some("deepseek-chat"));
+
+        // Step 2: continuation with `request.model = None` must still request `deepseek-chat`.
+        let mut req2 = TurnRequest::text("step 2");
+        req2.account_id = "deepseek".into();
+        req2.session_id = Some(res1.session_id.clone());
+        req2.mode = SessionMode::Temporary;
+        req2.retention = SessionRetention::Retain;
+        let run2_id = service.submit_async(req2).await.unwrap();
+        let run2 = service.wait(&run2_id).await.unwrap();
+        assert_eq!(run2.state, "completed");
+        let sess2: Session = store.get("local", "session", &res1.session_id).unwrap();
+        assert_eq!(sess2.model.as_deref(), Some("deepseek-chat"));
+
+        // Step 3: explicit model override updates `session.model` to the requested model.
+        let mut req3 = TurnRequest::text("step 3");
+        req3.account_id = "deepseek".into();
+        req3.session_id = Some(res1.session_id.clone());
+        req3.model = Some("deepseek-reasoner".into());
+        req3.mode = SessionMode::Temporary;
+        req3.retention = SessionRetention::Retain;
+        let run3_id = service.submit_async(req3).await.unwrap();
+        let run3 = service.wait(&run3_id).await.unwrap();
+        assert_eq!(run3.state, "completed");
+        let sess3: Session = store.get("local", "session", &res1.session_id).unwrap();
+        assert_eq!(sess3.model.as_deref(), Some("deepseek-reasoner"));
+
+        assert_eq!(
+            *requested_models.lock().unwrap(),
+            vec![
+                "deepseek-chat".to_string(),
+                "deepseek-chat".to_string(),
+                "deepseek-reasoner".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn api_session_preserves_normalized_model_and_ignores_gateway_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let account = Account {
+            id: "gemini-api".into(),
+            provider: "gemini-api".into(),
+            state: "ready".into(),
+            identity: None,
+            label: None,
+            browser: None,
+            api_key_env: None,
+            user_field: None,
+            header_names: vec![],
+            credentials_configured: true,
+        };
+        store
+            .put("local", "account", &account.id, &account)
+            .unwrap();
+
+        struct NormalizingApiBackend;
+        impl Backend for NormalizingApiBackend {
+            fn provider_info(&self, provider_id: &str) -> Option<crate::provider::ProviderInfo> {
+                Some(crate::provider::ProviderInfo {
+                    id: provider_id.into(),
+                    name: "Gemini API".into(),
+                    version: "v1".into(),
+                    transport: ProviderTransport::Api,
+                    kind: "gemini_api".into(),
+                    source: "runtime".into(),
+                    endpoint: None,
+                    default_model: "gemini-2.5-pro".into(),
+                    capabilities: crate::provider::ProviderCapabilities {
+                        native_tools: true,
+                        streaming: true,
+                        ..Default::default()
+                    },
+                    auth_mode: AuthMode::ApiKey,
+                    preset: None,
+                    context_window: None,
+                    warnings: vec![],
+                    inline_prompt_chars: crate::provider::DEFAULT_INLINE_PROMPT_CHARS,
+                    allow_anonymous: false,
+                    first_byte_timeout_secs: None,
+                })
+            }
+            fn generate(
+                &self,
+                _: &Account,
+                session: &mut Session,
+                request: &TurnRequest,
+                _: CancelToken,
+                _: Emit<'_>,
+            ) -> Result<TurnResult> {
+                let raw = request
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !is_gateway_default_model(s))
+                    .or_else(|| {
+                        session
+                            .model
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !is_gateway_default_model(s))
+                    })
+                    .unwrap_or("gemini-2.5-pro");
+                let normalized = raw.strip_prefix("models/").unwrap_or(raw).to_owned();
+                session.transport = ProviderTransport::Api;
+                session.model = Some(normalized.clone());
+                session.remote_turns += 1;
+                Ok(TurnResult {
+                    session_id: session.id.clone(),
+                    text: "ok".into(),
+                    thoughts: vec![],
+                    timing: StepTiming::default(),
+                    tool_calls: vec![],
+                    artifacts: vec![],
+                    elapsed_ms: 1,
+                    model: Some(normalized),
+                    finish_reason: Some("stop".into()),
+                    usage: None,
+                })
+            }
+            fn close(&self, _: &Account, _: &Session) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let service = Service::new(store.clone(), Arc::new(NormalizingApiBackend)).unwrap();
+
+        // Step 1: `volvox-default` must not overwrite the resolved default model.
+        let mut req1 = TurnRequest::text("step 1");
+        req1.account_id = "gemini-api".into();
+        req1.model = Some(GATEWAY_DEFAULT_MODEL.into());
+        req1.mode = SessionMode::Temporary;
+        req1.retention = SessionRetention::Retain;
+        let run1_id = service.submit_async(req1).await.unwrap();
+        let res1 = service.wait(&run1_id).await.unwrap().result.unwrap();
+        let sess1: Session = store.get("local", "session", &res1.session_id).unwrap();
+        assert_eq!(sess1.model.as_deref(), Some("gemini-2.5-pro"));
+
+        // Step 2: `models/` prefix must stay normalized even when re-requesting the same model.
+        let mut req2 = TurnRequest::text("step 2");
+        req2.account_id = "gemini-api".into();
+        req2.session_id = Some(res1.session_id.clone());
+        req2.model = Some("models/gemini-2.5-pro".into());
+        req2.mode = SessionMode::Temporary;
+        req2.retention = SessionRetention::Retain;
+        let run2_id = service.submit_async(req2).await.unwrap();
+        assert_eq!(service.wait(&run2_id).await.unwrap().state, "completed");
+        let sess2: Session = store.get("local", "session", &res1.session_id).unwrap();
+        assert_eq!(sess2.model.as_deref(), Some("gemini-2.5-pro"));
+
+        // Step 3: switching to another prefixed model persists the normalized ID.
+        let mut req3 = TurnRequest::text("step 3");
+        req3.account_id = "gemini-api".into();
+        req3.session_id = Some(res1.session_id.clone());
+        req3.model = Some("models/gemini-2.5-flash".into());
+        req3.mode = SessionMode::Temporary;
+        req3.retention = SessionRetention::Retain;
+        let run3_id = service.submit_async(req3).await.unwrap();
+        assert_eq!(service.wait(&run3_id).await.unwrap().state, "completed");
+        let sess3: Session = store.get("local", "session", &res1.session_id).unwrap();
+        assert_eq!(sess3.model.as_deref(), Some("gemini-2.5-flash"));
     }
 }
