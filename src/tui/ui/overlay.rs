@@ -999,7 +999,7 @@ mod tests {
             &mut tx,
         );
         assert!(sel.is_none());
-        assert!(state.frame.selection.is_none());
+        assert!(!state.frame.has_selection());
     }
 
     #[test]

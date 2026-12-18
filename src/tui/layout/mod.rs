@@ -10,7 +10,7 @@ pub(in crate::tui) const INSPECTOR_MIN_LEFT_COLS: u16 = 28;
 pub(in crate::tui) const INSPECTOR_MIN_RIGHT_COLS: u16 = 44;
 
 /// Screen-space rectangle (0-based cell coordinates).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(in crate::tui) struct Rect {
     pub x: u16,
     pub y: u16,

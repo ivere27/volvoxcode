@@ -524,15 +524,13 @@ impl State {
     }
 
     fn paint_overlay_selection(&self, canvas: &mut Canvas<'_>, overlay_rect: Rect) {
-        if self.frame.selection_target != crate::tui::reducer::SelectionTarget::Overlay {
-            return;
-        }
-        let (Some(selection), Some(sel_rect)) = (
-            self.frame.selection.as_ref(),
-            self.frame.overlay_selection_rect,
-        ) else {
+        let Some(active) = self.frame.active_selection.as_ref() else {
             return;
         };
+        let crate::tui::reducer::SelectionTarget::Overlay(sel_rect) = active.target else {
+            return;
+        };
+        let selection = &active.selection;
         if sel_rect.x < overlay_rect.x
             || sel_rect.y < overlay_rect.y
             || sel_rect.right() > overlay_rect.right()

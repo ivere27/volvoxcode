@@ -27,7 +27,7 @@ fn mouse_selection_uses_painted_scrolled_rows_and_excludes_composer_and_menus() 
         &mut NoopSink,
     );
     assert!(
-        state.frame.selection.is_none(),
+        !state.frame.has_selection(),
         "composer does not start a selection"
     );
     state.transcript_mouse(
@@ -47,7 +47,7 @@ fn mouse_selection_uses_painted_scrolled_rows_and_excludes_composer_and_menus() 
         ),
         Some("sible first\nseco".into())
     );
-    assert!(state.frame.selection.is_none());
+    assert!(!state.frame.has_selection());
     state.transcript_mouse(
         mouse(MouseEventKind::Down(MouseButton::Left), 2, top),
         &mut NoopSink,
@@ -63,7 +63,7 @@ fn mouse_selection_uses_painted_scrolled_rows_and_excludes_composer_and_menus() 
         mouse(MouseEventKind::Down(MouseButton::Left), 2, top),
         &mut NoopSink,
     );
-    assert!(state.frame.selection.is_none());
+    assert!(!state.frame.has_selection());
 }
 
 #[test]
@@ -108,7 +108,7 @@ fn double_click_selects_text_block_and_drag_extends_by_blocks() {
         )
         .is_none());
     assert_eq!(
-        state.frame.selection.as_ref().and_then(|s| s.text()),
+        state.frame.selection().and_then(|s| s.text()),
         Some("world_one".into())
     );
 
@@ -118,7 +118,7 @@ fn double_click_selects_text_block_and_drag_extends_by_blocks() {
         &mut NoopSink,
     );
     assert_eq!(
-        state.frame.selection.as_ref().and_then(|s| s.text()),
+        state.frame.selection().and_then(|s| s.text()),
         Some("world_one two".into())
     );
 
@@ -128,7 +128,7 @@ fn double_click_selects_text_block_and_drag_extends_by_blocks() {
         &mut NoopSink,
     );
     assert_eq!(
-        state.frame.selection.as_ref().and_then(|s| s.text()),
+        state.frame.selection().and_then(|s| s.text()),
         Some("hello world_one".into())
     );
 
@@ -180,7 +180,7 @@ fn double_click_selects_text_block_and_drag_extends_by_blocks() {
         &mut NoopSink,
     );
     assert_eq!(
-        state.frame.selection.as_ref().and_then(|s| s.text()),
+        state.frame.selection().and_then(|s| s.text()),
         Some("world_one".into())
     );
     state.transcript_mouse(
@@ -395,7 +395,7 @@ fn selection_render_uses_in_place_updates_without_full_screen_clear() {
         },
         &mut NoopSink,
     );
-    assert!(state.frame.selection.is_some());
+    assert!(state.frame.has_selection());
 
     let mut selection_frame = Vec::new();
     state.render_frame(&mut selection_frame, 80, 26).unwrap();
@@ -644,7 +644,10 @@ fn drag_selection_autoscrolls_transcript_past_edges_and_survives_live_output() {
         mouse(MouseEventKind::Down(MouseButton::Left), 0, transcript.y),
         &mut NoopSink,
     );
-    assert_eq!(state.frame.selection_target, SelectionTarget::Transcript);
+    assert_eq!(
+        state.frame.selection_target(),
+        Some(SelectionTarget::Transcript)
+    );
 
     // Dragging >= 2 rows past transcript end scrolls down by 2 lines immediately.
     let scroll_before = state.scroll.offset;
@@ -664,7 +667,7 @@ fn drag_selection_autoscrolls_transcript_past_edges_and_survives_live_output() {
     assert_eq!(state.scroll.offset, scroll_before - 5);
 
     // Timer tick autoscroll after >50ms interval continues scrolling down.
-    state.frame.selection_drag.as_mut().unwrap().last_autoscroll =
+    state.frame.selection_drag_mut().unwrap().last_autoscroll =
         Instant::now() - Duration::from_millis(80);
     assert!(state.tick_selection_autoscroll());
     assert_eq!(state.scroll.offset, scroll_before - 7);
@@ -726,7 +729,7 @@ fn drag_selection_autoscrolls_transcript_past_edges_and_survives_live_output() {
     );
     assert_eq!(state.scroll.offset, 5);
     // Dwell at row 0 also triggers upward autoscroll on timer tick.
-    if let Some(drag) = state.frame.selection_drag.as_mut() {
+    if let Some(drag) = state.frame.selection_drag_mut() {
         drag.entered_top_at = Some(Instant::now() - Duration::from_millis(220));
         drag.last_autoscroll = Instant::now() - Duration::from_millis(80);
     }
@@ -760,7 +763,7 @@ fn drag_selection_autoscrolls_transcript_past_edges_and_survives_live_output() {
         &mut NoopSink,
     );
     assert_eq!(state.scroll.offset, 5);
-    state.frame.selection_drag.as_mut().unwrap().last_autoscroll =
+    state.frame.selection_drag_mut().unwrap().last_autoscroll =
         Instant::now() - Duration::from_millis(80);
     assert!(state.tick_selection_autoscroll());
     assert_eq!(state.scroll.offset, 6);
@@ -816,7 +819,10 @@ fn lower_ui_regions_are_independently_selectable_without_prompt_prefix() {
         mouse(MouseEventKind::Down(MouseButton::Left), 0, composer.y),
         &mut NoopSink,
     );
-    assert_eq!(state.frame.selection_target, SelectionTarget::Composer);
+    assert_eq!(
+        state.frame.selection_target(),
+        Some(SelectionTarget::Composer)
+    );
     // Drag down past composer into footer: clamps strictly inside composer band.
     state.transcript_mouse(
         mouse(MouseEventKind::Drag(MouseButton::Left), 50, footer.y),
@@ -886,7 +892,10 @@ fn lower_ui_regions_are_independently_selectable_without_prompt_prefix() {
         mouse(MouseEventKind::Down(MouseButton::Left), 0, footer.y),
         &mut NoopSink,
     );
-    assert_eq!(state.frame.selection_target, SelectionTarget::Footer);
+    assert_eq!(
+        state.frame.selection_target(),
+        Some(SelectionTarget::Footer)
+    );
     state.transcript_mouse(
         mouse(MouseEventKind::Drag(MouseButton::Left), 12, footer.y),
         &mut NoopSink,
@@ -908,7 +917,7 @@ fn lower_ui_regions_are_independently_selectable_without_prompt_prefix() {
         mouse(MouseEventKind::Down(MouseButton::Left), 1, hint.y),
         &mut NoopSink,
     );
-    assert_eq!(state.frame.selection_target, SelectionTarget::Hint);
+    assert_eq!(state.frame.selection_target(), Some(SelectionTarget::Hint));
     state.transcript_mouse(
         mouse(MouseEventKind::Drag(MouseButton::Left), 9, hint.y),
         &mut NoopSink,
@@ -937,7 +946,10 @@ fn lower_ui_regions_are_independently_selectable_without_prompt_prefix() {
         mouse(MouseEventKind::Down(MouseButton::Left), 0, subagents.y),
         &mut NoopSink,
     );
-    assert_eq!(state.frame.selection_target, SelectionTarget::Subagents);
+    assert_eq!(
+        state.frame.selection_target(),
+        Some(SelectionTarget::Subagents)
+    );
     state.transcript_mouse(
         mouse(MouseEventKind::Drag(MouseButton::Left), 40, subagents.y),
         &mut NoopSink,
@@ -963,7 +975,7 @@ fn lower_ui_regions_are_independently_selectable_without_prompt_prefix() {
         mouse(MouseEventKind::Down(MouseButton::Left), 0, composer.y),
         &mut NoopSink,
     );
-    assert!(state.frame.selection.is_none());
+    assert!(!state.frame.has_selection());
 
     // 6. Live transcript updates while a non-transcript region is selected still sync painted_all_transcript.
     state.composer.editor.set("keep composer".into());
@@ -975,7 +987,10 @@ fn lower_ui_regions_are_independently_selectable_without_prompt_prefix() {
         mouse(MouseEventKind::Down(MouseButton::Left), 2, composer.y),
         &mut NoopSink,
     );
-    assert_eq!(state.frame.selection_target, SelectionTarget::Composer);
+    assert_eq!(
+        state.frame.selection_target(),
+        Some(SelectionTarget::Composer)
+    );
     for i in 1..=30 {
         state.log(&format!("live-after-composer-{i:02}"));
     }
@@ -996,7 +1011,10 @@ fn lower_ui_regions_are_independently_selectable_without_prompt_prefix() {
         mouse(MouseEventKind::Down(MouseButton::Left), 0, last_row),
         &mut NoopSink,
     );
-    assert_eq!(state.frame.selection_target, SelectionTarget::Transcript);
+    assert_eq!(
+        state.frame.selection_target(),
+        Some(SelectionTarget::Transcript)
+    );
     state.transcript_mouse(
         mouse(MouseEventKind::Drag(MouseButton::Left), 30, last_row),
         &mut NoopSink,
@@ -1086,7 +1104,7 @@ fn scroll_bottom_button_appears_centered_when_scrolled_and_jumps_to_bottom_on_cl
         &mut NoopSink,
     );
     assert_eq!(state.scroll.offset, 0);
-    assert!(state.frame.selection.is_none());
+    assert!(!state.frame.has_selection());
     assert!(state
         .transcript_mouse(
             mouse(MouseEventKind::Up(MouseButton::Left), mid, btn_row),
@@ -1844,8 +1862,12 @@ fn scroll_selection_isolates_from_live_output_and_preserves_snapshot() {
     state.render_frame(&mut out, 80, 16).expect("render_frame");
     // Start selection on transcript
     let all_lines = state.frame.all_transcript.to_vec();
-    state.frame.selection = crate::tui::selection::Selection::new(all_lines, 0, 30);
-    state.frame.selection_target = SelectionTarget::Transcript;
+    state.frame.active_selection = Some(ActiveSelection {
+        selection: crate::tui::selection::Selection::new(all_lines, 0, 30).unwrap(),
+        target: SelectionTarget::Transcript,
+        drag: None,
+        scroll_offset: None,
+    });
     state.scroll.offset = 5;
     state
         .render_frame(&mut out, 80, 16)
@@ -1892,8 +1914,12 @@ fn scroll_selection_cleared_before_render_preserves_anchor_when_new_content_arri
     }
     state.render_frame(&mut out, 80, 16).expect("render_frame");
     let all_lines = state.frame.all_transcript.to_vec();
-    state.frame.selection = crate::tui::selection::Selection::new(all_lines, 0, 30);
-    state.frame.selection_target = SelectionTarget::Transcript;
+    state.frame.active_selection = Some(ActiveSelection {
+        selection: crate::tui::selection::Selection::new(all_lines, 0, 30).unwrap(),
+        target: SelectionTarget::Transcript,
+        drag: None,
+        scroll_offset: None,
+    });
     state.scroll.offset = 5;
     state
         .render_frame(&mut out, 80, 16)
@@ -2069,8 +2095,11 @@ fn scrolled_viewport_selection_height_increase_syncs_scroll_and_anchor() {
         },
         &mut NoopSink,
     );
-    assert!(state.frame.selection.is_some());
-    assert_eq!(state.frame.selection_target, SelectionTarget::Transcript);
+    assert!(state.frame.has_selection());
+    assert_eq!(
+        state.frame.selection_target(),
+        Some(SelectionTarget::Transcript)
+    );
 
     // Viewport height increases partially (e.g. height 35, where transcript len is 32, max_scroll = 40 - 32 = 8).
     state
@@ -2119,7 +2148,7 @@ fn scrolled_viewport_selection_height_increase_syncs_scroll_and_anchor() {
         },
         &mut NoopSink,
     );
-    assert!(state.frame.selection.is_some());
+    assert!(state.frame.has_selection());
     state
         .render_frame(&mut out, 80, 46)
         .expect("render_frame at height 46");
@@ -2172,14 +2201,14 @@ fn submit_clears_active_selection() {
         },
         &mut NoopSink,
     );
-    assert!(state.frame.selection.is_some());
+    assert!(state.frame.has_selection());
 
     state.turn.active = Some("active-run".into());
     let (mut tx, _rx) = std::sync::mpsc::sync_channel(4);
     state.composer.editor.set("hello steer".into());
     state.submit(&mut tx);
     assert!(
-        state.frame.selection.is_none(),
+        !state.frame.has_selection(),
         "selection must be cleared on steer submit"
     );
     assert_eq!(
@@ -2207,12 +2236,12 @@ fn submit_clears_active_selection() {
         },
         &mut NoopSink,
     );
-    assert!(state.frame.selection.is_some());
+    assert!(state.frame.has_selection());
 
     state.composer.editor.set("hello initial".into());
     state.submit(&mut tx);
     assert!(
-        state.frame.selection.is_none(),
+        !state.frame.has_selection(),
         "selection must be cleared on initial submit"
     );
     assert_eq!(
@@ -2308,8 +2337,12 @@ fn scroll_transcript_during_active_transcript_selection_scrolls_frozen_snapshot(
     }
     state.render_frame(&mut out, 80, 16).expect("render_frame");
     let all_lines = state.frame.all_transcript.to_vec();
-    state.frame.selection = crate::tui::selection::Selection::new(all_lines, 0, 30);
-    state.frame.selection_target = SelectionTarget::Transcript;
+    state.frame.active_selection = Some(ActiveSelection {
+        selection: crate::tui::selection::Selection::new(all_lines, 0, 30).unwrap(),
+        target: SelectionTarget::Transcript,
+        drag: None,
+        scroll_offset: None,
+    });
     state.scroll.offset = 5;
     state
         .render_frame(&mut out, 80, 16)
@@ -2742,7 +2775,7 @@ fn mouse_drag_autoscroll_from_bottom_preserves_scroll_anchor_and_unread_badge() 
         },
         &mut NoopSink,
     );
-    assert!(state.frame.selection.is_some());
+    assert!(state.frame.has_selection());
     assert_eq!(state.scroll.anchor_width, 80);
     assert_eq!(state.scroll.anchor_total_lines, 40);
 
@@ -2764,7 +2797,7 @@ fn mouse_drag_autoscroll_from_bottom_preserves_scroll_anchor_and_unread_badge() 
         },
         &mut NoopSink,
     );
-    assert!(state.frame.selection.is_none());
+    assert!(!state.frame.has_selection());
 
     // Rendering must apply the +5 delta to the dragged scroll offset and mark unread output.
     state
@@ -3150,7 +3183,10 @@ fn question_mark_toggles_shortcuts_panel_supports_wide_narrow_layout_scroll_and_
         },
         &mut NoopSink,
     );
-    assert_eq!(state.frame.selection_target, SelectionTarget::Overlay);
+    assert!(matches!(
+        state.frame.selection_target(),
+        Some(SelectionTarget::Overlay(_))
+    ));
     state.clear_selection();
 
     // 7. `?`, `Esc`, and `q` all close the panel cleanly and reset scroll.

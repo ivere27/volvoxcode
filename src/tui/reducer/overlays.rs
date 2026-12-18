@@ -1,4 +1,4 @@
-use super::{EffectSink, FocusTarget, State};
+use super::{step_scroll_offset, EffectSink, FocusTarget, ScrollAnchor, State};
 use crate::{
     rpc::{client::RpcRequest, pb},
     tui::{
@@ -263,14 +263,7 @@ impl State {
         let next = match to_edge {
             Some(true) => 0,
             Some(false) => max_scroll,
-            None => {
-                let current = current.min(max_scroll);
-                if up {
-                    current.saturating_sub(lines)
-                } else {
-                    current.saturating_add(lines).min(max_scroll)
-                }
-            }
+            None => step_scroll_offset(current, up, lines, max_scroll, ScrollAnchor::Top),
         };
         if let Some(Overlay::Shortcuts { scroll }) = self.overlay.as_mut() {
             *scroll = next;
@@ -375,14 +368,7 @@ impl State {
         let next = match to_edge {
             Some(true) => max_scroll,
             Some(false) => 0,
-            None => {
-                let current = current.min(max_scroll);
-                if up {
-                    current.saturating_add(lines).min(max_scroll)
-                } else {
-                    current.saturating_sub(lines)
-                }
-            }
+            None => step_scroll_offset(current, up, lines, max_scroll, ScrollAnchor::Bottom),
         };
         self.set_inspector_zoom_scroll(next);
         self.dirty |= DirtyFlags::WORKSPACE;

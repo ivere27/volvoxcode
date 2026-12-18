@@ -1066,7 +1066,12 @@ fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
         },
         &mut NoopSink,
     );
-    assert_eq!(state.frame.selection_target, SelectionTarget::Inspector);
+    assert_eq!(
+        state.frame.selection_target(),
+        Some(SelectionTarget::Inspector(InspectorSelectionKind::Inline(
+            block_id
+        )))
+    );
     state.transcript_mouse(
         event::MouseEvent {
             kind: MouseEventKind::Drag(MouseButton::Left),
@@ -1076,13 +1081,7 @@ fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
         },
         &mut NoopSink,
     );
-    let selected_text = state
-        .frame
-        .selection
-        .as_ref()
-        .unwrap()
-        .text()
-        .unwrap_or_default();
+    let selected_text = state.frame.selection().unwrap().text().unwrap_or_default();
     assert!(
         selected_text.contains("zoom-body-line"),
         "expected Inspector body text, got: {selected_text:?}"
@@ -1117,7 +1116,10 @@ fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
         },
         &mut NoopSink,
     );
-    assert_eq!(state.frame.selection_target, SelectionTarget::Transcript);
+    assert_eq!(
+        state.frame.selection_target(),
+        Some(SelectionTarget::Transcript)
+    );
     state.transcript_mouse(
         event::MouseEvent {
             kind: MouseEventKind::Drag(MouseButton::Left),
@@ -1129,8 +1131,7 @@ fn inspector_keyboard_shortcuts_zoom_modal_priority_and_selection_copy() {
     );
     assert!(state
         .frame
-        .selection
-        .as_ref()
+        .selection()
         .and_then(|s| s.text())
         .is_some_and(|t| t.contains("selectable")));
     out.clear();
@@ -2444,4 +2445,638 @@ fn stream_resets_across_tool_and_step_boundaries_so_prose_prefix_is_not_swallowe
         ),
     );
     assert_eq!(state.turn.stream, "Step 3 opening line");
+}
+
+#[test]
+fn zoomed_inspector_drag_autoscroll_and_wheel_work_in_narrow_and_master_detail() {
+    let mouse = |kind, column, row| event::MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let output_body = (1..=60)
+        .map(|i| format!("zoom-line-{i:02}-payload"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    for &(width, expect_master_detail) in &[(80u16, false), (120u16, true)] {
+        let mut state = State::new(PromptOptions::default());
+        apply(
+            &mut state,
+            Update::Started {
+                id: "run-zoom-drag".into(),
+                conversation_id: "run-zoom-drag".into(),
+            },
+        );
+        apply(
+            &mut state,
+            ev_tool_started(
+                1,
+                "run-zoom-drag",
+                1,
+                0,
+                "run_shell",
+                json!({"command": "seq 1 60"}),
+            ),
+        );
+        apply(
+            &mut state,
+            ev_tool_finished(2, "run-zoom-drag", 1, 0, true, &output_body, 15),
+        );
+        let block_id = state.tool_blocks.focused_id().unwrap();
+        state.toggle_inspector_zoom(&mut NoopSink);
+        assert!(state.is_inspector_zoom());
+
+        let mut out = Vec::new();
+        state.render_frame(&mut out, width, 16).unwrap();
+        assert_eq!(state.is_zoom_master_detail(), expect_master_detail);
+        let meta = state.frame.inspector.expect("zoomed inspector meta");
+        let body_top = meta.rect.y + meta.header_rows;
+        let footer_row = meta.rect.bottom() - 1;
+        assert!(meta.body_rows >= 8);
+
+        // Clicking on header or footer must NOT start a selection.
+        state.transcript_mouse(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                meta.rect.x + 2,
+                meta.rect.y,
+            ),
+            &mut NoopSink,
+        );
+        assert!(!state.frame.has_selection());
+        state.transcript_mouse(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                meta.rect.x + 2,
+                footer_row,
+            ),
+            &mut NoopSink,
+        );
+        assert!(!state.frame.has_selection());
+
+        // Anchor near bottom of body, then drag onto sticky header (rect.y) -> scrolls up immediately.
+        state.transcript_mouse(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                meta.rect.x + 20,
+                body_top + 2,
+            ),
+            &mut NoopSink,
+        );
+        assert_eq!(
+            state.frame.selection_target(),
+            Some(SelectionTarget::Inspector(InspectorSelectionKind::Zoomed(
+                block_id
+            )))
+        );
+        assert!(state.frame.is_dragging());
+        assert_eq!(state.inspector_zoom_scroll(), 0);
+
+        state.transcript_mouse(
+            mouse(
+                MouseEventKind::Drag(MouseButton::Left),
+                meta.rect.x + 1,
+                meta.rect.y,
+            ),
+            &mut NoopSink,
+        );
+        assert_eq!(state.inspector_zoom_scroll(), 1);
+
+        // Timer tick after >50ms continues scrolling up.
+        state.frame.selection_drag_mut().unwrap().last_autoscroll =
+            Instant::now() - Duration::from_millis(80);
+        assert!(state.tick_selection_autoscroll());
+        assert_eq!(state.inspector_zoom_scroll(), 2);
+
+        // Mid-drag mouse wheel scrolls further up without clearing selection, and disarms double-click.
+        state.scroll_wheel_at(true, meta.rect.x + 1, meta.rect.y, width.into(), 16);
+        assert!(state.frame.has_selection());
+        assert!(state.frame.last_click.is_none());
+        assert_eq!(state.inspector_zoom_scroll(), 5);
+
+        // Dragging onto footer row scrolls back down by 1.
+        state.transcript_mouse(
+            mouse(
+                MouseEventKind::Drag(MouseButton::Left),
+                meta.rect.x + 10,
+                footer_row,
+            ),
+            &mut NoopSink,
+        );
+        assert_eq!(state.inspector_zoom_scroll(), 4);
+
+        // Scroll up again and release to copy multi-page text spanning scrolled lines.
+        state.scroll_wheel_at(true, meta.rect.x + 1, body_top, width.into(), 16);
+        assert_eq!(state.inspector_zoom_scroll(), 7);
+        let copied = state
+            .transcript_mouse(
+                mouse(
+                    MouseEventKind::Up(MouseButton::Left),
+                    meta.rect.x + 1,
+                    body_top,
+                ),
+                &mut NoopSink,
+            )
+            .expect("copied zoomed inspector selection");
+        assert!(
+            copied.lines().count() >= 9,
+            "expected multi-line scrolled selection (width={width}), got:\n{copied}"
+        );
+        assert!(!state.frame.has_selection());
+    }
+}
+
+#[test]
+fn side_inspector_idle_wheel_drag_autoscroll_and_mid_drag_wheel() {
+    let mouse = |kind, column, row| event::MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let output_body = (1..=60)
+        .map(|i| format!("side-line-{i:02}-content"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut state = State::new(PromptOptions::default());
+    state.layout.inspector.mode = crate::tui::layout::InspectorMode::Side;
+    apply(
+        &mut state,
+        Update::Started {
+            id: "run-side-drag".into(),
+            conversation_id: "run-side-drag".into(),
+        },
+    );
+    apply(
+        &mut state,
+        ev_tool_started(
+            1,
+            "run-side-drag",
+            1,
+            0,
+            "run_shell",
+            json!({"command": "seq 1 60"}),
+        ),
+    );
+    apply(
+        &mut state,
+        ev_tool_finished(2, "run-side-drag", 1, 0, true, &output_body, 20),
+    );
+    let block_id = state.tool_blocks.focused_id().unwrap();
+    let follow_before = state.tool_blocks.get(block_id).unwrap().follow_tool;
+
+    let mut out = Vec::new();
+    state.render_frame(&mut out, 120, 18).unwrap();
+    let meta = state.frame.inspector.expect("side inspector meta");
+    let body_top = meta.rect.y + meta.header_rows;
+    let footer_row = meta.rect.bottom() - 1;
+
+    // 1. Idle wheel over Side Inspector scrolls block, keeps follow_tool untouched, sets DirtyFlags::WORKSPACE.
+    state.dirty = crate::tui::dirty::DirtyFlags::NONE;
+    state.scroll_wheel_at(true, meta.rect.x + 2, body_top + 1, 120, 18);
+    assert_eq!(
+        state.tool_blocks.get(block_id).unwrap().scroll_from_bottom,
+        3
+    );
+    assert_eq!(
+        state.tool_blocks.get(block_id).unwrap().follow_tool,
+        follow_before
+    );
+    assert!(
+        state
+            .dirty
+            .contains(crate::tui::dirty::DirtyFlags::WORKSPACE),
+        "idle wheel over Side Inspector must mark WORKSPACE dirty"
+    );
+
+    // 2. Drag autoscroll + tick + mid-drag wheel + mouse-up copy.
+    state.render_frame(&mut out, 120, 18).unwrap();
+    state.transcript_mouse(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            meta.rect.x + 20,
+            body_top + 3,
+        ),
+        &mut NoopSink,
+    );
+    assert_eq!(
+        state.frame.selection_target(),
+        Some(SelectionTarget::Inspector(InspectorSelectionKind::Side(
+            block_id
+        )))
+    );
+    assert!(state.frame.is_dragging());
+
+    // Drag onto sticky header -> scrolls up by 1.
+    state.transcript_mouse(
+        mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            meta.rect.x + 1,
+            meta.rect.y,
+        ),
+        &mut NoopSink,
+    );
+    assert_eq!(
+        state.tool_blocks.get(block_id).unwrap().scroll_from_bottom,
+        4
+    );
+
+    // Timer tick after >50ms scrolls up by 1.
+    state.frame.selection_drag_mut().unwrap().last_autoscroll =
+        Instant::now() - Duration::from_millis(80);
+    assert!(state.tick_selection_autoscroll());
+    assert_eq!(
+        state.tool_blocks.get(block_id).unwrap().scroll_from_bottom,
+        5
+    );
+
+    // Mid-drag wheel scrolls up by 3 without clearing selection.
+    state.scroll_wheel_at(true, meta.rect.x + 1, meta.rect.y, 120, 18);
+    assert!(state.frame.has_selection());
+    assert_eq!(
+        state.tool_blocks.get(block_id).unwrap().scroll_from_bottom,
+        8
+    );
+
+    // Drag onto footer row scrolls down by 1.
+    state.transcript_mouse(
+        mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            meta.rect.x + 20,
+            footer_row,
+        ),
+        &mut NoopSink,
+    );
+    assert_eq!(
+        state.tool_blocks.get(block_id).unwrap().scroll_from_bottom,
+        7
+    );
+
+    // Release copies full scrolled selection.
+    let copied = state
+        .transcript_mouse(
+            mouse(
+                MouseEventKind::Up(MouseButton::Left),
+                meta.rect.x + 20,
+                footer_row,
+            ),
+            &mut NoopSink,
+        )
+        .expect("copied side inspector selection");
+    assert!(
+        copied.lines().count() >= 5,
+        "expected multi-line side inspector copy, got:\n{copied}"
+    );
+    assert!(!state.frame.has_selection());
+}
+
+#[test]
+fn inline_inspector_drag_autoscroll_and_wheel_stay_isolated_from_transcript() {
+    let mouse = |kind, column, row| event::MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let output_body = (1..=60)
+        .map(|i| format!("inline-line-{i:02}-data"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut state = State::new(PromptOptions::default());
+    state.layout.inspector.mode = crate::tui::layout::InspectorMode::Inline;
+    for i in 1..=30 {
+        state.log(&format!("transcript-before-{i:02}"));
+    }
+    apply(
+        &mut state,
+        Update::Started {
+            id: "run-inline-drag".into(),
+            conversation_id: "run-inline-drag".into(),
+        },
+    );
+    apply(
+        &mut state,
+        ev_tool_started(
+            1,
+            "run-inline-drag",
+            1,
+            0,
+            "run_shell",
+            json!({"command": "seq 1 60"}),
+        ),
+    );
+    apply(
+        &mut state,
+        ev_tool_finished(2, "run-inline-drag", 1, 0, true, &output_body, 20),
+    );
+    let block_id = state.tool_blocks.focused_id().unwrap();
+
+    let mut out = Vec::new();
+    state.render_frame(&mut out, 120, 24).unwrap();
+    let meta = state
+        .frame
+        .blocks
+        .iter()
+        .find_map(|b| (b.block_id == block_id).then_some(b.inspector).flatten())
+        .expect("inline inspector meta");
+    let body_top = meta.rect.y + meta.header_rows;
+    assert_eq!(state.scroll.offset, 0);
+
+    // Start drag inside inline inspector body.
+    state.transcript_mouse(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            meta.rect.x + 18,
+            body_top + 2,
+        ),
+        &mut NoopSink,
+    );
+    assert_eq!(
+        state.frame.selection_target(),
+        Some(SelectionTarget::Inspector(InspectorSelectionKind::Inline(
+            block_id
+        )))
+    );
+
+    // Drag onto inline inspector header -> scrolls ONLY the block, not transcript.
+    state.transcript_mouse(
+        mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            meta.rect.x + 1,
+            meta.rect.y,
+        ),
+        &mut NoopSink,
+    );
+    assert_eq!(
+        state.tool_blocks.get(block_id).unwrap().scroll_from_bottom,
+        1
+    );
+    assert_eq!(state.scroll.offset, 0);
+
+    // Timer tick continues scrolling ONLY the block.
+    state.frame.selection_drag_mut().unwrap().last_autoscroll =
+        Instant::now() - Duration::from_millis(80);
+    assert!(state.tick_selection_autoscroll());
+    assert_eq!(
+        state.tool_blocks.get(block_id).unwrap().scroll_from_bottom,
+        2
+    );
+    assert_eq!(state.scroll.offset, 0);
+
+    // Mid-drag wheel scrolls ONLY the inline block without clearing selection or scrolling transcript.
+    state.scroll_wheel_at(true, meta.rect.x + 1, body_top, 120, 24);
+    assert!(state.frame.has_selection());
+    assert_eq!(
+        state.tool_blocks.get(block_id).unwrap().scroll_from_bottom,
+        5
+    );
+    assert_eq!(state.scroll.offset, 0);
+
+    let copied = state
+        .transcript_mouse(
+            mouse(
+                MouseEventKind::Up(MouseButton::Left),
+                meta.rect.x + 1,
+                body_top,
+            ),
+            &mut NoopSink,
+        )
+        .expect("copied inline inspector selection");
+    assert!(
+        copied.contains("inline-line-"),
+        "expected inline inspector lines, got:\n{copied}"
+    );
+    assert!(
+        copied.lines().count() >= 7,
+        "expected multi-line scrolled inline copy, got:\n{copied}"
+    );
+    assert_eq!(state.scroll.offset, 0);
+}
+
+#[test]
+fn inspector_selection_freezes_snapshot_and_scroll_during_live_streaming_and_follow_reset() {
+    let mouse = |kind, column, row| event::MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let mut state = State::new(PromptOptions::default());
+    state.layout.inspector.mode = crate::tui::layout::InspectorMode::Side;
+    apply(
+        &mut state,
+        Update::Started {
+            id: "run-live-iso".into(),
+            conversation_id: "run-live-iso".into(),
+        },
+    );
+    apply(
+        &mut state,
+        ev_tool_started(
+            1,
+            "run-live-iso",
+            1,
+            0,
+            "run_shell",
+            json!({"command": "tail -f log"}),
+        ),
+    );
+    let initial_chunk = (1..=40)
+        .map(|i| format!("initial-chunk-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    apply(
+        &mut state,
+        ev(
+            2,
+            pb::session_event::Payload::ToolOutputDelta(pb::ToolOutputDelta {
+                run_id: "run-live-iso".into(),
+                call_id: "s1_c0".into(),
+                stream: "stdout".into(),
+                text: initial_chunk,
+                parent_call_id: None,
+            }),
+        ),
+    );
+    let block_id = state.tool_blocks.focused_id().unwrap();
+    assert!(state.tool_blocks.get(block_id).unwrap().follow_tool);
+
+    let mut out = Vec::new();
+    state.render_frame(&mut out, 120, 18).unwrap();
+    let meta = state.frame.inspector.expect("side inspector meta");
+    let body_top = meta.rect.y + meta.header_rows;
+    let footer_row = meta.rect.bottom() - 1;
+
+    // Start drag selection and scroll up 6 lines.
+    state.transcript_mouse(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            meta.rect.x + 18,
+            body_top + 2,
+        ),
+        &mut NoopSink,
+    );
+    state.scroll_wheel_at(true, meta.rect.x + 1, body_top, 120, 18);
+    state.scroll_wheel_at(true, meta.rect.x + 1, body_top, 120, 18);
+    assert_eq!(
+        state.tool_blocks.get(block_id).unwrap().scroll_from_bottom,
+        6
+    );
+
+    out.clear();
+    state.render_frame(&mut out, 120, 18).unwrap();
+    let frozen_body_before: Vec<String> = (body_top..footer_row)
+        .map(|y| {
+            state
+                .frame
+                .renderer
+                .grid_row_text(y)
+                .chars()
+                .skip(usize::from(meta.rect.x))
+                .collect()
+        })
+        .collect();
+    let frozen_footer_before: String = state
+        .frame
+        .renderer
+        .grid_row_text(footer_row)
+        .chars()
+        .skip(usize::from(meta.rect.x))
+        .collect();
+
+    // Inject late-arriving output chunks AND a new ToolStarted (which resets block.scroll_from_bottom = 0 under follow_tool = true).
+    apply(
+        &mut state,
+        ev(
+            3,
+            pb::session_event::Payload::ToolOutputDelta(pb::ToolOutputDelta {
+                run_id: "run-live-iso".into(),
+                call_id: "s1_c0".into(),
+                stream: "stdout".into(),
+                text: "LATE_CHUNK_SHOULD_NOT_APPEAR\nLATE_CHUNK_2\n".into(),
+                parent_call_id: None,
+            }),
+        ),
+    );
+    apply(
+        &mut state,
+        ev_tool_started(
+            4,
+            "run-live-iso",
+            1,
+            1,
+            "read_file",
+            json!({"path": "late.rs"}),
+        ),
+    );
+    // Live block's scroll_from_bottom was reset to 0 by follow_tool, but ActiveSelection holds scroll_offset = Some(6).
+    assert_eq!(
+        state.tool_blocks.get(block_id).unwrap().scroll_from_bottom,
+        0
+    );
+
+    // Render mid-drag: painted body rows and footer percentage must stay frozen on the snapshot!
+    out.clear();
+    state.render_frame(&mut out, 120, 18).unwrap();
+    let frozen_body_after: Vec<String> = (body_top..footer_row)
+        .map(|y| {
+            state
+                .frame
+                .renderer
+                .grid_row_text(y)
+                .chars()
+                .skip(usize::from(meta.rect.x))
+                .collect()
+        })
+        .collect();
+    let frozen_footer_after: String = state
+        .frame
+        .renderer
+        .grid_row_text(footer_row)
+        .chars()
+        .skip(usize::from(meta.rect.x))
+        .collect();
+    assert_eq!(
+        frozen_body_after, frozen_body_before,
+        "Inspector body rows must stay frozen on snapshot during active drag"
+    );
+    assert_eq!(
+        frozen_footer_after, frozen_footer_before,
+        "Inspector footer percentage must stay frozen on snapshot scroll during active drag"
+    );
+
+    // Mouse-up copies snapshot text (excluding late chunks) and writes back scroll_offset = 6.
+    let copied = state
+        .transcript_mouse(
+            mouse(
+                MouseEventKind::Up(MouseButton::Left),
+                meta.rect.x + 1,
+                body_top,
+            ),
+            &mut NoopSink,
+        )
+        .expect("copied frozen inspector selection");
+    assert!(copied.contains("initial-chunk-"));
+    assert!(!copied.contains("LATE_CHUNK_SHOULD_NOT_APPEAR"));
+    assert_eq!(
+        state.tool_blocks.get(block_id).unwrap().scroll_from_bottom,
+        6,
+        "releasing Inspector drag must restore user's scrolled offset rather than snapping to 0"
+    );
+
+    // Esc cancellation during a mid-drag follow_tool reset must also preserve the user's scrolled offset.
+    out.clear();
+    state.render_frame(&mut out, 120, 18).unwrap();
+    state.transcript_mouse(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            meta.rect.x + 18,
+            body_top + 2,
+        ),
+        &mut NoopSink,
+    );
+    state.scroll_wheel_at(true, meta.rect.x + 1, body_top, 120, 18);
+    assert_eq!(
+        state.tool_blocks.get(block_id).unwrap().scroll_from_bottom,
+        9
+    );
+    assert!(state.frame.last_click.is_none());
+    // Simulate another follow_tool reset to 0 mid-drag.
+    apply(
+        &mut state,
+        ev_tool_started(
+            5,
+            "run-live-iso",
+            1,
+            2,
+            "read_file",
+            json!({"path": "late2.rs"}),
+        ),
+    );
+    assert_eq!(
+        state.tool_blocks.get(block_id).unwrap().scroll_from_bottom,
+        0
+    );
+    // Pressing Esc cancels selection without yanking scroll back to 0.
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        event::Event::Key(event::KeyEvent::new_with_kind(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            event::KeyEventKind::Press,
+        )),
+        &mut NoopSink,
+    )
+    .unwrap();
+    assert!(!state.frame.has_selection());
+    assert_eq!(
+        state.tool_blocks.get(block_id).unwrap().scroll_from_bottom,
+        9,
+        "Esc cancellation must preserve user's scrolled Inspector offset"
+    );
 }

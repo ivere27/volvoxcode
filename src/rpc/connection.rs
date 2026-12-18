@@ -95,7 +95,16 @@ fn private_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn configuration_lock(root: &Path) -> Result<fs::File> {
+#[derive(Debug)]
+struct ConfigurationLock(fs::File);
+
+impl Drop for ConfigurationLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
+fn configuration_lock(root: &Path) -> Result<ConfigurationLock> {
     private_directory(root)?;
     use fs2::FileExt;
     let lock = fs::OpenOptions::new()
@@ -112,7 +121,7 @@ fn configuration_lock(root: &Path) -> Result<fs::File> {
             "another command is changing the saved connection",
         )
     })?;
-    Ok(lock)
+    Ok(ConfigurationLock(lock))
 }
 
 struct Setup {
@@ -481,6 +490,7 @@ mod tests {
     fn configuration_changes_serialize_and_reject_local_profiles() {
         let root = tempfile::tempdir().unwrap();
         let lease = configuration_lock(root.path()).unwrap();
+        let _inherited = lease.0.try_clone().unwrap();
         let error = configuration_lock(root.path()).unwrap_err();
         assert_eq!(error.code, ErrorCode::WorkspaceConflict);
         assert!(error.message.contains("changing the saved connection"));

@@ -6,7 +6,7 @@ use crate::tui::{
     inspector::{self, BlockId, InspectorBadgeAction, InspectorPaneMeta},
     layout::{PaneId, Rect},
     markdown::{self, Face, Span},
-    reducer::{SelectionTarget, State},
+    reducer::{viewport_line_range, InspectorSelectionKind, ScrollAnchor, SelectionTarget, State},
     transcript::clip,
 };
 use std::hash::{Hash, Hasher};
@@ -28,8 +28,11 @@ impl State {
         self.zoom_focus.hash(&mut h);
         self.zoom_tree_scroll.hash(&mut h);
         self.frame.selection_rev.hash(&mut h);
-        (self.frame.selection_target == SelectionTarget::Inspector).hash(&mut h);
-        self.frame.inline_inspector_target.hash(&mut h);
+        self.frame
+            .active_selection
+            .as_ref()
+            .map(|a| (a.target, a.selection.lines.len(), a.scroll_offset))
+            .hash(&mut h);
         if self.tool_blocks.has_running_tools() {
             self.spinner_tick().hash(&mut h);
         }
@@ -48,7 +51,7 @@ impl State {
         scroll_override: Option<usize>,
         zoom_mode: bool,
         spinner: &str,
-        selection_matches: bool,
+        expected_target: InspectorSelectionKind,
         hit_map: &mut HitMap,
     ) -> Option<InspectorPaneMeta> {
         let vis_len = usize::from(rect.h);
@@ -60,9 +63,6 @@ impl State {
         canvas.clear(self.theme.text.into(), self.theme.background.into());
 
         let inner_w = col_len.saturating_sub(1).max(1);
-        let detail =
-            self.tool_blocks
-                .detail_lines_with_zoom(block_id, inner_w, &self.highlights, zoom_mode);
         let header_rows: u16 = 1;
         let (body_rows, has_footer) = if vis_len >= 3 {
             (vis_len - 2, true)
@@ -71,12 +71,35 @@ impl State {
         } else {
             (0, false)
         };
-        let max_scroll = detail.len().saturating_sub(body_rows.max(1));
-        let eff_scroll = scroll_override
-            .unwrap_or(block.scroll_from_bottom)
-            .min(max_scroll);
-        let body_end = detail.len().saturating_sub(eff_scroll);
-        let body_start = body_end.saturating_sub(body_rows);
+        let matched_selection = self
+            .frame
+            .active_selection
+            .as_ref()
+            .filter(|a| a.target == SelectionTarget::Inspector(expected_target));
+        let live_detail;
+        let (lines, raw_scroll): (&[markdown::Line], usize) =
+            if let Some(active) = matched_selection {
+                (
+                    &active.selection.lines,
+                    active
+                        .scroll_offset
+                        .unwrap_or_else(|| scroll_override.unwrap_or(block.scroll_from_bottom)),
+                )
+            } else {
+                live_detail = self.tool_blocks.detail_lines_with_zoom(
+                    block_id,
+                    inner_w,
+                    &self.highlights,
+                    zoom_mode,
+                );
+                (
+                    live_detail.as_slice(),
+                    scroll_override.unwrap_or(block.scroll_from_bottom),
+                )
+            };
+        let (body_start, body_end, eff_scroll) =
+            viewport_line_range(lines.len(), body_rows, raw_scroll, ScrollAnchor::Bottom);
+        let max_scroll = lines.len().saturating_sub(body_rows.max(1));
 
         // Row 0: Sticky header
         let row0_w = safe_row_width(rect.y, screen.w, screen.h)
@@ -103,18 +126,12 @@ impl State {
                 .saturating_sub(usize::from(rect.x))
                 .min(col_len);
             let abs_idx = body_start + i;
-            if let Some(src_line) = detail.get(abs_idx) {
+            if let Some(src_line) = lines.get(abs_idx) {
                 let mut row_c = canvas.sub(Rect::new(0, local_y, row_w as u16, 1));
                 row_c.draw_line_padded(1, 0, src_line, &self.theme, false, row_w as u16);
             }
-            if selection_matches {
-                if let Some((col_off, selected)) = self
-                    .frame
-                    .selection
-                    .as_ref()
-                    .filter(|_| self.frame.selection_target == SelectionTarget::Inspector)
-                    .and_then(|sel| sel.fragment_spans(abs_idx))
-                {
+            if let Some(active) = matched_selection {
+                if let Some((col_off, selected)) = active.selection.fragment_spans(abs_idx) {
                     let draw_col = col_off.saturating_add(1);
                     if !selected.is_empty() && draw_col < row_w {
                         let clipped_sel = inspector::clip_rendered_line(
@@ -139,7 +156,7 @@ impl State {
                 let pct = if max_scroll == 0 {
                     100
                 } else {
-                    ((body_end * 100) / detail.len().max(1)).clamp(1, 100)
+                    ((body_end * 100) / lines.len().max(1)).clamp(1, 100)
                 };
                 let (right, bface, action) = if block.active {
                     if !block.follow_tool {
@@ -219,8 +236,9 @@ impl State {
                 inspector::inspector_footer_line(
                     block,
                     has_active_block,
-                    detail.len(),
+                    lines.len(),
                     body_rows,
+                    eff_scroll,
                     row_w,
                 )
             };
@@ -240,8 +258,7 @@ impl State {
             rect,
             header_rows,
             body_rows,
-            body_start,
-            total_lines: detail.len(),
+            total_lines: lines.len(),
         })
     }
 
@@ -273,7 +290,11 @@ impl State {
         };
         let spinner = self.spinner();
         let scroll_override = zoom_mode.then(|| self.inspector_zoom_scroll());
-        let sel_matches = zoom_mode || self.frame.inline_inspector_target.is_none();
+        let expected_target = if zoom_mode {
+            InspectorSelectionKind::Zoomed(focused_id)
+        } else {
+            InspectorSelectionKind::Side(focused_id)
+        };
 
         if zoom_mode && rect.w >= 100 {
             let tree_w = ((usize::from(rect.w) * 30) / 100).clamp(28, 44) as u16;
@@ -435,7 +456,7 @@ impl State {
                     scroll_override,
                     zoom_mode,
                     spinner,
-                    sel_matches,
+                    expected_target,
                     hit_map,
                 );
             }
@@ -448,7 +469,7 @@ impl State {
                 scroll_override,
                 zoom_mode,
                 spinner,
-                sel_matches,
+                expected_target,
                 hit_map,
             );
         }
@@ -460,13 +481,14 @@ impl State {
     pub(in crate::tui) fn inspector_selection_snapshot(
         &self,
         meta: InspectorPaneMeta,
+        zoom_mode: bool,
     ) -> Vec<markdown::Line> {
         let inner_w = usize::from(meta.rect.w).saturating_sub(1).max(1);
         let detail = self.tool_blocks.detail_lines_with_zoom(
             meta.block_id,
             inner_w,
             &self.highlights,
-            self.is_inspector_zoom(),
+            zoom_mode,
         );
         (*detail).clone()
     }

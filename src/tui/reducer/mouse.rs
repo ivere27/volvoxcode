@@ -1,36 +1,64 @@
 //! Unified `HitMap`-driven mouse click, divider drag (`Ratio`/`Fixed`/Inline),
 //! tab switching, wheel routing, and on-demand `Selection` management.
 use super::{
-    ActiveDividerDrag, EffectSink, FocusTarget, LastClick, SelectionDrag, SelectionTarget, State,
+    step_scroll_offset, viewport_line_range, ActiveDividerDrag, ActiveSelection, EffectSink,
+    FocusTarget, InspectorSelectionKind, LastClick, ScrollAnchor, SelectionDrag, SelectionTarget,
+    State,
 };
 use crate::tui::{
     dirty::DirtyFlags,
     hit_map::{HitAction, WheelTarget},
-    inspector::{BlockId, InspectorBadgeAction, InspectorPaneMeta},
+    inspector::{InspectorBadgeAction, InspectorPaneMeta},
     layout::{preset, Axis, DividerHitbox, DividerId, PaneId, Rect, SplitSize},
     markdown, selection,
 };
 use crossterm::event::{self, MouseButton, MouseEventKind};
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollTarget {
+    Transcript,
+    Inspector(InspectorSelectionKind),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SelectionViewport {
+    body_rect: Rect,
+    col_offset: usize,
+    anchor: ScrollAnchor,
+    scroll_target: Option<ScrollTarget>,
+    dirty: DirtyFlags,
+}
+
 fn dirty_flags_for_selection_target(target: SelectionTarget) -> DirtyFlags {
     match target {
-        SelectionTarget::Transcript | SelectionTarget::Inspector => DirtyFlags::WORKSPACE,
+        SelectionTarget::Transcript | SelectionTarget::Inspector(_) => DirtyFlags::WORKSPACE,
         SelectionTarget::Hint => DirtyFlags::HINT,
         SelectionTarget::Composer => DirtyFlags::COMPOSER,
         SelectionTarget::Subagents => DirtyFlags::SUBAGENTS,
         SelectionTarget::Footer => DirtyFlags::FOOTER,
-        SelectionTarget::Overlay => DirtyFlags::OVERLAY,
+        SelectionTarget::Overlay(_) => DirtyFlags::OVERLAY,
     }
 }
 
 impl State {
     pub(in crate::tui) fn clear_selection(&mut self) {
-        let prev_rev = self.frame.selection_rev;
-        let target = self.frame.selection_target;
-        self.frame.clear_selection();
-        if self.frame.selection_rev != prev_rev {
+        if let Some(target) = self.frame.clear_selection() {
             self.dirty |= dirty_flags_for_selection_target(target) | DirtyFlags::HINT;
+        }
+    }
+
+    /// Cancel an active selection via user `Esc`, preserving any scrolled Inspector
+    /// viewport offset even if `follow_tool` reset `block.scroll_from_bottom` mid-drag.
+    pub(in crate::tui) fn cancel_selection(&mut self) {
+        if let Some(active) = self.frame.active_selection.take() {
+            if let (SelectionTarget::Inspector(kind), Some(scroll_offset)) =
+                (active.target, active.scroll_offset)
+            {
+                self.set_inspector_scroll_offset(kind, scroll_offset);
+            }
+            self.frame.bump_selection_rev();
+            self.dirty |= dirty_flags_for_selection_target(active.target) | DirtyFlags::HINT;
         }
     }
 
@@ -126,18 +154,20 @@ impl State {
             self.dirty |= DirtyFlags::OVERLAY;
             return;
         }
-        if self.frame.selection.is_some()
-            && self.frame.selection_target == SelectionTarget::Transcript
-        {
-            let (_, _, viewport) = self.transcript_bounds();
-            self.scroll_selection(up, 3, viewport);
-            self.extend_transcript_selection(column, row);
-            if let Some(drag) = self.frame.selection_drag.as_mut() {
-                drag.moved = true;
-                drag.column = column;
-                drag.row = row;
+        if let Some(target) = self.frame.selection_target() {
+            if let Some(vp) = self.selection_viewport(target) {
+                if vp.scroll_target.is_some() {
+                    self.frame.last_click = None;
+                    self.scroll_selection(up, 3, usize::from(vp.body_rect.h).max(1));
+                    self.extend_active_selection(column, row);
+                    if let Some(drag) = self.frame.selection_drag_mut() {
+                        drag.moved = true;
+                        drag.column = column;
+                        drag.row = row;
+                    }
+                    return;
+                }
             }
-            return;
         }
 
         match self.frame.hit_map().hit_wheel(column, row) {
@@ -159,16 +189,7 @@ impl State {
                 self.clear_selection();
                 self.frame.last_click = None;
                 self.frame.clipboard_notice = None;
-                if let Some(meta) = self
-                    .frame
-                    .blocks
-                    .iter()
-                    .find_map(|pb| (pb.block_id == block_id).then_some(pb.inspector).flatten())
-                {
-                    let max_scroll = meta.total_lines.saturating_sub(meta.body_rows.max(1));
-                    self.tool_blocks.scroll_block(block_id, up, 3, max_scroll);
-                    self.dirty |= DirtyFlags::WORKSPACE;
-                }
+                self.scroll_inspector_target(InspectorSelectionKind::Inline(block_id), up, 3);
             }
             Some(WheelTarget::ZoomTree) => {
                 self.clear_selection();
@@ -192,28 +213,173 @@ impl State {
         }
     }
 
-    fn transcript_bounds(&self) -> (u16, u16, usize) {
-        if let Some(rect) = self.frame.layout().and_then(|l| l.pane(PaneId::Transcript)) {
-            (rect.y, rect.bottom(), usize::from(rect.h).max(1))
-        } else {
-            let fallback_start = u16::from(self.layout.show_top_bar);
-            let len = self.frame.all_transcript.len().max(1);
-            let end = fallback_start.saturating_add(len.min(usize::from(u16::MAX)) as u16);
-            (fallback_start, end, len)
+    fn inspector_meta_for(&self, kind: InspectorSelectionKind) -> Option<InspectorPaneMeta> {
+        match kind {
+            InspectorSelectionKind::Zoomed(id) => self
+                .is_inspector_zoom()
+                .then_some(self.frame.inspector)
+                .flatten()
+                .filter(|m| m.block_id == id),
+            InspectorSelectionKind::Side(id) => (!self.is_inspector_zoom())
+                .then_some(self.frame.inspector)
+                .flatten()
+                .filter(|m| m.block_id == id),
+            InspectorSelectionKind::Inline(id) => self
+                .frame
+                .blocks
+                .iter()
+                .find_map(|p| (p.block_id == id).then_some(p.inspector).flatten()),
         }
     }
 
-    pub(in crate::tui) fn selection_view_range(
-        &self,
-        lines_len: usize,
-        viewport: usize,
-    ) -> (usize, usize) {
-        let viewport = viewport.max(1);
-        let max_scroll = lines_len.saturating_sub(viewport);
-        let effective_scroll = self.scroll.offset.min(max_scroll);
-        let end = lines_len.saturating_sub(effective_scroll);
-        let start = end.saturating_sub(viewport);
-        (start, end)
+    fn inspector_body_rect(meta: InspectorPaneMeta) -> Option<Rect> {
+        if meta.body_rows == 0 || meta.rect.w == 0 {
+            return None;
+        }
+        let body_top = meta.rect.y.saturating_add(meta.header_rows);
+        let max_h = meta.rect.bottom().saturating_sub(body_top);
+        let body_h = (meta.body_rows.min(usize::from(u16::MAX)) as u16).min(max_h);
+        let rect = Rect::new(meta.rect.x, body_top, meta.rect.w, body_h);
+        (!rect.is_empty()).then_some(rect)
+    }
+
+    pub(in crate::tui) fn inspector_scroll_offset(&self, kind: InspectorSelectionKind) -> usize {
+        match kind {
+            InspectorSelectionKind::Zoomed(id) => {
+                if self.tool_blocks.focused_id() == Some(id) {
+                    self.inspector_zoom_scroll()
+                } else {
+                    0
+                }
+            }
+            InspectorSelectionKind::Side(id) | InspectorSelectionKind::Inline(id) => {
+                self.tool_blocks.get(id).map_or(0, |b| b.scroll_from_bottom)
+            }
+        }
+    }
+
+    pub(in crate::tui) fn set_inspector_scroll_offset(
+        &mut self,
+        kind: InspectorSelectionKind,
+        next: usize,
+    ) -> bool {
+        match kind {
+            InspectorSelectionKind::Zoomed(id) => {
+                if self.tool_blocks.focused_id() != Some(id) {
+                    return false;
+                }
+                let changed = self.inspector_zoom_scroll() != next;
+                self.set_inspector_zoom_scroll(next);
+                if changed {
+                    self.dirty |= DirtyFlags::WORKSPACE;
+                }
+                changed
+            }
+            InspectorSelectionKind::Side(id) | InspectorSelectionKind::Inline(id) => {
+                let changed = self.tool_blocks.set_block_scroll(id, next);
+                if changed {
+                    self.dirty |= DirtyFlags::WORKSPACE;
+                }
+                changed
+            }
+        }
+    }
+
+    pub(in crate::tui) fn scroll_inspector_target(
+        &mut self,
+        kind: InspectorSelectionKind,
+        up: bool,
+        lines: usize,
+    ) -> bool {
+        let Some(meta) = self.inspector_meta_for(kind) else {
+            return false;
+        };
+        let max_scroll = meta.total_lines.saturating_sub(meta.body_rows.max(1));
+        let current = self.inspector_scroll_offset(kind);
+        let next = step_scroll_offset(current, up, lines, max_scroll, ScrollAnchor::Bottom);
+        self.set_inspector_scroll_offset(kind, next)
+    }
+
+    fn selection_viewport(&self, target: SelectionTarget) -> Option<SelectionViewport> {
+        match target {
+            SelectionTarget::Transcript => {
+                let body_rect = self
+                    .frame
+                    .layout()
+                    .and_then(|l| l.pane(PaneId::Transcript))
+                    .unwrap_or_else(|| {
+                        let fallback_start = u16::from(self.layout.show_top_bar);
+                        let len = self.frame.all_transcript.len().max(1);
+                        let h = len.min(usize::from(u16::MAX)) as u16;
+                        Rect::new(0, fallback_start, self.frame.size.0.max(1), h)
+                    });
+                (!body_rect.is_empty()).then_some(SelectionViewport {
+                    body_rect,
+                    col_offset: 0,
+                    anchor: ScrollAnchor::Bottom,
+                    scroll_target: Some(ScrollTarget::Transcript),
+                    dirty: DirtyFlags::WORKSPACE,
+                })
+            }
+            SelectionTarget::Inspector(kind) => {
+                let meta = self.inspector_meta_for(kind)?;
+                let body_rect = Self::inspector_body_rect(meta)?;
+                Some(SelectionViewport {
+                    body_rect,
+                    col_offset: 1,
+                    anchor: ScrollAnchor::Bottom,
+                    scroll_target: Some(ScrollTarget::Inspector(kind)),
+                    dirty: DirtyFlags::WORKSPACE,
+                })
+            }
+            SelectionTarget::Hint => {
+                let body_rect = self.frame.layout()?.pane(PaneId::Hint)?;
+                (!body_rect.is_empty()).then_some(SelectionViewport {
+                    body_rect,
+                    col_offset: 0,
+                    anchor: ScrollAnchor::Top,
+                    scroll_target: None,
+                    dirty: DirtyFlags::HINT,
+                })
+            }
+            SelectionTarget::Composer => {
+                let body_rect = self.frame.layout()?.pane(PaneId::Composer)?;
+                (!body_rect.is_empty()).then_some(SelectionViewport {
+                    body_rect,
+                    col_offset: 2,
+                    anchor: ScrollAnchor::Top,
+                    scroll_target: None,
+                    dirty: DirtyFlags::COMPOSER,
+                })
+            }
+            SelectionTarget::Subagents => {
+                let body_rect = self.frame.layout()?.pane(PaneId::Subagents)?;
+                (!body_rect.is_empty()).then_some(SelectionViewport {
+                    body_rect,
+                    col_offset: 0,
+                    anchor: ScrollAnchor::Top,
+                    scroll_target: None,
+                    dirty: DirtyFlags::SUBAGENTS,
+                })
+            }
+            SelectionTarget::Footer => {
+                let body_rect = self.frame.layout()?.pane(PaneId::Footer)?;
+                (!body_rect.is_empty()).then_some(SelectionViewport {
+                    body_rect,
+                    col_offset: 0,
+                    anchor: ScrollAnchor::Top,
+                    scroll_target: None,
+                    dirty: DirtyFlags::FOOTER,
+                })
+            }
+            SelectionTarget::Overlay(rect) => (!rect.is_empty()).then_some(SelectionViewport {
+                body_rect: rect,
+                col_offset: 0,
+                anchor: ScrollAnchor::Top,
+                scroll_target: None,
+                dirty: DirtyFlags::OVERLAY,
+            }),
+        }
     }
 
     pub(in crate::tui) fn scroll_selection(
@@ -222,304 +388,280 @@ impl State {
         lines: usize,
         viewport: usize,
     ) -> bool {
-        let Some(selection) = self.frame.selection.as_ref() else {
+        let Some((target, lines_len, active_scroll_offset)) = self
+            .frame
+            .active_selection
+            .as_ref()
+            .map(|a| (a.target, a.selection.lines.len(), a.scroll_offset))
+        else {
             return false;
         };
-        if self.frame.selection_target != SelectionTarget::Transcript {
+        let Some(vp) = self.selection_viewport(target) else {
             return false;
-        }
-        let viewport = viewport.max(1);
-        let max_scroll = selection.lines.len().saturating_sub(viewport);
+        };
+        let Some(scroll_target) = vp.scroll_target else {
+            return false;
+        };
+        let max_scroll = lines_len.saturating_sub(viewport.max(1));
         if max_scroll == 0 {
             return false;
         }
-        let current = self.scroll.offset.min(max_scroll);
-        let next = if up {
-            current.saturating_add(lines)
-        } else {
-            current.saturating_sub(lines)
-        }
-        .min(max_scroll);
-        self.set_scroll_relative(next);
-        next != current
-    }
-
-    fn extend_transcript_selection(&mut self, column: u16, row: u16) {
-        let (transcript_start, transcript_end, viewport) = self.transcript_bounds();
-        let (origin_x, max_w) = self
-            .frame
-            .layout()
-            .and_then(|l| l.pane(PaneId::Transcript))
-            .map_or((0, self.frame.size.0), |r| (r.x, r.w));
-        let max_col = max_w.max(1);
-        let Some(selection_len) = self.frame.selection.as_ref().map(|s| s.lines.len()) else {
-            return;
-        };
-        let (view_start, view_end) = self.selection_view_range(selection_len, viewport);
-        let rel_col = column.saturating_sub(origin_x);
-        let (sel_col, sel_row) = if row < transcript_start {
-            (0, view_start)
-        } else if row >= transcript_end {
-            (usize::from(max_col), view_end.saturating_sub(1))
-        } else {
-            let abs_row = view_start + usize::from(row - transcript_start);
-            if abs_row >= selection_len {
-                (usize::from(max_col), selection_len.saturating_sub(1))
-            } else {
-                (usize::from(rel_col.min(max_col.saturating_sub(1))), abs_row)
+        let current = match scroll_target {
+            ScrollTarget::Transcript => self.scroll.offset,
+            ScrollTarget::Inspector(kind) => {
+                active_scroll_offset.unwrap_or_else(|| self.inspector_scroll_offset(kind))
             }
         };
-        if let Some(selection) = self.frame.selection.as_mut() {
+        let next = step_scroll_offset(current, up, lines, max_scroll, vp.anchor);
+        let changed = next != current.min(max_scroll);
+        match scroll_target {
+            ScrollTarget::Transcript => {
+                self.set_scroll_relative(next);
+            }
+            ScrollTarget::Inspector(kind) => {
+                if let Some(active) = self.frame.active_selection.as_mut() {
+                    active.scroll_offset = Some(next);
+                }
+                self.set_inspector_scroll_offset(kind, next);
+                if changed {
+                    self.dirty |= vp.dirty;
+                }
+            }
+        }
+        changed
+    }
+
+    fn extend_active_selection(&mut self, column: u16, row: u16) {
+        let Some((target, lines_len, active_scroll_offset)) = self
+            .frame
+            .active_selection
+            .as_ref()
+            .map(|a| (a.target, a.selection.lines.len(), a.scroll_offset))
+        else {
+            return;
+        };
+        if lines_len == 0 {
+            return;
+        }
+        let Some(vp) = self.selection_viewport(target) else {
+            return;
+        };
+        let offset = match vp.scroll_target {
+            Some(ScrollTarget::Transcript) => self.scroll.offset,
+            Some(ScrollTarget::Inspector(kind)) => {
+                active_scroll_offset.unwrap_or_else(|| self.inspector_scroll_offset(kind))
+            }
+            None => 0,
+        };
+        let (view_start, view_end, _) =
+            viewport_line_range(lines_len, usize::from(vp.body_rect.h), offset, vp.anchor);
+        let text_w = usize::from(vp.body_rect.w)
+            .saturating_sub(vp.col_offset)
+            .max(1);
+        let (sel_col, sel_row) = if row < vp.body_rect.y {
+            (0, view_start)
+        } else if row >= vp.body_rect.bottom() {
+            (text_w, view_end.saturating_sub(1))
+        } else {
+            let abs_row = view_start + usize::from(row - vp.body_rect.y);
+            if abs_row >= lines_len {
+                (text_w, lines_len.saturating_sub(1))
+            } else {
+                let rel_col = usize::from(
+                    column
+                        .saturating_sub(vp.body_rect.x)
+                        .min(vp.body_rect.w.saturating_sub(1)),
+                )
+                .saturating_sub(vp.col_offset);
+                (rel_col, abs_row)
+            }
+        };
+        if let Some(selection) = self.frame.selection_mut() {
             selection.extend(sel_col, sel_row);
             self.frame.bump_selection_rev();
-            self.dirty |= DirtyFlags::WORKSPACE | DirtyFlags::HINT;
+            self.dirty |= vp.dirty | DirtyFlags::HINT;
         }
     }
 
-    fn active_inspector_meta(&self) -> Option<InspectorPaneMeta> {
-        if let Some(target_id) = self.frame.inline_inspector_target {
-            if let Some(meta) = self
-                .frame
-                .blocks
-                .iter()
-                .find_map(|p| (p.block_id == target_id).then_some(p.inspector).flatten())
-            {
-                return Some(meta);
-            }
+    fn step_drag_autoscroll(&mut self, column: u16, row: u16, from_tick: bool) -> bool {
+        let Some((target, drag)) = self
+            .frame
+            .active_selection
+            .as_ref()
+            .and_then(|a| a.drag.map(|d| (a.target, d)))
+        else {
+            return false;
+        };
+        let Some(vp) = self.selection_viewport(target) else {
+            return false;
+        };
+        if vp.scroll_target.is_none() {
+            return false;
         }
-        self.frame.inspector
-    }
-
-    fn extend_inspector_selection(&mut self, column: u16, row: u16) {
-        let Some(meta) = self.active_inspector_meta() else {
-            return;
-        };
-        let Some(selection) = self.frame.selection.as_mut() else {
-            return;
-        };
-        if selection.lines.is_empty() || meta.body_rows == 0 {
-            return;
-        }
-        let body_top = meta.rect.y.saturating_add(meta.header_rows);
-        let body_bottom = body_top.saturating_add(meta.body_rows as u16);
-        let text_col_start = meta.rect.x.saturating_add(1);
-        let max_rel_col = usize::from(meta.rect.w.saturating_sub(2));
-        let (sel_col, sel_row) = if row < body_top {
-            (0, meta.body_start.min(selection.lines.len() - 1))
-        } else if row >= body_bottom {
-            let last_vis = (meta.body_start + meta.body_rows.saturating_sub(1))
-                .min(selection.lines.len().saturating_sub(1));
-            (max_rel_col, last_vis)
-        } else {
-            let rel_row = usize::from(row - body_top);
-            let abs_row = (meta.body_start + rel_row).min(selection.lines.len().saturating_sub(1));
-            let rel_col = usize::from(column.saturating_sub(text_col_start)).min(max_rel_col);
-            (rel_col, abs_row)
-        };
-        selection.extend(sel_col, sel_row);
-        self.frame.bump_selection_rev();
-        self.dirty |= DirtyFlags::WORKSPACE | DirtyFlags::HINT;
-    }
-
-    fn target_band(&self, target: SelectionTarget) -> Option<(Rect, usize)> {
-        if target == SelectionTarget::Overlay {
-            let rect = self.frame.overlay_selection_rect?;
-            return (!rect.is_empty()).then_some((rect, 0));
-        }
-        let layout = self.frame.layout()?;
-        let (pane, col_offset) = match target {
-            SelectionTarget::Transcript | SelectionTarget::Inspector | SelectionTarget::Overlay => {
-                return None
-            }
-            SelectionTarget::Hint => (PaneId::Hint, 0),
-            SelectionTarget::Composer => (PaneId::Composer, 2),
-            SelectionTarget::Subagents => (PaneId::Subagents, 0),
-            SelectionTarget::Footer => (PaneId::Footer, 0),
-        };
-        let rect = layout.pane(pane)?;
-        (!rect.is_empty()).then_some((rect, col_offset))
-    }
-
-    fn extend_band_selection(&mut self, column: u16, row: u16) {
-        let Some((rect, col_offset)) = self.target_band(self.frame.selection_target) else {
-            return;
-        };
-        let Some(selection) = self.frame.selection.as_mut() else {
-            return;
-        };
-        let band_start = rect.y;
-        let band_end = rect.bottom();
-        let (sel_col, sel_row) = if row < band_start {
-            (0, 0)
-        } else if row >= band_end || usize::from(row - band_start) >= selection.lines.len() {
-            (usize::from(rect.w), selection.lines.len().saturating_sub(1))
-        } else {
-            (
-                usize::from(column.saturating_sub(rect.x).min(rect.w.saturating_sub(1)))
-                    .saturating_sub(col_offset),
-                usize::from(row - band_start),
-            )
-        };
-        selection.extend(sel_col, sel_row);
-        self.frame.bump_selection_rev();
-        let dirty_pane = match self.frame.selection_target {
-            SelectionTarget::Hint => DirtyFlags::HINT,
-            SelectionTarget::Composer => DirtyFlags::COMPOSER,
-            SelectionTarget::Subagents => DirtyFlags::SUBAGENTS,
-            SelectionTarget::Footer => DirtyFlags::FOOTER,
-            SelectionTarget::Overlay => DirtyFlags::OVERLAY,
-            _ => DirtyFlags::NONE,
-        };
-        self.dirty |= dirty_pane | DirtyFlags::HINT;
-    }
-
-    pub(in crate::tui) fn tick_selection_autoscroll(&mut self) -> bool {
-        if self.frame.selection.is_none()
-            || self.frame.selection_target != SelectionTarget::Transcript
+        let top = vp.body_rect.y;
+        let bottom = vp.body_rect.bottom();
+        let viewport = usize::from(vp.body_rect.h).max(1);
+        let now = Instant::now();
+        if from_tick
+            && now.saturating_duration_since(drag.last_autoscroll) < Duration::from_millis(50)
         {
             return false;
         }
-        let Some(drag) = self.frame.selection_drag else {
-            return false;
-        };
-        let (transcript_start, transcript_end, viewport) = self.transcript_bounds();
-        let now = Instant::now();
-        let interval = Duration::from_millis(50);
-        if now.saturating_duration_since(drag.last_autoscroll) < interval {
-            return false;
-        }
-        let scrolled = if drag.row < transcript_start {
-            self.scroll_selection(true, 1, viewport)
-        } else if drag.row >= transcript_end {
-            let step = if drag.row >= transcript_end.saturating_add(2) {
+        let scrolled = if row < top {
+            let step = if row.saturating_add(2) <= top { 2 } else { 1 };
+            self.scroll_selection(true, step, viewport)
+        } else if row >= bottom {
+            let step = if row >= bottom.saturating_add(2) {
                 2
             } else {
                 1
             };
             self.scroll_selection(false, step, viewport)
-        } else if transcript_start == 0 && drag.row == 0 && drag.moved {
-            let dwell = if drag.anchor_viewport_row > 0 {
-                Duration::from_millis(180)
+        } else if top == 0 && row == 0 {
+            if from_tick {
+                let dwell = if drag.anchor_viewport_row > 0 {
+                    Duration::from_millis(180)
+                } else {
+                    Duration::from_millis(350)
+                };
+                if drag.moved
+                    && drag
+                        .entered_top_at
+                        .is_some_and(|at| now.saturating_duration_since(at) >= dwell)
+                {
+                    self.scroll_selection(true, 1, viewport)
+                } else {
+                    false
+                }
             } else {
-                Duration::from_millis(350)
-            };
-            if drag
-                .entered_top_at
-                .is_some_and(|at| now.saturating_duration_since(at) >= dwell)
-            {
-                self.scroll_selection(true, 1, viewport)
-            } else {
-                false
+                let same_top_cell = drag.moved && drag.column == column && drag.row == row;
+                if same_top_cell {
+                    self.scroll_selection(true, 1, viewport)
+                } else {
+                    false
+                }
             }
         } else {
             false
         };
-        if !scrolled {
+        if from_tick {
+            if !scrolled {
+                return false;
+            }
+            if let Some(d) = self.frame.selection_drag_mut() {
+                d.last_autoscroll = now;
+            }
+            self.extend_active_selection(column, row);
+            return true;
+        }
+        if let Some(d) = self.frame.selection_drag_mut() {
+            let pos_changed = d.column != column || d.row != row;
+            d.moved = true;
+            d.column = column;
+            d.row = row;
+            if top == 0 && row == 0 {
+                if d.entered_top_at.is_none() || pos_changed {
+                    d.entered_top_at = Some(now);
+                }
+            } else {
+                d.entered_top_at = None;
+            }
+            if scrolled {
+                d.last_autoscroll = now;
+            }
+        }
+        self.extend_active_selection(column, row);
+        scrolled
+    }
+
+    pub(in crate::tui) fn tick_selection_autoscroll(&mut self) -> bool {
+        let Some((column, row)) = self
+            .frame
+            .active_selection
+            .as_ref()
+            .and_then(|a| a.drag.map(|d| (d.column, d.row)))
+        else {
             return false;
-        }
-        if let Some(drag) = self.frame.selection_drag.as_mut() {
-            drag.last_autoscroll = now;
-        }
-        self.extend_transcript_selection(drag.column, drag.row);
-        true
+        };
+        self.step_drag_autoscroll(column, row, true)
     }
 
-    fn start_inspector_selection(
-        &mut self,
-        mouse: event::MouseEvent,
-        meta: InspectorPaneMeta,
-        inline_target: Option<BlockId>,
-    ) {
-        let body_top = meta.rect.y.saturating_add(meta.header_rows);
-        let body_bottom = body_top.saturating_add(meta.body_rows as u16);
-        if meta.body_rows == 0 || mouse.row < body_top || mouse.row >= body_bottom {
-            self.clear_selection();
-            self.frame.last_click = None;
-            return;
-        }
-        // On-demand selection snapshot (generated once on mouse-down, zero per-frame cloning).
-        let lines = self.inspector_selection_snapshot(meta);
-        let is_double = self.is_double_click(mouse);
-        let rel_row = usize::from(mouse.row - body_top);
-        let abs_row = meta.body_start + rel_row;
-        let text_col_start = meta.rect.x.saturating_add(1);
-        let rel_col = usize::from(mouse.column.saturating_sub(text_col_start));
-        if is_double {
-            self.frame.last_click = None;
-            self.frame.selection = selection::Selection::new_block(lines, rel_col, abs_row);
-        } else {
-            self.frame.last_click = Some(LastClick {
-                at: Instant::now(),
-                column: mouse.column,
-                row: mouse.row,
-            });
-            self.frame.selection = selection::Selection::new(lines, rel_col, abs_row);
-        }
-        if self.frame.selection.is_some() {
-            self.frame.selection_target = SelectionTarget::Inspector;
-            self.frame.selection_drag = None;
-            self.frame.inline_inspector_target = inline_target;
-            self.frame.bump_selection_rev();
-            self.dirty |= DirtyFlags::WORKSPACE | DirtyFlags::HINT;
-        } else {
-            self.frame.last_click = None;
-            self.frame.inline_inspector_target = None;
-        }
-    }
-
-    fn start_band_selection(
+    fn start_selection(
         &mut self,
         mouse: event::MouseEvent,
         target: SelectionTarget,
-        pane_rect: Rect,
-        col_offset: usize,
         lines: Vec<markdown::Line>,
-        abs_row: usize,
     ) {
-        if mouse.column < pane_rect.x || mouse.column >= pane_rect.right() {
+        let Some(vp) = self.selection_viewport(target) else {
+            self.frame.last_click = None;
+            self.clear_selection();
+            return;
+        };
+        if !vp.body_rect.contains(mouse.column, mouse.row) || lines.is_empty() {
             self.frame.last_click = None;
             self.clear_selection();
             return;
         }
+        let viewport = usize::from(vp.body_rect.h).max(1);
+        let initial_scroll_offset = match vp.scroll_target {
+            Some(ScrollTarget::Transcript) => {
+                let max_scroll = lines.len().saturating_sub(viewport);
+                let next = self.scroll.offset.min(max_scroll);
+                if next == 0 {
+                    self.set_scroll_relative(0);
+                } else {
+                    self.scroll.offset = next;
+                }
+                None
+            }
+            Some(ScrollTarget::Inspector(kind)) => {
+                let raw = self.inspector_scroll_offset(kind);
+                let max_scroll = lines.len().saturating_sub(viewport);
+                Some(raw.min(max_scroll))
+            }
+            None => None,
+        };
+        let view_offset = match vp.scroll_target {
+            Some(ScrollTarget::Transcript) => self.scroll.offset,
+            Some(ScrollTarget::Inspector(_)) => initial_scroll_offset.unwrap_or(0),
+            None => 0,
+        };
+        let (view_start, _, _) = viewport_line_range(lines.len(), viewport, view_offset, vp.anchor);
+        let viewport_row = usize::from(mouse.row - vp.body_rect.y);
+        let abs_row = view_start + viewport_row;
+        let col = usize::from(mouse.column - vp.body_rect.x).saturating_sub(vp.col_offset);
         let is_double = self.is_double_click(mouse);
-        let viewport_row = usize::from(mouse.row.saturating_sub(pane_rect.y));
-        let column = usize::from(mouse.column - pane_rect.x).saturating_sub(col_offset);
-        if is_double {
+        let selection = if is_double {
             self.frame.last_click = None;
-            self.frame.selection = selection::Selection::new_block(lines, column, abs_row);
+            selection::Selection::new_block(lines, col, abs_row)
         } else {
             self.frame.last_click = Some(LastClick {
                 at: Instant::now(),
                 column: mouse.column,
                 row: mouse.row,
             });
-            self.frame.selection = selection::Selection::new(lines, column, abs_row);
-        }
-        if self.frame.selection.is_some() {
-            self.frame.selection_target = target;
-            self.frame.selection_drag =
-                (target == SelectionTarget::Transcript).then(|| SelectionDrag {
-                    anchor_viewport_row: viewport_row,
-                    column: mouse.column,
-                    row: mouse.row,
-                    moved: false,
-                    entered_top_at: None,
-                    last_autoscroll: Instant::now(),
-                });
+            selection::Selection::new(lines, col, abs_row)
+        };
+        if let Some(selection) = selection {
+            let drag = vp.scroll_target.map(|_| SelectionDrag {
+                anchor_viewport_row: viewport_row,
+                column: mouse.column,
+                row: mouse.row,
+                moved: false,
+                entered_top_at: None,
+                last_autoscroll: Instant::now(),
+            });
+            self.frame.active_selection = Some(ActiveSelection {
+                selection,
+                target,
+                drag,
+                scroll_offset: initial_scroll_offset,
+            });
             self.frame.bump_selection_rev();
-            let dirty_band = match target {
-                SelectionTarget::Transcript => DirtyFlags::WORKSPACE,
-                SelectionTarget::Hint => DirtyFlags::HINT,
-                SelectionTarget::Composer => DirtyFlags::COMPOSER,
-                SelectionTarget::Subagents => DirtyFlags::SUBAGENTS,
-                SelectionTarget::Footer => DirtyFlags::FOOTER,
-                SelectionTarget::Inspector => DirtyFlags::WORKSPACE,
-                SelectionTarget::Overlay => DirtyFlags::OVERLAY,
-            };
-            self.dirty |= dirty_band | DirtyFlags::HINT;
+            self.dirty |= vp.dirty | DirtyFlags::HINT;
         } else {
             self.frame.last_click = None;
-            self.frame.selection_drag = None;
+            self.clear_selection();
         }
     }
 
@@ -566,30 +708,23 @@ impl State {
                     return None;
                 };
                 let lines = self.frame.renderer.rect_selection_snapshot(sel_rect);
-                let viewport_row = usize::from(mouse.row.saturating_sub(sel_rect.y));
-                self.frame.overlay_selection_rect = Some(sel_rect);
-                self.start_band_selection(
-                    mouse,
-                    SelectionTarget::Overlay,
-                    sel_rect,
-                    0,
-                    lines,
-                    viewport_row,
-                );
-                if self.frame.selection.is_none() {
-                    self.frame.overlay_selection_rect = None;
-                }
+                self.start_selection(mouse, SelectionTarget::Overlay(sel_rect), lines);
                 None
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                if self.frame.selection_target == SelectionTarget::Overlay {
+                if matches!(
+                    self.frame.selection_target(),
+                    Some(SelectionTarget::Overlay(_))
+                ) {
                     self.on_mouse_drag(mouse);
                 }
                 None
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                let had_overlay_down = self.frame.selection_target == SelectionTarget::Overlay
-                    && self.frame.overlay_selection_rect.is_some();
+                let had_overlay_down = matches!(
+                    self.frame.selection_target(),
+                    Some(SelectionTarget::Overlay(_))
+                );
                 let down_click = self.frame.last_click;
                 let copied = if had_overlay_down {
                     self.on_mouse_up(mouse)
@@ -866,37 +1001,41 @@ impl State {
                     return;
                 }
                 self.focus_composer();
-                if let Some(rect) = self.frame.layout().and_then(|l| l.pane(PaneId::Subagents)) {
-                    if let Some(lines) = self.chrome_selection_snapshot(PaneId::Subagents) {
-                        let abs_row = usize::from(mouse.row.saturating_sub(rect.y));
-                        self.start_band_selection(
-                            mouse,
-                            SelectionTarget::Subagents,
-                            rect,
-                            0,
-                            lines,
-                            abs_row,
-                        );
-                        return;
-                    }
+                if let Some(lines) = self.chrome_selection_snapshot(PaneId::Subagents) {
+                    self.start_selection(mouse, SelectionTarget::Subagents, lines);
+                    return;
                 }
                 self.clear_selection();
                 self.frame.last_click = None;
                 return;
             }
             Some(HitAction::FocusPane(PaneId::Inspector)) => {
-                if self.is_inspector_zoom() {
+                let zoom_mode = self.is_inspector_zoom();
+                if zoom_mode {
                     self.zoom_focus = super::ZoomFocus::Detail;
                     self.dirty |= DirtyFlags::WORKSPACE;
                 } else {
                     self.focus_composer();
                 }
                 if let Some(meta) = self.frame.inspector {
-                    if !self.is_inspector_zoom() {
+                    if !zoom_mode {
                         self.tool_blocks.set_focused(meta.block_id);
                     }
                     self.maybe_hydrate_selected_tool(sink);
-                    self.start_inspector_selection(mouse, meta, None);
+                    let kind = if zoom_mode {
+                        InspectorSelectionKind::Zoomed(meta.block_id)
+                    } else {
+                        InspectorSelectionKind::Side(meta.block_id)
+                    };
+                    if Self::inspector_body_rect(meta)
+                        .is_some_and(|r| r.contains(mouse.column, mouse.row))
+                    {
+                        let lines = self.inspector_selection_snapshot(meta, zoom_mode);
+                        self.start_selection(mouse, SelectionTarget::Inspector(kind), lines);
+                    } else {
+                        self.clear_selection();
+                        self.frame.last_click = None;
+                    }
                 } else {
                     self.clear_selection();
                     self.frame.last_click = None;
@@ -913,35 +1052,24 @@ impl State {
                 }) {
                     self.tool_blocks.set_focused(block_id);
                     self.maybe_hydrate_selected_tool(sink);
-                    self.start_inspector_selection(mouse, meta, Some(block_id));
+                    if Self::inspector_body_rect(meta)
+                        .is_some_and(|r| r.contains(mouse.column, mouse.row))
+                    {
+                        let lines = self.inspector_selection_snapshot(meta, false);
+                        self.start_selection(
+                            mouse,
+                            SelectionTarget::Inspector(InspectorSelectionKind::Inline(block_id)),
+                            lines,
+                        );
+                    } else {
+                        self.clear_selection();
+                        self.frame.last_click = None;
+                    }
                     return;
                 }
-                let Some(rect) = self.frame.layout().and_then(|l| l.pane(PaneId::Transcript))
-                else {
-                    self.clear_selection();
-                    self.frame.last_click = None;
-                    return;
-                };
                 if !self.frame.all_transcript.is_empty() {
-                    let viewport = usize::from(rect.h).max(1);
-                    let max_scroll = self.frame.all_transcript.len().saturating_sub(viewport);
-                    let next = self.scroll.offset.min(max_scroll);
-                    if next == 0 {
-                        self.set_scroll_relative(0);
-                    } else {
-                        self.scroll.offset = next;
-                    }
                     let lines = self.transcript_selection_snapshot();
-                    let viewport_row = usize::from(mouse.row.saturating_sub(rect.y));
-                    let abs_row = self.frame.transcript_start + viewport_row;
-                    self.start_band_selection(
-                        mouse,
-                        SelectionTarget::Transcript,
-                        rect,
-                        0,
-                        lines,
-                        abs_row,
-                    );
+                    self.start_selection(mouse, SelectionTarget::Transcript, lines);
                 } else {
                     self.clear_selection();
                     self.frame.last_click = None;
@@ -957,25 +1085,19 @@ impl State {
                     self.clear_selection();
                     return;
                 }
-                let Some(rect) = self.frame.layout().and_then(|l| l.pane(pane)) else {
-                    self.frame.last_click = None;
-                    self.clear_selection();
-                    return;
-                };
                 let Some(lines) = self.chrome_selection_snapshot(pane) else {
                     self.frame.last_click = None;
                     self.clear_selection();
                     return;
                 };
-                let (target, col_offset) = match pane {
-                    PaneId::Hint => (SelectionTarget::Hint, 0),
-                    PaneId::Composer => (SelectionTarget::Composer, 2),
-                    PaneId::Subagents => (SelectionTarget::Subagents, 0),
-                    PaneId::Footer => (SelectionTarget::Footer, 0),
+                let target = match pane {
+                    PaneId::Hint => SelectionTarget::Hint,
+                    PaneId::Composer => SelectionTarget::Composer,
+                    PaneId::Subagents => SelectionTarget::Subagents,
+                    PaneId::Footer => SelectionTarget::Footer,
                     _ => unreachable!(),
                 };
-                let viewport_row = usize::from(mouse.row.saturating_sub(rect.y));
-                self.start_band_selection(mouse, target, rect, col_offset, lines, viewport_row);
+                self.start_selection(mouse, target, lines);
                 return;
             }
             Some(HitAction::FocusPane(pane @ (PaneId::Drawer | PaneId::SideTab(_)))) => {
@@ -1038,50 +1160,13 @@ impl State {
         {
             self.frame.last_click = None;
         }
-        if self.frame.selection.is_none() {
+        if !self.frame.has_selection() {
             return;
         }
-        if self.frame.selection_target == SelectionTarget::Transcript {
-            let (transcript_start, transcript_end, viewport) = self.transcript_bounds();
-            let now = Instant::now();
-            let same_top_cell = self.frame.selection_drag.as_ref().is_some_and(|drag| {
-                drag.moved && drag.column == mouse.column && drag.row == mouse.row
-            });
-            let scrolled = if mouse.row < transcript_start {
-                self.scroll_selection(true, 1, viewport)
-            } else if mouse.row >= transcript_end {
-                let step = if mouse.row >= transcript_end.saturating_add(2) {
-                    2
-                } else {
-                    1
-                };
-                self.scroll_selection(false, step, viewport)
-            } else if transcript_start == 0 && mouse.row == 0 && same_top_cell {
-                self.scroll_selection(true, 1, viewport)
-            } else {
-                false
-            };
-            if let Some(drag) = self.frame.selection_drag.as_mut() {
-                let pos_changed = drag.column != mouse.column || drag.row != mouse.row;
-                drag.moved = true;
-                drag.column = mouse.column;
-                drag.row = mouse.row;
-                if transcript_start == 0 && mouse.row == 0 {
-                    if drag.entered_top_at.is_none() || pos_changed {
-                        drag.entered_top_at = Some(now);
-                    }
-                } else {
-                    drag.entered_top_at = None;
-                }
-                if scrolled {
-                    drag.last_autoscroll = now;
-                }
-            }
-            self.extend_transcript_selection(mouse.column, mouse.row);
-        } else if self.frame.selection_target == SelectionTarget::Inspector {
-            self.extend_inspector_selection(mouse.column, mouse.row);
+        if self.frame.is_dragging() {
+            self.step_drag_autoscroll(mouse.column, mouse.row, false);
         } else {
-            self.extend_band_selection(mouse.column, mouse.row);
+            self.extend_active_selection(mouse.column, mouse.row);
         }
     }
 
@@ -1100,26 +1185,20 @@ impl State {
             }
             return None;
         }
-        if self.frame.selection.is_some() {
-            if self.frame.selection_target == SelectionTarget::Transcript {
-                self.extend_transcript_selection(mouse.column, mouse.row);
-            } else if self.frame.selection_target == SelectionTarget::Inspector {
-                self.extend_inspector_selection(mouse.column, mouse.row);
-            } else {
-                self.extend_band_selection(mouse.column, mouse.row);
-            }
+        if self.frame.has_selection() {
+            self.extend_active_selection(mouse.column, mouse.row);
         }
-        let copied = self
-            .frame
-            .selection
-            .take()
-            .and_then(|selection| selection.text());
-        self.frame.selection_drag = None;
-        self.frame.inline_inspector_target = None;
-        self.frame.overlay_selection_rect = None;
-        self.frame.bump_selection_rev();
-        self.dirty |=
-            dirty_flags_for_selection_target(self.frame.selection_target) | DirtyFlags::HINT;
+        let mut copied = None;
+        if let Some(active) = self.frame.active_selection.take() {
+            if let (SelectionTarget::Inspector(kind), Some(scroll_offset)) =
+                (active.target, active.scroll_offset)
+            {
+                self.set_inspector_scroll_offset(kind, scroll_offset);
+            }
+            copied = active.selection.text();
+            self.frame.bump_selection_rev();
+            self.dirty |= dirty_flags_for_selection_target(active.target) | DirtyFlags::HINT;
+        }
         let keep_arm_on_tap_jitter = self.frame.last_click.is_some_and(|prev| {
             prev.at.elapsed() <= Duration::from_millis(250)
                 && prev.row == mouse.row
