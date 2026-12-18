@@ -1132,7 +1132,9 @@ fn island_ui_editor_menus_temp_chat_chips_and_response_contract() {
     let relay_settled = eval(&mut cdp, &adapter::script("extract-response.js").unwrap());
     assert_eq!(
         relay_settled["text"],
-        json!("```json\n{\"tool_calls\":[{\"tool\":\"find_files\",\"args\":{\"dir\":\"src\"}}]}\n```")
+        json!(
+            "```json\n{\"tool_calls\":[{\"tool\":\"find_files\",\"args\":{\"dir\":\"src\"}}]}\n```"
+        )
     );
 
     // 6b. DOM fallback: Island per-word <span data-stream-chunk> split inline formatting merges cleanly when no React fiber is present.
