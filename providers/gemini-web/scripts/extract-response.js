@@ -146,14 +146,51 @@
     return text ? { text, mr } : null;
   };
 
+  const entryFromTurnResponse = resp => {
+    if (!resp || typeof resp !== 'object') return null;
+    const direct = entryFromModelResponse(resp.modelResponse);
+    if (direct) return direct;
+    const list = resp.modelResponses;
+    if (!Array.isArray(list) || !list.length) return null;
+    const selectedId = typeof resp.selectedResponseId === 'string' ? resp.selectedResponseId : '';
+    if (selectedId) {
+      const matched = list.find(mr => mr && mr.responseId === selectedId);
+      const entry = entryFromModelResponse(matched);
+      if (entry) return entry;
+    }
+    for (const mr of list) {
+      const entry = entryFromModelResponse(mr);
+      if (entry) return entry;
+    }
+    return null;
+  };
+
   const entryFromFiberProps = props => {
     if (!props || typeof props !== 'object') return null;
     return (
       entryFromModelResponse(props.modelResponse) ||
       entryFromModelResponse(props.aboveNotice?.props?.modelResponse) ||
       entryFromModelResponse(props.belowNotice?.props?.modelResponse) ||
+      entryFromTurnResponse(props.response) ||
       null
     );
+  };
+
+  const entryFromFiberHooks = fiber => {
+    let hook = fiber?.memoizedState;
+    for (let i = 0; i < 24 && hook; i++, hook = hook.next) {
+      const val = hook.memoizedState;
+      if (!val || typeof val !== 'object') continue;
+      for (const candidate of [val.snapshot?.data, val.data, val.current, val]) {
+        if (!candidate || typeof candidate !== 'object') continue;
+        const entry =
+          entryFromTurnResponse(candidate.response) ||
+          entryFromTurnResponse(candidate) ||
+          entryFromModelResponse(candidate);
+        if (entry) return entry;
+      }
+    }
+    return null;
   };
 
   const extractModelResponse = body => {
@@ -167,14 +204,16 @@
       // Direct child fibers (e.g. content/notice renderer receiving `modelResponse`).
       let child = root.child;
       for (let i = 0; i < 6 && child; i++, child = child.sibling) {
-        const entry = entryFromFiberProps(child.memoizedProps);
+        const entry = entryFromFiberProps(child.memoizedProps) || entryFromFiberHooks(child);
         if (entry) return entry;
       }
 
-      // Ancestor fibers up to the turn container (e.g. `aboveNotice.props.modelResponse`).
+      // Ancestor fibers up to the turn container (e.g. `aboveNotice.props.modelResponse`
+      // or Relay `useFragment` hook snapshot containing `response.modelResponses`).
       let ancestor = root;
       for (let depth = 0; depth < 8 && ancestor; depth++, ancestor = ancestor.return) {
-        const entry = entryFromFiberProps(ancestor.memoizedProps);
+        const entry =
+          entryFromFiberProps(ancestor.memoizedProps) || entryFromFiberHooks(ancestor);
         if (entry) return entry;
       }
     } catch {}
