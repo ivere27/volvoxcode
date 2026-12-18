@@ -5,7 +5,7 @@ pub mod presets;
 pub mod sse;
 
 use super::http_client;
-use super::{resolve_api_key, ApiProvider};
+use super::{resolve_api_key, resolve_turn_model, ApiProvider};
 use crate::{
     agent::CancelToken,
     domain::*,
@@ -293,40 +293,8 @@ impl Provider for OpenAiCompatProvider {
             ));
         }
         let headers = self.build_request_headers(ctx, account)?;
-        let model = request
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                session
-                    .model
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .map(str::to_owned)
-            .or_else(|| {
-                let def = self.effective_default_model();
-                (!def.is_empty()).then_some(def)
-            })
-            .or_else(|| {
-                ctx.store
-                    .and_then(|s| s.model_catalog_record(&account.id).ok())
-                    .and_then(|c| {
-                        c.models
-                            .iter()
-                            .find(|m| m.selected && !m.mode_id.trim().is_empty())
-                            .or_else(|| c.models.iter().find(|m| !m.mode_id.trim().is_empty()))
-                            .map(|m| m.mode_id.clone())
-                    })
-            })
-            .unwrap_or_default();
-        if model.trim().is_empty() {
-            return Err(ServiceError::invalid(
-                "no model specified for API turn (set --model or run /model refresh)",
-            ));
-        }
+        let default_model = self.effective_default_model();
+        let model = resolve_turn_model(request, session, &default_model, ctx, account)?;
 
         let caps = self.info().capabilities;
         let body = codec::build_chat_completion_body(
@@ -369,6 +337,7 @@ impl Provider for OpenAiCompatProvider {
 
         let completed = acc.finish()?;
         session.transport = ProviderTransport::Api;
+        session.model = Some(model.clone());
         session.remote_turns += 1;
         Ok(TurnResult {
             session_id: session.id.clone(),

@@ -237,6 +237,7 @@ impl Backend for Relay {
             .map_err(uncertain)?;
         turn_ref.run_id = Some(run.id.clone());
         self.store.put(&session.id, "remote", "turn", &turn_ref)?;
+        let mut resolved_model: Option<String> = None;
         let result = self.runtime.block_on(async {
             async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
                 match deadline {
@@ -380,6 +381,16 @@ impl Backend for Relay {
                             .contains(&event.kind.as_str())
                             {
                                 let mut data = event.data;
+                                if event.kind == "model_info" {
+                                    if let Some(model) = data
+                                        .get("model")
+                                        .and_then(serde_json::Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty() && !is_gateway_default_model(s))
+                                    {
+                                        resolved_model = Some(model.to_owned());
+                                    }
+                                }
                                 if data.get("session_id").is_some() { data["session_id"] = json!(session.id); }
                                 let is_stream_signal = matches!(
                                     event.kind.as_str(),
@@ -484,6 +495,9 @@ impl Backend for Relay {
             turn.result.ok_or_else(|| ServiceError::new(ErrorCode::SubmissionOutcomeUnknown, "relay", "event stream ended before a terminal outcome was recorded"))
         })?;
         session.remote_session_id = Some(result.session_id.clone());
+        if let Some(model) = resolved_model {
+            session.model = Some(model);
+        }
         session.remote_turns += 1;
         Ok(TurnResult {
             session_id: session.id.clone(),
@@ -2084,6 +2098,166 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("What token did you find in turn 2?"));
+
+        ws_host.shutdown();
+        prov_client.close().await.unwrap();
+        provider_host.shutdown();
+        mock_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn relay_api_session_preserves_resolved_model_when_upstream_echoes_alias() {
+        use axum::{
+            extract::State, http::header, response::IntoResponse, routing::post, Json, Router,
+        };
+        use std::sync::Mutex;
+
+        let captured_models: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        async fn chat_completions(
+            State(captured_models): State<Arc<Mutex<Vec<String>>>>,
+            Json(body): Json<serde_json::Value>,
+        ) -> impl IntoResponse {
+            let model = body
+                .get("model")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            captured_models.lock().unwrap().push(model);
+            let chunk = json!({
+                "model": "deepseek-flash",
+                "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]
+            });
+            let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            ([(header::CONTENT_TYPE, "text/event-stream")], sse)
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/v1");
+        let app = Router::new()
+            .route("/v1/chat/completions", post(chat_completions))
+            .with_state(Arc::clone(&captured_models));
+        let mock_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let prov_dir = tempfile::tempdir().unwrap();
+        let prov_empty_dir = prov_dir.path().join("providers");
+        let provider_host = super::super::host::Host::provider_with_providers_dir(
+            prov_dir.path(),
+            Some(&prov_empty_dir),
+        )
+        .unwrap();
+        let prov_client = RpcClient::embedded(
+            Arc::clone(&provider_host),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        prov_client
+            .upsert_provider(pb::UpsertProviderRequest {
+                provider: Some(pb::ProviderSpec {
+                    id: "deepseek".into(),
+                    name: "DeepSeek".into(),
+                    version: "v1".into(),
+                    default_model: Some("deepseek-chat".into()),
+                    capabilities: Some(pb::ProviderCapabilities {
+                        native_tools: true,
+                        streaming: true,
+                        ..Default::default()
+                    }),
+                    config: Some(pb::provider_spec::Config::OpenaiCompat(
+                        pb::OpenAiCompatConfig {
+                            base_url,
+                            preset: Some("deepseek".into()),
+                            auth_mode: pb::AuthMode::ApiKey as i32,
+                            context_window: Some(128_000),
+                            ..Default::default()
+                        },
+                    )),
+                }),
+                ensure_default_account: true,
+                initial_credentials: Some(pb::AccountCredentials {
+                    api_key: Some("sk-relay-alias-test".into()),
+                    ..Default::default()
+                }),
+                set_active: true,
+            })
+            .await
+            .unwrap();
+
+        let ws_dir = tempfile::tempdir().unwrap();
+        let ws_host = workspace_with_provider(
+            ws_dir.path(),
+            super::super::client::Connection::Local,
+            Some(Arc::clone(&provider_host)),
+        )
+        .await
+        .unwrap();
+
+        // Step 1: `request.model = None` over 2-hop Relay resolves to `deepseek-chat`;
+        // local workspace session must record `deepseek-chat`, not echoed `deepseek-flash`.
+        let mut req1 = TurnRequest::text("step 1");
+        req1.account_id = "deepseek".into();
+        req1.mode = SessionMode::Temporary;
+        req1.retention = SessionRetention::Retain;
+        let run1_id = ws_host.service.submit_async(req1).await.unwrap();
+        let res1 = ws_host.service.wait(&run1_id).await.unwrap().result.unwrap();
+        assert_eq!(res1.model.as_deref(), Some("deepseek-flash"));
+        let local_sess1: Session = ws_host
+            .service
+            .store
+            .get("local", "session", &res1.session_id)
+            .unwrap();
+        assert_eq!(local_sess1.model.as_deref(), Some("deepseek-chat"));
+
+        // Step 2: `request.model = Some("volvox-default")` must keep `deepseek-chat`
+        // both upstream and on the local session.
+        let mut req2 = TurnRequest::text("step 2");
+        req2.account_id = "deepseek".into();
+        req2.session_id = Some(res1.session_id.clone());
+        req2.model = Some(GATEWAY_DEFAULT_MODEL.into());
+        req2.mode = SessionMode::Temporary;
+        req2.retention = SessionRetention::Retain;
+        let run2_id = ws_host.service.submit_async(req2).await.unwrap();
+        assert_eq!(
+            ws_host.service.wait(&run2_id).await.unwrap().state,
+            "completed"
+        );
+        let local_sess2: Session = ws_host
+            .service
+            .store
+            .get("local", "session", &res1.session_id)
+            .unwrap();
+        assert_eq!(local_sess2.model.as_deref(), Some("deepseek-chat"));
+
+        // Step 3: explicit override updates both upstream request and local session model.
+        let mut req3 = TurnRequest::text("step 3");
+        req3.account_id = "deepseek".into();
+        req3.session_id = Some(res1.session_id.clone());
+        req3.model = Some("deepseek-reasoner".into());
+        req3.mode = SessionMode::Temporary;
+        req3.retention = SessionRetention::Retain;
+        let run3_id = ws_host.service.submit_async(req3).await.unwrap();
+        assert_eq!(
+            ws_host.service.wait(&run3_id).await.unwrap().state,
+            "completed"
+        );
+        let local_sess3: Session = ws_host
+            .service
+            .store
+            .get("local", "session", &res1.session_id)
+            .unwrap();
+        assert_eq!(local_sess3.model.as_deref(), Some("deepseek-reasoner"));
+
+        assert_eq!(
+            *captured_models.lock().unwrap(),
+            vec![
+                "deepseek-chat".to_string(),
+                "deepseek-chat".to_string(),
+                "deepseek-reasoner".to_string(),
+            ]
+        );
 
         ws_host.shutdown();
         prov_client.close().await.unwrap();
