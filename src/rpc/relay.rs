@@ -2202,7 +2202,13 @@ mod tests {
         req1.mode = SessionMode::Temporary;
         req1.retention = SessionRetention::Retain;
         let run1_id = ws_host.service.submit_async(req1).await.unwrap();
-        let res1 = ws_host.service.wait(&run1_id).await.unwrap().result.unwrap();
+        let res1 = ws_host
+            .service
+            .wait(&run1_id)
+            .await
+            .unwrap()
+            .result
+            .unwrap();
         assert_eq!(res1.model.as_deref(), Some("deepseek-flash"));
         let local_sess1: Session = ws_host
             .service
