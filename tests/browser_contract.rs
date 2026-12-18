@@ -1085,6 +1085,56 @@ fn island_ui_editor_menus_temp_chat_chips_and_response_contract() {
         )
     );
 
+    // 6a2. Island Relay `useFragment` hook snapshot (`memoizedState.snapshot.data.response.modelResponses`)
+    // extracts the selected draft's raw Markdown even when the DOM renders a collapsed JSON tree view.
+    eval(
+        &mut cdp,
+        r#"document.getElementById('turns').innerHTML='<section data-test-id="user-query">Hello</section><section data-test-id="model-response" data-turn-status="settled"><div data-model-response-turn-id="r_relay"><div>JSON{tool_calls: [0: {tool: "find_files"args: { … }1 key}]}</div></div><div data-testid="chat-response-action-bar" role="toolbar"><button data-testid="response-copy-button"><span aria-hidden="true">content_copy</span></button></div></section>';
+           document.querySelector('[data-model-response-turn-id="r_relay"]')['__reactFiber$test'] = {
+               return: {
+                   return: {
+                       return: {
+                           return: {
+                               memoizedState: {
+                                   memoizedState: null,
+                                   next: {
+                                       memoizedState: {
+                                           snapshot: {
+                                               data: {
+                                                   response: {
+                                                       selectedResponseId: 'rc_selected',
+                                                       modelResponses: [
+                                                           {
+                                                               responseId: 'rc_other',
+                                                               markdownResponse: null,
+                                                               textResponse: { text: 'wrong draft' }
+                                                           },
+                                                           {
+                                                               responseId: 'rc_selected',
+                                                               markdownResponse: null,
+                                                               textResponse: {
+                                                                   text: '```json\n{"tool_calls":[{"tool":"find_files","args":{"dir":"src"}}]}\n```'
+                                                               }
+                                                           }
+                                                       ]
+                                                   }
+                                               }
+                                           }
+                                       }
+                                   }
+                               }
+                           }
+                       }
+                   }
+               }
+           };"#,
+    );
+    let relay_settled = eval(&mut cdp, &adapter::script("extract-response.js").unwrap());
+    assert_eq!(
+        relay_settled["text"],
+        json!("```json\n{\"tool_calls\":[{\"tool\":\"find_files\",\"args\":{\"dir\":\"src\"}}]}\n```")
+    );
+
     // 6b. DOM fallback: Island per-word <span data-stream-chunk> split inline formatting merges cleanly when no React fiber is present.
     eval(
         &mut cdp,
