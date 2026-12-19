@@ -70,6 +70,7 @@ pub(in crate::tui) const REGISTRY: &[CommandSpec] = &[
     subagent::SPEC,
     mode::SPEC_PACE,
     mode::SPEC_PROMPTS,
+    mode::SPEC_SNIPPETS,
     mode::SPEC_DEBUG,
     session::SPEC_EXIT,
 ];
@@ -313,6 +314,22 @@ impl State {
                 return false;
             }
         };
+        let catalog = self.composer.hash.catalog.get_or_insert_with(|| {
+            crate::tui::skills::load_catalog(&self.session.options.workspace, 1)
+        });
+        let expanded = crate::tui::skills::expand_hash_tokens(
+            &prepared.text,
+            catalog,
+            &draft.literal_ranges(),
+        );
+        let mut prepared = prepared;
+        let skill_summary = crate::tui::skills::format_skill_metadata_summary(catalog);
+        prepared.text = if skill_summary.is_empty() {
+            expanded.text
+        } else {
+            format!("{skill_summary}\n\n{}", expanded.text)
+        };
+        prepared.warnings.extend(expanded.warnings);
         let mut history_draft = draft.clone();
         history_draft.apply_promotions(&prepared.promotions);
         self.log_prompt_with_literals(&history_draft.text, history_draft.literal_ranges());

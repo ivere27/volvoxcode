@@ -355,6 +355,16 @@ impl State {
             if m.loading {
                 ((m.started_at.elapsed().as_millis() / 120 % 10) as u64).hash(&mut h);
             }
+        } else if let Some(q) = &self.composer.hash.popup {
+            2u8.hash(&mut h);
+            q.start.hash(&mut h);
+            q.end.hash(&mut h);
+            q.query.hash(&mut h);
+            self.composer.hash.selected.hash(&mut h);
+            self.composer.hash.pending_delete.hash(&mut h);
+            if let Some(cat) = &self.composer.hash.catalog {
+                cat.generation.hash(&mut h);
+            }
         } else {
             0u8.hash(&mut h);
         }
@@ -635,6 +645,21 @@ impl State {
                 11u8.hash(&mut h);
                 hc.confirmation.account.hash(&mut h);
                 hc.confirmation.typed.hash(&mut h);
+            }
+            Some(Overlay::SnippetEditor(e)) => {
+                16u8.hash(&mut h);
+                e.is_new.hash(&mut h);
+                e.name.hash(&mut h);
+                e.summary.hash(&mut h);
+                e.tags.hash(&mut h);
+                (e.scope as u8).hash(&mut h);
+                e.cursor_char.hash(&mut h);
+                e.body.hash(&mut h);
+                e.body_cursor_line.hash(&mut h);
+                e.body_cursor_col.hash(&mut h);
+                e.body_scroll.hash(&mut h);
+                (e.focused as u8).hash(&mut h);
+                e.error.hash(&mut h);
             }
             Some(Overlay::ProviderForm(f)) => {
                 12u8.hash(&mut h);

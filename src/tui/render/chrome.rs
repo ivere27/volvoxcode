@@ -1239,6 +1239,11 @@ impl State {
         hit_map: &mut HitMap,
     ) {
         hit_map.begin_owner(HitOwner::Pane(PaneId::Completion), LAYER_BASE);
+        if self.composer.mention.is_none() && self.composer.hash.popup.is_some() {
+            hit_map.end_owner();
+            self.draw_hash_panel(canvas, rect, screen, hit_map);
+            return;
+        }
         let Some(mention) = &self.composer.mention else {
             hit_map.end_owner();
             return;
@@ -1466,6 +1471,172 @@ impl State {
                 0,
                 hint_local,
                 &hint,
+                self.theme.muted.into(),
+                self.theme.background.into(),
+                StyleBits::NONE,
+            );
+        }
+        hit_map.end_owner();
+    }
+
+    fn draw_hash_panel(
+        &self,
+        canvas: &mut Canvas<'_>,
+        rect: Rect,
+        screen: Rect,
+        hit_map: &mut HitMap,
+    ) {
+        hit_map.begin_owner(HitOwner::Pane(PaneId::Completion), LAYER_BASE);
+        let Some(query) = &self.composer.hash.popup else {
+            hit_map.end_owner();
+            return;
+        };
+        if rect.is_empty() {
+            hit_map.end_owner();
+            return;
+        }
+        hit_map.push_click(rect, HitAction::FocusPane(PaneId::Completion));
+        hit_map.push_wheel(rect, WheelTarget::Mention);
+        canvas.clear(self.theme.text.into(), self.theme.background.into());
+        let total_rows = usize::from(rect.h);
+
+        let divider_w = safe_row_width(rect.y, screen.w, screen.h).min(usize::from(rect.w));
+        canvas.draw_hline(
+            0,
+            0,
+            divider_w as u16,
+            '─',
+            self.theme.subtle.into(),
+            self.theme.background.into(),
+        );
+        if total_rows == 1 {
+            hit_map.end_owner();
+            return;
+        }
+
+        let has_hint = total_rows >= 3;
+        let body_end = total_rows - usize::from(has_hint);
+        let matches = self
+            .composer
+            .hash
+            .catalog
+            .as_ref()
+            .map_or_else(Vec::new, |c| {
+                crate::tui::skills::filter_catalog(c, &query.query, 20)
+            });
+
+        if matches.is_empty() {
+            let safe_w = safe_row_width(rect.y + 1, screen.w, screen.h).min(usize::from(rect.w));
+            let msg = if query.query.is_empty() {
+                "   No snippets or skills found (Ctrl+N to create)".to_owned()
+            } else {
+                format!("   No matches for #{} (Ctrl+N to create)", query.query)
+            };
+            canvas.draw_str(
+                0,
+                1,
+                &clip(&msg, safe_w),
+                self.theme.muted.into(),
+                self.theme.background.into(),
+                StyleBits::NONE,
+            );
+        } else {
+            let avail = body_end.saturating_sub(1).max(1);
+            let selected = self.composer.hash.selected.min(matches.len() - 1);
+            let scroll = selected.saturating_sub(avail.saturating_sub(1));
+            let visible = &matches[scroll..(scroll + avail).min(matches.len())];
+            let first_row_w =
+                safe_row_width(rect.y + 1, screen.w, screen.h).min(usize::from(rect.w));
+            let name_col_w = visible
+                .iter()
+                .map(|e| e.name.width())
+                .max()
+                .unwrap_or(12)
+                .clamp(8, (first_row_w * 30 / 100).max(12));
+            for (i, entry) in visible.iter().enumerate() {
+                let local_y = 1 + i as u16;
+                let abs_y = rect.y + local_y;
+                let safe_w = safe_row_width(abs_y, screen.w, screen.h).min(usize::from(rect.w));
+                let item_idx = scroll + i;
+                let is_selected = item_idx == selected;
+                hit_map.push_click(
+                    Rect::new(rect.x, abs_y, rect.w, 1),
+                    HitAction::HashItem(item_idx),
+                );
+                let indicator = if is_selected { "›" } else { " " };
+                let name_text = clip(&entry.name, name_col_w);
+                let name_pad = " ".repeat(name_col_w.saturating_sub(name_text.width()));
+                let badge = format!("{:<7} {:<9}", entry.kind.label(), entry.source.label());
+                let pending_del = self
+                    .composer
+                    .hash
+                    .pending_delete
+                    .as_ref()
+                    .is_some_and(|(src, n)| *src == entry.source && n == &entry.name);
+                let detail = if pending_del {
+                    "[confirm Ctrl+D]".to_owned()
+                } else {
+                    entry.summary.clone()
+                };
+                if is_selected {
+                    let mut full = format!(" {indicator} {name_text}{name_pad}  {badge}");
+                    if !detail.is_empty() {
+                        full.push_str("  ");
+                        full.push_str(&detail);
+                    }
+                    canvas.fill_rect(
+                        Rect::new(0, local_y, safe_w as u16, 1),
+                        ' ',
+                        self.theme.selected_text.into(),
+                        self.theme.selected_background.into(),
+                        StyleBits::NONE,
+                    );
+                    canvas.draw_str(
+                        0,
+                        local_y,
+                        &clip(&full, safe_w),
+                        self.theme.selected_text.into(),
+                        self.theme.selected_background.into(),
+                        StyleBits::NONE,
+                    );
+                } else {
+                    let badge_face = match entry.kind {
+                        crate::tui::skills::EntryKind::Skill => Face::ACCENT,
+                        crate::tui::skills::EntryKind::Snippet => Face::HIGHLIGHT,
+                    };
+                    let mut parts: Vec<(&str, Face)> = vec![
+                        ("   ", Face::TEXT),
+                        (&name_text, Face::TEXT),
+                        (&name_pad, Face::TEXT),
+                        ("  ", Face::MUTED),
+                        (&badge, badge_face),
+                    ];
+                    if !detail.is_empty() {
+                        parts.push(("  ", Face::MUTED));
+                        parts.push((&detail, Face::MUTED));
+                    }
+                    let line = markdown::spans(&parts, safe_w.max(1))
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default();
+                    canvas.draw_line(0, local_y, &line, &self.theme, false);
+                }
+            }
+        }
+
+        if has_hint {
+            let hint_local = total_rows as u16 - 1;
+            let hint_w =
+                safe_row_width(rect.y + hint_local, screen.w, screen.h).min(usize::from(rect.w));
+            let hint = if self.composer.hash.pending_delete.is_some() {
+                " ctrl+d Confirm delete  esc Cancel"
+            } else {
+                " enter/tab Insert  ctrl+n New  ctrl+e Edit  ctrl+d Delete  esc Cancel"
+            };
+            canvas.draw_str(
+                0,
+                hint_local,
+                &clip(hint, hint_w),
                 self.theme.muted.into(),
                 self.theme.background.into(),
                 StyleBits::NONE,

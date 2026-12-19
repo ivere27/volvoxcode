@@ -1,0 +1,787 @@
+//! Reusable prompt snippets and SKILL.md-based skills catalog, parser, and expander.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs;
+use std::io::Write;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+const MAX_ITEM_BYTES: usize = 64 * 1024;
+const MAX_SKILL_WALK_DEPTH: usize = 6;
+const MAX_SKILL_ENTRIES: usize = 512;
+const MAX_EXPAND_DEPTH: usize = 4;
+const MAX_EXPANDED_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EntryKind {
+    Snippet,
+    Skill,
+}
+
+impl EntryKind {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Snippet => "Snippet",
+            Self::Skill => "Skill",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum EntrySource {
+    Global,
+    Workspace,
+}
+
+impl EntrySource {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Workspace => "workspace",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CatalogEntry {
+    pub name: String,
+    pub summary: String,
+    pub tags: Vec<String>,
+    pub kind: EntryKind,
+    pub source: EntrySource,
+    pub path: PathBuf,
+    pub root_dir: PathBuf,
+    pub body: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Catalog {
+    pub entries: Vec<CatalogEntry>,
+    pub generation: u64,
+}
+
+impl Catalog {
+    pub(crate) fn find(&self, name: &str) -> Option<&CatalogEntry> {
+        self.entries.iter().find(|e| e.name == name)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HashQuery {
+    pub start: usize,
+    pub end: usize,
+    pub query: String,
+    pub bracketed: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExpandResult {
+    pub text: String,
+    pub warnings: Vec<String>,
+    pub injected_skills: Vec<String>,
+}
+
+pub(crate) fn global_volvoxcode_home() -> PathBuf {
+    if let Ok(home) = std::env::var("VOLVOXCODE_HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home).join(".volvoxcode");
+        }
+    }
+    PathBuf::from(".volvoxcode")
+}
+
+pub(crate) fn snippets_dirs(workspace: &Path) -> [(EntrySource, PathBuf); 2] {
+    [
+        (
+            EntrySource::Global,
+            global_volvoxcode_home().join("snippets"),
+        ),
+        (
+            EntrySource::Workspace,
+            workspace.join(".volvoxcode").join("snippets"),
+        ),
+    ]
+}
+
+pub(crate) fn skills_dirs(workspace: &Path) -> [(EntrySource, PathBuf); 2] {
+    [
+        (EntrySource::Global, global_volvoxcode_home().join("skills")),
+        (
+            EntrySource::Workspace,
+            workspace.join(".volvoxcode").join("skills"),
+        ),
+    ]
+}
+
+fn normalize_text(raw: &str) -> String {
+    let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let normalized = stripped.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized.len() <= MAX_ITEM_BYTES {
+        return normalized;
+    }
+    let mut end = MAX_ITEM_BYTES;
+    while !normalized.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    normalized[..end].to_owned()
+}
+
+fn parse_frontmatter<'a>(content: &'a str) -> (BTreeMap<String, String>, &'a str) {
+    let mut meta = BTreeMap::new();
+    let Some(rest) = content.strip_prefix("---\n") else {
+        return (meta, content);
+    };
+    let Some((header, body)) = rest.split_once("\n---") else {
+        return (meta, content);
+    };
+    let body = body.strip_prefix('\n').unwrap_or(body);
+    for line in header.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().trim_matches('"').trim_matches('\'').to_owned();
+        if !key.is_empty() && !val.is_empty() {
+            meta.insert(key, val);
+        }
+    }
+    (meta, body)
+}
+
+fn parse_tags(raw: Option<&String>) -> Vec<String> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    trimmed
+        .split([',', ' '])
+        .map(|s| s.trim().trim_matches('"').trim_matches('\''))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(crate) fn sanitize_name(raw: &str) -> String {
+    let filtered: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, ']' | '[' | '/' | '\\' | ':'))
+        .collect();
+    let cleaned = filtered.replace("..", "");
+    let cleaned = cleaned.trim_matches('.');
+    if cleaned.is_empty() {
+        "unnamed".to_owned()
+    } else {
+        cleaned.to_owned()
+    }
+}
+
+fn first_non_empty_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .unwrap_or("")
+        .chars()
+        .take(80)
+        .collect()
+}
+
+fn read_snippet_file(path: &Path, source: EntrySource, root_dir: &Path) -> Option<CatalogEntry> {
+    let raw = fs::read_to_string(path).ok()?;
+    let normalized = normalize_text(&raw);
+    let (meta, body) = parse_frontmatter(&normalized);
+    let fallback_name = path.file_stem()?.to_str()?;
+    let name = sanitize_name(
+        meta.get("name")
+            .map(String::as_str)
+            .unwrap_or(fallback_name),
+    );
+    let summary = meta
+        .get("summary")
+        .cloned()
+        .unwrap_or_else(|| first_non_empty_line(body));
+    let tags = parse_tags(meta.get("tags"));
+    Some(CatalogEntry {
+        name,
+        summary,
+        tags,
+        kind: EntryKind::Snippet,
+        source,
+        path: path.to_path_buf(),
+        root_dir: root_dir.to_path_buf(),
+        body: body.trim().to_owned(),
+    })
+}
+
+fn collect_skill_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > MAX_SKILL_WALK_DEPTH || out.len() >= MAX_SKILL_ENTRIES {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= MAX_SKILL_ENTRIES {
+            break;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_skill_files(&path, depth + 1, out);
+        } else if meta.is_file() && path.file_name().and_then(|n| n.to_str()) == Some("SKILL.md") {
+            out.push(path);
+        }
+    }
+}
+
+fn read_skill_file(path: &Path, source: EntrySource, root_dir: &Path) -> Option<CatalogEntry> {
+    let raw = fs::read_to_string(path).ok()?;
+    let normalized = normalize_text(&raw);
+    let (meta, body) = parse_frontmatter(&normalized);
+    let parent_name = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("skill");
+    let name = sanitize_name(meta.get("name").map(String::as_str).unwrap_or(parent_name));
+    let summary = meta
+        .get("summary")
+        .cloned()
+        .unwrap_or_else(|| first_non_empty_line(body));
+    let tags = parse_tags(meta.get("tags"));
+    Some(CatalogEntry {
+        name,
+        summary,
+        tags,
+        kind: EntryKind::Skill,
+        source,
+        path: path.to_path_buf(),
+        root_dir: root_dir.to_path_buf(),
+        body: body.trim().to_owned(),
+    })
+}
+
+pub(crate) fn load_catalog(workspace: &Path, generation: u64) -> Catalog {
+    let mut candidates: Vec<CatalogEntry> = Vec::new();
+
+    for (source, dir) in snippets_dirs(workspace).into_iter().rev() {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            let mut paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("md"))
+                .collect();
+            paths.sort();
+            for path in paths {
+                if let Some(item) = read_snippet_file(&path, source, &dir) {
+                    candidates.push(item);
+                }
+            }
+        }
+    }
+
+    for (source, dir) in skills_dirs(workspace).into_iter().rev() {
+        let mut skill_paths = Vec::new();
+        collect_skill_files(&dir, 0, &mut skill_paths);
+        skill_paths.sort();
+        for path in skill_paths {
+            if let Some(item) = read_skill_file(&path, source, &dir) {
+                candidates.push(item);
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        b.source
+            .cmp(&a.source)
+            .then_with(|| match (a.kind, b.kind) {
+                (EntryKind::Skill, EntryKind::Snippet) => std::cmp::Ordering::Less,
+                (EntryKind::Snippet, EntryKind::Skill) => std::cmp::Ordering::Greater,
+                _ => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let mut seen_canon: HashSet<PathBuf> = HashSet::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut entries: Vec<CatalogEntry> = Vec::new();
+
+    for item in candidates {
+        if let Ok(canon) = fs::canonicalize(&item.path) {
+            if !seen_canon.insert(canon) {
+                continue;
+            }
+        }
+        if !seen_names.insert(item.name.clone()) {
+            continue;
+        }
+        entries.push(item);
+    }
+
+    Catalog {
+        entries,
+        generation,
+    }
+}
+
+pub(crate) fn save_snippet(
+    workspace: &Path,
+    source: EntrySource,
+    name: &str,
+    summary: &str,
+    tags: &[String],
+    body: &str,
+) -> Result<PathBuf, String> {
+    let safe_name = sanitize_name(name);
+    let dir = match source {
+        EntrySource::Global => global_volvoxcode_home().join("snippets"),
+        EntrySource::Workspace => workspace.join(".volvoxcode").join("snippets"),
+    };
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create snippets dir: {e}"))?;
+    let target = dir.join(format!("{safe_name}.md"));
+    let normalized_body = body.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized_body.trim().is_empty() {
+        return Err("Snippet body cannot be empty".to_owned());
+    }
+    let tags_line = if tags.is_empty() {
+        String::new()
+    } else {
+        format!("tags: [{}]\n", tags.join(", "))
+    };
+    let content = format!(
+        "---\nname: {safe_name}\nsummary: {summary}\n{tags_line}---\n{}\n",
+        normalized_body.trim_end()
+    );
+    atomic_write(&dir, &target, content.as_bytes())?;
+    Ok(target)
+}
+
+pub(crate) fn delete_snippet(
+    workspace: &Path,
+    source: EntrySource,
+    name: &str,
+) -> Result<PathBuf, String> {
+    let safe_name = sanitize_name(name);
+    let dir = match source {
+        EntrySource::Global => global_volvoxcode_home().join("snippets"),
+        EntrySource::Workspace => workspace.join(".volvoxcode").join("snippets"),
+    };
+    let target = dir.join(format!("{safe_name}.md"));
+    if !target.exists() {
+        return Err(format!("Snippet file does not exist: {}", target.display()));
+    }
+    fs::remove_file(&target).map_err(|e| format!("Failed to delete snippet file: {e}"))?;
+    Ok(target)
+}
+
+pub(crate) fn atomic_write(dir: &Path, target: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".tmp_snippet_{pid}_{seq}.md"));
+    let mut file = fs::File::create(&tmp_path)
+        .map_err(|e| format!("Failed to create temp snippet file: {e}"))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("Failed to write temp snippet file: {e}"))?;
+    let _ = file.sync_all();
+    drop(file);
+    fs::rename(&tmp_path, target).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("Failed to replace snippet file: {e}")
+    })
+}
+
+pub(crate) fn format_skill_metadata_summary(catalog: &Catalog) -> String {
+    let skills: Vec<&CatalogEntry> = catalog
+        .entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::Skill)
+        .collect();
+    if skills.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("[AVAILABLE_SKILLS]\n");
+    for s in skills {
+        out.push_str(&format!(
+            "- {} ({}): {}\n",
+            s.name,
+            s.source.label(),
+            s.summary
+        ));
+    }
+    out.push_str("[/AVAILABLE_SKILLS]");
+    out
+}
+
+pub(crate) fn find_bracketed_hash_spans(
+    text: &str,
+    literal_ranges: &[Range<usize>],
+) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
+    let mut in_fence = false;
+    let mut fence_ch = '\0';
+    let mut offset = 0;
+
+    for line in text.split_inclusive('\n') {
+        let line_start = offset;
+        let trimmed = line.trim_start();
+        if let Some(ch) = trimmed.chars().next().filter(|&c| c == '`' || c == '~') {
+            let count = trimmed.chars().take_while(|&c| c == ch).count();
+            if count >= 3 {
+                if !in_fence {
+                    in_fence = true;
+                    fence_ch = ch;
+                } else if fence_ch == ch {
+                    in_fence = false;
+                }
+                offset += line.len();
+                continue;
+            }
+        }
+        if !in_fence {
+            let bytes = line.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                let abs = line_start + i;
+                if is_in_ranges(abs, literal_ranges) {
+                    i += 1;
+                    continue;
+                }
+                if bytes[i] == b'#' {
+                    let at_boundary = i == 0 || bytes[i - 1].is_ascii_whitespace();
+                    let is_escape =
+                        bytes.get(i + 1) == Some(&b'#') && bytes.get(i + 2) == Some(&b'[');
+                    if at_boundary && !is_escape && bytes.get(i + 1) == Some(&b'[') {
+                        if let Some(rel_end) = line[i + 2..].find(']') {
+                            let name = &line[i + 2..i + 2 + rel_end];
+                            if !name.is_empty()
+                                && !name.contains('[')
+                                && !name.contains(char::is_whitespace)
+                            {
+                                let end = abs + 2 + rel_end + 1;
+                                if !is_in_ranges(end.saturating_sub(1), literal_ranges) {
+                                    spans.push(abs..end);
+                                    i += 2 + rel_end + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+        offset += line.len();
+    }
+    spans
+}
+
+fn is_in_ranges(pos: usize, ranges: &[Range<usize>]) -> bool {
+    ranges.iter().any(|r| r.start <= pos && pos < r.end)
+}
+
+pub(crate) fn parse_hash_at_cursor(
+    text: &str,
+    cursor: usize,
+    literal_ranges: &[Range<usize>],
+) -> Option<HashQuery> {
+    let cursor = cursor.min(text.len());
+    if is_in_ranges(cursor.saturating_sub(1), literal_ranges) && cursor > 0 {
+        return None;
+    }
+    let prefix = &text[..cursor];
+    let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
+    let line = &prefix[line_start..];
+    let hash_rel = line.rfind('#')?;
+    let hash_abs = line_start + hash_rel;
+    if is_in_ranges(hash_abs, literal_ranges) {
+        return None;
+    }
+    let at_boundary = hash_rel == 0 || line.as_bytes()[hash_rel - 1].is_ascii_whitespace();
+    if !at_boundary {
+        return None;
+    }
+    let after = &prefix[hash_abs + 1..];
+    if after.starts_with("#[") {
+        return None;
+    }
+    let (bracketed, query) = if let Some(q) = after.strip_prefix('[') {
+        if q.contains(']') || q.contains('[') {
+            return None;
+        }
+        (true, q.to_owned())
+    } else {
+        (false, after.to_owned())
+    };
+    if query.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(HashQuery {
+        start: hash_abs,
+        end: cursor,
+        query,
+        bracketed,
+    })
+}
+
+pub(crate) fn filter_catalog<'a>(
+    catalog: &'a Catalog,
+    query: &str,
+    limit: usize,
+) -> Vec<&'a CatalogEntry> {
+    let q = query.trim().to_ascii_lowercase();
+    let mut scored: Vec<(i64, &CatalogEntry)> = catalog
+        .entries
+        .iter()
+        .filter_map(|entry| {
+            if q.is_empty() {
+                return Some((0, entry));
+            }
+            let name_l = entry.name.to_ascii_lowercase();
+            let sum_l = entry.summary.to_ascii_lowercase();
+            let tags_match = entry
+                .tags
+                .iter()
+                .any(|t| t.to_ascii_lowercase().contains(&q));
+            if name_l == q {
+                Some((1000, entry))
+            } else if name_l.starts_with(&q) {
+                Some((700, entry))
+            } else if name_l.contains(&q) {
+                Some((500, entry))
+            } else if tags_match {
+                Some((300, entry))
+            } else if sum_l.contains(&q) {
+                Some((150, entry))
+            } else {
+                None
+            }
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    scored.into_iter().take(limit).map(|(_, e)| e).collect()
+}
+
+pub(crate) fn expand_hash_tokens(
+    text: &str,
+    catalog: &Catalog,
+    literal_ranges: &[Range<usize>],
+) -> ExpandResult {
+    let mut visited = HashSet::new();
+    expand_inner(text, catalog, literal_ranges, 0, &mut visited)
+}
+
+fn expand_inner(
+    text: &str,
+    catalog: &Catalog,
+    literal_ranges: &[Range<usize>],
+    depth: usize,
+    visited: &mut HashSet<String>,
+) -> ExpandResult {
+    let spans = find_bracketed_hash_spans(text, literal_ranges);
+    if spans.is_empty() {
+        return ExpandResult {
+            text: text.to_owned(),
+            warnings: Vec::new(),
+            injected_skills: Vec::new(),
+        };
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut warnings = Vec::new();
+    let mut injected_skills = Vec::new();
+    let mut skill_blocks: Vec<String> = Vec::new();
+    let mut last = 0;
+
+    for span in spans {
+        out.push_str(&text[last..span.start]);
+        let token = &text[span.start..span.end];
+        let name = token
+            .strip_prefix("#[")
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or("");
+        match catalog.find(name) {
+            Some(_entry) if visited.contains(name) => {
+                warnings.push(format!("Skipped cyclic #[{name}] reference"));
+                out.push_str(token);
+            }
+            Some(_entry) if depth >= MAX_EXPAND_DEPTH => {
+                warnings.push(format!("Skipped #[{name}] (max expansion depth reached)"));
+                out.push_str(token);
+            }
+            Some(entry) => match entry.kind {
+                EntryKind::Snippet => {
+                    visited.insert(name.to_owned());
+                    let nested = expand_inner(&entry.body, catalog, &[], depth + 1, visited);
+                    visited.remove(name);
+                    warnings.extend(nested.warnings);
+                    injected_skills.extend(nested.injected_skills);
+                    out.push_str(&nested.text);
+                }
+                EntryKind::Skill => {
+                    if !injected_skills.iter().any(|n| n == name) {
+                        injected_skills.push(name.to_owned());
+                        let refs = validate_skill_references(entry);
+                        warnings.extend(refs.warnings);
+                        let mut block = format!(
+                            "[SKILL name=\"{}\" source=\"{}\"]\n{}\n[/SKILL]",
+                            entry.name,
+                            entry.source.label(),
+                            entry.body
+                        );
+                        if !refs.inlined.is_empty() {
+                            block.push_str(&format!(
+                                "\n[SKILL_REFS]\n{}\n[/SKILL_REFS]",
+                                refs.inlined
+                            ));
+                        }
+                        skill_blocks.push(block);
+                    }
+                    out.push_str(token);
+                }
+            },
+            None => {
+                warnings.push(format!("Unknown #[{name}] reference left as literal"));
+                out.push_str(token);
+            }
+        }
+        last = span.end;
+    }
+    out.push_str(&text[last..]);
+
+    if !skill_blocks.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(&skill_blocks.join("\n\n"));
+    }
+
+    if out.len() > MAX_EXPANDED_BYTES {
+        let mut end = MAX_EXPANDED_BYTES;
+        while !out.is_char_boundary(end) {
+            end = end.saturating_sub(1);
+        }
+        warnings.push(format!(
+            "Expanded prompt truncated at {MAX_EXPANDED_BYTES} bytes"
+        ));
+        out.truncate(end);
+    }
+
+    ExpandResult {
+        text: out,
+        warnings,
+        injected_skills,
+    }
+}
+
+struct SkillRefsResult {
+    inlined: String,
+    warnings: Vec<String>,
+}
+
+fn validate_skill_references(entry: &CatalogEntry) -> SkillRefsResult {
+    let mut warnings = Vec::new();
+    let mut inlined = Vec::new();
+    let skill_dir = entry.path.parent().unwrap_or(&entry.root_dir);
+    let Ok(root_canon) = fs::canonicalize(skill_dir) else {
+        return SkillRefsResult {
+            inlined: String::new(),
+            warnings,
+        };
+    };
+    let mut seen = BTreeSet::new();
+    for line in entry.body.lines() {
+        let Some(idx) = line.find("./") else {
+            continue;
+        };
+        let rest = &line[idx..];
+        let rel: String = rest
+            .chars()
+            .take_while(|c| !c.is_whitespace() && !matches!(c, ')' | ']' | '"' | '`' | '\''))
+            .collect();
+        if rel.is_empty() || !seen.insert(rel.clone()) {
+            continue;
+        }
+        let candidate = skill_dir.join(&rel);
+        let Ok(canon) = fs::canonicalize(&candidate) else {
+            warnings.push(format!("Skill {} reference missing: {rel}", entry.name));
+            continue;
+        };
+        if !canon.starts_with(&root_canon) {
+            warnings.push(format!(
+                "Blocked skill {} reference escaping root: {rel}",
+                entry.name
+            ));
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(&canon) {
+            let norm = normalize_text(&content);
+            inlined.push(format!("--- {rel} ---\n{}", norm.trim()));
+        }
+    }
+    SkillRefsResult {
+        inlined: inlined.join("\n"),
+        warnings,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_bracketed_hash_spans_and_skips_escape_and_fences() {
+        let text = "##[literal]\n#[review]\n```rust\n#[inside_fence]\n```\na#[not_trigger]";
+        let spans = find_bracketed_hash_spans(text, &[]);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(&text[spans[0].clone()], "#[review]");
+    }
+
+    #[test]
+    fn expands_snippets_and_blocks_cycles_and_injects_skills() {
+        let catalog = Catalog {
+            generation: 1,
+            entries: vec![
+                CatalogEntry {
+                    name: "a".into(),
+                    summary: "s".into(),
+                    tags: vec![],
+                    kind: EntryKind::Snippet,
+                    source: EntrySource::Workspace,
+                    path: PathBuf::from("/tmp/a.md"),
+                    root_dir: PathBuf::from("/tmp"),
+                    body: "hello #[b]".into(),
+                },
+                CatalogEntry {
+                    name: "b".into(),
+                    summary: "s".into(),
+                    tags: vec![],
+                    kind: EntryKind::Snippet,
+                    source: EntrySource::Global,
+                    path: PathBuf::from("/tmp/b.md"),
+                    root_dir: PathBuf::from("/tmp"),
+                    body: "world #[a] #[sec]".into(),
+                },
+                CatalogEntry {
+                    name: "sec".into(),
+                    summary: "security".into(),
+                    tags: vec![],
+                    kind: EntryKind::Skill,
+                    source: EntrySource::Workspace,
+                    path: PathBuf::from("/tmp/sec/SKILL.md"),
+                    root_dir: PathBuf::from("/tmp"),
+                    body: "check auth".into(),
+                },
+            ],
+        };
+        let res = expand_hash_tokens("Run #[a]", &catalog, &[]);
+        assert!(res.text.contains("hello world #[a]"));
+        assert!(res.text.contains("[SKILL name=\"sec\""));
+        assert!(res.warnings.iter().any(|w| w.contains("cyclic")));
+    }
+}

@@ -43,6 +43,14 @@ pub(super) const SPEC_PROMPTS: CommandSpec = CommandSpec {
     run: run_prompts,
 };
 
+pub(super) const SPEC_SNIPPETS: CommandSpec = CommandSpec {
+    name: "/snippets",
+    aliases: &[],
+    summary: "List, reload, create, edit, or delete reusable # snippets",
+    subcommands: &["list", "reload", "new", "edit", "delete"],
+    run: run_snippets,
+};
+
 pub(super) const SPEC_DEBUG: CommandSpec = CommandSpec {
     name: "/debug",
     aliases: &[],
@@ -284,6 +292,116 @@ fn run_prompts(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> bool
             }
         }
         _ => state.log("Usage: /prompts [status|init]"),
+    }
+    false
+}
+
+fn run_snippets(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> bool {
+    let workspace = state.session.options.workspace.clone();
+    let next_gen = state
+        .composer
+        .hash
+        .catalog
+        .as_ref()
+        .map_or(1, |c| c.generation.saturating_add(1));
+    let mut parts = arg.splitn(2, char::is_whitespace);
+    let sub = parts.next().unwrap_or("").trim();
+    let rest = parts.next().unwrap_or("").trim();
+    match sub {
+        "" | "list" => {
+            let catalog = crate::tui::skills::load_catalog(&workspace, next_gen);
+            state.composer.hash.catalog = Some(catalog.clone());
+            if catalog.entries.is_empty() {
+                state.log("No snippets or skills found.");
+            } else {
+                state.log_heading("Snippets & Skills");
+                for e in &catalog.entries {
+                    state.log(&format!(
+                        "#[{}] [{} / {}] {}",
+                        e.name,
+                        e.kind.label(),
+                        e.source.label(),
+                        e.summary
+                    ));
+                }
+            }
+        }
+        "reload" => {
+            let catalog = crate::tui::skills::load_catalog(&workspace, next_gen);
+            let count = catalog.entries.len();
+            state.composer.hash.catalog = Some(catalog);
+            state.log(&format!(
+                "Reloaded {} snippet/skill entries (gen {}).",
+                count, next_gen
+            ));
+        }
+        "new" => {
+            let name = if rest.is_empty() { "snippet" } else { rest };
+            let overlay =
+                crate::tui::snippet_editor::SnippetEditorOverlay::new_snippet(workspace, name);
+            state.overlay = Some(Overlay::SnippetEditor(Box::new(overlay)));
+            state.dirty |=
+                crate::tui::dirty::DirtyFlags::OVERLAY | crate::tui::dirty::DirtyFlags::HINT;
+        }
+        "edit" => {
+            if rest.is_empty() {
+                state.log("Usage: /snippets edit <name>");
+                return false;
+            }
+            let catalog = state
+                .composer
+                .hash
+                .catalog
+                .get_or_insert_with(|| crate::tui::skills::load_catalog(&workspace, 1));
+            let Some(entry) = catalog.find(rest).cloned() else {
+                state.log_error(&format!("Unknown entry: {rest}"));
+                return false;
+            };
+            if entry.kind == crate::tui::skills::EntryKind::Skill {
+                state.log(&format!(
+                    "Skill '{}' is read-only; override via workspace SKILL.md ({}).",
+                    entry.name,
+                    entry.path.display()
+                ));
+                return false;
+            }
+            let overlay =
+                crate::tui::snippet_editor::SnippetEditorOverlay::edit_snippet(workspace, &entry);
+            state.overlay = Some(Overlay::SnippetEditor(Box::new(overlay)));
+            state.dirty |=
+                crate::tui::dirty::DirtyFlags::OVERLAY | crate::tui::dirty::DirtyFlags::HINT;
+        }
+        "delete" => {
+            if rest.is_empty() {
+                state.log("Usage: /snippets delete <name>");
+                return false;
+            }
+            let catalog = state
+                .composer
+                .hash
+                .catalog
+                .get_or_insert_with(|| crate::tui::skills::load_catalog(&workspace, 1));
+            let Some(entry) = catalog.find(rest).cloned() else {
+                state.log_error(&format!("Unknown entry: {rest}"));
+                return false;
+            };
+            if entry.kind == crate::tui::skills::EntryKind::Skill {
+                state.log_error(&format!(
+                    "Cannot delete Skill '{}' via /snippets delete.",
+                    entry.name
+                ));
+                return false;
+            }
+            match crate::tui::skills::delete_snippet(&workspace, entry.source, &entry.name) {
+                Ok(path) => {
+                    state.composer.hash.catalog =
+                        Some(crate::tui::skills::load_catalog(&workspace, next_gen));
+                    state.log(&format!("Deleted snippet: {}", path.display()));
+                }
+                Err(e) => state.log_error(&e),
+            }
+        }
+        _ => state.log("Usage: /snippets [list|reload|new <name>|edit <name>|delete <name>]"),
     }
     false
 }

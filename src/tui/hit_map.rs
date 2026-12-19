@@ -31,6 +31,7 @@ pub(in crate::tui) enum HitAction {
     ApprovalReject,
     ScrollToBottom,
     MentionItem(usize),
+    HashItem(usize),
     ResizeSplitDivider(DividerId),
     ResizeInlineInspector,
     ToggleBlockCollapse(BlockId),
@@ -58,6 +59,7 @@ impl HitAction {
             | Self::ApprovalReject
             | Self::ScrollToBottom
             | Self::MentionItem(_)
+            | Self::HashItem(_)
             | Self::SelectTab(_, _)
             | Self::ToggleSubagentExpand(_, _)
             | Self::ExpandSubagentChildren(_, _)

@@ -23,6 +23,8 @@ mod provider_form;
 mod reducer;
 mod render;
 mod selection;
+mod skills;
+mod snippet_editor;
 mod state;
 mod theme;
 pub(crate) mod thoughts_view;

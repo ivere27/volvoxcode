@@ -749,6 +749,23 @@ fn handle_key_event(
         }
         return Ok(false);
     }
+    if state.hash_popup_active() && ctrl && !alt {
+        match key.code {
+            KeyCode::Char('n') => {
+                state.create_snippet_from_hash_popup();
+                return Ok(false);
+            }
+            KeyCode::Char('e') => {
+                state.edit_selected_hash_entry();
+                return Ok(false);
+            }
+            KeyCode::Char('d') => {
+                state.delete_selected_hash_entry();
+                return Ok(false);
+            }
+            _ => {}
+        }
+    }
     match key.code {
         KeyCode::Char('c') if ctrl => {
             if let Some(id) = &state.turn.active {
@@ -814,6 +831,10 @@ fn handle_key_event(
             state.composer.editor.word_right();
         }
         KeyCode::Esc => {
+            if state.hash_popup_active() {
+                state.dismiss_hash_popup();
+                return Ok(false);
+            }
             if state.composer.mention.is_some() {
                 state.dismiss_mention();
                 return Ok(false);
@@ -851,6 +872,10 @@ fn handle_key_event(
             state.composer.editor.insert("\n");
         }
         KeyCode::Enter => {
+            if state.hash_popup_active() && state.select_hash_entry() {
+                state.composer.completion = None;
+                return Ok(false);
+            }
             if state.select_mention(sink) {
                 state.composer.completion = None;
                 return Ok(false);
@@ -912,11 +937,19 @@ fn handle_key_event(
         KeyCode::Backspace => state.composer.editor.backspace(),
         KeyCode::Delete => state.composer.editor.delete(),
         KeyCode::Tab => {
+            if state.hash_popup_active() && state.select_hash_entry() {
+                state.composer.completion = None;
+                return Ok(false);
+            }
             if !state.tab_complete_mention(sink) {
                 state.tab_complete_command();
             }
         }
         KeyCode::Up | KeyCode::Down => {
+            if state.hash_popup_active() && key.modifiers.is_empty() {
+                state.move_hash_selection(key.code == KeyCode::Up);
+                return Ok(false);
+            }
             if state.composer.mention.is_some() && key.modifiers.is_empty() {
                 state.move_mention(key.code == KeyCode::Up);
                 return Ok(false);
@@ -945,7 +978,8 @@ fn handle_key_event(
         state.composer.completion_cycle = None;
     }
     state.refresh_mention(sink);
-    state.composer.completion = if state.composer.mention.is_some() {
+    state.refresh_hash_popup();
+    state.composer.completion = if state.composer.mention.is_some() || state.hash_popup_active() {
         None
     } else {
         complete(&state.composer.editor, &state.session.options.workspace)
