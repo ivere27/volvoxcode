@@ -422,11 +422,9 @@ fn line_indent_shift<'a>(old_line: &'a str, file_line: &'a str) -> Option<Indent
         Some(IndentShift::None)
     } else if let Some(extra) = file_ws.strip_prefix(old_ws) {
         Some(IndentShift::Add(extra))
-    } else if let Some(extra) = old_ws.strip_prefix(file_ws) {
-        Some(IndentShift::Remove(extra))
     } else {
         // Mixed tabs vs spaces with incompatible prefixes: refuse to guess.
-        None
+        old_ws.strip_prefix(file_ws).map(IndentShift::Remove)
     }
 }
 
@@ -562,7 +560,7 @@ fn diagnose_not_found(original: &str, old_text: &str, path: &str) -> String {
             .map(|(idx, l)| (idx, l.trim()))
             .filter(|(_, t)| t.len() >= 6)
             .collect();
-        anchors.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+        anchors.sort_by_key(|b| std::cmp::Reverse(b.1.len()));
         anchors.truncate(6);
 
         let mut starts = BTreeSet::new();
