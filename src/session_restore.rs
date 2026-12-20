@@ -1291,4 +1291,68 @@ mod tests {
                 if tool == "read_file" && s == "1 lines"
         ));
     }
+
+    #[test]
+    fn info_system_notice_after_assistant_preserves_completed_turn() {
+        let items = vec![
+            pb::TimelineItem {
+                id: "ti_1".into(),
+                session_id: "ses_test".into(),
+                seq: 1,
+                run_id: Some("run_1".into()),
+                created_at_ms: 100,
+                body: Some(pb::timeline_item::Body::UserMessage(pb::UserMessageItem {
+                    origin: None,
+                    parts: vec![text_part("Fetch https://example.com")],
+                    steered: false,
+                })),
+            },
+            pb::TimelineItem {
+                id: "ti_2".into(),
+                session_id: "ses_test".into(),
+                seq: 2,
+                run_id: Some("run_1".into()),
+                created_at_ms: 101,
+                body: Some(pb::timeline_item::Body::AssistantMessage(
+                    pb::AssistantMessageItem {
+                        parts: vec![text_part("Only google:search is available.")],
+                        model: Some("gemini-pro".into()),
+                        usage: None,
+                        timing: None,
+                        files_changed: vec![],
+                    },
+                )),
+            },
+            pb::TimelineItem {
+                id: "ti_3".into(),
+                session_id: "ses_test".into(),
+                seq: 3,
+                run_id: Some("run_1".into()),
+                created_at_ms: 102,
+                body: Some(pb::timeline_item::Body::SystemNotice(
+                    pb::SystemNoticeItem {
+                        level: "info".into(),
+                        message: "The web model replied without calling local tools.".into(),
+                        error: None,
+                    },
+                )),
+            },
+        ];
+
+        let restored = reconstruct_session(
+            make_session(pb::SessionStatus::Idle),
+            items,
+            PathBuf::from("/tmp/ws"),
+            "fallback",
+            false,
+        );
+        assert_eq!(restored.last_seq, 3);
+        assert_eq!(restored.turns.len(), 1);
+        assert_eq!(restored.turns[0].state, "completed");
+        assert!(restored.turns[0].error.is_none());
+        assert_eq!(
+            restored.turns[0].final_response,
+            "Only google:search is available."
+        );
+    }
 }

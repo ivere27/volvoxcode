@@ -158,7 +158,7 @@ pub struct ProviderManifest {
     pub scripts_dir: Option<PathBuf>,
     pub scripts: BTreeMap<String, String>,
     pub capabilities: ProviderCapabilities,
-    /// Omitted values use the shared default; zero attaches every nonempty follow-up.
+    /// Omitted values use the shared default; zero attaches every nonempty prompt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inline_prompt_chars: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

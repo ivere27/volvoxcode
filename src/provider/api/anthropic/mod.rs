@@ -141,6 +141,7 @@ impl Provider for AnthropicApiProvider {
         caps.web_usage = false;
         caps.web_history_cleanup = false;
         caps.prompt_file_transport = false;
+        caps.inline_first_turn_prompt = false;
         caps.streaming = true;
         caps.reasoning = true;
         ProviderInfo {

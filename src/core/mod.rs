@@ -4,6 +4,7 @@ pub mod event_bus;
 pub mod interaction_gate;
 pub mod model;
 pub mod orchestrator;
+pub(crate) mod prompt_transport;
 pub mod service_backend;
 pub mod store;
 pub mod subagent;

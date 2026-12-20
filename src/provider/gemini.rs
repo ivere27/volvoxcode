@@ -67,6 +67,7 @@ impl GeminiWebProvider {
                 vision: true,
                 reasoning: false,
                 prompt_file_transport: true,
+                inline_first_turn_prompt: true,
             },
         }
     }

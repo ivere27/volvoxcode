@@ -7,6 +7,7 @@ pub mod process;
 pub mod prompts;
 pub mod sandbox;
 pub mod transcript;
+pub(crate) mod web_tool_hint;
 
 pub use crate::tools::{
     parse_response, parse_tool_calls, ParsedResponse, Tool, ToolContext, ToolError, ToolMeta,
@@ -27,7 +28,7 @@ pub use events::{
 };
 pub use prompts::{
     init_prompt_files, inspect_status as inspect_prompt_status, load_subagent_instructions,
-    LoadedPrompts, PromptContext, PromptStatus,
+    DetachedSections, InitialPrompt, LoadedPrompts, PromptContext, PromptStatus,
 };
 
 #[cfg(test)]

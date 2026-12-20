@@ -14,8 +14,11 @@ use super::events::{
     AgentConfig, AgentEvent, AgentResumeState, AgentRunResult, AgentStatus, AgentStepRecord,
     OutputStream, RunControl, ToolCallRequest, ToolOutput,
 };
-use super::prompts::{LoadedPrompts, PromptContext, DEFAULT_AST_NOTE, DEFAULT_SUBAGENT_NOTE};
+use super::prompts::{
+    InitialPrompt, LoadedPrompts, PromptContext, DEFAULT_AST_NOTE, DEFAULT_SUBAGENT_NOTE,
+};
 use super::transcript::{MessageHistory, Transcript};
+use super::web_tool_hint::detect_web_tool_hint;
 
 /// Consecutive replies with an unparsable tool envelope before the feedback adds a stronger hint.
 const MAX_MALFORMED_STREAK: u32 = 3;
@@ -93,9 +96,11 @@ impl<B: AgentBackend> CodingAgent<B> {
         } else {
             ""
         };
-        let shell_note = if self.config.policy.has_pack(crate::core::model::PACK_SHELL)
-            && self.registry.has_pack(&ToolPack::SHELL)
-        {
+        let shell_enabled = self.config.policy.has_pack(crate::core::model::PACK_SHELL)
+            && self.registry.has_pack(&ToolPack::SHELL);
+        let shell_note = if shell_enabled && self.registry.contains("spawn_agent") {
+            ": delegate full build/test/lint suites to spawn_agent(mode=\"verify\"); use run_shell for quick single tests, git, or short commands (start_process for background jobs)"
+        } else if shell_enabled {
             " with run_shell (use start_process for long-running processes)"
         } else {
             " (shell access is disabled)"
@@ -113,6 +118,7 @@ impl<B: AgentBackend> CodingAgent<B> {
             max_calls: self.config.max_tool_calls_per_step.max(1),
             tools_block: "",
             user_task: "",
+            is_web_provider: self.config.is_web_provider,
         })
     }
 
@@ -133,27 +139,44 @@ impl<B: AgentBackend> CodingAgent<B> {
     }
 
     fn build_tool_reminder(&self) -> &'static str {
-        "[TOOL_REMINDER] To call workspace tools, output a single ```json code block: {\"tool_calls\": [{\"tool\": \"<name>\", \"args\": {...}}]}; otherwise reply directly."
+        if self.config.is_web_provider {
+            "Format note: you are not asked to execute anything. [TOOLS] names are expected to be absent from built-in chat tools, and attachments are not the whole workspace. When you need workspace files, command output, or web/URL fetches (web_fetch/browser_fetch), keep planning internal and reply with ONLY a ```json {\"tool_calls\": [{\"tool\": \"<name>\", \"args\": {...}}]} ``` request (names from [TOOLS]) and my runner will paste the results back; otherwise answer directly."
+        } else {
+            "[TOOL_REMINDER] To call workspace tools, output a single ```json code block: {\"tool_calls\": [{\"tool\": \"<name>\", \"args\": {...}}]}; otherwise reply directly."
+        }
+    }
+
+    pub fn build_structured_initial_prompt(
+        &self,
+        user_task: &str,
+        prior_conversation: Option<String>,
+    ) -> InitialPrompt {
+        let prompts = self.load_prompts();
+        let tools_block = self
+            .registry
+            .render_compact_tools_block(&prompts.tool_descriptions);
+        let (ast_note, shell_note, subagent_note) = self.prompt_notes();
+        prompts.build_initial_prompt(
+            &PromptContext {
+                workspace_root: &self.config.workspace_root,
+                ast_note,
+                shell_note,
+                subagent_note,
+                max_calls: self.config.max_tool_calls_per_step.max(1),
+                tools_block: &tools_block,
+                user_task,
+                is_web_provider: self.config.is_web_provider,
+            },
+            prior_conversation,
+        )
     }
 
     pub fn build_initial_prompt(&self, user_task: &str) -> String {
         if self.registry.is_empty() {
             return user_task.to_string();
         }
-        let prompts = self.load_prompts();
-        let tools_block = self
-            .registry
-            .render_compact_tools_block(&prompts.tool_descriptions);
-        let (ast_note, shell_note, subagent_note) = self.prompt_notes();
-        prompts.render_initial_prompt(&PromptContext {
-            workspace_root: &self.config.workspace_root,
-            ast_note,
-            shell_note,
-            subagent_note,
-            max_calls: self.config.max_tool_calls_per_step.max(1),
-            tools_block: &tools_block,
-            user_task,
-        })
+        self.build_structured_initial_prompt(user_task, None)
+            .render_inline()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -167,6 +190,30 @@ impl<B: AgentBackend> CodingAgent<B> {
         stop_detail: Option<String>,
         final_state: Option<AgentResumeState>,
     ) -> AgentRunResult {
+        self.result_with_hint(
+            scope,
+            status,
+            final_response,
+            steps,
+            usage,
+            stop_detail,
+            None,
+            final_state,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn result_with_hint(
+        &self,
+        scope: &RunScope<'_>,
+        status: AgentStatus,
+        final_response: String,
+        steps: Vec<AgentStepRecord>,
+        usage: Option<TokenUsage>,
+        stop_detail: Option<String>,
+        user_hint: Option<String>,
+        final_state: Option<AgentResumeState>,
+    ) -> AgentRunResult {
         let result = AgentRunResult {
             task: scope.task.to_string(),
             status,
@@ -178,6 +225,7 @@ impl<B: AgentBackend> CodingAgent<B> {
             inspector_pruned: false,
             usage,
             stop_detail,
+            user_hint,
             final_state,
         };
         scope.control.events.emit(AgentEvent::Finished {
@@ -250,30 +298,46 @@ impl<B: AgentBackend> CodingAgent<B> {
         let saved_tr = saved_state.and_then(|s| s.transcript.as_ref());
 
         let mut resumed_structured = false;
+        let mut step1_initial_prompt: Option<InitialPrompt> = None;
         let (mut transcript, mut outgoing) = if !native_tools && !use_structured_chat {
             if let Some(saved_hist) = saved_hist {
                 // Cross-transport resume: Native (msg_history) -> Non-native (prompt transcript).
                 let resume_task = format!("[RESUME_TASK]\n{task}");
-                let base = if self.config.omit_system_prompt {
-                    if self.registry.is_empty() {
+                let initial = if !self.config.omit_system_prompt && !self.registry.is_empty() {
+                    let base_chars = self
+                        .build_structured_initial_prompt(&resume_task, None)
+                        .render_inline()
+                        .chars()
+                        .count();
+                    let prior_budget = self
+                        .config
+                        .context_budget_chars
+                        .saturating_sub(base_chars)
+                        .saturating_sub(256)
+                        .max(1024);
+                    let prior = saved_hist.render_as_prior_conversation(prior_budget);
+                    let doc = self.build_structured_initial_prompt(&resume_task, Some(prior));
+                    let rendered = doc.render_inline();
+                    step1_initial_prompt = Some(doc);
+                    rendered
+                } else {
+                    let base = if self.registry.is_empty() {
                         resume_task
                     } else {
                         format!("{resume_task}\n\n{}", self.build_tool_reminder())
+                    };
+                    let prior_budget = self
+                        .config
+                        .context_budget_chars
+                        .saturating_sub(base.chars().count())
+                        .saturating_sub(256)
+                        .max(1024);
+                    let prior = saved_hist.render_as_prior_conversation(prior_budget);
+                    if prior.trim().is_empty() {
+                        base
+                    } else {
+                        format!("[PRIOR_CONVERSATION]\n{prior}\n[/PRIOR_CONVERSATION]\n\n{base}")
                     }
-                } else {
-                    self.build_initial_prompt(&resume_task)
-                };
-                let prior_budget = self
-                    .config
-                    .context_budget_chars
-                    .saturating_sub(base.chars().count())
-                    .saturating_sub(256)
-                    .max(1024);
-                let prior = saved_hist.render_as_prior_conversation(prior_budget);
-                let initial = if prior.trim().is_empty() {
-                    base
-                } else {
-                    format!("[PRIOR_CONVERSATION]\n{prior}\n[/PRIOR_CONVERSATION]\n\n{base}")
                 };
                 (Transcript::new(initial.clone()), vec![initial])
             } else if let Some(saved_tr) = saved_tr {
@@ -284,42 +348,26 @@ impl<B: AgentBackend> CodingAgent<B> {
                 let rendered = tr.render(self.config.context_budget_chars);
                 (tr, vec![rendered])
             } else {
-                let base = if self.config.omit_system_prompt {
-                    if self.registry.is_empty() {
+                let prior = format_prior_history_text(&self.config.prior_history);
+                let initial = if !self.config.omit_system_prompt && !self.registry.is_empty() {
+                    let doc = self.build_structured_initial_prompt(task, prior);
+                    let rendered = doc.render_inline();
+                    step1_initial_prompt = Some(doc);
+                    rendered
+                } else {
+                    let base = if self.registry.is_empty() {
                         task.to_string()
                     } else {
                         format!("{task}\n\n{}", self.build_tool_reminder())
-                    }
-                } else {
-                    self.build_initial_prompt(task)
-                };
-                let initial = if self.config.prior_history.is_empty() {
-                    base
-                } else {
-                    let mut prefix = String::from("[PRIOR_CONVERSATION]\n");
-                    for msg in &self.config.prior_history {
-                        let role = match msg.role {
-                            Role::User => "User",
-                            Role::Assistant => "Assistant",
-                            Role::System | Role::Developer => "System",
-                            Role::Tool => "Tool",
-                        };
-                        let text: String = msg
-                            .blocks
-                            .iter()
-                            .filter_map(|b| match b {
-                                Block::Text { text } => Some(text.as_str()),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        if !text.trim().is_empty() {
-                            prefix.push_str(&format!("{role}: {text}\n\n"));
+                    };
+                    match prior {
+                        Some(prior_text) => {
+                            format!(
+                                "[PRIOR_CONVERSATION]\n{prior_text}\n[/PRIOR_CONVERSATION]\n\n{base}"
+                            )
                         }
+                        None => base,
                     }
-                    prefix.push_str("[/PRIOR_CONVERSATION]\n\n");
-                    prefix.push_str(&base);
-                    prefix
                 };
                 (Transcript::new(initial.clone()), vec![initial])
             }
@@ -437,7 +485,12 @@ impl<B: AgentBackend> CodingAgent<B> {
                 notes.push(format!("user message: {msg}"));
                 let part = format!("[USER_MESSAGE]\n{msg}");
                 transcript.push_user(part.clone(), false);
-                outgoing.push(part);
+                outgoing.push(part.clone());
+                if step == 1 {
+                    if let Some(doc) = step1_initial_prompt.as_mut() {
+                        doc.steering_messages.push(part);
+                    }
+                }
                 if native_tools || use_structured_chat {
                     let user_msg = Message::user(msg);
                     msg_history.push(user_msg.clone());
@@ -505,6 +558,11 @@ impl<B: AgentBackend> CodingAgent<B> {
                 },
                 is_first_step: step == 1,
                 fallback_prompt: prompt,
+                initial_prompt: if step == 1 {
+                    step1_initial_prompt.take()
+                } else {
+                    None
+                },
                 idle_timeout_secs: self.config.turn_idle_timeout_secs,
                 first_byte_timeout_secs: self.config.turn_idle_timeout_secs,
             };
@@ -748,6 +806,25 @@ impl<B: AgentBackend> CodingAgent<B> {
                     continue;
                 }
 
+                // Advisory hint only (never auto-sends an extra turn): if a Web chat model
+                // replied without calling local tools while referencing built-in Web tool IDs
+                // or an unexecuted local tool ID, attach a non-intrusive hint for the user.
+                let any_tool_executed = steps.iter().any(|s| !s.tool_calls.is_empty());
+                let user_hint = if self.config.is_web_provider
+                    && !native_tools
+                    && !self.registry.is_empty()
+                {
+                    detect_web_tool_hint(&response, &self.registry.tool_names(), any_tool_executed)
+                } else {
+                    None
+                };
+                if let Some(hint) = &user_hint {
+                    ev.emit(AgentEvent::Warning {
+                        message: hint.clone(),
+                    });
+                    notes.push(hint.clone());
+                }
+
                 steps.push(record(
                     step,
                     response.clone(),
@@ -758,13 +835,14 @@ impl<B: AgentBackend> CodingAgent<B> {
                     vec![],
                     notes,
                 ));
-                return Ok(self.result(
+                return Ok(self.result_with_hint(
                     &scope,
                     AgentStatus::Completed,
                     response,
                     steps,
                     total_usage,
                     None,
+                    user_hint,
                     snapshot_state(&msg_history, &transcript),
                 ));
             }
@@ -1040,7 +1118,11 @@ impl<B: AgentBackend> CodingAgent<B> {
                     "\n\n[WARNING] You are repeating the same tool call(s) with the same arguments. Change your approach (re-read the error, inspect other files) or give your final answer.",
                 );
             }
-            feedback.push_str(super::transcript::TEXT_TOOL_NEXT_FOOTER);
+            if self.config.is_web_provider {
+                feedback.push_str(super::transcript::WEB_TEXT_TOOL_NEXT_FOOTER);
+            } else {
+                feedback.push_str(super::transcript::TEXT_TOOL_NEXT_FOOTER);
+            }
             transcript.push_user(feedback.clone(), true);
             outgoing.push(feedback);
 
@@ -1219,6 +1301,7 @@ impl<B: AgentBackend> CodingAgent<B> {
                 },
                 is_first_step: false,
                 fallback_prompt,
+                initial_prompt: None,
                 idle_timeout_secs: Some(grace_secs),
                 first_byte_timeout_secs: Some(grace_secs),
             };
@@ -1405,6 +1488,35 @@ fn record(
         observations,
         notes,
     }
+}
+
+fn format_prior_history_text(prior_history: &[Message]) -> Option<String> {
+    if prior_history.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for msg in prior_history {
+        let role = match msg.role {
+            Role::User => "User",
+            Role::Assistant => "Assistant",
+            Role::System | Role::Developer => "System",
+            Role::Tool => "Tool",
+        };
+        let text: String = msg
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !text.trim().is_empty() {
+            out.push_str(&format!("{role}: {text}\n\n"));
+        }
+    }
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn format_observations(observations: &[ToolOutput]) -> String {

@@ -357,6 +357,7 @@ message ProviderCapabilities {
   bool vision = 9;
   bool reasoning = 10;
   bool prompt_file_transport = 11;
+  bool inline_first_turn_prompt = 12;
 }
 
 message OpenAiCompatDialect {

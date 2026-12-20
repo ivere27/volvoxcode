@@ -1193,6 +1193,7 @@ impl ProviderFormState {
                 vision: true,
                 reasoning: true,
                 prompt_file_transport: false,
+                inline_first_turn_prompt: false,
             }),
             config: Some(config),
         };

@@ -451,7 +451,7 @@
     return el.getAttribute('value') || `option:${index}`;
   };
 
-  const parseMenuItem = (el, index) => {
+  const parseMenuItem = (el, index, thinking = false) => {
     const titleEl = el.querySelector(SELECTORS.legacyTitle);
     const descEl = el.querySelector(SELECTORS.legacyDesc);
     let title = '';
@@ -461,20 +461,26 @@
       desc = visibleText(descEl);
     } else if (el.tagName !== 'GEM-MENU-ITEM') {
       const lines = visibleTextLines(el);
-      title = lines[0] || '';
-      desc = lines[1] || '';
+      const filtered =
+        lines.length > 2 ? lines.filter(l => !/^(?:new|beta)$/i.test(l)) : lines;
+      title = filtered[0] || '';
+      desc = filtered[1] || '';
     } else {
       title = visibleTextLines(el)[0] || (el.innerText.split('\n')[0] || '').trim();
     }
 
-    // When the description holds a short versioned model name (e.g. "4 Neon")
-    // while the title is a tagline (e.g. "Deeper analysis"), expose the model
-    // name as the primary label.
+    // When the description holds a model name (e.g. "4 Neon", or "Helium" under
+    // a multi-word tagline like "Everyday help"), expose the model name as the
+    // primary label.
+    const titleWords = title ? title.split(/\s+/).length : 0;
+    const descWords = desc ? desc.split(/\s+/).length : 0;
     const swap =
+      !thinking &&
       !/\d/.test(title) &&
-      /\b\d+(?:\.\d+)?\b/.test(desc) &&
+      desc.length > 0 &&
       desc.length <= 32 &&
-      desc.split(/\s+/).length <= 4;
+      ((/\b\d+(?:\.\d+)?\b/.test(desc) && descWords <= 4) ||
+        (titleWords >= 2 && descWords === 1));
 
     const ariaChecked = el.getAttribute('aria-checked');
     const selected =
@@ -498,7 +504,7 @@
     if (!menu) return [];
     const items = findDirectMenuItems(menu);
     const filtered = thinking ? items : items.filter(el => !isThinkingTrigger(el));
-    return filtered.map(parseMenuItem);
+    return filtered.map((el, index) => parseMenuItem(el, index, thinking));
   };
 
   const findMenuOptionElement = (id, thinking) => {

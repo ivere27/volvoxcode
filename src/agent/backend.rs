@@ -20,6 +20,10 @@ pub struct AgentStepRequest {
     pub is_first_step: bool,
     /// Rendered plain-text fallback prompt for text-only / Web providers and mock backends.
     pub fallback_prompt: String,
+    /// Optional structured initial prompt (present on non-native step 1 when tools are active)
+    /// so Web transports can separate bulky context sections into a sidecar attachment without
+    /// string-scraping rendered delimiters.
+    pub initial_prompt: Option<super::prompts::InitialPrompt>,
     /// Optional per-turn idle timeout hint (`Some(0)` = unlimited, `None` = backend default).
     pub idle_timeout_secs: Option<u64>,
     /// Optional per-turn first-byte timeout hint (`Some(0)` = unlimited, `None` = provider default).

@@ -190,7 +190,7 @@ pub const LIST_NOTES: ToolSpec = ToolSpec {
 pub const SPAWN_AGENT: ToolSpec = ToolSpec {
     name: "spawn_agent",
     pack: BuiltinPack::Delegate,
-    description: "Delegate a self-contained sub-task to an isolated subagent so verbose search results, web docs, or test/build logs stay out of main context. Modes: \"explore\" (read-only & parallel: multi-file codebase/web research), \"review\" (read-only & parallel: independent code review, security/concurrency audit, architecture consultation), \"verify\" (shell enabled, no source edits, sequential: noisy test/build/lint triage), \"edit\" (full implementation + self-verification; pass disjoint workspace-relative `scope` prefixes like [\"frontend/\"] and [\"backend/\"] to run independent sub-projects in parallel, or omit `scope` for workspace-wide sequential edit).",
+    description: "Delegate a self-contained task to an isolated worker. Modes: \"explore\" (parallel read-only research), \"review\" (parallel read-only audit/review), \"verify\" (sequential shell test/build/lint, no edits), \"edit\" (implementation + self-verification; pass disjoint `scope` prefixes to run in parallel).",
     concurrency: Concurrency::Sequential,
     shell_policy: ShellPolicyClass::None,
     max_output_chars: DEFAULT_MAX_OUTPUT_CHARS,
@@ -199,7 +199,7 @@ pub const SPAWN_AGENT: ToolSpec = ToolSpec {
 pub const RESUME_AGENT: ToolSpec = ToolSpec {
     name: "resume_agent",
     pack: BuiltinPack::Delegate,
-    description: "Continue an existing subagent from its saved conversation state using the `subagent_id` returned by a prior `spawn_agent` or `resume_agent` call. Inherits the original worker's mode, write scope, and model route.",
+    description: "Continue a worker from saved state via `subagent_id`, inheriting its mode, write scope, and model route.",
     concurrency: Concurrency::Sequential,
     shell_policy: ShellPolicyClass::None,
     max_output_chars: DEFAULT_MAX_OUTPUT_CHARS,

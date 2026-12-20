@@ -1467,6 +1467,7 @@ impl SessionOrchestrator {
             proxy_uds_path,
             proxy_tcp_port,
             live_proxy: Some(live_proxy),
+            is_web_provider: is_web_account,
             ..AgentConfig::default()
         };
         // Provider sessions (including `/temp` browser tabs) are retained across steps and turns,
@@ -1692,6 +1693,25 @@ impl SessionOrchestrator {
             )),
         })?;
         self.session_bus.publish_item(assistant_item);
+
+        if let Some(hint) = run_result.user_hint {
+            if let Ok(notice) = self.store.append_timeline_item(pb::TimelineItem {
+                id: String::new(),
+                session_id: session_id.to_string(),
+                seq: 0,
+                run_id: Some(run_id.to_string()),
+                created_at_ms: now_ms(),
+                body: Some(pb::timeline_item::Body::SystemNotice(
+                    pb::SystemNoticeItem {
+                        level: "info".into(),
+                        message: hint,
+                        error: None,
+                    },
+                )),
+            }) {
+                self.session_bus.publish_item(notice);
+            }
+        }
 
         let state = run_result.status.as_str().to_string();
         let preview: String = run_result.final_response.chars().take(120).collect();

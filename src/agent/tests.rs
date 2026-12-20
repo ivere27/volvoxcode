@@ -1534,6 +1534,37 @@ fn omit_system_prompt_sends_only_user_task_and_digest_tracks_changes() {
     assert_eq!(chat_sent[0], "Just chatting");
     assert!(!chat_sent[0].contains("[TOOL_REMINDER]"));
 
+    // 4. Web provider uses the strengthened anti-refusal protocol and [TOOL_REMINDER],
+    //    which also produces a distinct system_prompt_digest from non-web configs.
+    let mut web_cfg = cfg(&ws);
+    web_cfg.is_web_provider = true;
+    let (web_mock, web_prompts) = MockBackend::replies(vec!["Done.".into()]);
+    let mut web_agent = CodingAgent::new(web_mock, web_cfg);
+    let d_web = web_agent.system_prompt_digest().expect("web agent digest");
+    assert_ne!(d1, d_web);
+    let web_initial = web_agent.build_initial_prompt("Check files");
+    let bridge_pos = web_initial
+        .find("How this chat works:")
+        .expect("web prompt must start with wrapper explanation");
+    let ws_pos = web_initial
+        .find("Workspace:")
+        .expect("web prompt must contain Workspace:");
+    assert!(bridge_pos < ws_pos);
+    assert!(web_initial.contains("I am not asking you to execute anything"));
+    assert!(!web_initial.contains("You do not have native function-calling tools"));
+    assert!(web_initial.contains("listed under [TOOLS]"));
+    assert!(web_initial.contains("Request Format (text only; the runner executes):"));
+
+    web_agent.set_omit_system_prompt(true);
+    let web_res = web_agent
+        .run("Follow-up on web", &RunControl::default())
+        .unwrap();
+    assert_eq!(web_res.status, AgentStatus::Completed);
+    let web_sent = web_prompts.lock().unwrap();
+    assert_eq!(web_sent.len(), 1);
+    assert!(web_sent[0].starts_with("Follow-up on web\n\nFormat note:"));
+    assert!(web_sent[0].contains("my runner will paste the results back"));
+
     let _ = fs::remove_dir_all(&ws);
 }
 
@@ -4343,5 +4374,371 @@ fn post_wait_defense_in_depth_blocks_newly_denied_call_even_when_user_approves()
         "expected post-wait denial observation, got: {}",
         prompts.lock().unwrap()[1]
     );
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn web_initial_prompt_default_coding_fits_budget_and_separates_builtin_tools() {
+    let ws = temp_ws("web_prompt_budget");
+    let mut web_cfg = cfg(&ws);
+    web_cfg.is_web_provider = true;
+    // Match real `default_coding` profile instructions from `core::model::builtin_profiles()`.
+    let coding_profile = crate::core::model::builtin_profiles()
+        .into_iter()
+        .find(|p| p.id == "coding")
+        .expect("builtin coding profile");
+    web_cfg
+        .extra_instructions
+        .push(("profile:coding".into(), coding_profile.system_instructions));
+
+    let (mock, _) = MockBackend::replies(vec![]);
+    let agent = CodingAgent::new(mock, web_cfg);
+    let rendered = agent.build_initial_prompt("Check files");
+    let char_len = rendered.chars().count();
+    assert!(
+        char_len <= 6_500,
+        "default_coding web initial prompt should stay <= 6500 chars for comfortable inline headroom (got {char_len} chars):\n{rendered}"
+    );
+    assert!(!rendered.contains("You do not have native function-calling tools"));
+    assert!(rendered.contains("google:search"));
+    assert!(rendered.contains("web_fetch"));
+    assert!(rendered.contains("browser_fetch"));
+    assert!(rendered.contains("Do NOT invoke built-in chat/server web search"));
+    assert!(crate::agent::transcript::WEB_TEXT_TOOL_NEXT_FOOTER.contains("web_fetch/browser_fetch"));
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn web_tool_hint_advises_user_without_forcing_extra_turn() {
+    let ws = temp_ws("web_tool_hint_advisory");
+
+    let refusal = "Sorry, `web_fetch` is not available here; only `google:search` exists.";
+    let (mock, prompts) = MockBackend::replies(vec![refusal.into()]);
+    let mut web_cfg = cfg(&ws);
+    web_cfg.is_web_provider = true;
+    let mut agent = CodingAgent::new(mock, web_cfg);
+
+    let warnings = Arc::new(Mutex::new(Vec::<String>::new()));
+    let warnings_ref = Arc::clone(&warnings);
+    let control = RunControl::with_events(EventSink::new(move |ev| {
+        if let AgentEvent::Warning { message } = ev {
+            warnings_ref.lock().unwrap().push(message);
+        }
+    }));
+
+    let res = agent.run("Fetch https://example.com", &control).unwrap();
+    // Completes immediately in 1 step — never auto-sends a hidden follow-up turn.
+    assert_eq!(res.status, AgentStatus::Completed);
+    assert_eq!(res.final_response, refusal);
+    assert_eq!(res.steps.len(), 1);
+    assert_eq!(prompts.lock().unwrap().len(), 1);
+
+    let hint = res
+        .user_hint
+        .as_deref()
+        .expect("expected advisory user_hint");
+    assert!(hint.contains("`web_fetch` / `google:search`"));
+    assert!(hint.contains("tool_calls"));
+    assert_eq!(warnings.lock().unwrap().as_slice(), &[hint.to_owned()]);
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn web_tool_hint_stays_silent_on_post_tool_summaries_reports_and_non_web_providers() {
+    let ws = temp_ws("web_tool_hint_silent");
+    fs::write(ws.join("note.txt"), "OK").unwrap();
+
+    // 1. After executing a tool, mentioning its name in the final summary emits NO hint.
+    let (tool_mock, _) = MockBackend::replies(vec![
+        r#"```json
+{"tool_calls": [{"tool": "read_file", "args": {"path": "note.txt"}}]}
+```"#
+            .into(),
+        "I inspected `note.txt` with `read_file` and confirmed it contains OK.".into(),
+    ]);
+    let mut tool_cfg = cfg(&ws);
+    tool_cfg.is_web_provider = true;
+    let mut tool_agent = CodingAgent::new(tool_mock, tool_cfg);
+    let tool_res = tool_agent
+        .run("Read note.txt", &RunControl::default())
+        .unwrap();
+    assert_eq!(tool_res.status, AgentStatus::Completed);
+    assert!(
+        tool_res.user_hint.is_none(),
+        "normal post-tool summary must not emit a hint: {:?}",
+        tool_res.user_hint
+    );
+
+    // 2. Structured Markdown report mentioning google:search & web_fetch emits NO hint.
+    let report = "## Plan Review\n\n- `google:search` and `web_fetch` separation is clean.";
+    let (web_mock, web_prompts) = MockBackend::replies(vec![report.into()]);
+    let mut web_cfg = cfg(&ws);
+    web_cfg.is_web_provider = true;
+    let mut web_agent = CodingAgent::new(web_mock, web_cfg);
+    let res = web_agent
+        .run("Review this plan", &RunControl::default())
+        .unwrap();
+    assert_eq!(res.status, AgentStatus::Completed);
+    assert_eq!(res.steps.len(), 1);
+    assert_eq!(web_prompts.lock().unwrap().len(), 1);
+    assert!(res.user_hint.is_none());
+
+    // 3. Non-web provider never emits web tool hint.
+    let refusal = "Only `google:search` is available; `web_fetch` is missing.";
+    let (non_web_mock, _) = MockBackend::replies(vec![refusal.into()]);
+    let mut non_web_cfg = cfg(&ws);
+    non_web_cfg.is_web_provider = false;
+    let mut non_web_agent = CodingAgent::new(non_web_mock, non_web_cfg);
+    let res2 = non_web_agent
+        .run("Fetch URL", &RunControl::default())
+        .unwrap();
+    assert!(res2.user_hint.is_none());
+
+    // 4. Chat-only web agent (empty tool registry) never emits web tool hint.
+    let (chat_mock, _) = MockBackend::replies(vec![refusal.into()]);
+    let mut chat_cfg = cfg(&ws);
+    chat_cfg.is_web_provider = true;
+    let mut chat_agent = CodingAgent::with_registry(chat_mock, ToolRegistry::new(), chat_cfg);
+    let res3 = chat_agent
+        .run("Chat question", &RunControl::default())
+        .unwrap();
+    assert!(res3.user_hint.is_none());
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn custom_template_placeholder_ordering_omission_and_duplication() {
+    use crate::agent::prompts::{DetachedSections, InstructionBlock, LoadedPrompts, PromptContext};
+    use crate::agent::transcript::Transcript;
+    use std::path::{Path, PathBuf};
+
+    let make_ctx = |user_task: &'static str| PromptContext {
+        workspace_root: Path::new("/ws"),
+        ast_note: "",
+        shell_note: "",
+        subagent_note: "",
+        max_calls: 8,
+        tools_block: "- read_file(path: str) — Read",
+        user_task,
+        is_web_provider: true,
+    };
+
+    // 1. Custom template placing `{{prior_conversation}}` AFTER `{{user_task}}`.
+    let reversed = LoadedPrompts {
+        system_template: Some(
+            "Intro\n{{tool_protocol}}\n[TOOLS]\n{{tools}}\n[USER_TASK]\n{{user_task}}\n\n{{prior_conversation}}"
+                .into(),
+        ),
+        instruction_blocks: vec![InstructionBlock {
+            source: "AGENTS.md".into(),
+            path: PathBuf::from("/ws/AGENTS.md"),
+            content: "Project rule".into(),
+        }],
+        ..Default::default()
+    };
+    let doc_rev = reversed.build_initial_prompt(
+        &make_ctx("Fix bug"),
+        Some("User: hi\nAssistant: hello".into()),
+    );
+    let inline_rev = doc_rev.render_inline();
+    let task_pos = inline_rev.find("Fix bug").expect("user task present");
+    let prior_pos = inline_rev
+        .find("[PRIOR_CONVERSATION]\nUser: hi")
+        .expect("prior conversation present");
+    let instr_pos = inline_rev
+        .find("[PROJECT_INSTRUCTIONS source=\"AGENTS.md\"]")
+        .expect("omitted instructions placeholder appended at end");
+    assert!(
+        task_pos < prior_pos,
+        "prior_conversation after user_task must preserve template order"
+    );
+    assert!(
+        prior_pos < instr_pos,
+        "omitted {{injected_instructions}} appends instructions after template segments"
+    );
+    // Cross-transport Transcript::render_prior_context still preserves both task and trailing prior.
+    let prior_ctx = Transcript::new(inline_rev).render_prior_context(4_096);
+    assert!(prior_ctx.contains("Fix bug"));
+    assert!(prior_ctx.contains("User: hi"));
+
+    // 2. Omitting `{{prior_conversation}}` inserts it directly before `[USER_TASK]\n`.
+    let omitted_prior = LoadedPrompts {
+        system_template: Some(
+            "Intro\n{{tool_protocol}}\n[TOOLS]\n{{tools}}\n\n[USER_TASK]\n{{user_task}}".into(),
+        ),
+        ..Default::default()
+    };
+    let doc_omitted =
+        omitted_prior.build_initial_prompt(&make_ctx("Inspect"), Some("User: earlier".into()));
+    let inline_omitted = doc_omitted.render_inline();
+    assert!(
+        inline_omitted.contains(
+            "[PRIOR_CONVERSATION]\nUser: earlier\n[/PRIOR_CONVERSATION]\n\n[USER_TASK]\nInspect"
+        ),
+        "omitted prior placeholder should auto-insert before [USER_TASK]:\n{inline_omitted}"
+    );
+
+    // 2b. Omitting `{{prior_conversation}}` in an inline-prefix template (`Task: {{user_task}}`)
+    //     still starts `[PRIOR_CONVERSATION]` on its own line.
+    let inline_prefix = LoadedPrompts {
+        system_template: Some(
+            "Intro\n{{tool_protocol}}\n[TOOLS]\n{{tools}}\nTask: {{user_task}}".into(),
+        ),
+        ..Default::default()
+    };
+    let inline_prefix_out = inline_prefix
+        .build_initial_prompt(&make_ctx("Inspect"), Some("User: earlier".into()))
+        .render_inline();
+    assert!(
+        inline_prefix_out.contains("Task: \n[PRIOR_CONVERSATION]\nUser: earlier"),
+        "inline-prefix template should place [PRIOR_CONVERSATION] on a new line:\n{inline_prefix_out}"
+    );
+
+    // 3. Duplicate placeholders render inline at each site, replace both when detached, and
+    //    write each detached section only once in the context attachment.
+    let dup = LoadedPrompts {
+        system_template: Some(
+            "Header\n{{tool_protocol}}\n[TOOLS]\n{{tools}}\nA: {{prior_conversation}}Task1: {{user_task}}\nB: {{prior_conversation}}Task2: {{user_task}}"
+                .into(),
+        ),
+        ..Default::default()
+    };
+    let doc_dup = dup.build_initial_prompt(&make_ctx("Do work"), Some("Prior line".into()));
+    let inline_dup = doc_dup.render_inline();
+    assert_eq!(inline_dup.matches("Do work").count(), 2);
+    assert_eq!(inline_dup.matches("Prior line").count(), 2);
+
+    let detached = DetachedSections {
+        attachment_name: "volvoxcode-context-deadbeef.txt",
+        detach_prior_conversation: true,
+        detached_instruction_indices: std::collections::BTreeSet::new(),
+        detach_user_task: true,
+    };
+    let with_placeholders = doc_dup.render_with_detachments(&detached);
+    assert_eq!(
+        with_placeholders
+            .matches("[PRIOR_CONVERSATION — attached in volvoxcode-context-deadbeef.txt")
+            .count(),
+        2
+    );
+    assert_eq!(
+        with_placeholders
+            .matches("Read the full [USER_TASK] section in the attached file volvoxcode-context-deadbeef.txt")
+            .count(),
+        2
+    );
+    let context_body = doc_dup.render_detached_context(&detached);
+    assert_eq!(context_body.matches("Prior line").count(), 1);
+    assert_eq!(context_body.matches("Do work").count(), 1);
+}
+
+#[test]
+fn step1_initial_prompt_preserved_across_retries_and_includes_pre_step1_steering() {
+    let ws = temp_ws("step1_retry_steering");
+    fs::write(ws.join("data.txt"), "hello").unwrap();
+
+    #[derive(Clone)]
+    struct RecordedReq {
+        step: usize,
+        fallback_prompt: String,
+        initial_prompt: Option<crate::agent::InitialPrompt>,
+    }
+
+    struct RetryInspectBackend {
+        calls: Arc<Mutex<Vec<RecordedReq>>>,
+        step1_attempts: usize,
+    }
+
+    impl AgentBackend for RetryInspectBackend {
+        fn retry_safe(&self) -> bool {
+            true
+        }
+
+        fn ask_step(
+            &mut self,
+            _: &str,
+            _: bool,
+            _: &mut dyn FnMut(&str),
+        ) -> Result<String, String> {
+            unreachable!("CodingAgent uses ask_structured")
+        }
+
+        fn ask_structured(
+            &mut self,
+            req: &crate::agent::AgentStepRequest,
+            _: &mut dyn FnMut(&str),
+        ) -> Result<crate::agent::AgentStepResponse, String> {
+            self.calls.lock().unwrap().push(RecordedReq {
+                step: req.step,
+                fallback_prompt: req.fallback_prompt.clone(),
+                initial_prompt: req.initial_prompt.clone(),
+            });
+            if req.step == 1 {
+                self.step1_attempts += 1;
+                if self.step1_attempts == 1 {
+                    return Err("transient network glitch".into());
+                }
+                return Ok(crate::agent::AgentStepResponse {
+                    text: r#"```json
+{"tool_calls": [{"tool": "read_file", "args": {"path": "data.txt"}}]}
+```"#
+                        .into(),
+                    ..Default::default()
+                });
+            }
+            Ok(crate::agent::AgentStepResponse {
+                text: "Read complete.".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let backend = RetryInspectBackend {
+        calls: Arc::clone(&calls),
+        step1_attempts: 0,
+    };
+    let mut web_cfg = cfg(&ws);
+    web_cfg.is_web_provider = true;
+    web_cfg.step_retries = 2;
+
+    let control = RunControl::default();
+    control.inbox.push("also verify line count");
+
+    let mut agent = CodingAgent::new(backend, web_cfg);
+    let res = agent.run("Read data.txt", &control).unwrap();
+    assert_eq!(res.status, AgentStatus::Completed);
+    assert_eq!(res.final_response, "Read complete.");
+
+    let recorded = calls.lock().unwrap();
+    // 2 attempts for step 1 + 1 attempt for step 2.
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[0].step, 1);
+    assert_eq!(recorded[1].step, 1);
+    assert_eq!(recorded[2].step, 2);
+
+    // Both step 1 attempts carry the exact same structured InitialPrompt including pre-step-1 steering.
+    let doc_attempt_1 = recorded[0]
+        .initial_prompt
+        .as_ref()
+        .expect("attempt 1 must carry InitialPrompt");
+    let doc_attempt_2 = recorded[1]
+        .initial_prompt
+        .as_ref()
+        .expect("retry attempt 2 must preserve InitialPrompt");
+    assert_eq!(doc_attempt_1, doc_attempt_2);
+    assert_eq!(
+        doc_attempt_1.steering_messages,
+        vec!["[USER_MESSAGE]\nalso verify line count".to_string()]
+    );
+    assert_eq!(doc_attempt_1.render_inline(), recorded[0].fallback_prompt);
+    assert_eq!(doc_attempt_2.render_inline(), recorded[1].fallback_prompt);
+
+    // Step 2 must not attach InitialPrompt again.
+    assert!(recorded[2].initial_prompt.is_none());
+
     let _ = fs::remove_dir_all(&ws);
 }

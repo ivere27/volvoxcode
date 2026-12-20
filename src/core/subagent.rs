@@ -1505,6 +1505,10 @@ impl CoreSubagentRunner {
             });
 
             let child_account_id = model_selection.account_id.clone();
+            let child_is_web_account = self
+                .bridges
+                .as_ref()
+                .is_some_and(|b| !b.is_api_account(&child_account_id));
             let initial_child_proto = child_policy.effective().to_proto();
             let child_browser = self
                 .bridges
@@ -1888,6 +1892,7 @@ impl CoreSubagentRunner {
                     .then_some(spec.limits.stuck_error_limit),
                 initial_state: spec.initial_state.clone(),
                 turn_idle_timeout_secs: Some(spec.limits.idle_timeout_secs),
+                is_web_provider: child_is_web_account,
                 ..AgentConfig::default()
             };
             let control = RunControl {

@@ -255,6 +255,20 @@ impl State {
         );
     }
 
+    pub(in crate::tui) fn log_hint(&mut self, text: &str) {
+        if self.debug.level > 0 {
+            self.write_debug_log("info", text);
+        }
+        let plain = format!("  Hint: {text}");
+        self.log_spans(
+            &plain,
+            vec![
+                ("  Hint: ".into(), Face::ACCENT),
+                (text.to_owned(), Face::MUTED),
+            ],
+        );
+    }
+
     pub(in crate::tui) fn write_debug_log(&mut self, tag: &str, body: &str) {
         if let Some(err) = self.debug.write(
             self.turn.started,

@@ -486,24 +486,90 @@ fn strip_inline_markdown_slice(chars: &[char], out: &mut String) {
     }
 }
 
+fn parse_opening_code_fence(trimmed_line: &str) -> Option<usize> {
+    let ticks = trimmed_line.bytes().take_while(|&b| b == b'`').count();
+    if ticks < 3 {
+        return None;
+    }
+    let info = trimmed_line[ticks..].trim();
+    if info.is_empty()
+        || info
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '.' | '#'))
+    {
+        Some(ticks)
+    } else {
+        None
+    }
+}
+
+fn is_closing_code_fence(trimmed_line: &str, min_ticks: usize) -> bool {
+    let ticks = trimmed_line.bytes().take_while(|&b| b == b'`').count();
+    ticks >= min_ticks && trimmed_line[ticks..].trim().is_empty()
+}
+
+/// Identifies opening and closing delimiter line indices of complete, paired fenced
+/// code blocks (```` ```lang ... ``` ````), recursing into nested blocks (e.g. a 3-tick
+/// block inside a 4-tick wrapper) so normalization is idempotent even if the browser
+/// strips only the outer fence wrapper. Unclosed fences are intentionally NOT marked so
+/// truncated prompts remain rejected.
+fn paired_code_fence_lines(lines: &[String]) -> Vec<bool> {
+    let mut skip = vec![false; lines.len()];
+    mark_paired_code_fence_lines(lines, &mut skip);
+    skip
+}
+
+fn mark_paired_code_fence_lines(lines: &[String], skip: &mut [bool]) {
+    let mut i = 0usize;
+    while i < lines.len() {
+        if let Some(open_ticks) = parse_opening_code_fence(lines[i].trim()) {
+            if let Some(close_idx) =
+                ((i + 1)..lines.len()).find(|&j| is_closing_code_fence(lines[j].trim(), open_ticks))
+            {
+                skip[i] = true;
+                skip[close_idx] = true;
+                if close_idx > i + 1 {
+                    mark_paired_code_fence_lines(
+                        &lines[i + 1..close_idx],
+                        &mut skip[i + 1..close_idx],
+                    );
+                }
+                i = close_idx + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
 /// Normalizes only concrete rich-text transformations that `contenteditable` editors
 /// (ProseMirror, Lexical, Quill) apply on insertion, while preserving word boundaries,
 /// operators, identifiers, emojis, and arbitrary symbols:
 /// - Smart typography (`“”` -> `"`, `‘’` -> `'`, `—`/`–` -> `--`, `…` -> `...`)
+/// - Paired multi-line fenced code block delimiters (```` ```lang ... ``` ```` -> `<pre><code>`)
 /// - Line-start Markdown block prefixes (`# `, `> `, `- `, `* `, `+ `, `• `)
 /// - Paired inline Markdown wrappers (`**...**`, `~~...~~`, `` `...` ``, `*...*`, `_..._`)
 fn normalize_rich_text(text: &str) -> String {
     let cleaned_lines = normalize_prompt_newlines(text);
+    let no_invisible_lines: Vec<String> = cleaned_lines
+        .split('\n')
+        .map(|raw_line| {
+            raw_line
+                .chars()
+                .filter(|&ch| !is_invisible_format_char(ch))
+                .collect()
+        })
+        .collect();
+    let skip_fence = paired_code_fence_lines(&no_invisible_lines);
     let mut rich = String::with_capacity(cleaned_lines.len());
-    for (idx, raw_line) in cleaned_lines.split('\n').enumerate() {
-        if idx > 0 {
+    for (idx, line) in no_invisible_lines.iter().enumerate() {
+        if skip_fence[idx] {
+            continue;
+        }
+        if !rich.is_empty() {
             rich.push('\n');
         }
-        let no_invisible: String = raw_line
-            .chars()
-            .filter(|&ch| !is_invisible_format_char(ch))
-            .collect();
-        let smart = canonicalize_smart_punctuation(&no_invisible);
+        let smart = canonicalize_smart_punctuation(line);
         let stripped_prefix = strip_line_markdown_prefix(&smart);
         let line_chars: Vec<char> = stripped_prefix.chars().collect();
         strip_inline_markdown_slice(&line_chars, &mut rich);
@@ -1109,5 +1175,95 @@ mod tests {
         // 12. Missing editor fails even if expected is empty
         let err = verify_inserted_prompt("", "", false).unwrap_err();
         assert!(err.contains("editor_found=false"), "{err}");
+    }
+
+    #[test]
+    fn verify_inserted_prompt_handles_paired_fenced_code_blocks_and_full_initial_prompt() {
+        // 1. Paired multi-line fenced code block converted to `<pre><code>` (fences dropped) passes.
+        let fenced = "Example:\n```json\n{\"tool_calls\": [{\"tool\": \"read_file\", \"args\": {\"path\": \"src/main.rs\"}}]}\n```\nDone.";
+        let rendered_code_node =
+            "Example:\n{\"tool_calls\": [{\"tool\": \"read_file\", \"args\": {\"path\": \"src/main.rs\"}}]}\nDone.";
+        verify_inserted_prompt(fenced, rendered_code_node, true)
+            .expect("paired code fence converted to rich code block must pass");
+
+        // 2. Unclosed fence dropped is STILL rejected (prevents silently accepting truncation).
+        let unclosed = "Example:\n```json\n{\"tool_calls\": []}";
+        let dropped_open = "Example:\n{\"tool_calls\": []}";
+        assert!(
+            verify_inserted_prompt(unclosed, dropped_open, true).is_err(),
+            "unclosed code fence must not be stripped"
+        );
+
+        // 3. Truncated JSON inside a paired code block is STILL rejected.
+        let truncated_body = "Example:\n{\"tool_calls\": [{\"tool\": \"read_file\"}]}\nDone.";
+        assert!(
+            verify_inserted_prompt(fenced, truncated_body, true).is_err(),
+            "corrupted code block body must be rejected"
+        );
+
+        // 4. Nested code fences (4-tick wrapper containing 3-tick block) + inline backticks:
+        //    idempotent whether the browser strips only the outer 4-tick fence or both fences.
+        let nested = "Run `read_file` with:\n````markdown\n```json\n{\"tool_calls\": [{\"tool\": \"read_file\", \"args\": {\"path\": \"a.rs\"}}]}\n```\n````\nThen check `src/main.rs`.";
+        let outer_stripped_only = "Run read_file with:\n```json\n{\"tool_calls\": [{\"tool\": \"read_file\", \"args\": {\"path\": \"a.rs\"}}]}\n```\nThen check src/main.rs.";
+        let both_stripped = "Run read_file with:\n{\"tool_calls\": [{\"tool\": \"read_file\", \"args\": {\"path\": \"a.rs\"}}]}\nThen check src/main.rs.";
+        verify_inserted_prompt(nested, outer_stripped_only, true)
+            .expect("outer-only stripped nested code fence must pass");
+        verify_inserted_prompt(nested, both_stripped, true)
+            .expect("fully stripped nested code fence must pass");
+        let corrupted_nested =
+            "Run read_file with:\n```json\n{\"tool_calls\": []}\n```\nThen check src/main.rs.";
+        assert!(
+            verify_inserted_prompt(nested, corrupted_nested, true).is_err(),
+            "corrupted inner body of nested code fence must fail"
+        );
+        let unclosed_outer = "````markdown\n```json\n{\"a\": 1}\n```";
+        assert!(
+            verify_inserted_prompt(unclosed_outer, "```json\n{\"a\": 1}\n```", true).is_err(),
+            "dropping an unclosed 4-tick outer fence must fail"
+        );
+
+        // 5. Real `CodingAgent::build_initial_prompt` passes verbatim and after simulated
+        //    Lexical/Quill conversions (bullets -> <ul><li>, smart dashes/quotes, paired fences -> <pre><code>).
+        let cfg = crate::agent::AgentConfig {
+            is_web_provider: true,
+            ..Default::default()
+        };
+        struct NoopBackend;
+        impl crate::agent::AgentBackend for NoopBackend {
+            fn ask_step(
+                &mut self,
+                _: &str,
+                _: bool,
+                _: &mut dyn FnMut(&str),
+            ) -> Result<String, String> {
+                Ok(String::new())
+            }
+        }
+        let agent = crate::agent::CodingAgent::new(NoopBackend, cfg);
+        let initial = agent.build_initial_prompt("Check files and fetch https://example.com");
+
+        verify_inserted_prompt(&initial, &initial, true)
+            .expect("verbatim initial prompt must pass");
+
+        let simulated_lexical = initial
+            .lines()
+            .filter(|line| {
+                let t = line.trim();
+                t != "```json" && t != "```"
+            })
+            .map(|line| {
+                let stripped = line.strip_prefix("- ").unwrap_or(line);
+                stripped.replace('—', "--").replace('"', "“")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        verify_inserted_prompt(&initial, &simulated_lexical, true)
+            .expect("rich-text converted initial prompt must pass");
+
+        let truncated_initial = &initial[..initial.len() - 10];
+        assert!(
+            verify_inserted_prompt(&initial, truncated_initial, true).is_err(),
+            "truncated initial prompt must fail verification"
+        );
     }
 }

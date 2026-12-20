@@ -981,6 +981,7 @@ pub fn provider_caps_to(c: ProviderCapabilities) -> pb::ProviderCapabilities {
         vision: c.vision,
         reasoning: c.reasoning,
         prompt_file_transport: c.prompt_file_transport,
+        inline_first_turn_prompt: c.inline_first_turn_prompt,
     }
 }
 pub fn provider_caps_from(c: pb::ProviderCapabilities) -> ProviderCapabilities {
@@ -996,6 +997,7 @@ pub fn provider_caps_from(c: pb::ProviderCapabilities) -> ProviderCapabilities {
         vision: c.vision,
         reasoning: c.reasoning,
         prompt_file_transport: c.prompt_file_transport,
+        inline_first_turn_prompt: c.inline_first_turn_prompt,
     }
 }
 pub fn provider_info_to(info: ProviderInfo) -> pb::ProviderInfo {
@@ -1720,6 +1722,7 @@ mod tests {
                 native_tools: true,
                 streaming: true,
                 reasoning: true,
+                inline_first_turn_prompt: true,
                 ..Default::default()
             },
             auth_mode: d::AuthMode::ApiKey,
@@ -1736,6 +1739,7 @@ mod tests {
         assert_eq!(wire.inline_prompt_chars, Some(4096));
         assert!(wire.allow_anonymous);
         assert!(wire.capabilities.as_ref().unwrap().native_tools);
+        assert!(wire.capabilities.as_ref().unwrap().inline_first_turn_prompt);
 
         let decoded = provider_info_from(wire);
         assert_eq!(decoded, original);

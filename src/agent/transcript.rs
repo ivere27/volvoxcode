@@ -28,6 +28,11 @@ enum Role {
 /// Stripped by [`Transcript::render_prior_context`] when resuming a non-native run on a native-tool backend.
 pub(crate) const TEXT_TOOL_NEXT_FOOTER: &str = "\n\nNext: output a ```json code block with {\"tool_calls\": [{\"tool\": \"<name>\", \"args\": {...}}]} or give your final answer:";
 
+/// Web-provider variant of [`TEXT_TOOL_NEXT_FOOTER`] framed as a JSON request for the user's
+/// local CLI runner, covering local code/shell and web fetch tools while discouraging premature
+/// mid-task summaries.
+pub(crate) const WEB_TEXT_TOOL_NEXT_FOOTER: &str = "\n\nNext: if the task still needs more reading/searching (for analysis: every relevant file read in full, including truncated ranges, callers/callees, and tests), web/URL fetches (web_fetch/browser_fetch), edits, or build/test steps, reply with ONLY the next ```json {\"tool_calls\": [...]} ``` block using names from [TOOLS] (regardless of built-in chat tools), batching all remaining edits before a single final build/test run (plain text stops the automated loop); give a final summary ONLY when everything is finished and verified:";
+
 /// Number of newest turns that are never touched by compaction.
 const KEEP_RECENT: usize = 2;
 
@@ -150,10 +155,16 @@ impl Transcript {
                 first.text = stripped;
             }
         }
-        let footer_trimmed = TEXT_TOOL_NEXT_FOOTER.trim();
+        let footers = [
+            TEXT_TOOL_NEXT_FOOTER.trim(),
+            WEB_TEXT_TOOL_NEXT_FOOTER.trim(),
+        ];
         for turn in &mut cleaned.turns {
-            if let Some(stripped) = turn.text.trim_end().strip_suffix(footer_trimmed) {
-                turn.text = stripped.trim_end().to_owned();
+            for footer_trimmed in footers {
+                if let Some(stripped) = turn.text.trim_end().strip_suffix(footer_trimmed) {
+                    turn.text = stripped.trim_end().to_owned();
+                    break;
+                }
             }
         }
         cleaned.render(budget_chars.max(512))
