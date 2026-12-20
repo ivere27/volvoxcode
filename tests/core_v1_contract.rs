@@ -2477,7 +2477,8 @@ async fn web_session_omits_system_prompt_when_digest_matches_and_resends_on_chan
         }
     };
 
-    // Turn 1: full system prompt is sent (via prompt attachment) and prompt_digest is saved.
+    // Turn 1: full system prompt is sent inline (within gemini-web's first-turn budget)
+    // and prompt_digest is saved.
     send_and_wait("pd-1", "First coding task").await;
     let d1 = store
         .get_session_prompt_digest(&session.id)
@@ -2494,12 +2495,12 @@ async fn web_session_omits_system_prompt_when_digest_matches_and_resends_on_chan
             .as_deref()
             .unwrap_or(&recorded[0].inline_prompt);
         assert!(body.contains("Workspace:"));
-        assert!(body.contains("[TOOLS]"));
+        assert!(body.contains("[TOOLS]\n"));
         assert!(body.contains("First coding task"));
     }
 
     // Turn 2: same config & live web session -> full system prompt is omitted, user text + compact
-    // tool reminder are sent inline (no prompt attachment).
+    // web format reminder are sent inline (no prompt attachment).
     send_and_wait("pd-2", "Second follow-up").await;
     assert_eq!(
         store.get_session_prompt_digest(&session.id).unwrap(),
@@ -2510,10 +2511,11 @@ async fn web_session_omits_system_prompt_when_digest_matches_and_resends_on_chan
         assert!(recorded[1].attached_prompt.is_none());
         assert!(recorded[1]
             .inline_prompt
-            .starts_with("Second follow-up\n\n[TOOL_REMINDER]"));
+            .starts_with("Second follow-up\n\nFormat note:"));
         assert!(recorded[1].inline_prompt.contains("\"tool_calls\""));
         assert!(!recorded[1].inline_prompt.contains("Workspace:"));
-        assert!(!recorded[1].inline_prompt.contains("[TOOLS]"));
+        assert!(!recorded[1].inline_prompt.contains("[TOOLS]\n"));
+        assert!(!recorded[1].inline_prompt.contains("read_file"));
     }
 
     // Turn 3: workspace instructions change -> digest changes -> full system prompt is re-sent.
