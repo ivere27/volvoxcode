@@ -402,7 +402,11 @@ impl State {
                 }
             }
             Some(pb::timeline_item::Body::SystemNotice(n)) if !n.message.is_empty() => {
-                self.log_warning(&n.message);
+                if n.level == "info" {
+                    self.log_hint(&n.message);
+                } else {
+                    self.log_warning(&n.message);
+                }
             }
             _ => {}
         }
@@ -450,6 +454,8 @@ impl State {
                         "reloading_tab" => "tab:reload",
                         "selecting_model" => "set model",
                         "uploading" => "uploading",
+                        "context_attachment" => "attach:ctx",
+                        "prompt_attachment" => "attach:prompt",
                         "prompt_prepared" => "prompting",
                         "submitting" => "submitting",
                         "waiting_stream" => "waiting",

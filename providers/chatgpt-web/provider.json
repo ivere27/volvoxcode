@@ -36,6 +36,7 @@
     "streaming": true,
     "vision": true,
     "reasoning": false,
-    "prompt_file_transport": true
+    "prompt_file_transport": true,
+    "inline_first_turn_prompt": false
   }
 }

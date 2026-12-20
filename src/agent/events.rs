@@ -137,6 +137,9 @@ pub struct AgentRunResult {
     /// Optional detail explaining why the run stopped (e.g. stuck reason or idle duration).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_detail: Option<String>,
+    /// Optional non-intrusive advisory hint for the user (e.g. Web built-in tool confusion).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_hint: Option<String>,
     /// Resumable conversation snapshot captured at run exit (in-memory only, not persisted to SQLite).
     #[serde(skip)]
     pub final_state: Option<AgentResumeState>,
@@ -441,6 +444,9 @@ pub struct AgentConfig {
     pub initial_state: Option<AgentResumeState>,
     /// Optional per-turn idle/first-byte timeout hint forwarded to the backend (`Some(0)` = unlimited).
     pub turn_idle_timeout_secs: Option<u64>,
+    /// Whether the backing provider uses a web/browser session (e.g. `gemini-web`) that requires
+    /// explicit anti-hallucination and JSON `tool_calls` reminders.
+    pub is_web_provider: bool,
 }
 
 impl Default for AgentConfig {
@@ -473,6 +479,7 @@ impl Default for AgentConfig {
             stuck_error_limit: None,
             initial_state: None,
             turn_idle_timeout_secs: None,
+            is_web_provider: false,
         }
     }
 }

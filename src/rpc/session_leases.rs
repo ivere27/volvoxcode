@@ -974,6 +974,7 @@ mod tests {
                 tool_choice: crate::domain::ToolChoice::Unspecified,
                 is_first_step: true,
                 fallback_prompt: "step-1".into(),
+                initial_prompt: None,
                 idle_timeout_secs: None,
                 first_byte_timeout_secs: None,
             };
@@ -1025,6 +1026,7 @@ mod tests {
                 tool_choice: crate::domain::ToolChoice::Unspecified,
                 is_first_step: false,
                 fallback_prompt: "step-2".into(),
+                initial_prompt: None,
                 idle_timeout_secs: None,
                 first_byte_timeout_secs: None,
             };

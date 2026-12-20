@@ -2393,20 +2393,17 @@ async fn embedded_workspace_services_and_borrowed_clients_are_root_scoped() {
         assert_eq!(reply_text, "complete");
         let requests = echo.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].artifacts.len(), 1);
-        let (prompt_file, bytes) = echo
-            .store
-            .artifact_bytes(&requests[0].account_id, &requests[0].artifacts[0])
-            .unwrap();
-        let prompt = String::from_utf8(bytes).unwrap();
-        assert!(prompt.contains(&task), "prompt artifact missing task");
         assert!(
-            prompt.contains("[TOOLS]"),
-            "prompt artifact missing [TOOLS]"
+            requests[0].artifacts.is_empty(),
+            "compact gemini-web first-turn coding prompt should be sent inline"
         );
+        let Block::Text { text: prompt } = &requests[0].messages[0].blocks[0] else {
+            panic!("expected inline text prompt block");
+        };
+        assert!(prompt.contains(&task), "inline prompt missing task");
         assert!(
-            matches!(&requests[0].messages[0].blocks[0], Block::Text { text }
-                if text.contains(&prompt_file.name) && !text.contains(&task) && text.len() < 1_000)
+            prompt.contains("[TOOLS]\n"),
+            "inline prompt missing [TOOLS] section"
         );
         identities.push(id);
         clients.push(client);

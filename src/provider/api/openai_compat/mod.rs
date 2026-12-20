@@ -187,6 +187,7 @@ impl Provider for OpenAiCompatProvider {
         caps.web_usage = false;
         caps.web_history_cleanup = false;
         caps.prompt_file_transport = false;
+        caps.inline_first_turn_prompt = false;
         caps.streaming = true;
         if !self.dialect.reasoning_fields.is_empty() {
             caps.reasoning = true;

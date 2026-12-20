@@ -396,6 +396,11 @@ mod tests {
                 super::super::DEFAULT_INLINE_PROMPT_CHARS
             );
             assert!(info.capabilities.file_uploads);
+            assert_eq!(
+                info.capabilities.inline_first_turn_prompt,
+                *id == "gemini-web",
+                "only gemini-web opts into inline_first_turn_prompt by default"
+            );
         }
         let mut persisted: ProviderManifest =
             serde_json::from_str(super::super::bundled::manifest("claude-web").unwrap()).unwrap();

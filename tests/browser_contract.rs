@@ -830,6 +830,10 @@ fn island_ui_editor_menus_temp_chat_chips_and_response_contract() {
           <div><span aria-hidden="true"></span></div>
           <div><span>Auto</span><span>Adapts to your needs</span></div>
         </div>
+        <div role="menuitemradio" data-test-id="bard-mode-option-56fdd199312815e2" aria-checked="false" onclick="pickModel('56fdd199312815e2','Helium')">
+          <div><span aria-hidden="true"></span></div>
+          <div><div><span>Everyday help</span><span>New</span></div><span>Helium</span></div>
+        </div>
         <div role="menuitemradio" data-test-id="bard-mode-option-e6fa609c3fa255c0" aria-checked="true" onclick="pickModel('e6fa609c3fa255c0','Neon')">
           <div><span aria-hidden="true">check_small</span></div>
           <div><span>Deeper analysis</span><span>4 Neon</span></div>
@@ -971,12 +975,15 @@ fn island_ui_editor_menus_temp_chat_chips_and_response_contract() {
     .unwrap();
     tab.set_pace(volvoxcode::gemini::HumanPace::Fast);
     let catalog = tab.model_catalog().unwrap();
-    assert_eq!(catalog.models.len(), 2);
+    assert_eq!(catalog.models.len(), 3);
     assert_eq!(catalog.models[0].mode_id, "8c46e95b1a07cecc");
     assert_eq!(catalog.models[0].label, "Auto");
-    assert_eq!(catalog.models[1].mode_id, "e6fa609c3fa255c0");
-    assert_eq!(catalog.models[1].label, "4 Neon");
-    assert_eq!(catalog.models[1].sublabel, "Deeper analysis");
+    assert_eq!(catalog.models[1].mode_id, "56fdd199312815e2");
+    assert_eq!(catalog.models[1].label, "Helium");
+    assert_eq!(catalog.models[1].sublabel, "Everyday help");
+    assert_eq!(catalog.models[2].mode_id, "e6fa609c3fa255c0");
+    assert_eq!(catalog.models[2].label, "4 Neon");
+    assert_eq!(catalog.models[2].sublabel, "Deeper analysis");
     assert_eq!(catalog.model_thinking["e6fa609c3fa255c0"].len(), 2);
     assert!(catalog.model_thinking["8c46e95b1a07cecc"].is_empty());
     tab.select_thinking("high").unwrap();

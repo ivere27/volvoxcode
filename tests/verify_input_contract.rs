@@ -126,6 +126,8 @@ fn all_three_provider_drivers_implement_read_input_consistently_with_rust_verifi
         json!({"name": "newline_loss_rejected", "expected": "foo\nbar", "actual": "foobar", "expect_ok": false}),
         json!({"name": "operator_loss_rejected", "expected": "return -1", "actual": "return 1", "expect_ok": false}),
         json!({"name": "punct_caret_scramble_rejected", "expected": "[USER_MESSAGE]\nretry", "actual": "[USER_MESSAGEretry]", "expect_ok": false}),
+        json!({"name": "fenced_code_block_converted", "expected": "Example:\n```json\n{\"tool_calls\": [{\"tool\": \"read_file\", \"args\": {\"path\": \"src/main.rs\"}}]}\n```\n- read_file(path: str) — Read", "actual": "Example:\n{\"tool_calls\": [{\"tool\": \"read_file\", \"args\": {\"path\": \"src/main.rs\"}}]}\nread_file(path: str) -- Read", "expect_ok": true}),
+        json!({"name": "nested_fence_and_inline_backticks", "expected": "Use `read_file`:\n````markdown\n```json\n{\"tool_calls\": [{\"tool\": \"read_file\", \"args\": {\"path\": \"a.rs\"}}]}\n```\n````\nInspect `src/lib.rs`.", "actual": "Use read_file:\n```json\n{\"tool_calls\": [{\"tool\": \"read_file\", \"args\": {\"path\": \"a.rs\"}}]}\n```\nInspect src/lib.rs.", "expect_ok": true}),
     ];
 
     let mut per_provider: Vec<(&str, Vec<Value>)> = Vec::new();

@@ -126,6 +126,10 @@ pub struct ProviderCapabilities {
     pub vision: bool,
     pub reasoning: bool,
     pub prompt_file_transport: bool,
+    /// When true, the first agent turn may be sent inline in the browser editor (up to
+    /// `inline_prompt_chars`) or split with bulky context moved to `volvoxcode-context-*.txt`.
+    /// When false, the first turn is always attached as `volvoxcode-prompt-*.txt`.
+    pub inline_first_turn_prompt: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -166,8 +170,10 @@ pub struct ProviderInfo {
     pub context_window: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
-    /// Maximum characters kept in the browser editor on follow-up agent turns.
-    /// Zero attaches every nonempty follow-up; the first prompt is always attached.
+    /// Maximum characters kept inline in the browser editor before falling back to a text attachment.
+    /// Applies to follow-up turns, and also to the first turn when `capabilities.inline_first_turn_prompt`
+    /// is true (with oversized context data split into `volvoxcode-context-*.txt` when possible).
+    /// Zero attaches every nonempty prompt.
     #[serde(default = "default_inline_prompt_chars")]
     pub inline_prompt_chars: u32,
     #[serde(default)]

@@ -332,3 +332,202 @@ fn shared_read_cache_and_changed_files_work_across_parallel_batches() {
     let fresh = h.call_ok("read_file", json!({"path": "base.txt"}));
     assert!(fresh.output.contains("updated world"), "{}", fresh.output);
 }
+
+#[test]
+fn edit_file_fallbacks_handle_crlf_trailing_ws_and_indentation() {
+    let h = ToolHarness::new("edit_fallbacks");
+
+    // 1. CRLF file edited with LF old_text/new_text preserves CRLF.
+    h.write("crlf.txt", "line one\r\nline two\r\nline three\r\n");
+    let res = h.call_ok(
+        "edit_file",
+        json!({
+            "path": "crlf.txt",
+            "old_text": "line one\nline two",
+            "new_text": "line 1\nline 2"
+        }),
+    );
+    assert!(
+        res.output.contains("line-ending normalization"),
+        "{}",
+        res.output
+    );
+    assert_eq!(h.read("crlf.txt"), "line 1\r\nline 2\r\nline three\r\n");
+
+    // 2. Trailing horizontal whitespace difference matches cleanly.
+    h.write("trailing.rs", "fn a() {   \n    let x = 1;\t\n}\n");
+    let res = h.call_ok(
+        "edit_file",
+        json!({
+            "path": "trailing.rs",
+            "old_text": "fn a() {\n    let x = 1;\n}",
+            "new_text": "fn a() {\n    let x = 2;\n}"
+        }),
+    );
+    assert!(res.output.contains("trailing whitespace"), "{}", res.output);
+    assert_eq!(h.read("trailing.rs"), "fn a() {\n    let x = 2;\n}\n");
+
+    // 3. Unique indentation-shifted match re-indents new_text to match file.
+    h.write(
+        "indent.rs",
+        "fn main() {\n    if true {\n        let a = 1;\n        let b = 2;\n    }\n}\n",
+    );
+    let res = h.call_ok(
+        "edit_file",
+        json!({
+            "path": "indent.rs",
+            "old_text": "    let a = 1;\n    let b = 2;",
+            "new_text": "    let a = 10;\n    if a > 0 {\n        let b = 20;\n    }"
+        }),
+    );
+    assert!(
+        res.output.contains("ignoring indentation"),
+        "{}",
+        res.output
+    );
+    assert_eq!(
+        h.read("indent.rs"),
+        "fn main() {\n    if true {\n        let a = 10;\n        if a > 0 {\n            let b = 20;\n        }\n    }\n}\n"
+    );
+
+    // 4. Ambiguous indentation-only match must NOT blindly apply and reports all matching lines.
+    h.write(
+        "ambig.rs",
+        "    let x = 1;\n    let y = 2;\n        let x = 1;\n        let y = 2;\n",
+    );
+    let err = h.call_err(
+        "edit_file",
+        json!({
+            "path": "ambig.rs",
+            "old_text": "  let x = 1;\n  let y = 2;",
+            "new_text": "  let x = 9;\n  let y = 9;"
+        }),
+    );
+    assert!(err.output.contains("2 locations"), "{}", err.output);
+    assert!(err.output.contains("lines 1, 3"), "{}", err.output);
+    assert_eq!(
+        h.read("ambig.rs"),
+        "    let x = 1;\n    let y = 2;\n        let x = 1;\n        let y = 2;\n"
+    );
+}
+
+#[test]
+fn edit_file_failure_reports_diagnostics_escape_hint_and_invalidates_read_cache() {
+    let h = ToolHarness::new("edit_diag").with_dedup_reads(true);
+    h.write(
+        "prompts.rs",
+        "pub const P: &str = \"\\\nRules:\n- Web: browser_control {\\\"action\\\":\\\"help\\\"}\n- End.\";\n",
+    );
+
+    // Populate read_cache first.
+    let r1 = h.call_ok("read_file", json!({"path": "prompts.rs"}));
+    assert!(r1.output.contains("browser_control"), "{}", r1.output);
+    let r2 = h.call_ok("read_file", json!({"path": "prompts.rs"}));
+    assert!(
+        r2.output.contains("[unchanged since earlier read"),
+        "{}",
+        r2.output
+    );
+
+    // Fail edit_file due to unescaped quotes (the exact JSON double-escape trap).
+    let err = h.call_err(
+        "edit_file",
+        json!({
+            "path": "prompts.rs",
+            "old_text": "Rules:\n- Web: browser_control {\"action\":\"help\"}\n- End.",
+            "new_text": "Rules:\n- Updated."
+        }),
+    );
+    assert!(
+        err.output.contains("Closest match at lines 2..=4"),
+        "{}",
+        err.output
+    );
+    assert!(err.output.contains("line 3:"), "{}", err.output);
+    assert!(
+        err.output
+            .contains("Hint: actual file contains literal backslashes"),
+        "{}",
+        err.output
+    );
+
+    // Follow-up read_file of the exact same range must return fresh lines, NOT [unchanged].
+    let r3 = h.call_ok("read_file", json!({"path": "prompts.rs"}));
+    assert!(
+        !r3.output.contains("[unchanged since earlier read"),
+        "{}",
+        r3.output
+    );
+    assert!(r3.output.contains("browser_control"), "{}", r3.output);
+
+    // Multiple matches error includes 1-based line numbers.
+    h.write("dup.txt", "alpha\nfoo\nbeta\nfoo\n");
+    let dup = h.call_err(
+        "edit_file",
+        json!({"path": "dup.txt", "old_text": "foo", "new_text": "bar"}),
+    );
+    assert!(dup.output.contains("2 locations"), "{}", dup.output);
+    assert!(dup.output.contains("lines 2, 4"), "{}", dup.output);
+
+    // Trailing-whitespace fallback with replace_all replaces all matching windows.
+    h.write("ws_all.txt", "item = 1  \nkeep\nitem = 1\t\n");
+    let all_res = h.call_ok(
+        "edit_file",
+        json!({
+            "path": "ws_all.txt",
+            "old_text": "item = 1\n",
+            "new_text": "item = 2\n",
+            "replace_all": true
+        }),
+    );
+    assert!(
+        all_res.output.contains("2 replacement(s)"),
+        "{}",
+        all_res.output
+    );
+    assert!(
+        all_res.output.contains("trailing whitespace"),
+        "{}",
+        all_res.output
+    );
+    assert_eq!(h.read("ws_all.txt"), "item = 2\nkeep\nitem = 2\n");
+
+    // 5. Outdented closing brace preserves relative dedent under consistent indentation delta.
+    h.write(
+        "dedent.rs",
+        "fn f() {\n    if ok {\n        if inner {\n            let a = 1;\n        }\n    }\n}\n",
+    );
+    let dedent_res = h.call_ok(
+        "edit_file",
+        json!({
+            "path": "dedent.rs",
+            "old_text": "        let a = 1;\n    }",
+            "new_text": "        let a = 2;\n    }"
+        }),
+    );
+    assert!(
+        dedent_res.output.contains("ignoring indentation"),
+        "{}",
+        dedent_res.output
+    );
+    assert_eq!(
+        h.read("dedent.rs"),
+        "fn f() {\n    if ok {\n        if inner {\n            let a = 2;\n        }\n    }\n}\n"
+    );
+
+    // 6. Inconsistent nesting indentation (e.g. Python) must NOT match Stage 4.
+    h.write("nested.py", "def f(ok):\n    if ok:\n        return 1\n");
+    let py_err = h.call_err(
+        "edit_file",
+        json!({
+            "path": "nested.py",
+            "old_text": "    if ok:\n    return 1",
+            "new_text": "    if ok:\n    return 2"
+        }),
+    );
+    assert!(py_err.output.contains("not found"), "{}", py_err.output);
+    assert_eq!(
+        h.read("nested.py"),
+        "def f(ok):\n    if ok:\n        return 1\n"
+    );
+}
