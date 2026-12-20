@@ -132,7 +132,7 @@ fn normalize_text(raw: &str) -> String {
     normalized[..end].to_owned()
 }
 
-fn parse_frontmatter<'a>(content: &'a str) -> (BTreeMap<String, String>, &'a str) {
+fn parse_frontmatter(content: &str) -> (BTreeMap<String, String>, &str) {
     let mut meta = BTreeMap::new();
     let Some(rest) = content.strip_prefix("---\n") else {
         return (meta, content);

@@ -3251,8 +3251,10 @@ fn hash_popup_select_and_two_step_delete_with_cache_invalidation() {
     let prev_home = std::env::var_os("VOLVOXCODE_HOME");
     std::env::set_var("VOLVOXCODE_HOME", home.join(".volvoxcode"));
 
-    let mut opts = PromptOptions::default();
-    opts.workspace = workspace.clone();
+    let opts = PromptOptions {
+        workspace: workspace.clone(),
+        ..Default::default()
+    };
     let mut state = State::new(opts);
     state.composer.editor.set("#rev".into());
     state.refresh_hash_popup();
