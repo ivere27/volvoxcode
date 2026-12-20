@@ -347,7 +347,11 @@ fn edit_file_fallbacks_handle_crlf_trailing_ws_and_indentation() {
             "new_text": "line 1\nline 2"
         }),
     );
-    assert!(res.output.contains("line-ending normalization"), "{}", res.output);
+    assert!(
+        res.output.contains("line-ending normalization"),
+        "{}",
+        res.output
+    );
     assert_eq!(h.read("crlf.txt"), "line 1\r\nline 2\r\nline three\r\n");
 
     // 2. Trailing horizontal whitespace difference matches cleanly.
@@ -376,7 +380,11 @@ fn edit_file_fallbacks_handle_crlf_trailing_ws_and_indentation() {
             "new_text": "    let a = 10;\n    if a > 0 {\n        let b = 20;\n    }"
         }),
     );
-    assert!(res.output.contains("ignoring indentation"), "{}", res.output);
+    assert!(
+        res.output.contains("ignoring indentation"),
+        "{}",
+        res.output
+    );
     assert_eq!(
         h.read("indent.rs"),
         "fn main() {\n    if true {\n        let a = 10;\n        if a > 0 {\n            let b = 20;\n        }\n    }\n}\n"
@@ -415,7 +423,11 @@ fn edit_file_failure_reports_diagnostics_escape_hint_and_invalidates_read_cache(
     let r1 = h.call_ok("read_file", json!({"path": "prompts.rs"}));
     assert!(r1.output.contains("browser_control"), "{}", r1.output);
     let r2 = h.call_ok("read_file", json!({"path": "prompts.rs"}));
-    assert!(r2.output.contains("[unchanged since earlier read"), "{}", r2.output);
+    assert!(
+        r2.output.contains("[unchanged since earlier read"),
+        "{}",
+        r2.output
+    );
 
     // Fail edit_file due to unescaped quotes (the exact JSON double-escape trap).
     let err = h.call_err(
@@ -426,13 +438,26 @@ fn edit_file_failure_reports_diagnostics_escape_hint_and_invalidates_read_cache(
             "new_text": "Rules:\n- Updated."
         }),
     );
-    assert!(err.output.contains("Closest match at lines 2..=4"), "{}", err.output);
+    assert!(
+        err.output.contains("Closest match at lines 2..=4"),
+        "{}",
+        err.output
+    );
     assert!(err.output.contains("line 3:"), "{}", err.output);
-    assert!(err.output.contains("Hint: actual file contains literal backslashes"), "{}", err.output);
+    assert!(
+        err.output
+            .contains("Hint: actual file contains literal backslashes"),
+        "{}",
+        err.output
+    );
 
     // Follow-up read_file of the exact same range must return fresh lines, NOT [unchanged].
     let r3 = h.call_ok("read_file", json!({"path": "prompts.rs"}));
-    assert!(!r3.output.contains("[unchanged since earlier read"), "{}", r3.output);
+    assert!(
+        !r3.output.contains("[unchanged since earlier read"),
+        "{}",
+        r3.output
+    );
     assert!(r3.output.contains("browser_control"), "{}", r3.output);
 
     // Multiple matches error includes 1-based line numbers.
@@ -455,7 +480,11 @@ fn edit_file_failure_reports_diagnostics_escape_hint_and_invalidates_read_cache(
             "replace_all": true
         }),
     );
-    assert!(all_res.output.contains("2 replacement(s)"), "{}", all_res.output);
+    assert!(
+        all_res.output.contains("2 replacement(s)"),
+        "{}",
+        all_res.output
+    );
     assert!(
         all_res.output.contains("trailing whitespace"),
         "{}",

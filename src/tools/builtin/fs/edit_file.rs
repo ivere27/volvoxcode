@@ -72,9 +72,7 @@ impl TypedTool for EditFileTool {
         let note = match outcome.match_kind {
             MatchKind::Exact => "",
             MatchKind::EolNormalized => " [matched via line-ending normalization]",
-            MatchKind::TrailingWhitespaceNormalized => {
-                " [matched ignoring trailing whitespace]"
-            }
+            MatchKind::TrailingWhitespaceNormalized => " [matched ignoring trailing whitespace]",
             MatchKind::IndentationNormalized => " [matched ignoring indentation]",
         };
 
@@ -355,11 +353,7 @@ fn apply_edit(
     Err(EditFailure::NotFound)
 }
 
-fn find_line_window_matches<F>(
-    file_spans: &[LineSpan<'_>],
-    old_lines: &[&str],
-    eq: F,
-) -> Vec<usize>
+fn find_line_window_matches<F>(file_spans: &[LineSpan<'_>], old_lines: &[&str], eq: F) -> Vec<usize>
 where
     F: Fn(&str, &str) -> bool,
 {
@@ -611,9 +605,8 @@ fn diagnose_not_found(original: &str, old_text: &str, path: &str) -> String {
     let start_line_1 = best_start + 1;
     let end_line_1 = best_start + win_len;
     let pct = (best_score * 100.0).round() as usize;
-    let mut out = format!(
-        "{base}\nClosest match at lines {start_line_1}..={end_line_1} ({pct}% similar):"
-    );
+    let mut out =
+        format!("{base}\nClosest match at lines {start_line_1}..={end_line_1} ({pct}% similar):");
 
     let mut shown = 0usize;
     let mut escape_hint = false;
