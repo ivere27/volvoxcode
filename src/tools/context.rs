@@ -259,15 +259,21 @@ impl ToolContext {
             .replace('\\', "/")
     }
 
+    /// Invalidate any cached `read_file` ranges for `path` so a follow-up read returns fresh lines.
+    pub fn invalidate_read_cache(&self, path: &Path) {
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Ok(mut cache) = self.read_cache.lock() {
+            cache.retain(|(cached_path, _, _), _| cached_path != path && cached_path != &canon);
+        }
+    }
+
     /// Record a workspace file mutation and invalidate any cached reads of that file.
     pub fn record_change(&self, path: &Path) {
         let rel = self.rel_to_root(path);
         if let Ok(mut set) = self.changed_files.lock() {
             set.insert(rel);
         }
-        if let Ok(mut cache) = self.read_cache.lock() {
-            cache.retain(|(cached_path, _, _), _| cached_path != path);
-        }
+        self.invalidate_read_cache(path);
     }
 
     /// Record relative file paths changed by a delegated subagent and invalidate matching read cache entries.
