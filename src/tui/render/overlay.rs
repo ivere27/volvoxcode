@@ -512,6 +512,7 @@ impl State {
             Overlay::ProviderForm(form) => {
                 provider_form::render_provider_form(form, canvas, rect, hit_map, &self.theme)
             }
+            Overlay::SnippetEditor(editor) => editor.render(canvas, rect, hit_map, &self.theme),
             Overlay::AccountAdd(p) => p.render(canvas, rect, hit_map, &self.theme),
             Overlay::AccountRename(p) => p.render(canvas, rect, hit_map, &self.theme),
             Overlay::HistoryClear(hc) => hc.render(canvas, rect, hit_map, &self.theme),

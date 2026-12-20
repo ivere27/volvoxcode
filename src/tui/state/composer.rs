@@ -7,6 +7,15 @@ use crate::tui::{
 };
 use std::{path::PathBuf, time::Instant};
 
+#[derive(Clone, Debug, Default)]
+pub(in crate::tui) struct HashMentionState {
+    pub catalog: Option<crate::tui::skills::Catalog>,
+    pub popup: Option<crate::tui::skills::HashQuery>,
+    pub selected: usize,
+    pub dismissed: Option<(usize, String)>,
+    pub pending_delete: Option<(crate::tui::skills::EntrySource, String)>,
+}
+
 pub(in crate::tui) struct ComposerState {
     pub editor: Editor,
     pub files: Vec<PathBuf>,
@@ -19,6 +28,7 @@ pub(in crate::tui) struct ComposerState {
     pub mention_dismissed: Option<(usize, String)>,
     pub recent_mentions: Vec<preferences::RecentMention>,
     pub next_mention_id: u64,
+    pub hash: HashMentionState,
     pub last_ctrl_c: Option<Instant>,
 }
 
@@ -36,6 +46,7 @@ impl ComposerState {
             mention_dismissed: None,
             recent_mentions: Vec::new(),
             next_mention_id: 1,
+            hash: HashMentionState::default(),
             last_ctrl_c: None,
         }
     }
@@ -43,6 +54,13 @@ impl ComposerState {
     pub(in crate::tui) fn clear_mention(&mut self) {
         self.mention = None;
         self.mention_dismissed = None;
+    }
+
+    pub(in crate::tui) fn clear_hash_popup(&mut self) {
+        self.hash.popup = None;
+        self.hash.selected = 0;
+        self.hash.dismissed = None;
+        self.hash.pending_delete = None;
     }
 
     pub(in crate::tui) fn mention_loading(&self) -> bool {

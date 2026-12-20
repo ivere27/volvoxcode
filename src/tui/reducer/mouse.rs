@@ -185,6 +185,13 @@ impl State {
                 self.move_mention(up);
                 self.dirty |= DirtyFlags::COMPLETION;
             }
+            Some(WheelTarget::Mention) if self.hash_popup_active() => {
+                self.clear_selection();
+                self.frame.last_click = None;
+                self.frame.clipboard_notice = None;
+                self.move_hash_selection(up);
+                self.dirty |= DirtyFlags::COMPLETION;
+            }
             Some(WheelTarget::InlineInspector(block_id)) => {
                 self.clear_selection();
                 self.frame.last_click = None;

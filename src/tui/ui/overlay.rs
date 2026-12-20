@@ -19,6 +19,7 @@ use crate::{
         layout::{PaneId, Placement, Rect},
         provider_form::{self, ProviderFormState},
         reducer::{EffectSink, FocusTarget, State},
+        snippet_editor::{SnippetEditorAction, SnippetEditorOverlay},
         thoughts_view::{ThoughtsAction, ThoughtsViewState},
         ui::simple_menu::{list_nav_key, PickerAction, SimpleMenu},
         worker::{Command, RpcTag},
@@ -43,6 +44,7 @@ pub(in crate::tui) enum Overlay {
     AccountRename(AccountRenamePrompt),
     HistoryClear(HistoryClearOverlay),
     ProviderForm(Box<ProviderFormState>),
+    SnippetEditor(Box<SnippetEditorOverlay>),
     Thoughts(Box<ThoughtsViewState>),
     Shortcuts { scroll: usize },
     Alerts(AlertsOverlay),
@@ -63,6 +65,7 @@ enum OverlayKind {
     AccountRename,
     HistoryClear,
     ProviderForm,
+    SnippetEditor,
     Thoughts,
     Shortcuts,
     Alerts,
@@ -84,6 +87,7 @@ impl Overlay {
             Self::AccountRename(_) => OverlayKind::AccountRename,
             Self::HistoryClear(_) => OverlayKind::HistoryClear,
             Self::ProviderForm(_) => OverlayKind::ProviderForm,
+            Self::SnippetEditor(_) => OverlayKind::SnippetEditor,
             Self::Thoughts(_) => OverlayKind::Thoughts,
             Self::Shortcuts { .. } => OverlayKind::Shortcuts,
             Self::Alerts(_) => OverlayKind::Alerts,
@@ -109,6 +113,7 @@ impl Overlay {
             Self::AccountRename(prompt) => prompt.placement(),
             Self::HistoryClear(hc) => hc.placement(),
             Self::ProviderForm(form) => provider_form::provider_form_placement(form, workspace),
+            Self::SnippetEditor(editor) => editor.placement(workspace),
             Self::Thoughts(_) => Placement::WorkspaceFull,
             Self::Shortcuts { .. } => {
                 if workspace.h < 2 || shortcuts_total_rows == 0 {
@@ -130,6 +135,7 @@ impl Overlay {
                 | Self::AccountRename(_)
                 | Self::HistoryClear(_)
                 | Self::ProviderForm(_)
+                | Self::SnippetEditor(_)
                 | Self::Thoughts(_)
         )
     }
@@ -160,6 +166,9 @@ impl Overlay {
             Self::HistoryClear(_) => Some(" Type DELETE + Enter to confirm · Esc cancels"),
             Self::ProviderForm(_) => Some(
                 " API Provider · ↑↓ field · ←→ select · Ctrl+T test · Ctrl+S save · Esc cancel",
+            ),
+            Self::SnippetEditor(_) => Some(
+                " Snippet Editor · ↑↓/Tab field · ←→ scope · Ctrl+S save · Esc cancel",
             ),
             Self::Thoughts(_) => {
                 Some(" Thoughts · ↑↓ select · / search · s stats · g resume · y copy · Esc close")
@@ -391,6 +400,7 @@ impl State {
             OverlayKind::AccountRename => self.account_rename_key(key, sink),
             OverlayKind::HistoryClear => self.history_clear_key(key, sink),
             OverlayKind::ProviderForm => self.provider_form_key(key, sink),
+            OverlayKind::SnippetEditor => self.snippet_editor_key(key),
             OverlayKind::Thoughts => self.handle_thoughts_key(key, sink),
             OverlayKind::Shortcuts => self.handle_shortcuts_key(key, ctrl, alt, sink),
             OverlayKind::Alerts => self.handle_alerts_key(key, ctrl, alt, sink),
@@ -608,6 +618,43 @@ impl State {
             self.dirty |= crate::tui::dirty::DirtyFlags::LAYOUT
                 | crate::tui::dirty::DirtyFlags::WORKSPACE
                 | crate::tui::dirty::DirtyFlags::HINT;
+        }
+    }
+
+    fn snippet_editor_key(&mut self, key: event::KeyEvent) {
+        let action = match self.overlay.as_mut() {
+            Some(Overlay::SnippetEditor(editor)) => editor.handle_key(key),
+            _ => return,
+        };
+        match action {
+            SnippetEditorAction::None => {}
+            SnippetEditorAction::Cancel => {
+                self.overlay = None;
+                self.dirty |=
+                    crate::tui::dirty::DirtyFlags::OVERLAY | crate::tui::dirty::DirtyFlags::HINT;
+            }
+            SnippetEditorAction::Saved { path, is_new } => {
+                let workspace = self.session.options.workspace.clone();
+                let next_gen = self
+                    .composer
+                    .hash
+                    .catalog
+                    .as_ref()
+                    .map_or(1, |c| c.generation.saturating_add(1));
+                self.overlay = None;
+                self.composer.hash.pending_delete = None;
+                self.composer.hash.catalog =
+                    Some(crate::tui::skills::load_catalog(&workspace, next_gen));
+                if is_new {
+                    self.log(&format!("Saved snippet: {}", path.display()));
+                } else {
+                    self.log(&format!("Updated snippet: {}", path.display()));
+                }
+                self.refresh_hash_popup();
+                self.dirty |= crate::tui::dirty::DirtyFlags::OVERLAY
+                    | crate::tui::dirty::DirtyFlags::HINT
+                    | crate::tui::dirty::DirtyFlags::COMPLETION;
+            }
         }
     }
 
@@ -831,6 +878,10 @@ impl State {
                 self.provider_form_paste(text, sink);
                 true
             }
+            Some(Overlay::SnippetEditor(editor)) => {
+                editor.handle_paste(text);
+                true
+            }
             Some(Overlay::Thoughts(view)) => {
                 view.handle_paste(text);
                 true
@@ -936,7 +987,8 @@ impl State {
                 Overlay::AccountAdd(_)
                 | Overlay::AccountRename(_)
                 | Overlay::HistoryClear(_)
-                | Overlay::ProviderForm(_),
+                | Overlay::ProviderForm(_)
+                | Overlay::SnippetEditor(_),
             ) => true,
         }
     }

@@ -3234,3 +3234,60 @@ fn question_mark_toggles_shortcuts_panel_supports_wide_narrow_layout_scroll_and_
     state.submit(&mut tx);
     assert!(state.logs().contains("Toggle shortcuts panel"));
 }
+
+#[test]
+fn hash_popup_select_and_two_step_delete_with_cache_invalidation() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let home = dir.path().join("home");
+    let snip_dir = workspace.join(".volvoxcode/snippets");
+    std::fs::create_dir_all(&snip_dir).unwrap();
+    std::fs::write(
+        snip_dir.join("review.md"),
+        "---\nname: review\nsummary: Code review checklist\n---\nCheck edge cases.\n",
+    )
+    .unwrap();
+
+    let prev_home = std::env::var_os("VOLVOXCODE_HOME");
+    std::env::set_var("VOLVOXCODE_HOME", home.join(".volvoxcode"));
+
+    let opts = PromptOptions {
+        workspace: workspace.clone(),
+        ..Default::default()
+    };
+    let mut state = State::new(opts);
+    state.composer.editor.set("#rev".into());
+    state.refresh_hash_popup();
+    assert!(state.hash_popup_active());
+    assert_eq!(state.composer.hash.catalog.as_ref().unwrap().generation, 1);
+
+    assert!(state.select_hash_entry());
+    assert_eq!(state.composer.editor.text, "#[review] ");
+    assert!(!state.hash_popup_active());
+
+    state.composer.editor.set("#rev".into());
+    state.refresh_hash_popup();
+    assert!(state.hash_popup_active());
+
+    state.delete_selected_hash_entry();
+    assert_eq!(
+        state
+            .composer
+            .hash
+            .pending_delete
+            .as_ref()
+            .map(|(_, n)| n.as_str()),
+        Some("review")
+    );
+    assert!(snip_dir.join("review.md").exists());
+
+    state.delete_selected_hash_entry();
+    assert!(!snip_dir.join("review.md").exists());
+    assert!(state.composer.hash.pending_delete.is_none());
+    assert_eq!(state.composer.hash.catalog.as_ref().unwrap().generation, 2);
+
+    match prev_home {
+        Some(v) => std::env::set_var("VOLVOXCODE_HOME", v),
+        None => std::env::remove_var("VOLVOXCODE_HOME"),
+    }
+}

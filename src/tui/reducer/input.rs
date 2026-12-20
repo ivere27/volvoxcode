@@ -110,10 +110,244 @@ impl State {
         if self.has_overlay() || self.is_inspector_zoom() {
             return 0;
         }
-        self.composer
-            .mention
+        if let Some(m) = self.composer.mention.as_ref() {
+            return MentionPopup::desired_rows(m);
+        }
+        if let Some(q) = self.composer.hash.popup.as_ref() {
+            let count = self.composer.hash.catalog.as_ref().map_or(0, |c| {
+                crate::tui::skills::filter_catalog(c, &q.query, 20).len()
+            });
+            let body_rows = count.clamp(1, mentions::VISIBLE_MATCH_ROWS);
+            return 1 + body_rows + 1;
+        }
+        0
+    }
+
+    pub(in crate::tui) fn hash_popup_active(&self) -> bool {
+        self.composer.hash.popup.is_some()
+    }
+
+    pub(in crate::tui) fn refresh_hash_popup(&mut self) {
+        let literal_ranges = self.composer.editor.draft().literal_ranges();
+        let Some(parsed) = crate::tui::skills::parse_hash_at_cursor(
+            &self.composer.editor.text,
+            self.composer.editor.cursor,
+            &literal_ranges,
+        ) else {
+            self.composer.clear_hash_popup();
+            return;
+        };
+        let prefix = self
+            .composer
+            .editor
+            .text
+            .get(..parsed.start)
+            .unwrap_or_default();
+        if self
+            .composer
+            .hash
+            .dismissed
             .as_ref()
-            .map_or(0, MentionPopup::desired_rows)
+            .is_some_and(|(start, dismissed_prefix)| {
+                *start == parsed.start && dismissed_prefix == prefix
+            })
+        {
+            return;
+        }
+        self.composer.hash.dismissed = None;
+        let workspace = self.session.options.workspace.clone();
+        let catalog = self
+            .composer
+            .hash
+            .catalog
+            .get_or_insert_with(|| crate::tui::skills::load_catalog(&workspace, 1));
+        let matches = crate::tui::skills::filter_catalog(catalog, &parsed.query, 20);
+        self.composer.hash.selected = self
+            .composer
+            .hash
+            .selected
+            .min(matches.len().saturating_sub(1));
+        self.composer.hash.popup = Some(parsed);
+        self.dirty |=
+            crate::tui::dirty::DirtyFlags::LAYOUT | crate::tui::dirty::DirtyFlags::COMPLETION;
+    }
+
+    pub(in crate::tui) fn dismiss_hash_popup(&mut self) {
+        if let Some(q) = self.composer.hash.popup.take() {
+            let prefix = self
+                .composer
+                .editor
+                .text
+                .get(..q.start)
+                .unwrap_or_default()
+                .to_owned();
+            self.composer.hash.dismissed = Some((q.start, prefix));
+            self.composer.hash.selected = 0;
+            self.dirty |=
+                crate::tui::dirty::DirtyFlags::LAYOUT | crate::tui::dirty::DirtyFlags::COMPLETION;
+        }
+    }
+
+    pub(in crate::tui) fn move_hash_selection(&mut self, up: bool) {
+        let Some(q) = self.composer.hash.popup.as_ref() else {
+            return;
+        };
+        let len = self.composer.hash.catalog.as_ref().map_or(0, |c| {
+            crate::tui::skills::filter_catalog(c, &q.query, 20).len()
+        });
+        if len == 0 {
+            self.composer.hash.selected = 0;
+            return;
+        }
+        if up {
+            self.composer.hash.selected = self.composer.hash.selected.saturating_sub(1);
+        } else {
+            self.composer.hash.selected = (self.composer.hash.selected + 1).min(len - 1);
+        }
+        self.dirty |= crate::tui::dirty::DirtyFlags::COMPLETION;
+    }
+
+    pub(in crate::tui) fn select_hash_entry(&mut self) -> bool {
+        let Some(q) = self.composer.hash.popup.clone() else {
+            return false;
+        };
+        let workspace = self.session.options.workspace.clone();
+        let catalog = self
+            .composer
+            .hash
+            .catalog
+            .get_or_insert_with(|| crate::tui::skills::load_catalog(&workspace, 1));
+        let matches = crate::tui::skills::filter_catalog(catalog, &q.query, 20);
+        let Some(entry) = matches.get(self.composer.hash.selected) else {
+            return false;
+        };
+        let replace_end = if self
+            .composer
+            .editor
+            .text
+            .get(q.end..)
+            .is_some_and(|s| s.starts_with(']'))
+        {
+            q.end + 1
+        } else {
+            q.end
+        };
+        let trailing_space = !self
+            .composer
+            .editor
+            .text
+            .get(replace_end..)
+            .is_some_and(|s| s.starts_with([' ', '\t']));
+        let insertion = if trailing_space {
+            format!("#[{}] ", entry.name)
+        } else {
+            format!("#[{}]", entry.name)
+        };
+        self.composer
+            .editor
+            .replace(q.start..replace_end, &insertion);
+        self.composer.clear_hash_popup();
+        self.dirty |= crate::tui::dirty::DirtyFlags::LAYOUT
+            | crate::tui::dirty::DirtyFlags::COMPOSER
+            | crate::tui::dirty::DirtyFlags::COMPLETION;
+        true
+    }
+
+    pub(in crate::tui) fn create_snippet_from_hash_popup(&mut self) {
+        let query = self
+            .composer
+            .hash
+            .popup
+            .as_ref()
+            .map(|q| q.query.trim().to_owned())
+            .filter(|q| !q.is_empty())
+            .unwrap_or_else(|| "snippet".to_owned());
+        let workspace = self.session.options.workspace.clone();
+        let overlay =
+            crate::tui::snippet_editor::SnippetEditorOverlay::new_snippet(workspace, &query);
+        self.overlay = Some(crate::tui::ui::overlay::Overlay::SnippetEditor(Box::new(
+            overlay,
+        )));
+        self.dirty |= crate::tui::dirty::DirtyFlags::OVERLAY | crate::tui::dirty::DirtyFlags::HINT;
+    }
+
+    pub(in crate::tui) fn edit_selected_hash_entry(&mut self) {
+        let Some(q) = self.composer.hash.popup.clone() else {
+            return;
+        };
+        let workspace = self.session.options.workspace.clone();
+        let entry = self.composer.hash.catalog.as_ref().and_then(|c| {
+            let matches = crate::tui::skills::filter_catalog(c, &q.query, 20);
+            matches.get(self.composer.hash.selected).copied().cloned()
+        });
+        let Some(entry) = entry else {
+            self.log_error("No snippet/skill selected.");
+            return;
+        };
+        if entry.kind == crate::tui::skills::EntryKind::Skill {
+            self.log(&format!(
+                "Skill '{}' is read-only; override via workspace SKILL.md ({}).",
+                entry.name,
+                entry.path.display()
+            ));
+            return;
+        }
+        let overlay =
+            crate::tui::snippet_editor::SnippetEditorOverlay::edit_snippet(workspace, &entry);
+        self.composer.hash.pending_delete = None;
+        self.overlay = Some(crate::tui::ui::overlay::Overlay::SnippetEditor(Box::new(
+            overlay,
+        )));
+        self.dirty |= crate::tui::dirty::DirtyFlags::OVERLAY | crate::tui::dirty::DirtyFlags::HINT;
+    }
+
+    pub(in crate::tui) fn delete_selected_hash_entry(&mut self) {
+        let Some(q) = self.composer.hash.popup.clone() else {
+            return;
+        };
+        let workspace = self.session.options.workspace.clone();
+        let next_gen = self
+            .composer
+            .hash
+            .catalog
+            .as_ref()
+            .map_or(1, |c| c.generation.saturating_add(1));
+        let entry = self.composer.hash.catalog.as_ref().and_then(|c| {
+            let matches = crate::tui::skills::filter_catalog(c, &q.query, 20);
+            matches.get(self.composer.hash.selected).copied().cloned()
+        });
+        let Some(entry) = entry else {
+            self.log_error("No snippet/skill selected.");
+            return;
+        };
+        if entry.kind == crate::tui::skills::EntryKind::Skill {
+            self.log(&format!(
+                "Skill '{}' is read-only; cannot delete via # popup.",
+                entry.name
+            ));
+            return;
+        }
+        let target_key = (entry.source, entry.name.clone());
+        if self.composer.hash.pending_delete.as_ref() != Some(&target_key) {
+            self.composer.hash.pending_delete = Some(target_key);
+            self.log(&format!(
+                "Press Ctrl+D again to delete snippet #[{}] ({}).",
+                entry.name,
+                entry.source.label()
+            ));
+            self.dirty |= crate::tui::dirty::DirtyFlags::COMPLETION;
+            return;
+        }
+        self.composer.hash.pending_delete = None;
+        match crate::tui::skills::delete_snippet(&workspace, entry.source, &entry.name) {
+            Ok(path) => {
+                self.composer.hash.catalog =
+                    Some(crate::tui::skills::load_catalog(&workspace, next_gen));
+                self.log(&format!("Deleted snippet: {}", path.display()));
+                self.refresh_hash_popup();
+            }
+            Err(e) => self.log_error(&e),
+        }
     }
 
     pub(in crate::tui) fn refresh_mention(&mut self, sink: &mut dyn EffectSink) {
@@ -291,31 +525,42 @@ impl State {
         else {
             return false;
         };
-        if !comp_rect.contains(mouse.column, mouse.row) || self.composer.mention.is_none() {
+        if !comp_rect.contains(mouse.column, mouse.row)
+            || (self.composer.mention.is_none() && !self.hash_popup_active())
+        {
             return false;
         }
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
             self.clear_selection();
             self.frame.last_click = None;
             self.frame.clipboard_notice = None;
-            if let Some(crate::tui::hit_map::HitAction::MentionItem(idx)) =
-                self.frame.hit_map().hit_click(mouse.column, mouse.row)
-            {
-                let picked = self.composer.mention.as_ref().and_then(|m| {
-                    m.matches
-                        .get(idx)
-                        .cloned()
-                        .map(|matched| (m.start, m.end, idx, matched))
-                });
-                if let Some((start, end, idx, matched)) = picked {
-                    if let Some(m) = self.composer.mention.as_mut() {
-                        m.selected = idx;
+            match self.frame.hit_map().hit_click(mouse.column, mouse.row) {
+                Some(crate::tui::hit_map::HitAction::MentionItem(idx)) => {
+                    let picked = self.composer.mention.as_ref().and_then(|m| {
+                        m.matches
+                            .get(idx)
+                            .cloned()
+                            .map(|matched| (m.start, m.end, idx, matched))
+                    });
+                    if let Some((start, end, idx, matched)) = picked {
+                        if let Some(m) = self.composer.mention.as_mut() {
+                            m.selected = idx;
+                        }
+                        self.apply_mention_match(start, end, &matched, sink);
+                        self.dirty |= crate::tui::dirty::DirtyFlags::LAYOUT
+                            | crate::tui::dirty::DirtyFlags::COMPOSER
+                            | crate::tui::dirty::DirtyFlags::COMPLETION;
                     }
-                    self.apply_mention_match(start, end, &matched, sink);
-                    self.dirty |= crate::tui::dirty::DirtyFlags::LAYOUT
-                        | crate::tui::dirty::DirtyFlags::COMPOSER
-                        | crate::tui::dirty::DirtyFlags::COMPLETION;
                 }
+                Some(crate::tui::hit_map::HitAction::HashItem(idx)) if self.hash_popup_active() => {
+                    self.composer.hash.selected = idx;
+                    if self.select_hash_entry() {
+                        self.dirty |= crate::tui::dirty::DirtyFlags::LAYOUT
+                            | crate::tui::dirty::DirtyFlags::COMPOSER
+                            | crate::tui::dirty::DirtyFlags::COMPLETION;
+                    }
+                }
+                _ => {}
             }
         }
         true
