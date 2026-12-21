@@ -12,6 +12,17 @@ const MAX_SKILL_ENTRIES: usize = 512;
 const MAX_EXPAND_DEPTH: usize = 4;
 const MAX_EXPANDED_BYTES: usize = 64 * 1024;
 
+const DEFAULT_SNIPPETS: &[(&str, &str)] = &[
+    (
+        "review-staged.md",
+        include_str!("default_snippets/review-staged.md"),
+    ),
+    (
+        "review-diff.md",
+        include_str!("default_snippets/review-diff.md"),
+    ),
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EntryKind {
     Snippet,
@@ -503,6 +514,20 @@ pub(crate) fn delete_snippet(
     }
     fs::remove_file(&target).map_err(|e| format!("Failed to delete snippet file: {e}"))?;
     Ok(target)
+}
+
+pub(crate) fn seed_default_snippets(snippets_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    fs::create_dir_all(snippets_dir).map_err(|e| format!("Failed to create snippets dir: {e}"))?;
+    let mut created = Vec::new();
+    for (filename, content) in DEFAULT_SNIPPETS {
+        let target = snippets_dir.join(filename);
+        if fs::symlink_metadata(&target).is_ok() {
+            continue;
+        }
+        atomic_write(snippets_dir, &target, content.as_bytes())?;
+        created.push(target);
+    }
+    Ok(created)
 }
 
 pub(crate) fn atomic_write(dir: &Path, target: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -1015,5 +1040,47 @@ mod tests {
         );
         let src_start = src.find("@file.rs").unwrap();
         assert_eq!(mapped, vec![src_start..src_start + "@file.rs".len()]);
+    }
+
+    #[test]
+    fn seeds_bundled_default_snippets_without_overwriting_existing_files() {
+        let snippets_dir = tempfile::tempdir().unwrap();
+
+        // Existing user snippet with the same filename is preserved.
+        let staged_path = snippets_dir.path().join("review-staged.md");
+        let custom = "---\nname: review-staged\n---\ncustom body\n";
+        fs::write(&staged_path, custom).unwrap();
+
+        let created = seed_default_snippets(snippets_dir.path()).unwrap();
+        assert_eq!(created, vec![snippets_dir.path().join("review-diff.md")]);
+        assert_eq!(fs::read_to_string(&staged_path).unwrap(), custom);
+
+        // On a fresh directory, both bundled snippets are created and parse cleanly.
+        let fresh_snippets_dir = tempfile::tempdir().unwrap();
+        let seeded = seed_default_snippets(fresh_snippets_dir.path()).unwrap();
+        assert_eq!(seeded.len(), 2);
+
+        for (filename, expected_name, expected_mention) in [
+            ("review-staged.md", "review-staged", "@[git:staged+]"),
+            ("review-diff.md", "review-diff", "@[git:diff+]"),
+        ] {
+            let entry = read_snippet_file(
+                &fresh_snippets_dir.path().join(filename),
+                EntrySource::Global,
+                fresh_snippets_dir.path(),
+            )
+            .expect("bundled snippet should parse");
+            assert_eq!(entry.name, expected_name);
+            assert_eq!(entry.tags, vec!["review", "git"]);
+            assert!(entry.body.starts_with(expected_mention));
+            assert!(entry.body.contains("cite file:line evidence by severity"));
+            assert!(entry.body.contains("[UNVERIFIED]"));
+        }
+
+        // Fails cleanly if target path cannot be used as a directory.
+        let fail_parent = tempfile::tempdir().unwrap();
+        let blocker_file = fail_parent.path().join("not-a-dir");
+        fs::write(&blocker_file, "x").unwrap();
+        assert!(seed_default_snippets(&blocker_file).is_err());
     }
 }

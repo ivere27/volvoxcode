@@ -1062,6 +1062,11 @@ pub fn run_with_client(mut options: PromptOptions, client: Client) -> Result<()>
     }
     let root = crate::cli::root();
     let prefs = Preferences::open(&root)?;
+    let first_run_warning = run_first_run_init(
+        &prefs,
+        &super::skills::global_volvoxcode_home().join("snippets"),
+    )
+    .err();
     // Resolve saved model IDs to display names before the immutable startup banner.
     state.daemon.catalog = if state.has_provider() {
         runtime
@@ -1105,6 +1110,9 @@ pub fn run_with_client(mut options: PromptOptions, client: Client) -> Result<()>
     }
     state.log_startup_banner();
     state.init_debug_session();
+    if let Some(err) = first_run_warning {
+        state.log_warning(&format!("Could not complete first-run setup: {err}"));
+    }
     if auto_created {
         state.log(&format!(
             "Created account '{}' for {} — opening Chrome sign-in…",
@@ -1340,5 +1348,57 @@ pub(super) fn exit_conversation_message(id: &str, state: &State) -> String {
         )
     } else {
         format!("Session saved. Continue with: vxc --resume {id}")
+    }
+}
+
+fn run_first_run_init(
+    prefs: &Preferences,
+    snippets_dir: &std::path::Path,
+) -> std::result::Result<(), String> {
+    if prefs
+        .first_run_done()
+        .map_err(|e| format!("Failed to read first-run flag: {e}"))?
+    {
+        return Ok(());
+    }
+    super::skills::seed_default_snippets(snippets_dir)?;
+    prefs
+        .set_first_run_done(true)
+        .map_err(|e| format!("Failed to persist first-run flag: {e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod first_run_tests {
+    use super::*;
+
+    #[test]
+    fn first_run_init_seeds_once_and_retries_after_failure() {
+        let prefs_dir = tempfile::tempdir().unwrap();
+        let snippets_dir = tempfile::tempdir().unwrap();
+        let prefs = Preferences::open(prefs_dir.path()).unwrap();
+
+        assert!(!prefs.first_run_done().unwrap());
+        run_first_run_init(&prefs, snippets_dir.path()).unwrap();
+        assert!(prefs.first_run_done().unwrap());
+
+        let staged = snippets_dir.path().join("review-staged.md");
+        let diff = snippets_dir.path().join("review-diff.md");
+        assert!(staged.exists());
+        assert!(diff.exists());
+
+        // Deleting a default snippet must not trigger re-seeding on later runs.
+        std::fs::remove_file(&diff).unwrap();
+        run_first_run_init(&prefs, snippets_dir.path()).unwrap();
+        assert!(!diff.exists());
+
+        // Failure leaves `first_run_done` false so setup retries next launch.
+        let fail_prefs_dir = tempfile::tempdir().unwrap();
+        let fail_parent = tempfile::tempdir().unwrap();
+        let blocker = fail_parent.path().join("not-a-dir");
+        std::fs::write(&blocker, "x").unwrap();
+        let fail_prefs = Preferences::open(fail_prefs_dir.path()).unwrap();
+        assert!(run_first_run_init(&fail_prefs, &blocker).is_err());
+        assert!(!fail_prefs.first_run_done().unwrap());
     }
 }

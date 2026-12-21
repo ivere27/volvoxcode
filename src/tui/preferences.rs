@@ -57,6 +57,8 @@ struct PreferencesData {
     recent_mentions: BTreeMap<String, Vec<RecentMention>>,
     #[serde(default)]
     recent_hash_entries: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    first_run_done: bool,
 }
 
 pub struct Preferences {
@@ -169,6 +171,14 @@ impl Preferences {
             push_recent_hash_entry(items, name);
             items.clone()
         })
+    }
+
+    pub(super) fn first_run_done(&self) -> Result<bool> {
+        Ok(self.load()?.first_run_done)
+    }
+
+    pub(super) fn set_first_run_done(&self, done: bool) -> Result<()> {
+        self.update(|data| data.first_run_done = done)
     }
 
     pub(super) fn history(&self, account: &str, workspace: &Path) -> Result<Vec<Draft>> {
@@ -423,6 +433,13 @@ mod tests {
             vec!["alpha".to_owned(), "beta".to_owned()]
         );
         assert!(a.recent_hash_entries(Path::new("/two")).unwrap().is_empty());
+        assert!(!a.first_run_done().unwrap());
+        a.set_first_run_done(true).unwrap();
+        assert!(b.first_run_done().unwrap());
+        assert!(Preferences::open(dir.path())
+            .unwrap()
+            .first_run_done()
+            .unwrap());
         assert!(
             !dir.path().join("state.sqlite3").exists(),
             "TUI preferences must not open or create daemon state.sqlite3"
