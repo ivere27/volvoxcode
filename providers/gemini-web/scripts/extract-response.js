@@ -29,7 +29,7 @@
     editor: [
       '[data-test-id="prompt-input"][contenteditable="true"]',
       '[data-lexical-editor="true"][contenteditable="true"]',
-    ].join(', '),
+    ],
     modeButton: '[data-test-id="bard-mode-menu-button"]',
     media: [
       '[data-testid="image-media-container"] img',
@@ -68,6 +68,16 @@
   // 2. Shared pure DOM helpers
   // ---------------------------------------------------------------------------
   const joinSelectors = (...parts) => parts.filter(Boolean).join(', ');
+  const queryFirst = (root, selectors) => {
+    if (!root) return null;
+    const candidates = [...root.querySelectorAll(selectors.join(', '))];
+    if (candidates.length <= 1) return candidates[0] || null;
+    for (const selector of selectors) {
+      const match = candidates.find(el => el.matches(selector));
+      if (match) return match;
+    }
+    return candidates[0] || null;
+  };
 
   const isVisible = el => {
     if (!el || !el.isConnected || el.getClientRects().length === 0) return false;
@@ -535,7 +545,12 @@
       messageBody: 'message-content, .markdown',
       codeBlock: 'code-block, [data-testid="code-block"]',
       codeLanguage: '.code-block-decoration span, [data-suppress-highlight-to-ask] span',
-      codeContent: 'pre code[data-test-id="code-content"], pre code[data-testid="code-content"], pre code, code',
+      codeContent: [
+        'pre code[data-test-id="code-content"]',
+        'pre code[data-testid="code-content"]',
+        'pre code',
+        'code',
+      ],
       thoughts: [
         '[data-testid*="thought"]',
         'thinking-overlay',
@@ -561,7 +576,7 @@
       editor: [
         'rich-textarea [contenteditable="true"]',
         'div.ql-editor[contenteditable="true"]',
-      ].join(', '),
+      ],
       modePill: '[data-test-id="logo-pill-label-container"]',
       sources: 'sources-carousel-inline a[href], source-inline-chip a[href], source-footnote a[href], .sources-list a[href]',
       media: [
@@ -739,7 +754,7 @@
       }
       const regionLang = el.querySelector('[role="region"][aria-label]')?.getAttribute('aria-label') || '';
       const lang = (labelLang || regionLang).trim().toLowerCase();
-      const codeEl = el.querySelector(selectors.codeContent);
+      const codeEl = queryFirst(el, selectors.codeContent);
       const code = codeEl ? (codeEl.textContent || '').replace(/\n+$/, '') : '';
       return '\n```' + lang + '\n' + code + '\n```\n\n';
     }
@@ -961,7 +976,7 @@
     thoughts: joinSelectors(ISLAND_SELECTORS.thoughts, LEGACY.selectors.thoughts),
     thoughtsHeader: joinSelectors(ISLAND_SELECTORS.thoughtsHeader, LEGACY.selectors.thoughtsHeader),
     busyIndicator: joinSelectors(ISLAND_SELECTORS.busyIndicator, LEGACY.selectors.busyIndicator),
-    editor: joinSelectors(ISLAND_SELECTORS.editor, LEGACY.selectors.editor),
+    editor: [...ISLAND_SELECTORS.editor, ...LEGACY.selectors.editor],
   };
 
   const responses = [...document.querySelectorAll(SELECTORS.responses)];
@@ -989,9 +1004,15 @@
   const thoughtsEl =
     thoughtCandidates.find(el => thoughtTextOf(el).length > 0) || thoughtCandidates[0] || null;
 
+  const messageBodySelector = isLegacyTurn
+    ? LEGACY.selectors.messageBody
+    : ISLAND_SELECTORS.messageBody;
   const messageBody = last
-    ? ([...last.querySelectorAll(SELECTORS.messageBody)]
-        .find(el => !el.closest(SELECTORS.thoughts)) || null)
+    ? ([...last.querySelectorAll(messageBodySelector)]
+        .find(el => !el.closest(SELECTORS.thoughts)) ||
+       [...last.querySelectorAll(SELECTORS.messageBody)]
+        .find(el => !el.closest(SELECTORS.thoughts)) ||
+       null)
     : null;
 
   const turnStatus = last ? (last.getAttribute('data-turn-status') || '') : '';
@@ -1087,7 +1108,7 @@
     thinkingText = thinkingText.slice(thinkingText.length - 120);
   }
 
-  const edEl = document.querySelector(SELECTORS.editor);
+  const edEl = queryFirst(document, SELECTORS.editor);
   const editorTextLen = edEl ? (edEl.innerText || '').trim().length : 0;
   const userCount = document.querySelectorAll(SELECTORS.userQueries).length;
   const composerForm = edEl?.closest('form') || null;
