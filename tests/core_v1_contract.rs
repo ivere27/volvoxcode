@@ -3369,6 +3369,37 @@ async fn live_permission_gateway_remote_guard_pending_reeval_and_mcp_persistence
     ));
 }
 
+struct CancelOnDrop(volvoxcode::agent::CancelToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+async fn wait_for_session_updated_auto_approved(
+    rx: &mut tokio::sync::mpsc::Receiver<volvoxcode::domain::Result<pb::SessionEvent>>,
+    pack: &str,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(Ok(ev))) => {
+                if let Some(pb::session_event::Payload::SessionUpdated(s)) = ev.payload {
+                    if s.policy_override
+                        .as_ref()
+                        .map(volvoxcode::agent::sandbox::ExecutionPolicy::from_proto)
+                        .is_some_and(|p| p.is_pack_auto_approved(pack))
+                    {
+                        return true;
+                    }
+                }
+            }
+            Ok(Some(Err(_))) | Ok(None) | Err(_) => return false,
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pending_approvals_auto_resolve_on_live_relaxation_and_tightening() {
     use std::time::Duration;
@@ -3393,6 +3424,7 @@ async fn pending_approvals_auto_resolve_on_live_relaxation_and_tightening() {
         }))
     });
     let core = VolvoxCore::new(store.clone(), factory);
+    let _gate_guard = CancelOnDrop(gate.clone());
 
     let ws = core
         .create_workspace(
@@ -3606,6 +3638,7 @@ async fn live_permission_regressions_all_deny_no_grant_mixed_unsandboxed_waiter_
         }))
     });
     let core = VolvoxCore::new(store.clone(), factory);
+    let _gate_guard = CancelOnDrop(gate.clone());
 
     let ws = core
         .create_workspace(
@@ -3900,18 +3933,8 @@ async fn live_permission_regressions_all_deny_no_grant_mixed_unsandboxed_waiter_
         Some("system:policy")
     );
 
-    let mut saw_session_updated = false;
-    while let Ok(Ok(ev)) = bus_rx.try_recv() {
-        if let Some(pb::session_event::Payload::SessionUpdated(s)) = ev.payload {
-            if s.policy_override
-                .as_ref()
-                .map(ExecutionPolicy::from_proto)
-                .is_some_and(|p| p.is_pack_auto_approved(PACK_FS_EDIT))
-            {
-                saw_session_updated = true;
-            }
-        }
-    }
+    let saw_session_updated =
+        wait_for_session_updated_auto_approved(&mut bus_rx, PACK_FS_EDIT).await;
     assert!(
         saw_session_updated,
         "session_bus must broadcast SessionUpdated with updated policy"
@@ -4056,19 +4079,11 @@ async fn live_permission_regressions_all_deny_no_grant_mixed_unsandboxed_waiter_
         Some("system:policy")
     );
     // SessionUpdated broadcast delivered
-    let mut saw_ses2_updated = false;
-    while let Ok(Ok(ev)) = bus2_rx.try_recv() {
-        if let Some(pb::session_event::Payload::SessionUpdated(s)) = ev.payload {
-            if s.policy_override
-                .as_ref()
-                .map(ExecutionPolicy::from_proto)
-                .is_some_and(|p| p.is_pack_auto_approved(PACK_FS_EDIT))
-            {
-                saw_ses2_updated = true;
-            }
-        }
-    }
-    assert!(saw_ses2_updated);
+    let saw_ses2_updated = wait_for_session_updated_auto_approved(&mut bus2_rx, PACK_FS_EDIT).await;
+    assert!(
+        saw_ses2_updated,
+        "session_bus must broadcast SessionUpdated after AllowWorkspace"
+    );
 
     gate.cancel();
 }
