@@ -978,7 +978,8 @@ mod tests {
         let pasted = "#[a] @[pasted]";
         let text = format!("Run #[a] {pasted}");
         let start = text.rfind(pasted).unwrap();
-        let res = preprocess_prompt(&text, &catalog, &[start..start + pasted.len()]);
+        let pasted_range = start..start + pasted.len();
+        let res = preprocess_prompt(&text, &catalog, std::slice::from_ref(&pasted_range));
         assert_eq!(res.text, "Run hello world #[a] #[sec] #[a] @[pasted]");
         assert_eq!(res.literal_ranges.len(), 1);
         assert_eq!(&res.text[res.literal_ranges[0].clone()], pasted);

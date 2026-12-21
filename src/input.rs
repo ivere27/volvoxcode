@@ -2989,8 +2989,10 @@ fn other() -> i32 {
         let pasted = "@@literal @@[real.txt] tail";
         let text = format!("@@[real.txt] @real.txt {pasted}");
         let start = text.rfind(pasted).unwrap();
+        let pasted_range = start..start + pasted.len();
         let prepared =
-            prepare_with_literals(&text, dir.path(), &[], &[start..start + pasted.len()]).unwrap();
+            prepare_with_literals(&text, dir.path(), &[], std::slice::from_ref(&pasted_range))
+                .unwrap();
         assert_eq!(
             prepared.display_text,
             "@[real.txt] @[real.txt] @@literal @[real.txt] tail"
