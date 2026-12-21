@@ -66,6 +66,65 @@ fn verify_target_identity(
     crate::account::verify_single_identity(store, account, probe["identity"].as_str())
 }
 
+const DIAG_KEYS: &[&str] = &[
+    "variant",
+    "phase",
+    "innerWidth",
+    "rowTag",
+    "triggerTag",
+    "triggerConnected",
+    "ariaControls",
+    "visibleMenusCount",
+    "visibleDialogsCount",
+    "rowCount",
+    "visibleRowCount",
+    "matchingRowCount",
+    "hasMobileRow",
+    "controlledFound",
+    "controlledVisible",
+    "dialogTag",
+    "deleteCandidateCount",
+    "confirmCandidateCount",
+    "triggerRetries",
+];
+
+fn safe_diag_token(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+        .then_some(trimmed)
+}
+
+fn format_diagnostics(diag: Option<&serde_json::Value>) -> String {
+    let Some(obj) = diag.and_then(serde_json::Value::as_object) else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for key in DIAG_KEYS {
+        let Some(value) = obj.get(*key) else {
+            continue;
+        };
+        let rendered = match value {
+            serde_json::Value::String(s) => safe_diag_token(s).map(str::to_owned),
+            serde_json::Value::Bool(b) => Some(b.to_string()),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        };
+        if let Some(rendered) = rendered {
+            parts.push(format!("{key}={rendered}"));
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" [diag: {}]", parts.join(" "))
+    }
+}
+
 fn verify_absence(url: &crate::url_lite::Url, remaining: &[String]) -> Result<()> {
     let conversation = url.path_segments().and_then(|mut s| s.next_back());
     if remaining.iter().any(|raw| {
@@ -279,6 +338,7 @@ fn delete_web_conversation_in_target(
     let script = crate::adapter::script("delete-conversation.js").map_err(ServiceError::storage)?;
     let expression = format!("({script})({})", json!({"url":url.as_str()}));
     let mut step = "conversation page".to_owned();
+    let mut last_diag: Option<serde_json::Value> = None;
     while Instant::now() < deadline {
         cancel
             .check()
@@ -296,6 +356,9 @@ fn delete_web_conversation_in_target(
             ));
         }
         let value = &result["result"]["value"];
+        if value.get("diag").is_some_and(serde_json::Value::is_object) {
+            last_diag = Some(value["diag"].clone());
+        }
         match value["state"].as_str() {
             Some("deleted") | Some("missing_on_page") => {
                 // The web UI can optimistically hide a row even if its request
@@ -335,13 +398,11 @@ fn delete_web_conversation_in_target(
                 ));
             }
             Some("error") => {
-                return Err(ServiceError::backend(
-                    value["error"]
-                        .as_str()
-                        .unwrap_or("web cleanup could not identify the expected controls")
-                        .into(),
-                    false,
-                ))
+                let message = value["error"]
+                    .as_str()
+                    .unwrap_or("web cleanup could not identify the expected controls");
+                let suffix = format_diagnostics(value.get("diag").or(last_diag.as_ref()));
+                return Err(ServiceError::backend(format!("{message}{suffix}"), false));
             }
             _ => {
                 if let Some(next) = value["step"].as_str() {
@@ -351,7 +412,12 @@ fn delete_web_conversation_in_target(
         }
         cancel.sleep_or_cancelled(Duration::from_millis(super::jitter_u64(130, 210)));
     }
-    Err(ServiceError::new(ErrorCode::DeadlineExceeded,"web_cleanup",format!("web deletion was not confirmed while waiting for {step}; inspect the chat before retrying")))
+    let suffix = format_diagnostics(last_diag.as_ref());
+    Err(ServiceError::new(
+        ErrorCode::DeadlineExceeded,
+        "web_cleanup",
+        format!("web deletion was not confirmed while waiting for {step}{suffix}; inspect the chat before retrying"),
+    ))
 }
 
 #[cfg(test)]
@@ -443,6 +509,46 @@ mod tests {
         assert!(verify_absence(&url, &["https://gemini.google.com/app/other".into()]).is_ok());
         assert!(verify_absence(&url, &[]).is_ok());
     }
+    #[test]
+    fn format_diagnostics_keeps_only_safe_structural_metadata() {
+        let diag = json!({
+            "variant": "angular-lm",
+            "phase": "menu",
+            "innerWidth": 1280,
+            "rowTag": "gem-nav-list-item",
+            "triggerTag": "button",
+            "triggerConnected": false,
+            "ariaControls": "mat-menu-panel-7",
+            "visibleMenusCount": 1,
+            "hasMobileRow": true,
+            "controlledFound": true,
+            "controlledVisible": false,
+            "triggerRetries": 2,
+            "title": "Secret chat title",
+            "body": "Sensitive message content",
+            "url": "https://gemini.google.com/app/secret",
+            "dialogTag": "bad value with spaces"
+        });
+        let rendered = format_diagnostics(Some(&diag));
+        assert!(rendered.contains("variant=angular-lm"));
+        assert!(rendered.contains("phase=menu"));
+        assert!(rendered.contains("innerWidth=1280"));
+        assert!(rendered.contains("rowTag=gem-nav-list-item"));
+        assert!(rendered.contains("triggerTag=button"));
+        assert!(rendered.contains("triggerConnected=false"));
+        assert!(rendered.contains("ariaControls=mat-menu-panel-7"));
+        assert!(rendered.contains("visibleMenusCount=1"));
+        assert!(rendered.contains("hasMobileRow=true"));
+        assert!(rendered.contains("controlledFound=true"));
+        assert!(rendered.contains("controlledVisible=false"));
+        assert!(rendered.contains("triggerRetries=2"));
+        assert!(!rendered.contains("Secret"));
+        assert!(!rendered.contains("Sensitive"));
+        assert!(!rendered.contains("gemini.google.com"));
+        assert!(!rendered.contains("dialogTag="));
+        assert_eq!(format_diagnostics(None), "");
+    }
+
     #[test]
     fn deletion_url_requires_exact_gemini_chat_and_never_accepts_other_origins() {
         for (url, valid) in [

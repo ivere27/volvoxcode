@@ -299,18 +299,26 @@ fn cdp_meta_path_in(home: &Path, port: u16) -> PathBuf {
     home.join(format!("cdp-port-{port}.json"))
 }
 
-fn cdp_meta_path(port: u16) -> PathBuf {
-    cdp_meta_path_in(&volvoxcode_home(), port)
-}
-
-pub fn save_running_meta(meta: &RunningCdpMeta) {
-    let path = cdp_meta_path(meta.port);
+fn save_running_meta_in(home: &Path, meta: &RunningCdpMeta) {
+    let path = cdp_meta_path_in(home, meta.port);
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if let Ok(body) = serde_json::to_string_pretty(meta) {
-        let _ = fs::write(&path, body);
+    let Ok(body) = serde_json::to_string_pretty(meta) else {
+        return;
+    };
+    let tmp = home.join(format!(
+        ".cdp-port-{}.{}.tmp",
+        meta.port,
+        uuid::Uuid::new_v4().simple()
+    ));
+    if fs::write(&tmp, body).is_err() || fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&tmp);
     }
+}
+
+pub fn save_running_meta(meta: &RunningCdpMeta) {
+    save_running_meta_in(&volvoxcode_home(), meta);
 }
 
 fn remove_running_meta_in(home: &Path, port: u16) {
@@ -557,6 +565,23 @@ fn merge_cached_window_state(
     live
 }
 
+fn same_cached_profile(a: &RunningCdpMeta, b: &RunningCdpMeta) -> bool {
+    same_dir(Path::new(&a.user_data_dir), Path::new(&b.user_data_dir))
+        && a.profile_dir.eq_ignore_ascii_case(&b.profile_dir)
+}
+
+fn sync_stale_cached_meta(home: &Path, cached: Option<&RunningCdpMeta>, merged: &RunningCdpMeta) {
+    let Some(cached) = cached else {
+        return;
+    };
+    if same_cached_profile(cached, merged)
+        && merged.pid != 0
+        && (cached.pid != merged.pid || cached.headless != merged.headless)
+    {
+        save_running_meta_in(home, merged);
+    }
+}
+
 fn inspect_running_cdp_alive_in(home: &Path, port: u16) -> Option<RunningCdpMeta> {
     let cached: Option<RunningCdpMeta> = fs::read_to_string(cdp_meta_path_in(home, port))
         .ok()
@@ -567,15 +592,21 @@ fn inspect_running_cdp_alive_in(home: &Path, port: u16) -> Option<RunningCdpMeta
             .as_ref()
             .and_then(|m| linux_pid_matches_cdp_port(port, m.pid))
         {
-            return Some(merge_cached_window_state(meta, cached.as_ref()));
+            let merged = merge_cached_window_state(meta, cached.as_ref());
+            sync_stale_cached_meta(home, cached.as_ref(), &merged);
+            return Some(merged);
         }
         if let Some(meta) = inspect_linux_proc_cdp(port) {
-            return Some(merge_cached_window_state(meta, cached.as_ref()));
+            let merged = merge_cached_window_state(meta, cached.as_ref());
+            sync_stale_cached_meta(home, cached.as_ref(), &merged);
+            return Some(merged);
         }
     }
     #[cfg(any(target_os = "macos", windows))]
     if let Some(meta) = inspect_native_cdp(port) {
-        return Some(merge_cached_window_state(meta, cached.as_ref()));
+        let merged = merge_cached_window_state(meta, cached.as_ref());
+        sync_stale_cached_meta(home, cached.as_ref(), &merged);
+        return Some(merged);
     }
     cached
 }
@@ -1289,13 +1320,27 @@ pub fn focus_browser_tab(port: u16) -> Result<(), String> {
 /// scratchpad or X11 `windowunmap`/`wmctrl`) so the window disappears cleanly from the
 /// taskbar/workspace, and falls back to CDP `Browser.setWindowBounds("minimized" / "normal")`
 /// on environments without external window control (e.g. GNOME/KDE Wayland).
-fn update_running_viewer_state_in(home: &Path, port: u16, hidden: bool, viewer_pid: Option<u32>) {
+fn update_running_viewer_state_with_pid_in(
+    home: &Path,
+    port: u16,
+    hidden: bool,
+    viewer_pid: Option<u32>,
+    expected: Option<&RunningCdpMeta>,
+) {
     let path = cdp_meta_path_in(home, port);
     let meta = fs::read_to_string(&path)
         .ok()
         .and_then(|raw| serde_json::from_str::<RunningCdpMeta>(&raw).ok())
         .or_else(|| inspect_running_cdp_alive_in(home, port));
     if let Some(mut meta) = meta {
+        if let Some(expected_meta) = expected {
+            if !same_cached_profile(&meta, expected_meta) {
+                return;
+            }
+            if expected_meta.pid != 0 {
+                meta.pid = expected_meta.pid;
+            }
+        }
         if !meta.headless {
             meta.window_hidden = hidden;
             if meta.surface.xvfb_display.is_some()
@@ -1311,14 +1356,13 @@ fn update_running_viewer_state_in(home: &Path, port: u16, hidden: bool, viewer_p
                 "visible"
             }
             .to_string();
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if let Ok(body) = serde_json::to_string_pretty(&meta) {
-                let _ = fs::write(&path, body);
-            }
+            save_running_meta_in(home, &meta);
         }
     }
+}
+
+fn update_running_viewer_state_in(home: &Path, port: u16, hidden: bool, viewer_pid: Option<u32>) {
+    update_running_viewer_state_with_pid_in(home, port, hidden, viewer_pid, None);
 }
 
 fn update_running_window_hidden_in(home: &Path, port: u16, hidden: bool) {
@@ -1460,7 +1504,7 @@ pub fn set_browser_window_visible(port: u16, visible: bool) -> Result<(), String
             };
             let vpid = open_or_focus_hub_viewer(&home, &entry)?;
             let _ = focus_browser_tab(port);
-            update_running_viewer_state_in(&home, port, false, Some(vpid));
+            update_running_viewer_state_with_pid_in(&home, port, false, Some(vpid), Some(m));
             return Ok(());
         }
     }
@@ -1497,7 +1541,13 @@ pub fn set_browser_window_visible(port: u16, visible: bool) -> Result<(), String
                     height: m.surface.height.max(240),
                 };
                 if let Ok(vpid) = open_or_focus_hub_viewer(&home, &entry) {
-                    update_running_viewer_state_in(&home, port, false, Some(vpid));
+                    update_running_viewer_state_with_pid_in(
+                        &home,
+                        port,
+                        false,
+                        Some(vpid),
+                        Some(m),
+                    );
                     return Ok(());
                 }
             }
@@ -3480,5 +3530,81 @@ mod tests {
         assert!(hidden.window_hidden);
         assert_eq!(hidden.surface.viewer_pid, None);
         assert_eq!(hidden.mode, "hidden");
+    }
+
+    #[test]
+    fn stale_cached_pid_is_atomically_repaired_when_live_pid_is_synced() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = home.path().join("profiles/gemini");
+        fs::create_dir_all(&profile).unwrap();
+        let cached = RunningCdpMeta {
+            port: 9222,
+            user_data_dir: profile.to_string_lossy().into_owned(),
+            profile_dir: "Default".into(),
+            mode: "hidden".into(),
+            headless: false,
+            window_hidden: true,
+            xvfb: false,
+            pid: 31644,
+            surface: crate::browser_surface::BrowserSurfaceMeta {
+                account_label: Some("gemini".into()),
+                width: 1280,
+                height: 900,
+                ..Default::default()
+            },
+        };
+        save_running_meta_in(home.path(), &cached);
+
+        // Unrelated profile on the same port must never overwrite the cache.
+        let other = RunningCdpMeta {
+            user_data_dir: home
+                .path()
+                .join("profiles/other")
+                .to_string_lossy()
+                .into_owned(),
+            pid: 55555,
+            ..cached.clone()
+        };
+        sync_stale_cached_meta(home.path(), Some(&cached), &other);
+        assert_eq!(read_cached_meta_in(home.path(), 9222).unwrap().pid, 31644);
+
+        // Same profile with a new live PID repairs cdp-port-9222.json atomically.
+        let live = RunningCdpMeta {
+            pid: 44444,
+            ..cached.clone()
+        };
+        sync_stale_cached_meta(home.path(), Some(&cached), &live);
+        assert_eq!(read_cached_meta_in(home.path(), 9222).unwrap().pid, 44444);
+
+        // Viewer state update rejects unrelated profiles on the same port.
+        update_running_viewer_state_with_pid_in(home.path(), 9222, false, Some(9999), Some(&other));
+        let unchanged = read_cached_meta_in(home.path(), 9222).unwrap();
+        assert_eq!(unchanged.pid, 44444);
+        assert!(unchanged.window_hidden);
+        assert_eq!(unchanged.mode, "hidden");
+
+        // Viewer state update for the matching profile persists the live browser PID.
+        let restarted = RunningCdpMeta {
+            pid: 44999,
+            ..cached.clone()
+        };
+        update_running_viewer_state_with_pid_in(
+            home.path(),
+            9222,
+            false,
+            Some(8888),
+            Some(&restarted),
+        );
+        let updated = read_cached_meta_in(home.path(), 9222).unwrap();
+        assert_eq!(updated.pid, 44999);
+        assert!(!updated.window_hidden);
+        assert_eq!(updated.mode, "visible");
+
+        // No stray temp files remain after atomic rename.
+        let leftover_tmp = fs::read_dir(home.path())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!leftover_tmp);
     }
 }

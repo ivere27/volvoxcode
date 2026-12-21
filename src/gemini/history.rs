@@ -1,7 +1,7 @@
 //! Read-only enumeration of the sidebar's complete pagination chain.
 //! A stable DOM row count never proves completion. The observed UI request
 //! cursor must lead from the initial page to an explicit null response cursor.
-use super::url::{account_scope, is_gemini_origin, rpc_account_scope};
+use super::url::{account_scope, is_gemini_origin, is_valid_chat_id, rpc_account_scope};
 use crate::{
     agent::CancelToken,
     browser_host as browser,
@@ -195,7 +195,39 @@ impl Pagination {
     }
 }
 
-fn request_cursor(post: &str) -> std::result::Result<Option<String>, String> {
+enum MaZiqcRequest {
+    AllConversations(Option<String>),
+    SingleConversationLookup,
+}
+
+fn is_valid_conversation_id(raw: &str) -> bool {
+    raw.strip_prefix("c_").is_some_and(is_valid_chat_id)
+}
+
+fn is_all_conversations_flags(flags: &Value) -> bool {
+    // Observed All conversations request variants (legacy 10-element flags
+    // and rolled-out 14-element flags). Fail closed on any other filter shape.
+    *flags == json!([null, null, 1, null, null, null, null, null, null, 1])
+        || *flags
+            == json!([null, null, 1, null, null, null, null, null, null, 1, null, null, null, 1])
+}
+
+fn is_single_conversation_lookup(args: &Value) -> bool {
+    args.as_array().map(Vec::len) == Some(3)
+        && args[0].as_u64() == Some(1)
+        && args[1].is_null()
+        && args[2].as_array().is_some_and(|flags| {
+            flags.len() == 6
+                && flags[0].is_null()
+                && flags[1].is_null()
+                && flags[2] == json!(1)
+                && flags[3].is_null()
+                && flags[4].is_null()
+                && flags[5].as_str().is_some_and(is_valid_conversation_id)
+        })
+}
+
+fn classify_history_request(post: &str) -> std::result::Result<MaZiqcRequest, String> {
     let raw = form_urlencoded::parse(post.as_bytes())
         .find(|(k, _)| k == "f.req")
         .map(|(_, v)| v.into_owned())
@@ -218,19 +250,30 @@ fn request_cursor(post: &str) -> std::result::Result<Option<String>, String> {
             .ok_or("history request arguments changed")?,
     )
     .map_err(|_| "history request arguments changed")?;
-    // This is the observed All conversations request. Fail closed if a
-    // different filter or protocol is observed; collect pinned DOM entries too.
-    let flags = json!([null, null, 1, null, null, null, null, null, null, 1]);
+    if is_single_conversation_lookup(&args) {
+        return Ok(MaZiqcRequest::SingleConversationLookup);
+    }
+    // Fail closed if a different filter or protocol is observed; collect pinned DOM entries too.
     if args.as_array().map(Vec::len) != Some(3)
         || !args[0].as_u64().is_some_and(|n| n > 0 && n <= 1000)
-        || args[2] != flags
+        || !is_all_conversations_flags(&args[2])
     {
         return Err(
             "unsupported history filter or pagination request; cannot verify all conversations"
                 .into(),
         );
     }
-    cursor(&args[1])
+    Ok(MaZiqcRequest::AllConversations(cursor(&args[1])?))
+}
+
+fn request_cursor(post: &str) -> std::result::Result<Option<String>, String> {
+    match classify_history_request(post)? {
+        MaZiqcRequest::AllConversations(cursor) => Ok(cursor),
+        MaZiqcRequest::SingleConversationLookup => Err(
+            "unsupported history filter or pagination request; cannot verify all conversations"
+                .into(),
+        ),
+    }
 }
 
 /// Kept only in the maintenance page's memory. Replay just the observed
@@ -626,12 +669,7 @@ fn parse_page(body: &str, requested: Option<String>) -> std::result::Result<Page
         let id = row[0]
             .as_str()
             .and_then(|id| id.strip_prefix("c_"))
-            .filter(|id| {
-                !id.is_empty()
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            })
+            .filter(|id| is_valid_chat_id(id))
             .ok_or("history conversation identifier schema changed")?;
         ids.push(id.to_owned());
     }
@@ -807,7 +845,10 @@ fn list_web_conversations_once_in_target(
                     let post = request["postData"]
                         .as_str()
                         .ok_or_else(|| failure("history request metadata was not captured"))?;
-                    let requested = request_cursor(post).map_err(failure)?;
+                    let requested = match classify_history_request(post).map_err(failure)? {
+                        MaZiqcRequest::SingleConversationLookup => continue,
+                        MaZiqcRequest::AllConversations(cursor) => cursor,
+                    };
                     if requested.is_none() {
                         observed_request = Some(
                             HistoryRequest {
@@ -1243,16 +1284,53 @@ mod tests {
                 .finish()
         };
         let flags = json!([null, null, 1, null, null, null, null, null, null, 1]);
+        let flags_v2 =
+            json!([null, null, 1, null, null, null, null, null, null, 1, null, null, null, 1]);
         assert_eq!(
             request_cursor(&post(json!([28, null, flags]))).unwrap(),
+            None
+        );
+        assert_eq!(
+            request_cursor(&post(json!([28, null, flags_v2]))).unwrap(),
             None
         );
         assert_eq!(
             request_cursor(&post(json!([20, "next", flags]))).unwrap(),
             Some("next".into())
         );
+        assert_eq!(
+            request_cursor(&post(json!([20, "next-v2", flags_v2]))).unwrap(),
+            Some("next-v2".into())
+        );
+        let single_lookup = post(json!([1, null, [null, null, 1, null, null, "c_abc123def"]]));
+        assert!(matches!(
+            classify_history_request(&single_lookup).unwrap(),
+            MaZiqcRequest::SingleConversationLookup
+        ));
+        assert!(
+            request_cursor(&single_lookup).is_err(),
+            "single-conversation lookup must never be replayed as full history"
+        );
         assert!(request_cursor(&post(json!([20, "", flags]))).is_err());
         assert!(request_cursor(&post(json!([20, null, [1]]))).is_err());
+        assert!(classify_history_request(&post(json!([
+            28,
+            null,
+            [null, null, 1, null, null, null, null, null, null, 1, null, null, null, 2]
+        ])))
+        .is_err());
+        assert!(classify_history_request(&post(json!([
+            2,
+            null,
+            [null, null, 1, null, null, "c_abc123def"]
+        ])))
+        .is_err());
+        assert!(classify_history_request(&post(json!([
+            1,
+            null,
+            [null, null, 1, null, null, "not_a_chat_id"]
+        ])))
+        .is_err());
         assert!(request_cursor("at=unrelated").is_err());
     }
 

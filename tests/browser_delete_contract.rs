@@ -36,7 +36,7 @@ impl Page {
     fn fixture(&mut self, html: &str) {
         let tree = self.cdp.call("Page.getFrameTree", json!({})).unwrap();
         self.cdp.call("Page.setDocumentContent", json!({"frameId":tree["frameTree"]["frame"]["id"],"html":format!("<!doctype html><html><body>{html}</body></html>")})).unwrap();
-        self.eval("delete window.__volvoxcodeChatDeletion; delete window.__volvoxcodeChatLookup; window.fixtureLocation={href:'https://gemini.google.com/app/target'}; window.actions=[];");
+        self.eval("delete window.__volvoxcodeChatDeletion; delete window.__volvoxcodeChatLookup; delete window.__volvoxcodeChatRetry; window.fixtureLocation={href:'https://gemini.google.com/app/target'}; window.actions=[];");
     }
     fn step(&mut self) -> Value {
         self.delete_step("https://gemini.google.com/app/target")
@@ -575,5 +575,408 @@ fn claude_delete_ignores_coachmark_and_unrelated_popover_dialogs() {
     assert_eq!(
         page.provider_delete_step("claude-web", url)["state"],
         "deleted"
+    );
+}
+
+#[test]
+#[ignore = "requires local Chrome CDP; synthetic fixtures only"]
+fn gem_icon_button_wrapper_clicks_inner_menu_trigger_and_scopes_mat_menu_panel() {
+    let mut page = Page::new();
+    page.fixture(r#"
+      <div role="menu" aria-label="Upload options">
+        <button role="menuitem" onclick="actions.push('wrong-upload-menu')">Upload</button>
+      </div>
+      <div data-test-id="side-nav">
+        <gem-nav-list-item data-test-id="conversation" data-conversation-id="c_other">
+          <a href="/app/other">Other</a>
+          <gem-icon-button data-test-id="actions-menu-button" onclick="actions.push('other-host')">
+            <button class="mat-mdc-menu-trigger" style="pointer-events:none" onclick="actions.push('other-button')">more_vert</button>
+          </gem-icon-button>
+        </gem-nav-list-item>
+        <gem-nav-list-item data-test-id="conversation" data-conversation-id="c_target">
+          <a href="/app/target">Target</a>
+          <gem-icon-button data-test-id="actions-menu-button" onclick="if (event.target === this) actions.push('wrong-host-click')">
+            <button class="mat-mdc-menu-trigger" style="pointer-events:none" onclick="actions.push('target-menu'); this.setAttribute('aria-controls','mat-menu-panel-7'); this.setAttribute('aria-expanded','true'); document.getElementById('mat-menu-panel-7').hidden=false;">more_vert</button>
+          </gem-icon-button>
+        </gem-nav-list-item>
+      </div>
+      <div role="menu" id="mat-menu-panel-7" hidden>
+        <button data-test-id="delete-button" onclick="actions.push('target-delete'); this.parentElement.hidden=true; document.getElementById('confirm').hidden=false;">Delete</button>
+      </div>
+      <div role="dialog" id="confirm" hidden>
+        <button data-test-id="confirm-button" onclick="actions.push('target-confirm'); this.parentElement.hidden=true; document.querySelector('[data-conversation-id=c_target]').remove();">Delete</button>
+      </div>
+    "#);
+    page.eval("fixtureLocation.href='https://gemini.google.com/app'");
+    for _ in 0..4 {
+        assert_eq!(page.step()["state"], "waiting");
+    }
+    assert_eq!(
+        page.eval("actions"),
+        json!(["target-menu", "target-delete", "target-confirm"])
+    );
+    assert_eq!(
+        page.eval("!!document.querySelector('[data-conversation-id=c_other]')"),
+        true
+    );
+    page.eval("window.__volvoxcodeChatDeletion.absentSince=Date.now()-1600");
+    assert_eq!(page.step()["state"], "deleted");
+}
+
+#[test]
+#[ignore = "requires local Chrome CDP; synthetic fixtures only"]
+fn variant_matrix_deletes_only_exact_row_for_island_angular_lm_and_legacy() {
+    let cases = [
+        (
+            "island",
+            "div",
+            "button",
+            None,
+            1usize,
+            r#"
+              <div data-test-id="side-nav">
+                <div data-test-id="conversation" id="other">
+                  <a href="/app/other">Other chat secret</a>
+                  <button data-test-id="actions-menu-button" onclick="actions.push('other')">more_vert</button>
+                </div>
+                <div data-test-id="conversation" id="target">
+                  <a href="/app/target">Secret target title</a>
+                  <button data-test-id="actions-menu-button" onclick="actions.push('target-menu'); const m=document.getElementById('island-menu'); m.removeAttribute('data-closed'); m.setAttribute('data-open',''); m.style.opacity='1';">more_vert</button>
+                </div>
+              </div>
+              <div role="menu" id="stale-menu" data-closed="" style="opacity:0">
+                <div role="menuitem" data-test-id="delete-button" onclick="actions.push('wrong-stale')">Delete</div>
+              </div>
+              <div role="menu" id="island-menu" data-closed="" style="opacity:0">
+                <div role="menuitem" data-test-id="delete-button" onclick="actions.push('target-delete'); this.parentElement.setAttribute('data-closed',''); this.parentElement.style.opacity='0'; document.getElementById('confirm').hidden=false;">Delete</div>
+              </div>
+              <div role="dialog" id="confirm" hidden>
+                <button data-test-id="confirm-button" onclick="actions.push('target-confirm'); this.parentElement.hidden=true; document.getElementById('target').remove();">Delete</button>
+              </div>
+            "#,
+        ),
+        (
+            "angular-lm",
+            "gem-nav-list-item",
+            "button",
+            Some("mat-menu-panel-9"),
+            2usize,
+            r#"
+              <div role="menu" aria-label="Upload options">
+                <button role="menuitem" onclick="actions.push('wrong-upload')">Upload</button>
+              </div>
+              <div theme="lm" class="lm-enabled" data-test-id="side-nav">
+                <gem-nav-list-item data-test-id="conversation" data-conversation-id="c_other">
+                  <a href="/app/other">Other chat secret</a>
+                  <gem-icon-button data-test-id="actions-menu-button" onclick="actions.push('other')">
+                    <button class="mat-mdc-menu-trigger" style="pointer-events:none">more_vert</button>
+                  </gem-icon-button>
+                </gem-nav-list-item>
+                <gem-nav-list-item data-test-id="conversation" data-conversation-id="c_target">
+                  <a href="/app/target">Secret target title</a>
+                  <gem-icon-button data-test-id="actions-menu-button" onclick="if (event.target === this) actions.push('wrong-host')">
+                    <button class="mat-mdc-menu-trigger" style="pointer-events:none" onclick="actions.push('target-menu'); this.setAttribute('aria-controls','mat-menu-panel-9'); this.setAttribute('aria-expanded','true'); document.getElementById('mat-menu-panel-9').hidden=false;">more_vert</button>
+                  </gem-icon-button>
+                </gem-nav-list-item>
+              </div>
+              <div role="menu" id="mat-menu-panel-9" hidden>
+                <button data-test-id="delete-button" onclick="actions.push('target-delete'); this.parentElement.hidden=true; document.getElementById('confirm').hidden=false;">Delete</button>
+              </div>
+              <div role="dialog" id="confirm" hidden>
+                <button data-test-id="confirm-button" onclick="actions.push('target-confirm'); this.parentElement.hidden=true; document.querySelector('[data-conversation-id=c_target]').remove();">Delete</button>
+              </div>
+            "#,
+        ),
+        (
+            "angular-legacy",
+            "div",
+            "button",
+            Some("legacy-menu"),
+            1usize,
+            r#"
+              <conversations-list data-test-id="all-conversations">
+                <div data-test-id="conversation" id="other">
+                  <a href="/app/other">Other chat secret</a>
+                  <button data-test-id="actions-menu-button" onclick="actions.push('other')">...</button>
+                </div>
+                <div data-test-id="conversation" id="target">
+                  <a href="/app/target">Secret target title</a>
+                  <button data-test-id="actions-menu-button" aria-controls="legacy-menu" onclick="actions.push('target-menu'); document.getElementById('legacy-menu').hidden=false;">...</button>
+                </div>
+              </conversations-list>
+              <div role="menu" id="legacy-menu" hidden>
+                <button data-test-id="delete-button" onclick="actions.push('target-delete'); this.parentElement.hidden=true; document.getElementById('confirm').hidden=false;">Delete</button>
+              </div>
+              <div role="dialog" id="confirm" hidden>
+                <button class="confirm-button" onclick="actions.push('target-confirm'); this.parentElement.hidden=true; document.getElementById('target').remove();">Delete</button>
+              </div>
+            "#,
+        ),
+    ];
+
+    let mut page = Page::new();
+    for (variant, row_tag, trigger_tag, aria_controls, menus_on_open, html) in cases {
+        page.fixture(html);
+        page.eval("fixtureLocation.href='https://gemini.google.com/app'");
+        let s1 = page.step();
+        assert_eq!(s1["state"], "waiting", "{variant}");
+        assert_eq!(s1["diag"]["variant"], variant);
+        assert_eq!(s1["diag"]["rowTag"], row_tag, "{variant}");
+        assert_eq!(s1["diag"]["triggerTag"], trigger_tag, "{variant}");
+        assert_eq!(s1["diag"]["triggerConnected"], true, "{variant}");
+        assert!(s1["diag"]["innerWidth"].is_number(), "{variant}");
+        assert_eq!(s1["diag"]["hasMobileRow"], false, "{variant}");
+        assert_eq!(s1["diag"]["visibleMenusCount"], menus_on_open, "{variant}");
+        if let Some(panel_id) = aria_controls {
+            assert_eq!(s1["diag"]["ariaControls"], panel_id, "{variant}");
+        }
+        assert!(!s1.to_string().contains("Secret target title"), "{variant}");
+        assert!(!s1.to_string().contains("Other chat secret"), "{variant}");
+
+        for _ in 0..3 {
+            let step = page.step();
+            assert_eq!(step["state"], "waiting", "{variant}");
+            assert!(
+                !step.to_string().contains("Secret target title"),
+                "{variant}"
+            );
+        }
+        assert_eq!(
+            page.eval("actions"),
+            json!(["target-menu", "target-delete", "target-confirm"]),
+            "{variant}"
+        );
+        page.eval("window.__volvoxcodeChatDeletion.absentSince=Date.now()-1600");
+        assert_eq!(page.step()["state"], "deleted", "{variant}");
+        assert_eq!(
+            page.eval("!!document.querySelector('a[href=\"/app/other\"]')"),
+            true,
+            "{variant}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires local Chrome CDP; synthetic fixtures only"]
+fn row_actions_trigger_prefers_priority_order_over_dom_order() {
+    let mut page = Page::new();
+    page.fixture(r#"
+      <conversations-list data-test-id="all-conversations">
+        <div data-test-id="conversation" id="target">
+          <a href="/app/target">Target</a>
+          <button class="conversation-menu-button" onclick="actions.push('legacy-dom-first')">legacy</button>
+          <div data-test-id="actions-menu-button" onclick="if (event.target === this) actions.push('wrong-wrapper')">
+            <button aria-controls="menu" onclick="actions.push('priority-inner'); document.getElementById('menu').hidden=false;">more</button>
+          </div>
+        </div>
+      </conversations-list>
+      <div role="menu" id="menu" hidden>
+        <button data-test-id="delete-button" onclick="actions.push('target-delete'); this.parentElement.hidden=true; document.getElementById('confirm').hidden=false;">Delete</button>
+      </div>
+      <div role="dialog" id="confirm" hidden>
+        <button class="confirm-button" onclick="actions.push('target-confirm'); this.parentElement.hidden=true; document.getElementById('target').remove();">Delete</button>
+      </div>
+    "#);
+    for _ in 0..4 {
+        assert_eq!(page.step()["state"], "waiting");
+    }
+    assert_eq!(
+        page.eval("actions"),
+        json!(["priority-inner", "target-delete", "target-confirm"])
+    );
+}
+
+#[test]
+#[ignore = "requires local Chrome CDP; synthetic fixtures only"]
+fn angular_lm_mobile_empty_rows_report_diagnostics_without_clicking_wrong_row() {
+    let mut page = Page::new();
+    page.fixture(r#"
+      <div role="menu" aria-label="Upload options">
+        <button role="menuitem" onclick="actions.push('wrong-upload')">Upload</button>
+      </div>
+      <div theme="lm" class="lm-enabled" data-test-id="side-nav">
+        <gem-nav-list-item class="is-mobile" data-test-id="conversation" data-conversation-id="c_target"></gem-nav-list-item>
+      </div>
+    "#);
+    page.eval("fixtureLocation.href='https://gemini.google.com/app'");
+    let first = page.step();
+    assert_eq!(first["state"], "waiting");
+    assert_eq!(first["step"], "exact conversation link in sidebar");
+    assert_eq!(first["diag"]["variant"], "angular-lm");
+    assert_eq!(first["diag"]["hasMobileRow"], true);
+    assert_eq!(first["diag"]["rowCount"], 1);
+    assert_eq!(first["diag"]["matchingRowCount"], 0);
+    assert_eq!(page.eval("actions"), json!([]));
+
+    page.eval("window.__volvoxcodeChatLookup.bottomSince = Date.now() - 3100");
+    let missing = page.step();
+    assert_eq!(missing["state"], "missing_on_page");
+    assert_eq!(missing["diag"]["variant"], "angular-lm");
+    assert_eq!(missing["diag"]["hasMobileRow"], true);
+    assert_eq!(page.eval("actions"), json!([]));
+}
+
+#[test]
+#[ignore = "requires local Chrome CDP; synthetic fixtures only"]
+fn detached_trigger_in_menu_phase_recovers_safely_and_caps_retries() {
+    let mut page = Page::new();
+    page.fixture(r#"
+      <div theme="lm" class="lm-enabled" data-test-id="side-nav">
+        <gem-nav-list-item data-test-id="conversation" data-conversation-id="c_target">
+          <a href="/app/target">Target</a>
+          <gem-icon-button data-test-id="actions-menu-button">
+            <button id="t1" class="mat-mdc-menu-trigger" style="pointer-events:none">more_vert</button>
+          </gem-icon-button>
+        </gem-nav-list-item>
+      </div>
+      <div role="menu" id="mat-menu-panel-3" hidden>
+        <button data-test-id="delete-button" onclick="actions.push('target-delete'); this.parentElement.hidden=true; document.getElementById('confirm').hidden=false;">Delete</button>
+      </div>
+      <div role="dialog" id="confirm" hidden>
+        <button data-test-id="confirm-button" onclick="actions.push('target-confirm'); this.parentElement.hidden=true; document.querySelector('[data-conversation-id=c_target]').remove();">Delete</button>
+      </div>
+    "#);
+    page.eval(
+        r#"
+      fixtureLocation.href='https://gemini.google.com/app';
+      document.getElementById('t1').onclick = function() {
+        const next = this.cloneNode(true);
+        next.id = 't2';
+        next.onclick = function() {
+          actions.push('target-menu');
+          this.setAttribute('aria-controls', 'mat-menu-panel-3');
+          document.getElementById('mat-menu-panel-3').hidden = false;
+        };
+        this.replaceWith(next);
+      };
+    "#,
+    );
+    assert_eq!(page.step()["step"], "conversation actions menu");
+    let recovered = page.step();
+    assert_eq!(recovered["state"], "waiting");
+    assert_eq!(recovered["step"], "conversation actions button replaced");
+    assert_eq!(recovered["diag"]["triggerConnected"], false);
+    assert_eq!(recovered["diag"]["triggerRetries"], 1);
+    assert_eq!(page.eval("actions"), json!([]));
+    for _ in 0..4 {
+        assert_eq!(page.step()["state"], "waiting");
+    }
+    assert_eq!(
+        page.eval("actions"),
+        json!(["target-menu", "target-delete", "target-confirm"])
+    );
+    page.eval("window.__volvoxcodeChatDeletion.absentSince=Date.now()-1600");
+    assert_eq!(page.step()["state"], "deleted");
+
+    // Repeatedly detaching trigger fails closed after MAX_TRIGGER_RETRIES (3).
+    page.fixture(
+        r#"
+      <div theme="lm" class="lm-enabled" data-test-id="side-nav">
+        <gem-nav-list-item data-test-id="conversation" data-conversation-id="c_target">
+          <a href="/app/target">Target</a>
+          <gem-icon-button data-test-id="actions-menu-button">
+            <button id="loop-btn" class="mat-mdc-menu-trigger">more_vert</button>
+          </gem-icon-button>
+        </gem-nav-list-item>
+      </div>
+    "#,
+    );
+    page.eval(
+        r#"
+      fixtureLocation.href='https://gemini.google.com/app';
+      window.detachLoop = function() {
+        const next = this.cloneNode(true);
+        next.onclick = window.detachLoop;
+        this.replaceWith(next);
+      };
+      document.getElementById('loop-btn').onclick = window.detachLoop;
+    "#,
+    );
+    for attempt in 1..=3 {
+        assert_eq!(page.step()["step"], "conversation actions menu");
+        let step = page.step();
+        if attempt < 3 {
+            assert_eq!(step["state"], "waiting");
+            assert_eq!(step["step"], "conversation actions button replaced");
+            assert_eq!(step["diag"]["triggerRetries"], attempt);
+            assert_eq!(step["diag"]["triggerConnected"], false);
+        } else {
+            assert_eq!(step["state"], "error");
+            assert_eq!(step["diag"]["triggerRetries"], 3);
+            assert_eq!(step["diag"]["triggerConnected"], false);
+            assert_eq!(step["diag"]["variant"], "angular-lm");
+        }
+    }
+    assert_eq!(page.eval("actions"), json!([]));
+}
+
+#[test]
+#[ignore = "requires local Chrome CDP; synthetic fixtures only"]
+fn angular_lm_confirm_wrapper_normalizes_single_button_and_fails_closed_on_ambiguity() {
+    let mut page = Page::new();
+    page.fixture(r#"
+      <div theme="lm" class="lm-enabled" data-test-id="side-nav">
+        <gem-nav-list-item data-test-id="conversation" data-conversation-id="c_target">
+          <a href="/app/target">Sensitive chat name</a>
+          <gem-icon-button data-test-id="actions-menu-button">
+            <button class="mat-mdc-menu-trigger" onclick="actions.push('target-menu'); this.setAttribute('aria-controls','mat-menu-panel-5'); document.getElementById('mat-menu-panel-5').hidden=false;">more_vert</button>
+          </gem-icon-button>
+        </gem-nav-list-item>
+      </div>
+      <div role="menu" id="mat-menu-panel-5" hidden>
+        <button data-test-id="delete-button" onclick="actions.push('target-delete'); this.parentElement.hidden=true; document.getElementById('confirm').hidden=false;">Delete</button>
+      </div>
+      <div role="dialog" id="confirm" hidden>
+        <p>Delete Sensitive chat name?</p>
+        <gem-button data-test-id="confirm-button" style="display:contents">
+          <button onclick="actions.push('target-confirm'); document.getElementById('confirm').hidden=true; document.querySelector('[data-conversation-id=c_target]').remove();">Confirm</button>
+        </gem-button>
+      </div>
+    "#);
+    page.eval("fixtureLocation.href='https://gemini.google.com/app'");
+    for _ in 0..4 {
+        assert_eq!(page.step()["state"], "waiting");
+    }
+    assert_eq!(
+        page.eval("actions"),
+        json!(["target-menu", "target-delete", "target-confirm"])
+    );
+    page.eval("window.__volvoxcodeChatDeletion.absentSince=Date.now()-1600");
+    assert_eq!(page.step()["state"], "deleted");
+
+    // Multi-button wrapper under confirm-button must fail closed with sanitized diagnostics.
+    page.fixture(r#"
+      <div theme="lm" class="lm-enabled" data-test-id="side-nav">
+        <gem-nav-list-item data-test-id="conversation" data-conversation-id="c_target">
+          <a href="/app/target">Sensitive chat name</a>
+          <gem-icon-button data-test-id="actions-menu-button">
+            <button class="mat-mdc-menu-trigger" onclick="actions.push('target-menu'); this.setAttribute('aria-controls','mat-menu-panel-5'); document.getElementById('mat-menu-panel-5').hidden=false;">more_vert</button>
+          </gem-icon-button>
+        </gem-nav-list-item>
+      </div>
+      <div role="menu" id="mat-menu-panel-5" hidden>
+        <button data-test-id="delete-button" onclick="actions.push('target-delete'); this.parentElement.hidden=true; document.getElementById('confirm').hidden=false;">Delete</button>
+      </div>
+      <div role="dialog" id="confirm" hidden>
+        <p>Delete Sensitive chat name?</p>
+        <div data-test-id="confirm-button">
+          <button onclick="actions.push('wrong-cancel')">Cancel</button>
+          <button onclick="actions.push('wrong-confirm')">Confirm</button>
+        </div>
+      </div>
+    "#);
+    page.eval("fixtureLocation.href='https://gemini.google.com/app'");
+    assert_eq!(page.step()["state"], "waiting");
+    assert_eq!(page.step()["state"], "waiting");
+    let err = page.step();
+    assert_eq!(err["state"], "error");
+    assert_eq!(err["diag"]["variant"], "angular-lm");
+    assert_eq!(err["diag"]["visibleDialogsCount"], 1);
+    assert_eq!(err["diag"]["dialogTag"], "div");
+    assert_eq!(err["diag"]["confirmCandidateCount"], 2);
+    assert!(!err.to_string().contains("Sensitive chat name"));
+    assert_eq!(
+        page.eval("actions"),
+        json!(["target-menu", "target-delete"])
     );
 }

@@ -17,9 +17,9 @@
       '[data-lexical-editor="true"][contenteditable="true"]',
       'rich-textarea [contenteditable="true"]',
       '.ql-editor[contenteditable="true"]',
-    ].join(', '),
+    ],
 
-    send: '[data-test-id="send-button"], button.send-button',
+    send: ['[data-test-id="send-button"]', 'button.send-button'],
     stop: '[data-test-id="stop-button"]',
 
     tempButton: [
@@ -27,7 +27,7 @@
       '[data-test-id="temporary-chat-button"]',
       '[data-test-id="temp-chat-button-container"] button',
       'temp-chat-button button',
-    ].join(', '),
+    ],
 
     tempActiveIndicator: [
       '[data-test-id="temporary-chat-zero-state"]',
@@ -47,11 +47,11 @@
       '[data-test-id="new-chat-button"]',
       'a[href="/app"][mat-list-item]',
       'a[href^="/u/"][href$="/app"][mat-list-item]',
-    ].join(', '),
+    ],
     sideNavOpen: '[data-test-id="side-nav-open-button"]',
     sideNavSparkle: '[data-test-id="side-nav-sparkle-button"]',
 
-    modelsButton: '[data-test-id="bard-mode-menu-button"], button.input-area-switch',
+    modelsButton: ['[data-test-id="bard-mode-menu-button"]', 'button.input-area-switch'],
     legacyModelLabel: '[data-test-id="logo-pill-label-container"]',
     legacyModelMenu: 'gem-menu[data-test-id="gem-mode-menu"]',
     legacyTitle: '.label,.mode-title',
@@ -69,7 +69,7 @@
       '.image-preview',
       '.gem-attachment',
     ].join(', '),
-    chipName: '[data-test-id="file-name"], .file-name, .filename',
+    chipName: ['[data-test-id="file-name"]', '.file-name', '.filename'],
     chipPending: 'mat-progress-spinner, mat-spinner, [role="progressbar"], [aria-busy="true"], .loading',
     chipError: '.gem-attachment-loading-error',
 
@@ -115,8 +115,29 @@
       : true;
   };
 
-  const queryVisible = (selector, root = document) =>
-    [...root.querySelectorAll(selector)].find(isVisible) || null;
+  const pickByPriority = (selector, candidates) => {
+    if (candidates.length <= 1) return candidates[0] || null;
+    for (const item of selector) {
+      const match = candidates.find(el => el.matches(item));
+      if (match) return match;
+    }
+    return candidates[0] || null;
+  };
+
+  const queryFirst = (selector, root = document) => {
+    if (!Array.isArray(selector)) return root.querySelector(selector);
+    return pickByPriority(selector, [...root.querySelectorAll(selector.join(', '))]);
+  };
+
+  const queryVisible = (selector, root = document) => {
+    if (!Array.isArray(selector)) {
+      return [...root.querySelectorAll(selector)].find(isVisible) || null;
+    }
+    return pickByPriority(
+      selector,
+      [...root.querySelectorAll(selector.join(', '))].filter(isVisible)
+    );
+  };
 
   const isEnabled = el =>
     !!el && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
@@ -519,7 +540,7 @@
   // 6. Attachment chips (Island composer <ul><li> + legacy preview tags)
   // ---------------------------------------------------------------------------
   const extractChipName = el => {
-    const explicit = el.querySelector(SELECTORS.chipName)?.textContent?.trim();
+    const explicit = queryFirst(SELECTORS.chipName, el)?.textContent?.trim();
     if (explicit) return explicit;
 
     const titled = el.getAttribute('title') || el.querySelector('[title]')?.getAttribute('title');
