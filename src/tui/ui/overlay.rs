@@ -634,17 +634,9 @@ impl State {
                     crate::tui::dirty::DirtyFlags::OVERLAY | crate::tui::dirty::DirtyFlags::HINT;
             }
             SnippetEditorAction::Saved { path, is_new } => {
-                let workspace = self.session.options.workspace.clone();
-                let next_gen = self
-                    .composer
-                    .hash
-                    .catalog
-                    .as_ref()
-                    .map_or(1, |c| c.generation.saturating_add(1));
                 self.overlay = None;
                 self.composer.hash.pending_delete = None;
-                self.composer.hash.catalog =
-                    Some(crate::tui::skills::load_catalog(&workspace, next_gen));
+                self.reload_hash_catalog();
                 if is_new {
                     self.log(&format!("Saved snippet: {}", path.display()));
                 } else {

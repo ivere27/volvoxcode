@@ -15,12 +15,16 @@ impl State {
                 &self.session.options.workspace,
             );
             let recents_res = data.recent_mentions(&self.session.options.workspace);
+            let hash_recents_res = data.recent_hash_entries(&self.session.options.workspace);
             match history_res {
                 Ok(items) => self.composer.history = items,
                 Err(e) => self.log(&format!("History: {e}")),
             }
             if let Ok(recents) = recents_res {
                 self.composer.recent_mentions = recents;
+            }
+            if let Ok(hash_recents) = hash_recents_res {
+                self.composer.hash.recent = hash_recents;
             }
         }
         self.composer.history_index = self.composer.history.len();
@@ -36,6 +40,19 @@ impl State {
             if let Ok(items) = data.record_recent_mention(&self.session.options.workspace, &mention)
             {
                 self.composer.recent_mentions = items;
+            }
+        }
+    }
+
+    pub(in crate::tui) fn remember_hash_entry(&mut self, name: &str) {
+        if name.is_empty() || self.composer.hash.recent.first().map(String::as_str) == Some(name) {
+            return;
+        }
+        preferences::push_recent_hash_entry(&mut self.composer.hash.recent, name);
+        if let Some(data) = &self.session.preferences {
+            if let Ok(items) = data.record_recent_hash_entry(&self.session.options.workspace, name)
+            {
+                self.composer.hash.recent = items;
             }
         }
     }
@@ -115,7 +132,8 @@ impl State {
         }
         if let Some(q) = self.composer.hash.popup.as_ref() {
             let count = self.composer.hash.catalog.as_ref().map_or(0, |c| {
-                crate::tui::skills::filter_catalog(c, &q.query, 20).len()
+                crate::tui::skills::filter_catalog(c, &q.query, 20, &self.composer.hash.recent)
+                    .len()
             });
             let body_rows = count.clamp(1, mentions::VISIBLE_MATCH_ROWS);
             return 1 + body_rows + 1;
@@ -125,6 +143,47 @@ impl State {
 
     pub(in crate::tui) fn hash_popup_active(&self) -> bool {
         self.composer.hash.popup.is_some()
+    }
+
+    pub(in crate::tui) fn reload_hash_catalog_if_stale(&mut self) -> bool {
+        let changed = crate::tui::skills::reload_catalog_if_stale(
+            &self.session.options.workspace,
+            &mut self.composer.hash.catalog,
+        );
+        if changed {
+            self.dirty |=
+                crate::tui::dirty::DirtyFlags::LAYOUT | crate::tui::dirty::DirtyFlags::COMPLETION;
+        }
+        changed
+    }
+
+    pub(in crate::tui) fn reload_hash_catalog(&mut self) -> &crate::tui::skills::Catalog {
+        let next_gen = self
+            .composer
+            .hash
+            .catalog
+            .as_ref()
+            .map_or(1, |c| c.generation.saturating_add(1));
+        self.composer.hash.catalog = Some(crate::tui::skills::load_catalog(
+            &self.session.options.workspace,
+            next_gen,
+        ));
+        self.dirty |=
+            crate::tui::dirty::DirtyFlags::LAYOUT | crate::tui::dirty::DirtyFlags::COMPLETION;
+        self.composer
+            .hash
+            .catalog
+            .as_ref()
+            .expect("hash catalog loaded")
+    }
+
+    fn selected_hash_entry(&mut self) -> Option<crate::tui::skills::CatalogEntry> {
+        let q = self.composer.hash.popup.clone()?;
+        self.reload_hash_catalog_if_stale();
+        let catalog = self.composer.hash.catalog.as_ref()?;
+        let matches =
+            crate::tui::skills::filter_catalog(catalog, &q.query, 20, &self.composer.hash.recent);
+        matches.get(self.composer.hash.selected).copied().cloned()
     }
 
     pub(in crate::tui) fn refresh_hash_popup(&mut self) {
@@ -155,18 +214,23 @@ impl State {
             return;
         }
         self.composer.hash.dismissed = None;
-        let workspace = self.session.options.workspace.clone();
-        let catalog = self
-            .composer
-            .hash
-            .catalog
-            .get_or_insert_with(|| crate::tui::skills::load_catalog(&workspace, 1));
-        let matches = crate::tui::skills::filter_catalog(catalog, &parsed.query, 20);
+        if self.composer.hash.popup.is_none() {
+            if let Some(data) = &self.session.preferences {
+                if let Ok(recents) = data.recent_hash_entries(&self.session.options.workspace) {
+                    self.composer.hash.recent = recents;
+                }
+            }
+        }
+        self.reload_hash_catalog_if_stale();
+        let matches_len = self.composer.hash.catalog.as_ref().map_or(0, |c| {
+            crate::tui::skills::filter_catalog(c, &parsed.query, 20, &self.composer.hash.recent)
+                .len()
+        });
         self.composer.hash.selected = self
             .composer
             .hash
             .selected
-            .min(matches.len().saturating_sub(1));
+            .min(matches_len.saturating_sub(1));
         self.composer.hash.popup = Some(parsed);
         self.dirty |=
             crate::tui::dirty::DirtyFlags::LAYOUT | crate::tui::dirty::DirtyFlags::COMPLETION;
@@ -193,7 +257,7 @@ impl State {
             return;
         };
         let len = self.composer.hash.catalog.as_ref().map_or(0, |c| {
-            crate::tui::skills::filter_catalog(c, &q.query, 20).len()
+            crate::tui::skills::filter_catalog(c, &q.query, 20, &self.composer.hash.recent).len()
         });
         if len == 0 {
             self.composer.hash.selected = 0;
@@ -211,16 +275,10 @@ impl State {
         let Some(q) = self.composer.hash.popup.clone() else {
             return false;
         };
-        let workspace = self.session.options.workspace.clone();
-        let catalog = self
-            .composer
-            .hash
-            .catalog
-            .get_or_insert_with(|| crate::tui::skills::load_catalog(&workspace, 1));
-        let matches = crate::tui::skills::filter_catalog(catalog, &q.query, 20);
-        let Some(entry) = matches.get(self.composer.hash.selected) else {
+        let Some(entry) = self.selected_hash_entry() else {
             return false;
         };
+        self.remember_hash_entry(&entry.name);
         let replace_end = if self
             .composer
             .editor
@@ -271,16 +329,23 @@ impl State {
         self.dirty |= crate::tui::dirty::DirtyFlags::OVERLAY | crate::tui::dirty::DirtyFlags::HINT;
     }
 
-    pub(in crate::tui) fn edit_selected_hash_entry(&mut self) {
-        let Some(q) = self.composer.hash.popup.clone() else {
+    pub(in crate::tui) fn copy_selected_hash_entry(&mut self, sink: &mut dyn EffectSink) {
+        if self.composer.hash.popup.is_none() {
+            return;
+        }
+        let Some(entry) = self.selected_hash_entry() else {
+            self.log_error("No snippet/skill selected.");
             return;
         };
+        self.copy_text(&entry.body, true, sink);
+    }
+
+    pub(in crate::tui) fn edit_selected_hash_entry(&mut self) {
+        if self.composer.hash.popup.is_none() {
+            return;
+        }
         let workspace = self.session.options.workspace.clone();
-        let entry = self.composer.hash.catalog.as_ref().and_then(|c| {
-            let matches = crate::tui::skills::filter_catalog(c, &q.query, 20);
-            matches.get(self.composer.hash.selected).copied().cloned()
-        });
-        let Some(entry) = entry else {
+        let Some(entry) = self.selected_hash_entry() else {
             self.log_error("No snippet/skill selected.");
             return;
         };
@@ -302,21 +367,11 @@ impl State {
     }
 
     pub(in crate::tui) fn delete_selected_hash_entry(&mut self) {
-        let Some(q) = self.composer.hash.popup.clone() else {
+        if self.composer.hash.popup.is_none() {
             return;
-        };
+        }
         let workspace = self.session.options.workspace.clone();
-        let next_gen = self
-            .composer
-            .hash
-            .catalog
-            .as_ref()
-            .map_or(1, |c| c.generation.saturating_add(1));
-        let entry = self.composer.hash.catalog.as_ref().and_then(|c| {
-            let matches = crate::tui::skills::filter_catalog(c, &q.query, 20);
-            matches.get(self.composer.hash.selected).copied().cloned()
-        });
-        let Some(entry) = entry else {
+        let Some(entry) = self.selected_hash_entry() else {
             self.log_error("No snippet/skill selected.");
             return;
         };
@@ -341,8 +396,7 @@ impl State {
         self.composer.hash.pending_delete = None;
         match crate::tui::skills::delete_snippet(&workspace, entry.source, &entry.name) {
             Ok(path) => {
-                self.composer.hash.catalog =
-                    Some(crate::tui::skills::load_catalog(&workspace, next_gen));
+                self.reload_hash_catalog();
                 self.log(&format!("Deleted snippet: {}", path.display()));
                 self.refresh_hash_popup();
             }

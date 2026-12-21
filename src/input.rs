@@ -347,11 +347,71 @@ pub(crate) fn preview_glob_count(
 pub struct PreparedInput {
     pub text: String,
     pub display_text: String,
+    pub display_literals: Vec<Range<usize>>,
     pub promotions: Vec<Range<usize>>,
     pub files: Vec<PathBuf>,
     pub temp_files: Vec<PathBuf>,
     pub warnings: Vec<String>,
     pub resolved_mentions: Vec<String>,
+}
+
+/// Shifts non-overlapping byte ranges after applying sorted, non-overlapping
+/// `(original_span, replacement_len)` edits, clamping results to `max_len`.
+pub(crate) fn shift_ranges(
+    ranges: &[Range<usize>],
+    edits: &[(Range<usize>, usize)],
+    max_len: usize,
+) -> Vec<Range<usize>> {
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    if edits.is_empty() {
+        return ranges
+            .iter()
+            .filter_map(|r| {
+                let start = r.start.min(max_len);
+                let end = r.end.min(max_len);
+                (start < end).then_some(start..end)
+            })
+            .collect();
+    }
+    ranges
+        .iter()
+        .filter_map(|r| {
+            let mut start_delta: isize = 0;
+            let mut end_delta: isize = 0;
+            let mut start_override: Option<usize> = None;
+            let mut end_override: Option<usize> = None;
+            for (span, repl_len) in edits {
+                let delta = *repl_len as isize - (span.end - span.start) as isize;
+                if span.end <= r.start {
+                    start_delta += delta;
+                } else if span.start < r.start && r.start < span.end {
+                    let mapped_span_end =
+                        (span.start as isize + start_delta).max(0) as usize + repl_len;
+                    if r.end <= span.end {
+                        return None;
+                    }
+                    start_override = Some(mapped_span_end);
+                }
+                if span.end <= r.end {
+                    end_delta += delta;
+                } else if span.start < r.end && r.end < span.end {
+                    let mapped_span_start = (span.start as isize + end_delta).max(0) as usize;
+                    end_override = Some(mapped_span_start);
+                } else if span.start >= r.end {
+                    break;
+                }
+            }
+            let start = start_override
+                .unwrap_or_else(|| (r.start as isize + start_delta).max(0) as usize)
+                .min(max_len);
+            let end = end_override
+                .unwrap_or_else(|| (r.end as isize + end_delta).max(0) as usize)
+                .min(max_len);
+            (start < end).then_some(start..end)
+        })
+        .collect()
 }
 
 pub(crate) fn home_dir() -> Option<PathBuf> {
@@ -957,6 +1017,7 @@ pub fn prepare(text: &str, workspace: &Path, explicit: &[PathBuf]) -> Result<Pre
 struct PreparedBody {
     text: String,
     display_text: String,
+    display_literals: Vec<Range<usize>>,
     promotions: Vec<Range<usize>>,
     files: Vec<PathBuf>,
     warnings: Vec<String>,
@@ -976,6 +1037,7 @@ pub fn prepare_with_literals(
         Ok(body) => Ok(PreparedInput {
             text: body.text,
             display_text: body.display_text,
+            display_literals: body.display_literals,
             promotions: body.promotions,
             files: body.files,
             temp_files,
@@ -1076,6 +1138,7 @@ fn prepare_internal(
     }
     let mut output = String::new();
     let mut display_text = String::new();
+    let mut display_edits: Vec<(Range<usize>, usize)> = Vec::new();
     let mut promotions = Vec::new();
     let mut outer_fenced = None;
     let mut active_paste: Option<usize> = None;
@@ -1159,6 +1222,7 @@ fn prepare_internal(
             if line[pos..].starts_with("@@[") && is_bracketed_mention_boundary(before) {
                 output.push('@');
                 display_text.push('@');
+                display_edits.push((offset + pos..offset + pos + 2, 1));
                 pos += 2;
                 continue;
             }
@@ -1166,6 +1230,7 @@ fn prepare_internal(
             if !in_paste && line[pos..].starts_with("@@") && is_mention_boundary(before) {
                 output.push('@');
                 display_text.push('@');
+                display_edits.push((offset + pos..offset + pos + 2, 1));
                 pos += 2;
                 continue;
             }
@@ -1378,6 +1443,7 @@ fn prepare_internal(
                         ));
                         display_text.push_str(&format!("@[{path}]"));
                         promotions.push(offset + pos..offset + pos + end_rel);
+                        display_edits.push((offset + pos..offset + pos + end_rel, end_rel + 2));
                         add(&mut files, resolved_path)?;
                         resolved_mentions.push(mention_display);
                     }
@@ -1400,9 +1466,11 @@ fn prepare_internal(
             pos += c.len_utf8();
         }
     }
+    let display_literals = shift_ranges(literals, &display_edits, display_text.len());
     Ok(PreparedBody {
         text: output,
         display_text,
+        display_literals,
         promotions,
         files,
         warnings,
@@ -2912,5 +2980,27 @@ fn other() -> i32 {
         assert_eq!(missing.text, missing_text);
         assert!(missing.promotions.is_empty());
         assert!(missing.warnings.is_empty());
+    }
+
+    #[test]
+    fn display_literals_stay_aligned_across_escapes_and_promotions() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("real.txt"), "hi").unwrap();
+        let pasted = "@@literal @@[real.txt] tail";
+        let text = format!("@@[real.txt] @real.txt {pasted}");
+        let start = text.rfind(pasted).unwrap();
+        let pasted_range = start..start + pasted.len();
+        let prepared =
+            prepare_with_literals(&text, dir.path(), &[], std::slice::from_ref(&pasted_range))
+                .unwrap();
+        assert_eq!(
+            prepared.display_text,
+            "@[real.txt] @[real.txt] @@literal @[real.txt] tail"
+        );
+        assert_eq!(prepared.display_literals.len(), 1);
+        assert_eq!(
+            &prepared.display_text[prepared.display_literals[0].clone()],
+            "@@literal @[real.txt] tail"
+        );
     }
 }

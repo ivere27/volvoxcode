@@ -302,11 +302,31 @@ impl State {
             }
             return false;
         }
-        let prepared = match crate::input::prepare_with_literals(
-            &draft.text,
+        // Stage 1: Refresh catalog if stale and run #[snippet] macro expansion (and collect #[skill] blocks).
+        self.reload_hash_catalog_if_stale();
+        let (macro_out, skill_summary) = {
+            let catalog = self
+                .composer
+                .hash
+                .catalog
+                .as_ref()
+                .expect("hash catalog loaded");
+            (
+                crate::tui::skills::preprocess_prompt(
+                    &draft.text,
+                    catalog,
+                    &draft.literal_ranges(),
+                ),
+                crate::tui::skills::format_skill_metadata_summary(catalog),
+            )
+        };
+
+        // Stage 2: Resolve @[...] attachments, including macros like @[git:staged+] expanded from snippets.
+        let mut prepared = match crate::input::prepare_with_literals(
+            &macro_out.text,
             &self.session.options.workspace,
             &self.composer.files,
-            &draft.literal_ranges(),
+            &macro_out.literal_ranges,
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -314,25 +334,30 @@ impl State {
                 return false;
             }
         };
-        let catalog = self.composer.hash.catalog.get_or_insert_with(|| {
-            crate::tui::skills::load_catalog(&self.session.options.workspace, 1)
-        });
-        let expanded = crate::tui::skills::expand_hash_tokens(
-            &prepared.text,
-            catalog,
-            &draft.literal_ranges(),
-        );
-        let mut prepared = prepared;
-        let skill_summary = crate::tui::skills::format_skill_metadata_summary(catalog);
-        prepared.text = if skill_summary.is_empty() {
-            expanded.text
-        } else {
-            format!("{skill_summary}\n\n{}", expanded.text)
-        };
-        prepared.warnings.extend(expanded.warnings);
-        let mut history_draft = draft.clone();
-        history_draft.apply_promotions(&prepared.promotions);
-        self.log_prompt_with_literals(&history_draft.text, history_draft.literal_ranges());
+
+        // Stage 3: Assemble final model payload ([AVAILABLE_SKILLS] + resolved prompt + [SKILL] blocks).
+        let mut payload = String::new();
+        if !skill_summary.is_empty() {
+            payload.push_str(&skill_summary);
+            payload.push_str("\n\n");
+        }
+        payload.push_str(&prepared.text);
+        if !macro_out.skill_blocks.is_empty() {
+            payload.push_str("\n\n");
+            payload.push_str(&macro_out.skill_blocks.join("\n\n"));
+        }
+        prepared.text = payload;
+        let source_promotions =
+            crate::tui::skills::map_promotions_to_source(&prepared.promotions, &macro_out);
+        let mut all_warnings = macro_out.warnings;
+        all_warnings.extend(prepared.warnings);
+        prepared.warnings = all_warnings;
+
+        // Transcript shows expanded snippets (and promoted @[mentions]), keeping skill headers/blocks hidden.
+        // Input history keeps the raw #[snippet] draft while promoting directly typed bare @targets.
+        let mut history_draft = draft;
+        history_draft.apply_promotions(&source_promotions);
+        self.log_prompt_with_literals(&prepared.display_text, prepared.display_literals);
         for warning in &prepared.warnings {
             self.log_warning(warning);
         }
@@ -343,6 +368,9 @@ impl State {
             ) {
                 self.remember_mention(recent);
             }
+        }
+        for name in &macro_out.used_entries {
+            self.remember_hash_entry(name);
         }
         self.remember_draft(&history_draft);
         self.reset_scroll();

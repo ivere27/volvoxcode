@@ -20,6 +20,34 @@ pub(super) fn clip(text: &str, width: usize) -> String {
         .collect()
 }
 
+pub(super) fn clip_with_ellipsis(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let cleaned = markdown::clean(text);
+    let chars: Vec<char> = markdown::strip_controls(&cleaned, false).collect();
+    let total_w: usize = chars.iter().map(|c| c.width().unwrap_or(0)).sum();
+    if total_w <= width {
+        return chars.into_iter().collect();
+    }
+    if width <= 3 {
+        return ".".repeat(width);
+    }
+    let limit = width - 3;
+    let mut used = 0;
+    let mut out = String::new();
+    for ch in chars {
+        let cw = ch.width().unwrap_or(0);
+        if used + cw > limit {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out.push_str("...");
+    out
+}
+
 pub(super) fn inline_notice_parts(text: &str, base: Face) -> Vec<(String, Face)> {
     let accent_cmd = Face::ACCENT_BOLD;
     let key_badge = Face::HIGHLIGHT_BOLD;

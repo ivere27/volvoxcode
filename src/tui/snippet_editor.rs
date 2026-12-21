@@ -16,20 +16,13 @@ use unicode_width::UnicodeWidthStr;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::tui) enum SnippetField {
     Name,
-    Summary,
     Tags,
     Scope,
     Body,
 }
 
 impl SnippetField {
-    const ALL: [Self; 5] = [
-        Self::Name,
-        Self::Summary,
-        Self::Tags,
-        Self::Scope,
-        Self::Body,
-    ];
+    const ALL: [Self; 4] = [Self::Name, Self::Tags, Self::Scope, Self::Body];
 
     fn next(self) -> Self {
         let idx = Self::ALL.iter().position(|&f| f == self).unwrap_or(0);
@@ -44,7 +37,6 @@ impl SnippetField {
     fn label(self) -> &'static str {
         match self {
             Self::Name => "Name",
-            Self::Summary => "Summary",
             Self::Tags => "Tags",
             Self::Scope => "Scope",
             Self::Body => "Body",
@@ -52,7 +44,7 @@ impl SnippetField {
     }
 
     fn is_text(self) -> bool {
-        matches!(self, Self::Name | Self::Summary | Self::Tags)
+        matches!(self, Self::Name | Self::Tags)
     }
 }
 
@@ -71,8 +63,8 @@ pub(in crate::tui) struct SnippetEditorOverlay {
     pub is_new: bool,
     pub original_name: Option<String>,
     pub original_source: Option<EntrySource>,
+    pub original_path: Option<PathBuf>,
     pub name: String,
-    pub summary: String,
     pub tags: String,
     pub scope: EntrySource,
     pub cursor_char: usize,
@@ -97,8 +89,8 @@ impl SnippetEditorOverlay {
             is_new: true,
             original_name: None,
             original_source: None,
+            original_path: None,
             name: clean_name,
-            summary: String::new(),
             tags: String::new(),
             scope: EntrySource::Workspace,
             cursor_char,
@@ -119,8 +111,8 @@ impl SnippetEditorOverlay {
             is_new: false,
             original_name: Some(entry.name.clone()),
             original_source: Some(entry.source),
+            original_path: Some(entry.path.clone()),
             name: entry.name.clone(),
-            summary: entry.summary.clone(),
             tags: entry.tags.join(", "),
             scope: entry.source,
             cursor_char: entry.name.chars().count(),
@@ -149,7 +141,6 @@ impl SnippetEditorOverlay {
     fn active_single_line_mut(&mut self) -> Option<&mut String> {
         match self.focused {
             SnippetField::Name => Some(&mut self.name),
-            SnippetField::Summary => Some(&mut self.summary),
             SnippetField::Tags => Some(&mut self.tags),
             SnippetField::Scope | SnippetField::Body => None,
         }
@@ -165,21 +156,6 @@ impl SnippetEditorOverlay {
         self.focused = next;
         self.error = None;
         self.sync_cursor_to_field();
-    }
-
-    fn effective_summary(&self) -> String {
-        if self.summary.trim().is_empty() {
-            self.body
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .unwrap_or("")
-                .chars()
-                .take(80)
-                .collect()
-        } else {
-            self.summary.trim().to_owned()
-        }
     }
 
     fn target_path_preview(&self) -> String {
@@ -289,32 +265,16 @@ impl SnippetEditorOverlay {
             return Err("Snippet body cannot be empty.".to_owned());
         }
         let tags = self.parse_tags_input();
-        let summary = if self.summary.trim().is_empty() {
-            self.body
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .unwrap_or("")
-                .chars()
-                .take(80)
-                .collect()
-        } else {
-            self.summary.trim().to_owned()
-        };
-        let saved_path = skills::save_snippet(
-            &self.workspace,
-            self.scope,
-            trimmed_name,
-            &summary,
-            &tags,
-            &self.body,
-        )?;
+        let saved_path =
+            skills::save_snippet(&self.workspace, self.scope, trimmed_name, &tags, &self.body)?;
 
-        if let (Some(orig_name), Some(orig_source)) = (&self.original_name, self.original_source) {
-            let orig_safe = skills::sanitize_name(orig_name);
-            let new_safe = skills::sanitize_name(trimmed_name);
-            if orig_source != self.scope || orig_safe != new_safe {
-                if let Err(err) = skills::delete_snippet(&self.workspace, orig_source, orig_name) {
+        if let Some(orig_path) = &self.original_path {
+            let same_file = matches!(
+                (std::fs::canonicalize(orig_path), std::fs::canonicalize(&saved_path)),
+                (Ok(a), Ok(b)) if a == b
+            );
+            if !same_file && orig_path.exists() {
+                if let Err(err) = std::fs::remove_file(orig_path) {
                     return Err(format!(
                         "Saved snippet, but failed to remove old file: {err}"
                     ));
@@ -327,7 +287,7 @@ impl SnippetEditorOverlay {
     pub(in crate::tui) fn handle_paste(&mut self, text: &str) {
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         match self.focused {
-            SnippetField::Name | SnippetField::Summary | SnippetField::Tags => {
+            SnippetField::Name | SnippetField::Tags => {
                 let cleaned: String = normalized
                     .chars()
                     .filter(|c| *c != '\n' && !c.is_control())
@@ -605,15 +565,12 @@ impl SnippetEditorOverlay {
         } else {
             tags.join(", ")
         };
-        let summary_preview = {
-            let s = self.effective_summary();
-            if s.is_empty() {
-                "(enter body for auto summary)".to_owned()
-            } else if self.summary.trim().is_empty() {
-                format!("{s} (auto)")
-            } else {
-                s
-            }
+        let body_line_count = self.body_lines().len();
+        let body_char_count = self.body.chars().count();
+        let size_preview = if body_line_count == 1 {
+            format!("1 line · {body_char_count} chars")
+        } else {
+            format!("{body_line_count} lines · {body_char_count} chars")
         };
         let mut lines = vec![
             vec![Span {
@@ -629,8 +586,8 @@ impl SnippetEditorOverlay {
                 },
                 Face::TEXT,
             ),
-            kv("Summary", summary_preview, Face::TEXT),
             kv("Tags", tags_preview, Face::MUTED),
+            kv("Body", size_preview, Face::TEXT),
         ];
         if let (Some(orig_name), Some(orig_source)) = (&self.original_name, self.original_source) {
             let orig_safe = skills::sanitize_name(orig_name);
@@ -712,11 +669,6 @@ impl SnippetEditorOverlay {
                 SnippetField::Name,
                 self.name.as_str(),
                 "e.g. review-checklist",
-            ),
-            (
-                SnippetField::Summary,
-                self.summary.as_str(),
-                "optional (auto from body)",
             ),
             (
                 SnippetField::Tags,

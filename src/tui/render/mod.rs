@@ -365,6 +365,7 @@ impl State {
             if let Some(cat) = &self.composer.hash.catalog {
                 cat.generation.hash(&mut h);
             }
+            self.composer.hash.recent.hash(&mut h);
         } else {
             0u8.hash(&mut h);
         }
@@ -650,7 +651,6 @@ impl State {
                 16u8.hash(&mut h);
                 e.is_new.hash(&mut h);
                 e.name.hash(&mut h);
-                e.summary.hash(&mut h);
                 e.tags.hash(&mut h);
                 (e.scope as u8).hash(&mut h);
                 e.cursor_char.hash(&mut h);
