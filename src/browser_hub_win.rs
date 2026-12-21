@@ -197,6 +197,7 @@ struct WinHubState {
     active_worker: usize,
     active_chrome_hwnd: Option<isize>,
     last_refresh: Instant,
+    empty_refresh_streak: u8,
 }
 
 thread_local! {
@@ -370,9 +371,13 @@ impl WinHubState {
             if self.discover_hub {
                 let refreshed = list_hub_entries_in(&self.home);
                 if refreshed.is_empty() {
-                    action.keep_running = false;
+                    self.empty_refresh_streak = self.empty_refresh_streak.saturating_add(1);
+                    if self.empty_refresh_streak >= 3 {
+                        action.keep_running = false;
+                    }
                     return action;
                 }
+                self.empty_refresh_streak = 0;
                 let active_port = self.entries.get(self.active_account).map(|e| e.port);
                 let ports_changed = refreshed.len() != self.entries.len()
                     || refreshed
@@ -864,7 +869,11 @@ fn run_hub_loop(home: PathBuf, seed: BrowserHubEntry, discover_hub: bool) -> Res
     } else {
         Vec::new()
     };
-    if !entries.iter().any(|e| e.port == seed.port) {
+    if let Some(existing) = entries.iter_mut().find(|e| e.port == seed.port) {
+        if seed.pid != 0 && existing.pid != seed.pid {
+            existing.pid = seed.pid;
+        }
+    } else {
         entries.push(seed.clone());
         entries.sort_by_key(|e| e.port);
     }
@@ -943,6 +952,7 @@ fn run_hub_loop(home: PathBuf, seed: BrowserHubEntry, discover_hub: bool) -> Res
                 active_worker: 0,
                 active_chrome_hwnd: None,
                 last_refresh: Instant::now(),
+                empty_refresh_streak: 0,
             };
             state.apply_active_selection(false);
             let active = state.active_chrome_hwnd;
