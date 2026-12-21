@@ -1522,7 +1522,7 @@ impl State {
             .catalog
             .as_ref()
             .map_or_else(Vec::new, |c| {
-                crate::tui::skills::filter_catalog(c, &query.query, 20)
+                crate::tui::skills::filter_catalog(c, &query.query, 20, &self.composer.hash.recent)
             });
 
         if matches.is_empty() {
@@ -1576,14 +1576,21 @@ impl State {
                 let detail = if pending_del {
                     "[confirm Ctrl+D]".to_owned()
                 } else {
-                    entry.summary.clone()
+                    entry.preview()
+                };
+                let prefix = format!(" {indicator} {name_text}{name_pad}  {badge}");
+                let detail_avail = safe_w.saturating_sub(prefix.width() + 2);
+                let detail_text = if detail.is_empty() || detail_avail == 0 {
+                    String::new()
+                } else {
+                    crate::tui::transcript::clip_with_ellipsis(&detail, detail_avail)
                 };
                 if is_selected {
-                    let mut full = format!(" {indicator} {name_text}{name_pad}  {badge}");
-                    if !detail.is_empty() {
-                        full.push_str("  ");
-                        full.push_str(&detail);
-                    }
+                    let full = if detail_text.is_empty() {
+                        prefix
+                    } else {
+                        format!("{prefix}  {detail_text}")
+                    };
                     canvas.fill_rect(
                         Rect::new(0, local_y, safe_w as u16, 1),
                         ' ',
@@ -1611,9 +1618,9 @@ impl State {
                         ("  ", Face::MUTED),
                         (&badge, badge_face),
                     ];
-                    if !detail.is_empty() {
+                    if !detail_text.is_empty() {
                         parts.push(("  ", Face::MUTED));
-                        parts.push((&detail, Face::MUTED));
+                        parts.push((&detail_text, Face::MUTED));
                     }
                     let line = markdown::spans(&parts, safe_w.max(1))
                         .into_iter()
@@ -1631,7 +1638,7 @@ impl State {
             let hint = if self.composer.hash.pending_delete.is_some() {
                 " ctrl+d Confirm delete  esc Cancel"
             } else {
-                " enter/tab Insert  ctrl+n New  ctrl+e Edit  ctrl+d Delete  esc Cancel"
+                " enter/tab Insert  ctrl+n New  ctrl+e Edit  ctrl+y Copy  ctrl+d Delete  esc Cancel"
             };
             canvas.draw_str(
                 0,

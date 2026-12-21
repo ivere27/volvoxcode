@@ -298,41 +298,41 @@ fn run_prompts(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> bool
 
 fn run_snippets(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> bool {
     let workspace = state.session.options.workspace.clone();
-    let next_gen = state
-        .composer
-        .hash
-        .catalog
-        .as_ref()
-        .map_or(1, |c| c.generation.saturating_add(1));
     let mut parts = arg.splitn(2, char::is_whitespace);
     let sub = parts.next().unwrap_or("").trim();
     let rest = parts.next().unwrap_or("").trim();
     match sub {
         "" | "list" => {
-            let catalog = crate::tui::skills::load_catalog(&workspace, next_gen);
-            state.composer.hash.catalog = Some(catalog.clone());
-            if catalog.entries.is_empty() {
+            state.reload_hash_catalog_if_stale();
+            let entries = state
+                .composer
+                .hash
+                .catalog
+                .as_ref()
+                .map(|c| c.entries.clone())
+                .unwrap_or_default();
+            if entries.is_empty() {
                 state.log("No snippets or skills found.");
             } else {
                 state.log_heading("Snippets & Skills");
-                for e in &catalog.entries {
+                for e in &entries {
                     state.log(&format!(
                         "#[{}] [{} / {}] {}",
                         e.name,
                         e.kind.label(),
                         e.source.label(),
-                        e.summary
+                        e.preview()
                     ));
                 }
             }
         }
         "reload" => {
-            let catalog = crate::tui::skills::load_catalog(&workspace, next_gen);
+            let catalog = state.reload_hash_catalog();
             let count = catalog.entries.len();
-            state.composer.hash.catalog = Some(catalog);
+            let gen = catalog.generation;
             state.log(&format!(
                 "Reloaded {} snippet/skill entries (gen {}).",
-                count, next_gen
+                count, gen
             ));
         }
         "new" => {
@@ -348,12 +348,14 @@ fn run_snippets(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> boo
                 state.log("Usage: /snippets edit <name>");
                 return false;
             }
-            let catalog = state
+            state.reload_hash_catalog_if_stale();
+            let Some(entry) = state
                 .composer
                 .hash
                 .catalog
-                .get_or_insert_with(|| crate::tui::skills::load_catalog(&workspace, 1));
-            let Some(entry) = catalog.find(rest).cloned() else {
+                .as_ref()
+                .and_then(|c| c.find(rest).cloned())
+            else {
                 state.log_error(&format!("Unknown entry: {rest}"));
                 return false;
             };
@@ -376,12 +378,14 @@ fn run_snippets(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> boo
                 state.log("Usage: /snippets delete <name>");
                 return false;
             }
-            let catalog = state
+            state.reload_hash_catalog_if_stale();
+            let Some(entry) = state
                 .composer
                 .hash
                 .catalog
-                .get_or_insert_with(|| crate::tui::skills::load_catalog(&workspace, 1));
-            let Some(entry) = catalog.find(rest).cloned() else {
+                .as_ref()
+                .and_then(|c| c.find(rest).cloned())
+            else {
                 state.log_error(&format!("Unknown entry: {rest}"));
                 return false;
             };
@@ -394,8 +398,7 @@ fn run_snippets(state: &mut State, arg: &str, _sink: &mut dyn EffectSink) -> boo
             }
             match crate::tui::skills::delete_snippet(&workspace, entry.source, &entry.name) {
                 Ok(path) => {
-                    state.composer.hash.catalog =
-                        Some(crate::tui::skills::load_catalog(&workspace, next_gen));
+                    state.reload_hash_catalog();
                     state.log(&format!("Deleted snippet: {}", path.display()));
                 }
                 Err(e) => state.log_error(&e),

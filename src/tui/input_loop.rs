@@ -759,6 +759,10 @@ fn handle_key_event(
                 state.edit_selected_hash_entry();
                 return Ok(false);
             }
+            KeyCode::Char('y') => {
+                state.copy_selected_hash_entry(sink);
+                return Ok(false);
+            }
             KeyCode::Char('d') => {
                 state.delete_selected_hash_entry();
                 return Ok(false);

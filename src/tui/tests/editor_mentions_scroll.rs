@@ -3291,3 +3291,426 @@ fn hash_popup_select_and_two_step_delete_with_cache_invalidation() {
         None => std::env::remove_var("VOLVOXCODE_HOME"),
     }
 }
+
+#[test]
+fn submit_expands_snippets_in_transcript_while_keeping_history_and_skills_compact() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().to_path_buf();
+    let snip_dir = workspace.join(".volvoxcode/snippets");
+    let skill_dir = workspace.join(".volvoxcode/skills/sec_disp_test");
+    std::fs::create_dir_all(&snip_dir).unwrap();
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        snip_dir.join("review_disp_test.md"),
+        "---\nname: review_disp_test\nsummary: Review checklist\n---\nCheck edge cases and tests.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: sec_disp_test\nsummary: Security guide\n---\nFull skill instructions.\n",
+    )
+    .unwrap();
+    let mut state = State::new(PromptOptions {
+        workspace,
+        account: "default".into(),
+        ..Default::default()
+    });
+    let (mut tx, rx) = mpsc::sync_channel(4);
+
+    state
+        .composer
+        .editor
+        .set("#[review_disp_test] #[sec_disp_test] ".into());
+    assert!(state.composer.editor.paste("#[review_disp_test] literal"));
+    assert!(!state.submit(&mut tx));
+
+    let logs = state.logs();
+    assert!(
+        logs.contains("Check edge cases and tests. #[sec_disp_test] #[review_disp_test] literal")
+    );
+    assert!(!logs.contains("Full skill instructions."));
+    assert!(!logs.contains("[AVAILABLE_SKILLS]"));
+
+    let history_entry = state.composer.history.last().unwrap();
+    assert_eq!(
+        history_entry.text,
+        "#[review_disp_test] #[sec_disp_test] #[review_disp_test] literal"
+    );
+
+    let Command::Start(req, _, _) = rx.try_recv().unwrap() else {
+        panic!("expected Command::Start");
+    };
+    assert!(req.task.contains("Check edge cases and tests."));
+    assert!(req.task.contains("[SKILL name=\"sec_disp_test\""));
+    assert!(req.task.contains("Full skill instructions."));
+    assert!(req.task.contains("[AVAILABLE_SKILLS]"));
+}
+
+#[test]
+fn hash_catalog_auto_refreshes_across_tui_instances() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().to_path_buf();
+    let snip_name = "cross_tui_auto_refresh_test";
+
+    crate::tui::skills::save_snippet(
+        &workspace,
+        crate::tui::skills::EntrySource::Workspace,
+        snip_name,
+        &[],
+        "Initial body",
+    )
+    .unwrap();
+
+    let mut tui_a = State::new(PromptOptions {
+        workspace: workspace.clone(),
+        account: "default".into(),
+        ..Default::default()
+    });
+    let mut tui_b = State::new(PromptOptions {
+        workspace: workspace.clone(),
+        account: "default".into(),
+        ..Default::default()
+    });
+
+    tui_a.composer.editor.set(format!("#{snip_name}"));
+    tui_a.refresh_hash_popup();
+    tui_b.composer.editor.set(format!("#{snip_name}"));
+    tui_b.refresh_hash_popup();
+    assert_eq!(
+        tui_b
+            .composer
+            .hash
+            .catalog
+            .as_ref()
+            .unwrap()
+            .find(snip_name)
+            .unwrap()
+            .body,
+        "Initial body"
+    );
+    let gen_before = tui_b.composer.hash.catalog.as_ref().unwrap().generation;
+
+    // Atomic replacement with the exact same byte length must still invalidate tui_b's cache.
+    crate::tui::skills::save_snippet(
+        &workspace,
+        crate::tui::skills::EntrySource::Workspace,
+        snip_name,
+        &[],
+        "Updated body",
+    )
+    .unwrap();
+    tui_a.reload_hash_catalog();
+
+    tui_b.refresh_hash_popup();
+    let cat_b = tui_b.composer.hash.catalog.as_ref().unwrap();
+    assert!(cat_b.generation > gen_before);
+    assert_eq!(cat_b.find(snip_name).unwrap().body, "Updated body");
+    assert_eq!(cat_b.find(snip_name).unwrap().preview(), "Updated body");
+
+    // Deleting on disk drops the entry automatically on tui_b's next refresh.
+    crate::tui::skills::delete_snippet(
+        &workspace,
+        crate::tui::skills::EntrySource::Workspace,
+        snip_name,
+    )
+    .unwrap();
+    tui_b.refresh_hash_popup();
+    assert!(tui_b
+        .composer
+        .hash
+        .catalog
+        .as_ref()
+        .unwrap()
+        .find(snip_name)
+        .is_none());
+}
+
+#[test]
+fn snippet_macro_expands_and_attaches_git_staged_and_file_mentions() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().to_path_buf();
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&workspace)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    std::fs::write(workspace.join("tracked.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(workspace.join("note.txt"), "extra note").unwrap();
+    run_git(&["add", "tracked.rs"]);
+    run_git(&["commit", "-m", "init"]);
+    std::fs::write(
+        workspace.join("tracked.rs"),
+        "fn main() { println!(\"hi\"); }\n",
+    )
+    .unwrap();
+    run_git(&["add", "tracked.rs"]);
+
+    let snip_name = "macro_review_staged_test";
+    crate::tui::skills::save_snippet(
+        &workspace,
+        crate::tui::skills::EntrySource::Workspace,
+        snip_name,
+        &[],
+        "@[git:staged+] @[note.txt] 리뷰",
+    )
+    .unwrap();
+
+    let mut state = State::new(PromptOptions {
+        workspace: workspace.clone(),
+        account: "default".into(),
+        ..Default::default()
+    });
+    let (mut tx, rx) = mpsc::sync_channel(4);
+
+    state
+        .composer
+        .editor
+        .set(format!("#[{snip_name}] @@[note.txt] "));
+    assert!(state.composer.editor.paste(&format!("#[{snip_name}]")));
+    assert!(!state.submit(&mut tx));
+
+    let Command::Start(req, files, temp_files) = rx.try_recv().unwrap() else {
+        panic!("expected Command::Start");
+    };
+    assert!(
+        files
+            .iter()
+            .any(|p| p.file_name().and_then(|n| n.to_str()) == Some("git-staged+.patch")),
+        "expected git-staged+.patch in {files:?}"
+    );
+    assert!(
+        files
+            .iter()
+            .any(|p| p.file_name().and_then(|n| n.to_str()) == Some("note.txt")),
+        "expected note.txt in {files:?}"
+    );
+    assert_eq!(temp_files.len(), 1);
+    assert!(req.task.contains("[Attached file: git-staged+.patch]"));
+    assert!(req.task.contains("[Attached file: note.txt]"));
+    assert!(req.task.contains(&format!("@[note.txt] #[{snip_name}]")));
+
+    let logs = state.logs();
+    assert!(logs.contains(&format!(
+        "@[git:staged+] @[note.txt] 리뷰 @[note.txt] #[{snip_name}]"
+    )));
+    assert!(!logs.contains("[Attached file: git-staged+.patch]"));
+    assert_eq!(
+        state.composer.history.last().unwrap().text,
+        format!("#[{snip_name}] @@[note.txt] #[{snip_name}]")
+    );
+}
+
+#[test]
+fn hash_popup_hint_shows_copy_shortcut_and_handles_empty_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().to_path_buf();
+    let mut state = State::new(PromptOptions {
+        workspace,
+        account: "default".into(),
+        ..Default::default()
+    });
+    let (mut tx, _rx) = mpsc::sync_channel(4);
+
+    state.composer.editor.set("#no_such_snippet_xyz_999".into());
+    state.refresh_hash_popup();
+    assert!(state.hash_popup_active());
+
+    let mut buf = Vec::new();
+    state.render_frame(&mut buf, 100, 30).unwrap();
+    let rendered = (0..30)
+        .map(|row| state.frame.renderer.grid_row_text(row))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("ctrl+y Copy"),
+        "expected ctrl+y Copy in hash popup hint:\n{rendered}"
+    );
+
+    state.copy_selected_hash_entry(&mut tx);
+    assert!(state.logs().contains("No snippet/skill selected."));
+}
+
+#[test]
+fn snippet_editor_body_edit_updates_hash_list_preview_and_truncates_multiline() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().to_path_buf();
+    let snip_dir = workspace.join(".volvoxcode/snippets");
+    std::fs::create_dir_all(&snip_dir).unwrap();
+
+    // 1. Legacy file containing `summary:` ignores summary and previews the actual body.
+    let legacy_path = snip_dir.join("legacy_edit_test.md");
+    std::fs::write(
+        &legacy_path,
+        "---\nname: legacy_edit_test\nsummary: stale summary\n---\nold body text\n",
+    )
+    .unwrap();
+    // 2. File whose filename differs from frontmatter `name:` must not shadow after save.
+    let shadowing_path = snip_dir.join("aaa_old_filename.md");
+    std::fs::write(
+        &shadowing_path,
+        "---\nname: renamed_front_test\n---\nbefore rename\n",
+    )
+    .unwrap();
+
+    let mut state = State::new(PromptOptions {
+        workspace: workspace.clone(),
+        account: "default".into(),
+        ..Default::default()
+    });
+    let (mut tx, _rx) = mpsc::sync_channel(4);
+    let ctrl_s = event::KeyEvent::new(event::KeyCode::Char('s'), event::KeyModifiers::CONTROL);
+
+    // Edit case 1 via Ctrl+E -> replace with multiline body -> Ctrl+S.
+    state.composer.editor.set("#legacy_edit_test".into());
+    state.refresh_hash_popup();
+    state.edit_selected_hash_entry();
+    if let Some(crate::tui::ui::overlay::Overlay::SnippetEditor(editor)) = state.overlay.as_mut() {
+        editor.body =
+            "first line here\nsecond line detail\nthird line extra content that overflows".into();
+        editor.body_cursor_line = 2;
+        editor.body_cursor_col = 0;
+    } else {
+        panic!("expected SnippetEditor overlay");
+    }
+    state.handle_overlay_key(ctrl_s, &mut tx);
+    assert!(state.overlay.is_none());
+    let updated = state
+        .composer
+        .hash
+        .catalog
+        .as_ref()
+        .unwrap()
+        .find("legacy_edit_test")
+        .unwrap();
+    assert_eq!(
+        updated.preview(),
+        "first line here ↵ second line detail ↵ third line extra content that overflows"
+    );
+    assert!(!std::fs::read_to_string(&legacy_path)
+        .unwrap()
+        .contains("summary:"));
+
+    // Wide terminal fits more of the multiline preview; narrow terminal truncates with `...`.
+    let mut buf = Vec::new();
+    state.render_frame(&mut buf, 120, 30).unwrap();
+    let wide_rendered = (0..30)
+        .map(|row| state.frame.renderer.grid_row_text(row))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        wide_rendered.contains("first line here ↵ second line detail"),
+        "wide popup missed multiline preview:\n{wide_rendered}"
+    );
+    assert!(!wide_rendered.contains("stale summary"));
+
+    state.render_frame(&mut buf, 72, 30).unwrap();
+    let narrow_rendered = (0..30)
+        .map(|row| state.frame.renderer.grid_row_text(row))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        narrow_rendered.contains("first line here") && narrow_rendered.contains("..."),
+        "narrow popup should truncate multiline preview with '...':\n{narrow_rendered}"
+    );
+
+    // Search matches text from the 2nd line of the multiline snippet body.
+    let matches = crate::tui::skills::filter_catalog(
+        state.composer.hash.catalog.as_ref().unwrap(),
+        "second line",
+        10,
+        &[],
+    );
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].name, "legacy_edit_test");
+
+    // Edit case 2: mismatched filename is removed so the new file is visible.
+    state.composer.editor.set("#renamed_front_test".into());
+    state.refresh_hash_popup();
+    state.edit_selected_hash_entry();
+    if let Some(crate::tui::ui::overlay::Overlay::SnippetEditor(editor)) = state.overlay.as_mut() {
+        editor.body = "after edit".into();
+    } else {
+        panic!("expected SnippetEditor overlay");
+    }
+    state.handle_overlay_key(ctrl_s, &mut tx);
+    assert!(!shadowing_path.exists());
+    let renamed = state
+        .composer
+        .hash
+        .catalog
+        .as_ref()
+        .unwrap()
+        .find("renamed_front_test")
+        .unwrap();
+    assert_eq!(renamed.body, "after edit");
+    assert_eq!(renamed.preview(), "after edit");
+}
+
+#[test]
+fn hash_popup_orders_last_used_entry_first_and_persists_across_tuis() {
+    let dir = tempfile::tempdir().unwrap();
+    let prefs_dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().to_path_buf();
+
+    crate::tui::skills::save_snippet(
+        &workspace,
+        crate::tui::skills::EntrySource::Workspace,
+        "mru_hash_a",
+        &[],
+        "alpha body",
+    )
+    .unwrap();
+    crate::tui::skills::save_snippet(
+        &workspace,
+        crate::tui::skills::EntrySource::Workspace,
+        "mru_hash_z",
+        &[],
+        "zeta body",
+    )
+    .unwrap();
+
+    let mut tui_a = State::new(PromptOptions {
+        workspace: workspace.clone(),
+        account: "default".into(),
+        ..Default::default()
+    });
+    tui_a.session.preferences = Some(Preferences::open(prefs_dir.path()).unwrap());
+    let (mut tx, _rx) = mpsc::sync_channel(4);
+
+    // Submitting #[mru_hash_z] records it as most recently used in tui.json.
+    tui_a.composer.editor.set("#[mru_hash_z]".into());
+    assert!(!tui_a.submit(&mut tx));
+    assert_eq!(
+        tui_a.composer.hash.recent.first().map(String::as_str),
+        Some("mru_hash_z")
+    );
+
+    // A second TUI opening `#` refreshes recents from tui.json and puts `mru_hash_z` at index 0.
+    let mut tui_b = State::new(PromptOptions {
+        workspace: workspace.clone(),
+        account: "default".into(),
+        ..Default::default()
+    });
+    tui_b.session.preferences = Some(Preferences::open(prefs_dir.path()).unwrap());
+    tui_b.composer.editor.set("#".into());
+    tui_b.refresh_hash_popup();
+    assert!(tui_b.select_hash_entry());
+    assert_eq!(tui_b.composer.editor.text, "#[mru_hash_z] ");
+
+    // Selecting `mru_hash_a` promotes it above `mru_hash_z`.
+    tui_b.composer.editor.set("#mru_hash_a".into());
+    tui_b.refresh_hash_popup();
+    assert!(tui_b.select_hash_entry());
+    assert_eq!(tui_b.composer.editor.text, "#[mru_hash_a] ");
+
+    tui_a.composer.editor.set("#".into());
+    tui_a.refresh_hash_popup();
+    assert!(tui_a.select_hash_entry());
+    assert_eq!(tui_a.composer.editor.text, "#[mru_hash_a] ");
+}

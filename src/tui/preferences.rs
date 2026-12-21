@@ -12,6 +12,7 @@ use std::{
 
 pub const MAX_PINNED_RECENT_MENTIONS: usize = 2;
 const MAX_STORED_RECENT_MENTIONS: usize = 8;
+const MAX_STORED_RECENT_HASH_ENTRIES: usize = 16;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModelPreference {
@@ -54,6 +55,8 @@ struct PreferencesData {
     history: BTreeMap<String, Vec<Draft>>,
     #[serde(default)]
     recent_mentions: BTreeMap<String, Vec<RecentMention>>,
+    #[serde(default)]
+    recent_hash_entries: BTreeMap<String, Vec<String>>,
 }
 
 pub struct Preferences {
@@ -142,6 +145,28 @@ impl Preferences {
         self.update(|data| {
             let items = data.recent_mentions.entry(key.clone()).or_default();
             push_recent_mention(items, mention);
+            items.clone()
+        })
+    }
+
+    pub(super) fn recent_hash_entries(&self, workspace: &Path) -> Result<Vec<String>> {
+        let data = self.load()?;
+        Ok(data
+            .recent_hash_entries
+            .get(&Self::workspace_key(workspace))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    pub(super) fn record_recent_hash_entry(
+        &self,
+        workspace: &Path,
+        name: &str,
+    ) -> Result<Vec<String>> {
+        let key = Self::workspace_key(workspace);
+        self.update(|data| {
+            let items = data.recent_hash_entries.entry(key.clone()).or_default();
+            push_recent_hash_entry(items, name);
             items.clone()
         })
     }
@@ -279,6 +304,17 @@ pub(super) fn push_recent_mention(items: &mut Vec<RecentMention>, mention: &Rece
     }
 }
 
+pub(super) fn push_recent_hash_entry(items: &mut Vec<String>, name: &str) {
+    if name.is_empty() {
+        return;
+    }
+    items.retain(|existing| existing != name);
+    items.insert(0, name.to_owned());
+    if items.len() > MAX_STORED_RECENT_HASH_ENTRIES {
+        items.truncate(MAX_STORED_RECENT_HASH_ENTRIES);
+    }
+}
+
 pub(super) fn append(history: &mut Vec<Draft>, input: &Draft) {
     if input.text.is_empty() || history.last().is_some_and(|s| s == input) {
         return;
@@ -373,6 +409,20 @@ mod tests {
             vec![m1, m2]
         );
         assert!(a.recent_mentions(Path::new("/two")).unwrap().is_empty());
+        a.record_recent_hash_entry(Path::new("/one"), "alpha")
+            .unwrap();
+        a.record_recent_hash_entry(Path::new("/one"), "beta")
+            .unwrap();
+        a.record_recent_hash_entry(Path::new("/one"), "alpha")
+            .unwrap();
+        assert_eq!(
+            Preferences::open(dir.path())
+                .unwrap()
+                .recent_hash_entries(Path::new("/one"))
+                .unwrap(),
+            vec!["alpha".to_owned(), "beta".to_owned()]
+        );
+        assert!(a.recent_hash_entries(Path::new("/two")).unwrap().is_empty());
         assert!(
             !dir.path().join("state.sqlite3").exists(),
             "TUI preferences must not open or create daemon state.sqlite3"

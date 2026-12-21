@@ -14,6 +14,7 @@ pub(in crate::tui) struct HashMentionState {
     pub selected: usize,
     pub dismissed: Option<(usize, String)>,
     pub pending_delete: Option<(crate::tui::skills::EntrySource, String)>,
+    pub recent: Vec<String>,
 }
 
 pub(in crate::tui) struct ComposerState {
