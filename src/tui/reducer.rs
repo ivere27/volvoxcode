@@ -47,7 +47,7 @@ impl EffectSink for mpsc::SyncSender<Command> {
             let cmd = match &e {
                 mpsc::TrySendError::Full(c) | mpsc::TrySendError::Disconnected(c) => c,
             };
-            crate::input::cleanup_temp_files(cmd.temp_files());
+            crate::input::cleanup_temp_attachments(cmd.attachments());
             e.to_string()
         })
     }
@@ -157,6 +157,7 @@ impl State {
             || self.turn.deleting_conversation.is_some()
             || self.turn.clearing_web_history
             || self.activity.is_loading()
+            || self.activity.is_fetching()
             || self.activity.is_deleting()
     }
 
@@ -174,6 +175,7 @@ impl State {
             || self.turn.deleting_conversation.is_some()
             || self.turn.clearing_web_history
             || self.activity.is_loading()
+            || self.activity.is_fetching()
             || self.activity.is_deleting()
             || self.overlay.as_ref().is_some_and(Overlay::needs_animation)
     }
@@ -378,9 +380,7 @@ impl State {
         false
     }
 
-    pub(super) fn error(&mut self, error: &str) {
-        self.session.exit_requested = false;
-        self.log_error(&format!("! {error}"));
+    fn restore_pending_draft(&mut self) {
         if let Some((draft, files)) = self.turn.pending.take() {
             if self.composer.editor.text.is_empty() {
                 self.composer.editor.restore(draft);
@@ -390,6 +390,41 @@ impl State {
             }
             self.composer.files = files;
         }
+    }
+
+    pub(super) fn cancel_fetching(&mut self, sink: &mut dyn EffectSink) -> bool {
+        if self.turn.pending.is_none() {
+            return false;
+        }
+        if self.turn.active.is_some() {
+            if !self.turn.fetching_steer {
+                return false;
+            }
+            self.turn.fetching_steer = false;
+            self.turn.active_upload_seq = None;
+            self.restore_pending_draft();
+            self.send(sink, Command::CancelUpload);
+            self.log("URL fetch cancelled.");
+            return true;
+        }
+        if !self.activity.is_fetching() {
+            return false;
+        }
+        self.turn.active_upload_seq = None;
+        self.session.pending_temporary = None;
+        self.activity = Activity::Idle;
+        self.restore_pending_draft();
+        self.send(sink, Command::CancelUpload);
+        self.log("URL fetch cancelled.");
+        true
+    }
+
+    pub(super) fn error(&mut self, error: &str) {
+        self.session.exit_requested = false;
+        self.turn.fetching_steer = false;
+        self.turn.active_upload_seq = None;
+        self.log_error(&format!("! {error}"));
+        self.restore_pending_draft();
         if self.turn.active.is_none() {
             self.session.pending_temporary = None;
             if !self.activity.is_loading()

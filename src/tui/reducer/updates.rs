@@ -315,11 +315,13 @@ impl State {
             } => return self.handle_account_session_refreshed(account_id, seq, result),
             Update::Accepted(count) => {
                 self.turn.pending = None;
+                self.turn.fetching_steer = false;
+                self.turn.active_upload_seq = None;
                 if count > 0 {
                     let tail = if self.provider_id() == crate::provider::DEFAULT_PROVIDER_ID {
-                        " file(s) queued for native Gemini upload."
+                        " attachment(s) queued for native Gemini upload."
                     } else {
-                        " file(s) queued for native web upload."
+                        " attachment(s) queued for native web upload."
                     };
                     let plain = format!("  {count}{tail}");
                     self.log_spans(
@@ -336,6 +338,13 @@ impl State {
                 id,
                 conversation_id,
             } => self.handle_started(id, conversation_id),
+            Update::UploadError { seq, error } => {
+                if self.turn.active_upload_seq != Some(seq) {
+                    return false;
+                }
+                self.turn.active_upload_seq = None;
+                self.error(&error);
+            }
             Update::Error(error) => self.error(&error),
             Update::Loaded(restored) => self.load(*restored),
             Update::Conversations(conversations) => self.handle_conversations(conversations),

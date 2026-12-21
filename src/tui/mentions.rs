@@ -28,6 +28,7 @@ pub(super) enum MentionKind {
     File,
     Dir,
     Git,
+    Url,
 }
 
 impl MentionKind {
@@ -36,8 +37,26 @@ impl MentionKind {
             Self::File => "File",
             Self::Dir => "Dir",
             Self::Git => "Git",
+            Self::Url => "URL",
         }
     }
+}
+
+pub(super) fn url_mention_match(query: &str) -> Option<MentionMatch> {
+    if !crate::input::is_http_url_mention(query) {
+        return None;
+    }
+    let detail = match crate::input::validate_remote_url_mention(query) {
+        Ok(_) => "fetch & attach on submit".to_owned(),
+        Err(err) => format!("Invalid URL: {err}"),
+    };
+    Some(MentionMatch {
+        display: query.to_owned(),
+        kind: MentionKind::Url,
+        detail,
+        score: 500_000,
+        recent: false,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,7 +75,7 @@ impl MentionMatch {
     pub(super) fn format_insertion(&self, trailing_space: bool) -> String {
         match self.kind {
             MentionKind::Dir => format!("@[{}", self.display),
-            MentionKind::File | MentionKind::Git => {
+            MentionKind::File | MentionKind::Git | MentionKind::Url => {
                 if trailing_space {
                     format!("@[{}] ", self.display)
                 } else {
@@ -220,6 +239,9 @@ impl MentionPopup {
                                 m.display.as_str(),
                                 "git:diff" | "git:diff+" | "git:staged" | "git:staged+"
                             );
+                            if m.kind == MentionKind::Url {
+                                return None;
+                            }
                             if m.kind == MentionKind::Git && !is_builtin_git {
                                 if parsed.query.is_empty() && m.recent {
                                     return Some(m.clone());
@@ -861,7 +883,7 @@ pub(super) fn recent_mention_from_resolved(
     if display.is_empty() {
         return None;
     }
-    if display.starts_with("thoughts:") {
+    if display.starts_with("thoughts:") || crate::input::is_http_url_mention(display) {
         return None;
     }
     if let Some(spec) = display.strip_prefix("git:") {
@@ -1026,6 +1048,10 @@ pub(super) fn search_mentions_with_recent(
         || cancel_counter.is_some_and(|counter| counter.load(Ordering::Relaxed) != request_id);
     if is_cancelled() {
         return None;
+    }
+
+    if let Some(url_match) = url_mention_match(query) {
+        return Some((vec![url_match], 1));
     }
 
     let include_hidden = query.starts_with('.') || query.contains("/.");

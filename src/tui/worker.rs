@@ -200,6 +200,10 @@ pub(in crate::tui) enum Update {
         result: std::result::Result<pb::AccountSessionStatus, String>,
     },
     Accepted(usize),
+    UploadError {
+        seq: u64,
+        error: String,
+    },
     Error(String),
     MentionMatches {
         id: u64,
@@ -236,14 +240,21 @@ pub(in crate::tui) enum Command {
         mode: RpcMode,
     },
     Pace(crate::gemini::HumanPace),
-    Start(AgentRequest, Vec<PathBuf>, Vec<PathBuf>),
+    Start(
+        AgentRequest,
+        Vec<crate::input::AttachmentSource>,
+        crate::agent::sandbox::ExecutionPolicy,
+        u64,
+    ),
     Steer {
         id: String,
         message: String,
-        files: Vec<PathBuf>,
-        temp_files: Vec<PathBuf>,
+        attachments: Vec<crate::input::AttachmentSource>,
         account: String,
+        policy: crate::agent::sandbox::ExecutionPolicy,
+        seq: u64,
     },
+    CancelUpload,
     SelectWorkspace(Option<String>),
     SetActiveSession(Option<String>),
     ListConversations(PathBuf, String),
@@ -337,10 +348,10 @@ impl Command {
         }
     }
 
-    pub(in crate::tui) fn temp_files(&self) -> &[PathBuf] {
+    pub(in crate::tui) fn attachments(&self) -> &[crate::input::AttachmentSource] {
         match self {
-            Command::Start(_, _, temp_files) => temp_files,
-            Command::Steer { temp_files, .. } => temp_files,
+            Command::Start(_, attachments, _, _) => attachments,
+            Command::Steer { attachments, .. } => attachments,
             _ => &[],
         }
     }
@@ -353,9 +364,100 @@ impl Drop for WorkerQueue {
     fn drop(&mut self) {
         self.0.close();
         while let Ok(command) = self.0.try_recv() {
-            crate::input::cleanup_temp_files(command.temp_files());
+            crate::input::cleanup_temp_attachments(command.attachments());
         }
     }
+}
+
+struct UploadOutcome {
+    gen: u64,
+    seq: u64,
+    kind: UploadOutcomeKind,
+}
+
+enum UploadOutcomeKind {
+    Start {
+        request: AgentRequest,
+        workspace_id: Option<String>,
+        remote_slots: Vec<crate::input::AttachmentSource>,
+        result: Result<crate::cli::UploadAttachmentsResult>,
+    },
+    Steer {
+        id: String,
+        message: String,
+        remote_slots: Vec<crate::input::AttachmentSource>,
+        result: Result<crate::cli::UploadAttachmentsResult>,
+    },
+}
+
+fn cancel_upload(
+    upload_gen: &mut u64,
+    upload_task: &mut Option<(u64, tokio::task::JoinHandle<()>)>,
+) {
+    *upload_gen = upload_gen.wrapping_add(1);
+    if let Some((_, handle)) = upload_task.take() {
+        handle.abort();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_upload_task(
+    client: &Client,
+    upload_gen: &mut u64,
+    upload_task: &mut Option<(u64, tokio::task::JoinHandle<()>)>,
+    upload_tx: &mpsc::Sender<UploadOutcome>,
+    account: String,
+    attachments: Vec<crate::input::AttachmentSource>,
+    policy: crate::agent::sandbox::ExecutionPolicy,
+    seq: u64,
+    make_kind: impl FnOnce(
+            Vec<crate::input::AttachmentSource>,
+            Result<crate::cli::UploadAttachmentsResult>,
+        ) -> UploadOutcomeKind
+        + Send
+        + 'static,
+) {
+    cancel_upload(upload_gen, upload_task);
+    let my_gen = *upload_gen;
+    let remote_slots: Vec<crate::input::AttachmentSource> = attachments
+        .iter()
+        .filter(|a| a.is_remote())
+        .cloned()
+        .collect();
+    // Captured by the future itself so aborting before the first poll still cleans up TempFiles.
+    struct SpawnTempGuard(Vec<crate::input::AttachmentSource>);
+    impl Drop for SpawnTempGuard {
+        fn drop(&mut self) {
+            if !self.0.is_empty() {
+                crate::input::cleanup_temp_attachments(&self.0);
+            }
+        }
+    }
+    let spawn_temp_guard = SpawnTempGuard(
+        attachments
+            .iter()
+            .filter(|a| a.is_temp())
+            .cloned()
+            .collect(),
+    );
+    let client_cloned = client.clone();
+    let upload_tx_cloned = upload_tx.clone();
+    *upload_task = Some((
+        my_gen,
+        tokio::spawn(async move {
+            let _spawn_temp_guard = spawn_temp_guard;
+            let result = client_cloned
+                .upload_attachments_async(&account, attachments, &policy)
+                .await;
+            let _ = upload_tx_cloned
+                .send(UploadOutcome {
+                    gen: my_gen,
+                    seq,
+                    kind: make_kind(remote_slots, result),
+                })
+                .await;
+        }),
+    ));
 }
 
 pub(in crate::tui) async fn worker(
@@ -388,6 +490,9 @@ pub(in crate::tui) async fn worker(
     let mut next_status_at = Instant::now();
     let mut refresh_task = None::<tokio::task::JoinHandle<()>>;
     let mut usage_task = None::<tokio::task::JoinHandle<()>>;
+    let mut upload_gen: u64 = 0;
+    let mut upload_task = None::<(u64, tokio::task::JoinHandle<()>)>;
+    let (upload_tx, mut upload_rx) = mpsc::channel::<UploadOutcome>(4);
     let (lease_tx, lease_rx) = tokio::sync::watch::channel::<Option<String>>(None);
     let lease_task = spawn_session_lease_task(client.rpc.clone(), lease_rx);
 
@@ -503,104 +608,56 @@ pub(in crate::tui) async fn worker(
                             }
                         }
                         Command::Pace(pace) => client.rpc.set_pace(pace).await?,
-                        Command::Start(mut request, files, temp_files) => {
-                            request.artifacts = client
-                                .upload_files_async(&request.account_id, &files, &temp_files)
-                                .await?;
-                            let started = client
-                                .start_agent_in_workspace_async(
-                                    request,
-                                    selected_workspace_id.as_deref(),
-                                    "tui:local",
-                                )
-                                .await?;
-                            active = Some(started.id.clone());
-                            after = started.seq;
-                            run_tracker = RunTracker {
-                                run_id: started.run_id.clone(),
-                                start_seq: started.seq,
-                                ..RunTracker::default()
-                            };
-                            reconnect_delay = STREAM_RECONNECT_MIN;
-                            match open_agent_stream(
+                        Command::Start(request, attachments, policy, seq) => {
+                            let workspace_id = selected_workspace_id.clone();
+                            let account = request.account_id.clone();
+                            spawn_upload_task(
                                 &client,
-                                &started.id,
-                                after,
-                                run_tracker.run_id.as_deref(),
-                            )
-                            .await
-                            {
-                                Ok(stream) => {
-                                    event_stream = Some(stream);
-                                    reconnect_at = None;
-                                }
-                                Err(_) => {
-                                    event_stream = None;
-                                    reconnect_at = Some(Instant::now());
-                                }
-                            }
-                            let _ = tx.send(Update::Accepted(files.len())).await;
-                            let _ = tx
-                                .send(Update::Started {
-                                    id: started.id.clone(),
-                                    conversation_id: started.conversation_id,
-                                })
-                                .await;
-                            if let Ok(true) =
-                                finish_if_terminal(&client, &started.id, &mut run_tracker, &tx)
-                                    .await
-                            {
-                                active = None;
-                                event_stream = None;
-                                reconnect_at = None;
-                                run_tracker = RunTracker::default();
-                            }
+                                &mut upload_gen,
+                                &mut upload_task,
+                                &upload_tx,
+                                account,
+                                attachments,
+                                policy,
+                                seq,
+                                move |remote_slots, result| UploadOutcomeKind::Start {
+                                    request,
+                                    workspace_id,
+                                    remote_slots,
+                                    result,
+                                },
+                            );
                         }
                         Command::Steer {
                             id,
                             message,
-                            files,
-                            temp_files,
+                            attachments,
                             account,
+                            policy,
+                            seq,
                         } => {
-                            let artifacts = client
-                                .upload_files_async(&account, &files, &temp_files)
-                                .await?;
-                            let mut parts = vec![pb::ContentPart {
-                                kind: Some(pb::content_part::Kind::Text(message)),
-                            }];
-                            for art_id in artifacts {
-                                parts.push(pb::ContentPart {
-                                    kind: Some(pb::content_part::Kind::Artifact(
-                                        pb::ArtifactPart {
-                                            artifact_id: art_id,
-                                            name: String::new(),
-                                            mime: String::new(),
-                                            size: 0,
-                                        },
-                                    )),
-                                });
-                            }
-                            client
-                                .rpc
-                                .session()
-                                .send_input(pb::SendInputRequest {
-                                    session_id: id,
-                                    idempotency_key: crate::domain::id("tui"),
-                                    origin: Some(pb::InputOrigin {
-                                        channel_id: "tui:local".into(),
-                                        actor_id: "owner".into(),
-                                        actor_name: "Owner".into(),
-                                        external_message_id: None,
-                                    }),
-                                    parts,
-                                    busy_policy: pb::BusyPolicy::Steer as i32,
-                                    model_override: None,
-                                })
-                                .await?;
-                            let _ = tx.send(Update::Accepted(files.len())).await;
+                            spawn_upload_task(
+                                &client,
+                                &mut upload_gen,
+                                &mut upload_task,
+                                &upload_tx,
+                                account,
+                                attachments,
+                                policy,
+                                seq,
+                                move |remote_slots, result| UploadOutcomeKind::Steer {
+                                    id,
+                                    message,
+                                    remote_slots,
+                                    result,
+                                },
+                            );
+                        }
+                        Command::CancelUpload => {
+                            cancel_upload(&mut upload_gen, &mut upload_task);
                         }
                         Command::SelectWorkspace(ws_id) => {
+                            cancel_upload(&mut upload_gen, &mut upload_task);
                             selected_workspace_id = ws_id;
                         }
                         Command::SetActiveSession(session_id) => {
@@ -624,6 +681,7 @@ pub(in crate::tui) async fn worker(
                             let _ = tx.send(Update::Conversations(list)).await;
                         }
                         Command::DeleteConversation(id, options) => {
+                            cancel_upload(&mut upload_gen, &mut upload_task);
                             let update = match client
                                 .delete_conversation_async(&id, &options.workspace, &options.account)
                                 .await
@@ -634,6 +692,7 @@ pub(in crate::tui) async fn worker(
                             let _ = tx.send(update).await;
                         }
                         Command::LoadConversation(id, mut options) => {
+                            cancel_upload(&mut upload_gen, &mut upload_task);
                             let restored = client
                                 .restore_session_async(&id, &options.workspace, &options.account)
                                 .await?;
@@ -998,6 +1057,141 @@ pub(in crate::tui) async fn worker(
                     }
                 }
             }
+            Some(outcome) = upload_rx.recv() => {
+                if outcome.gen != upload_gen {
+                    continue;
+                }
+                upload_task = None;
+                let result: Result<()> = async {
+                    match outcome.kind {
+                        UploadOutcomeKind::Start {
+                            mut request,
+                            workspace_id,
+                            remote_slots,
+                            result,
+                        } => {
+                            let uploaded = result?;
+                            crate::input::resolve_slot_markers(
+                                &mut request.task,
+                                &remote_slots,
+                                &uploaded.renamed_slots,
+                            );
+                            let artifact_count = uploaded.artifact_ids.len();
+                            request.artifacts = uploaded.artifact_ids;
+                            let started = client
+                                .start_agent_in_workspace_async(
+                                    request,
+                                    workspace_id.as_deref(),
+                                    "tui:local",
+                                )
+                                .await?;
+                            active = Some(started.id.clone());
+                            after = started.seq;
+                            run_tracker = RunTracker {
+                                run_id: started.run_id.clone(),
+                                start_seq: started.seq,
+                                ..RunTracker::default()
+                            };
+                            reconnect_delay = STREAM_RECONNECT_MIN;
+                            match open_agent_stream(
+                                &client,
+                                &started.id,
+                                after,
+                                run_tracker.run_id.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok(stream) => {
+                                    event_stream = Some(stream);
+                                    reconnect_at = None;
+                                }
+                                Err(_) => {
+                                    event_stream = None;
+                                    reconnect_at = Some(Instant::now());
+                                }
+                            }
+                            let _ = tx.send(Update::Accepted(artifact_count)).await;
+                            let _ = tx
+                                .send(Update::Started {
+                                    id: started.id.clone(),
+                                    conversation_id: started.conversation_id,
+                                })
+                                .await;
+                            if let Ok(true) =
+                                finish_if_terminal(&client, &started.id, &mut run_tracker, &tx)
+                                    .await
+                            {
+                                active = None;
+                                event_stream = None;
+                                reconnect_at = None;
+                                run_tracker = RunTracker::default();
+                            }
+                        }
+                        UploadOutcomeKind::Steer {
+                            id,
+                            mut message,
+                            remote_slots,
+                            result,
+                        } => {
+                            let uploaded = result?;
+                            crate::input::resolve_slot_markers(
+                                &mut message,
+                                &remote_slots,
+                                &uploaded.renamed_slots,
+                            );
+                            let artifact_count = uploaded.artifact_ids.len();
+                            let mut parts = vec![pb::ContentPart {
+                                kind: Some(pb::content_part::Kind::Text(message)),
+                            }];
+                            for art_id in uploaded.artifact_ids {
+                                parts.push(pb::ContentPart {
+                                    kind: Some(pb::content_part::Kind::Artifact(
+                                        pb::ArtifactPart {
+                                            artifact_id: art_id,
+                                            name: String::new(),
+                                            mime: String::new(),
+                                            size: 0,
+                                        },
+                                    )),
+                                });
+                            }
+                            client
+                                .rpc
+                                .session()
+                                .send_input(pb::SendInputRequest {
+                                    session_id: id,
+                                    idempotency_key: crate::domain::id("tui"),
+                                    origin: Some(pb::InputOrigin {
+                                        channel_id: "tui:local".into(),
+                                        actor_id: "owner".into(),
+                                        actor_name: "Owner".into(),
+                                        external_message_id: None,
+                                    }),
+                                    parts,
+                                    busy_policy: pb::BusyPolicy::Steer as i32,
+                                    model_override: None,
+                                })
+                                .await?;
+                            let _ = tx.send(Update::Accepted(artifact_count)).await;
+                        }
+                    }
+                    Ok(())
+                }
+                .await;
+                let seq = outcome.seq;
+                if let Err(e) = result {
+                    if tx
+                        .send(Update::UploadError {
+                            seq,
+                            error: e.to_string(),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
             maybe_item = async {
                 match event_stream.as_mut() {
                     Some(stream) => stream.next().await,
@@ -1288,6 +1482,10 @@ pub(in crate::tui) async fn worker(
                     );
             }
         }
+    }
+    if let Some((_, handle)) = upload_task.take() {
+        handle.abort();
+        let _ = handle.await;
     }
     drop(lease_tx);
     lease_task.abort();
@@ -1802,5 +2000,77 @@ mod tests {
             &mut timeouts
         ));
         assert_eq!(timeouts, 1);
+    }
+
+    #[tokio::test]
+    async fn cancel_upload_advances_generation_and_aborts_running_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp_file = dir.path().join("pending.patch");
+        std::fs::write(&temp_file, "diff").unwrap();
+        let attachments = vec![crate::input::AttachmentSource::TempFile {
+            path: temp_file.clone(),
+            name: "pending.patch".into(),
+            mime: Some("text/plain"),
+            cleanup_dir: Some(dir.path().to_path_buf()),
+        }];
+
+        // Case 1: abort before first poll (guard captured outside async body).
+        let pre_dir = tempfile::tempdir().unwrap();
+        let pre_file = pre_dir.path().join("pre-poll.patch");
+        std::fs::write(&pre_file, "diff").unwrap();
+        let pre_guard = {
+            struct Guard(Vec<crate::input::AttachmentSource>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    crate::input::cleanup_temp_attachments(&self.0);
+                }
+            }
+            Guard(vec![crate::input::AttachmentSource::TempFile {
+                path: pre_file.clone(),
+                name: "pre-poll.patch".into(),
+                mime: Some("text/plain"),
+                cleanup_dir: Some(pre_dir.path().to_path_buf()),
+            }])
+        };
+        let mut upload_gen = 0u64;
+        let pre_handle = tokio::spawn(async move {
+            let _guard = pre_guard;
+            std::future::pending::<()>().await;
+        });
+        let pre_abort = pre_handle.abort_handle();
+        let mut upload_task = Some((upload_gen, pre_handle));
+        cancel_upload(&mut upload_gen, &mut upload_task);
+        assert_eq!(upload_gen, 1);
+        assert!(upload_task.is_none());
+        while !pre_abort.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert!(!pre_file.exists());
+
+        // Case 2: abort after task has entered async body.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            struct Guard(Vec<crate::input::AttachmentSource>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    crate::input::cleanup_temp_attachments(&self.0);
+                }
+            }
+            let _guard = Guard(attachments);
+            let _ = entered_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        entered_rx.await.unwrap();
+        let abort_check = handle.abort_handle();
+        upload_task = Some((upload_gen, handle));
+
+        cancel_upload(&mut upload_gen, &mut upload_task);
+        assert_eq!(upload_gen, 2);
+        assert!(upload_task.is_none());
+        // Wait for the aborted task to finalize Drop.
+        while !abort_check.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert!(!temp_file.exists());
     }
 }

@@ -748,9 +748,15 @@ fn failed_command_delivery_cleans_up_temp_files() {
     let cmd = Command::Steer {
         id: "test-id".into(),
         message: "test".into(),
-        files: vec![],
-        temp_files: vec![patch_file.clone()],
+        attachments: vec![crate::input::AttachmentSource::TempFile {
+            path: patch_file.clone(),
+            name: "test.patch".into(),
+            mime: Some("text/plain"),
+            cleanup_dir: Some(patch_dir.clone()),
+        }],
         account: "default".into(),
+        policy: crate::agent::sandbox::ExecutionPolicy::default_coding(),
+        seq: 1,
     };
     assert!(patch_file.exists());
     let res = tx.send_command(cmd);

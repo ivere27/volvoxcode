@@ -2,6 +2,7 @@
 pub mod account;
 pub mod adapter;
 pub mod agent;
+pub mod artifact_mime;
 #[cfg(target_os = "linux")]
 pub mod browser_bridge;
 pub mod browser_control;

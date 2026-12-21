@@ -379,17 +379,28 @@ impl State {
         self.composer.editor.set(String::new());
         self.composer.completion = None;
         self.clear_mention();
+        let policy = self.session.options.effective_policy();
+        let has_remote = prepared
+            .attachments
+            .iter()
+            .any(crate::input::AttachmentSource::is_remote);
+        let upload_seq = self.turn.next_upload_seq();
         let command = if let Some(id) = &self.turn.active {
+            self.turn.fetching_steer = has_remote;
             Command::Steer {
                 id: id.clone(),
                 message: prepared.text,
-                files: prepared.files,
-                temp_files: prepared.temp_files,
+                attachments: prepared.attachments,
                 account: self.session.options.account.clone(),
+                policy,
+                seq: upload_seq,
             }
         } else {
-            self.activity = if prepared.files.is_empty() {
+            self.turn.fetching_steer = false;
+            self.activity = if prepared.attachments.is_empty() {
                 Activity::Starting
+            } else if has_remote {
+                Activity::Fetching
             } else {
                 Activity::Uploading
             };
@@ -404,7 +415,7 @@ impl State {
                 .options
                 .agent_request(prepared.text, self.session.conversation_id.clone());
             self.session.pending_temporary = Some(request.is_temporary());
-            Command::Start(request, prepared.files, prepared.temp_files)
+            Command::Start(request, prepared.attachments, policy, upload_seq)
         };
         self.send(sink, command);
         false

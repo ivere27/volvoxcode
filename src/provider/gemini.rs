@@ -1113,13 +1113,9 @@ fn capture_media(store: &Store, tab: &mut GeminiTab, account: &str) -> Result<Ve
     let mut artifacts = Vec::new();
     for path in paths {
         let bytes = std::fs::read(&path).map_err(ServiceError::storage)?;
-        let mime = if bytes.starts_with(b"\x89PNG") {
-            "image/png"
-        } else if bytes.starts_with(&[0xff, 0xd8]) {
-            "image/jpeg"
-        } else {
-            "image/webp"
-        };
+        let mime = crate::artifact_mime::sniff_mime(&bytes)
+            .filter(|m| m.starts_with("image/"))
+            .unwrap_or("image/webp");
         let name = Path::new(&path)
             .file_name()
             .unwrap_or_default()

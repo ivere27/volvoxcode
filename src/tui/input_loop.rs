@@ -138,7 +138,7 @@ impl EffectSink for TerminalSink<'_> {
                 tokio::sync::mpsc::error::TrySendError::Full(c)
                 | tokio::sync::mpsc::error::TrySendError::Closed(c) => c,
             };
-            crate::input::cleanup_temp_files(cmd.temp_files());
+            crate::input::cleanup_temp_attachments(cmd.attachments());
             e.to_string()
         })
     }
@@ -772,7 +772,9 @@ fn handle_key_event(
     }
     match key.code {
         KeyCode::Char('c') if ctrl => {
-            if let Some(id) = &state.turn.active {
+            if state.cancel_fetching(sink) {
+                return Ok(false);
+            } else if let Some(id) = &state.turn.active {
                 state.send(
                     sink,
                     Command::rpc(
@@ -847,6 +849,9 @@ fn handle_key_event(
                 state.composer.completion = None;
                 state.composer.completion_cycle = None;
                 state.dirty |= DirtyFlags::LAYOUT | DirtyFlags::COMPLETION;
+                return Ok(false);
+            }
+            if state.cancel_fetching(sink) {
                 return Ok(false);
             }
             if let Some(id) = &state.turn.active {

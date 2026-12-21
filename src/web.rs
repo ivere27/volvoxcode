@@ -17,9 +17,41 @@ pub const DEFAULT_WEB_MAX_CHARS: usize = 12_000;
 const MAX_WEB_MAX_CHARS: usize = 16_000;
 const MIN_WEB_MAX_CHARS: usize = 200;
 const MAX_FETCH_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_ATTACH_FETCH_BYTES: usize = 25 * 1024 * 1024;
+const _: () = assert!((MAX_ATTACH_FETCH_BYTES as u64) <= crate::domain::MAX_ARTIFACT_BYTES);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+const ATTACH_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REDIRECTS: usize = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FetchCaller {
+    Tool,
+    UserAttachment,
+}
+
+/// Exclusively owns a downloaded temporary file and its dedicated directory.
+/// Intentionally non-`Clone` so Drop deletes the file and directory exactly once
+/// on success, error, or task cancellation.
+#[derive(Debug)]
+pub struct FetchedTempFile {
+    pub path: std::path::PathBuf,
+    pub final_url: String,
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub content_disposition: Option<String>,
+    pub size: u64,
+    cleanup_dir: Option<std::path::PathBuf>,
+}
+
+impl Drop for FetchedTempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        if let Some(dir) = &self.cleanup_dir {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
 
 pub fn allow_private_env() -> bool {
     matches!(
@@ -470,49 +502,104 @@ where
         .map_err(|e| format!("HTTP request failed: {e}"))
 }
 
-async fn fetch_http_with_execution_policy_async(
+enum HttpAuth<'a> {
+    Policy {
+        policy: &'a crate::agent::sandbox::ExecutionPolicy,
+        caller: FetchCaller,
+    },
+    Legacy {
+        allow_private: bool,
+    },
+}
+
+struct OpenedHttpResponse {
+    final_url: String,
+    status: u16,
+    content_type: String,
+    content_disposition: Option<String>,
+    content_encoding: String,
+    body: hyper::body::Incoming,
+}
+
+fn is_blocked_https_downgrade(
+    policy: &crate::agent::sandbox::ExecutionPolicy,
+    from: &Url,
+    to: &Url,
+) -> bool {
+    !policy.is_yolo() && from.scheme() == "https" && to.scheme() == "http"
+}
+
+async fn open_http_get(
     initial_url: &str,
     accept_header: &str,
-    policy: &crate::agent::sandbox::ExecutionPolicy,
-) -> Result<FetchedHttp, String> {
+    auth: HttpAuth<'_>,
+    max_bytes: usize,
+) -> Result<OpenedHttpResponse, String> {
     use crate::agent::sandbox::{resolve_and_authorize, NetworkChannel, NetworkVerdict};
 
-    let mut current_url = validate_http_url(initial_url, true)?;
+    let initial_allow_private = match auth {
+        HttpAuth::Policy { .. } => true,
+        HttpAuth::Legacy { allow_private } => allow_private,
+    };
+    let mut current_url = validate_http_url(initial_url, initial_allow_private)?;
     let mut originated_public = false;
     for hop in 0..=MAX_REDIRECTS {
         let host = current_url.host_str().ok_or("URL missing host")?;
         let port = current_url
             .port_or_known_default()
             .ok_or("URL missing port")?;
-        let is_redirect_from_public = hop > 0 && originated_public;
-        let addrs = match resolve_and_authorize(
-            policy,
-            host,
-            port,
-            NetworkChannel::WebFetch,
-            "GET",
-            is_redirect_from_public,
-        )
-        .await
-        {
-            NetworkVerdict::Allowed { pinned_addrs } => {
-                if hop == 0 && !pinned_addrs.iter().any(|a| is_disallowed_ip(a.ip())) {
-                    originated_public = true;
+        let addrs = match auth {
+            HttpAuth::Policy { policy, caller } => {
+                let channel = match caller {
+                    FetchCaller::Tool => NetworkChannel::WebFetch,
+                    FetchCaller::UserAttachment => NetworkChannel::UserAttachment,
+                };
+                let is_redirect_from_public = hop > 0 && originated_public;
+                match resolve_and_authorize(
+                    policy,
+                    host,
+                    port,
+                    channel,
+                    "GET",
+                    is_redirect_from_public,
+                )
+                .await
+                {
+                    NetworkVerdict::Allowed { pinned_addrs } => {
+                        if hop == 0 && !pinned_addrs.iter().any(|a| is_disallowed_ip(a.ip())) {
+                            originated_public = true;
+                        }
+                        pinned_addrs
+                    }
+                    NetworkVerdict::NeedsEscalation {
+                        target_resource,
+                        risk_warning,
+                        ..
+                    } => {
+                        let warn = risk_warning.map(|w| format!(" ({w})")).unwrap_or_default();
+                        let hint = if caller == FetchCaller::UserAttachment {
+                            " — adjust network policy via /sandbox"
+                        } else {
+                            ""
+                        };
+                        return Err(format!(
+                            "network escalation required for '{target_resource}'{warn}{hint}"
+                        ));
+                    }
+                    NetworkVerdict::DeniedHard { reason } => {
+                        if caller == FetchCaller::UserAttachment && reason.contains("OFF") {
+                            return Err(format!("{reason} — adjust network policy via /sandbox"));
+                        }
+                        return Err(reason);
+                    }
                 }
-                pinned_addrs
             }
-            NetworkVerdict::NeedsEscalation {
-                target_resource,
-                risk_warning,
-                ..
-            } => {
-                let warn = risk_warning.map(|w| format!(" ({w})")).unwrap_or_default();
-                return Err(format!(
-                    "network escalation required for '{target_resource}'{warn}"
-                ));
+            HttpAuth::Legacy { allow_private } => {
+                validate_http_url(current_url.as_str(), allow_private)?;
+                resolve_and_validate_addrs(&current_url, allow_private)?
             }
-            NetworkVerdict::DeniedHard { reason } => return Err(reason),
         };
+
         let response = connect_and_send(&current_url, &addrs, accept_header).await?;
         let status = response.status();
         if matches!(
@@ -531,8 +618,14 @@ async fn fetch_http_with_execution_policy_async(
                 .get(http::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| "HTTP redirect missing Location header".to_string())?;
-            current_url = resolve_redirect(&current_url, location)?;
-            validate_http_url(current_url.as_str(), true)?;
+            let next_url = resolve_redirect(&current_url, location)?;
+            validate_http_url(next_url.as_str(), initial_allow_private)?;
+            if let HttpAuth::Policy { policy, .. } = auth {
+                if is_blocked_https_downgrade(policy, &current_url, &next_url) {
+                    return Err("blocked insecure HTTPS-to-HTTP redirect".into());
+                }
+            }
+            current_url = next_url;
             continue;
         }
 
@@ -542,6 +635,11 @@ async fn fetch_http_with_execution_policy_async(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
+        let content_disposition = response
+            .headers()
+            .get(http::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         let content_encoding = response
             .headers()
             .get(http::header::CONTENT_ENCODING)
@@ -558,36 +656,64 @@ async fn fetch_http_with_execution_policy_async(
             .headers()
             .get(http::header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<usize>().ok())
-            .is_some_and(|len| len > MAX_FETCH_BYTES)
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .is_some_and(|len| len > max_bytes as u64)
         {
-            return Err(format!(
-                "response body exceeds {MAX_FETCH_BYTES} byte limit"
-            ));
+            return Err(format!("response body exceeds {max_bytes} byte limit"));
         }
 
-        let mut body = response.into_body();
-        let mut bytes = Vec::new();
-        while let Some(frame) = body.frame().await {
-            let frame = frame.map_err(|e| format!("response read interrupted: {e}"))?;
-            if let Some(chunk) = frame.data_ref() {
-                if bytes.len().saturating_add(chunk.len()) > MAX_FETCH_BYTES {
-                    return Err(format!(
-                        "response body exceeds {MAX_FETCH_BYTES} byte limit"
-                    ));
-                }
-                bytes.extend_from_slice(chunk);
-            }
-        }
-        let body = decompress_body(bytes, &content_encoding)?;
-        return Ok(FetchedHttp {
+        return Ok(OpenedHttpResponse {
             final_url: current_url.as_str().to_string(),
             status: status.as_u16(),
             content_type,
-            body,
+            content_disposition,
+            content_encoding,
+            body: response.into_body(),
         });
     }
     Err("too many redirects".into())
+}
+
+async fn read_http_to_vec(
+    opened: OpenedHttpResponse,
+    max_bytes: usize,
+) -> Result<FetchedHttp, String> {
+    let mut body = opened.body;
+    let mut bytes = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|e| format!("response read interrupted: {e}"))?;
+        if let Some(chunk) = frame.data_ref() {
+            if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(format!("response body exceeds {max_bytes} byte limit"));
+            }
+            bytes.extend_from_slice(chunk);
+        }
+    }
+    let body = decompress_body(bytes, &opened.content_encoding)?;
+    Ok(FetchedHttp {
+        final_url: opened.final_url,
+        status: opened.status,
+        content_type: opened.content_type,
+        body,
+    })
+}
+
+async fn fetch_http_with_execution_policy_async(
+    initial_url: &str,
+    accept_header: &str,
+    policy: &crate::agent::sandbox::ExecutionPolicy,
+) -> Result<FetchedHttp, String> {
+    let opened = open_http_get(
+        initial_url,
+        accept_header,
+        HttpAuth::Policy {
+            policy,
+            caller: FetchCaller::Tool,
+        },
+        MAX_FETCH_BYTES,
+    )
+    .await?;
+    read_http_to_vec(opened, MAX_FETCH_BYTES).await
 }
 
 async fn fetch_http_async(
@@ -595,84 +721,197 @@ async fn fetch_http_async(
     accept_header: &str,
     allow_private: bool,
 ) -> Result<FetchedHttp, String> {
-    let mut current_url = validate_http_url(initial_url, allow_private)?;
-    for hop in 0..=MAX_REDIRECTS {
-        validate_http_url(current_url.as_str(), allow_private)?;
-        let addrs = resolve_and_validate_addrs(&current_url, allow_private)?;
-        let response = connect_and_send(&current_url, &addrs, accept_header).await?;
-        let status = response.status();
-        if matches!(
-            status,
-            http::StatusCode::MOVED_PERMANENTLY
-                | http::StatusCode::FOUND
-                | http::StatusCode::SEE_OTHER
-                | http::StatusCode::TEMPORARY_REDIRECT
-                | http::StatusCode::PERMANENT_REDIRECT
-        ) {
-            if hop == MAX_REDIRECTS {
-                return Err(format!("exceeded {MAX_REDIRECTS} HTTP redirects"));
+    let opened = open_http_get(
+        initial_url,
+        accept_header,
+        HttpAuth::Legacy { allow_private },
+        MAX_FETCH_BYTES,
+    )
+    .await?;
+    read_http_to_vec(opened, MAX_FETCH_BYTES).await
+}
+
+/// Stream a user-attached HTTP(S) URL to a dedicated temporary directory under
+/// `FetchCaller::UserAttachment` policy and `MAX_ATTACH_FETCH_BYTES` limit.
+pub async fn fetch_to_temp_file_async(
+    initial_url: &str,
+    policy: &crate::agent::sandbox::ExecutionPolicy,
+) -> Result<FetchedTempFile, String> {
+    let temp_root = std::env::temp_dir();
+    fetch_to_temp_file_with_limit_and_root(initial_url, policy, MAX_ATTACH_FETCH_BYTES, &temp_root)
+        .await
+}
+
+async fn fetch_to_temp_file_with_limit_and_root(
+    initial_url: &str,
+    policy: &crate::agent::sandbox::ExecutionPolicy,
+    max_bytes: usize,
+    temp_root: &std::path::Path,
+) -> Result<FetchedTempFile, String> {
+    tokio::time::timeout(
+        ATTACH_FETCH_TIMEOUT,
+        fetch_to_temp_file_inner(initial_url, policy, max_bytes, temp_root),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "download timed out after {}s",
+            ATTACH_FETCH_TIMEOUT.as_secs()
+        )
+    })?
+}
+
+async fn fetch_to_temp_file_inner(
+    initial_url: &str,
+    policy: &crate::agent::sandbox::ExecutionPolicy,
+    max_bytes: usize,
+    temp_root: &std::path::Path,
+) -> Result<FetchedTempFile, String> {
+    use tokio::io::AsyncWriteExt;
+
+    let opened = open_http_get(
+        initial_url,
+        "*/*",
+        HttpAuth::Policy {
+            policy,
+            caller: FetchCaller::UserAttachment,
+        },
+        max_bytes,
+    )
+    .await?;
+
+    let enc = opened
+        .content_encoding
+        .split(',')
+        .next()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let needs_decompress = matches!(enc.as_str(), "gzip" | "x-gzip" | "deflate");
+
+    let temp_dir = temp_root.join(format!(
+        "volvoxcode-attach-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&temp_dir)
+        .map_err(|e| format!("cannot create temp download dir: {e}"))?;
+
+    struct TempDirCleanup {
+        dir: Option<std::path::PathBuf>,
+        files: Vec<std::path::PathBuf>,
+    }
+    impl Drop for TempDirCleanup {
+        fn drop(&mut self) {
+            if let Some(dir) = &self.dir {
+                for f in &self.files {
+                    let _ = std::fs::remove_file(f);
+                }
+                let _ = std::fs::remove_dir(dir);
             }
-            let location = response
-                .headers()
-                .get(http::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| "HTTP redirect missing Location header".to_string())?;
-            current_url = resolve_redirect(&current_url, location)?;
-            continue;
         }
+    }
 
-        let content_type = response
-            .headers()
-            .get(http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let content_encoding = response
-            .headers()
-            .get(http::header::CONTENT_ENCODING)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
+    let raw_path = temp_dir.join(if needs_decompress {
+        "raw.tmp"
+    } else {
+        "body.tmp"
+    });
+    let out_path = temp_dir.join("body.tmp");
+    let mut cleanup = TempDirCleanup {
+        dir: Some(temp_dir.clone()),
+        files: if needs_decompress {
+            vec![raw_path.clone(), out_path.clone()]
+        } else {
+            vec![raw_path.clone()]
+        },
+    };
 
-        if !status.is_success() {
-            return Err(format!("HTTP {status} from {}", current_url.as_str()));
+    let mut file = tokio::fs::File::create(&raw_path)
+        .await
+        .map_err(|e| format!("cannot create temp download file: {e}"))?;
+    let mut body = opened.body;
+    let mut received: usize = 0;
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|e| format!("response read interrupted: {e}"))?;
+        if let Some(chunk) = frame.data_ref() {
+            received = received.saturating_add(chunk.len());
+            if received > max_bytes {
+                return Err(format!("response body exceeds {max_bytes} byte limit"));
+            }
+            file.write_all(chunk)
+                .await
+                .map_err(|e| format!("cannot write temp download file: {e}"))?;
         }
+    }
+    file.flush()
+        .await
+        .map_err(|e| format!("cannot flush temp download file: {e}"))?;
+    drop(file);
 
-        if response
-            .headers()
-            .get(http::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<usize>().ok())
-            .is_some_and(|len| len > MAX_FETCH_BYTES)
-        {
+    let final_size = if needs_decompress {
+        let raw_for_task = raw_path.clone();
+        let out_for_task = out_path.clone();
+        let enc_for_task = enc.clone();
+        let size = tokio::task::spawn_blocking(move || {
+            decompress_file_bounded(&raw_for_task, &out_for_task, &enc_for_task, max_bytes)
+        })
+        .await
+        .map_err(|e| format!("decompression worker failed: {e}"))??;
+        let _ = std::fs::remove_file(&raw_path);
+        size
+    } else {
+        received as u64
+    };
+
+    let dir = cleanup.dir.take();
+    let content_type = (!opened.content_type.is_empty()).then_some(opened.content_type);
+    Ok(FetchedTempFile {
+        path: out_path,
+        final_url: opened.final_url,
+        status: opened.status,
+        content_type,
+        content_disposition: opened.content_disposition,
+        size: final_size,
+        cleanup_dir: dir,
+    })
+}
+
+fn decompress_file_bounded(
+    src_path: &std::path::Path,
+    dst_path: &std::path::Path,
+    enc: &str,
+    max_bytes: usize,
+) -> Result<u64, String> {
+    let src = std::fs::File::open(src_path)
+        .map_err(|e| format!("cannot open compressed temp file: {e}"))?;
+    let mut dst = std::fs::File::create(dst_path)
+        .map_err(|e| format!("cannot create decompressed temp file: {e}"))?;
+    let mut decoder: Box<dyn Read> = match enc {
+        "gzip" | "x-gzip" => Box::new(GzDecoder::new(src)),
+        "deflate" => Box::new(ZlibDecoder::new(src)),
+        _ => return Err(format!("unsupported encoding: {enc}")),
+    };
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = match decoder.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("{enc} decompression failed: {e}")),
+        };
+        total = total.saturating_add(n as u64);
+        if total > max_bytes as u64 {
             return Err(format!(
-                "response body exceeds {MAX_FETCH_BYTES} byte limit"
+                "decompressed response body exceeds {max_bytes} byte limit"
             ));
         }
-
-        let mut body = response.into_body();
-        let mut bytes = Vec::new();
-        while let Some(frame) = body.frame().await {
-            let frame = frame.map_err(|e| format!("response read interrupted: {e}"))?;
-            if let Some(chunk) = frame.data_ref() {
-                if bytes.len().saturating_add(chunk.len()) > MAX_FETCH_BYTES {
-                    return Err(format!(
-                        "response body exceeds {MAX_FETCH_BYTES} byte limit"
-                    ));
-                }
-                bytes.extend_from_slice(chunk);
-            }
-        }
-        let body = decompress_body(bytes, &content_encoding)?;
-        return Ok(FetchedHttp {
-            final_url: current_url.as_str().to_string(),
-            status: status.as_u16(),
-            content_type,
-            body,
-        });
+        std::io::Write::write_all(&mut dst, &buf[..n])
+            .map_err(|e| format!("cannot write decompressed temp file: {e}"))?;
     }
-    Err("too many redirects".into())
+    std::io::Write::flush(&mut dst)
+        .map_err(|e| format!("cannot flush decompressed temp file: {e}"))?;
+    Ok(total)
 }
 
 fn decompress_body(bytes: Vec<u8>, content_encoding: &str) -> Result<Vec<u8>, String> {
@@ -1581,5 +1820,352 @@ mod tests {
 
         let _ = stop_tx.send(());
         let _ = server.join();
+    }
+
+    #[tokio::test]
+    async fn fetch_to_temp_file_streams_redirects_enforces_limits_and_policies() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write as _;
+
+        assert_eq!(MAX_ATTACH_FETCH_BYTES, 25 * 1024 * 1024);
+
+        let png_bytes: Vec<u8> = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake-png-body".to_vec();
+        let gzip_big = {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&vec![b'A'; 512]).unwrap();
+            enc.finish().unwrap()
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let png_srv = png_bytes.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let png_body = png_srv.clone();
+                let gz_body = gzip_big.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 4096];
+                    let Ok(n) = sock.read(&mut req_buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    match path {
+                        "/redir" => {
+                            let resp = "HTTP/1.1 302 Found\r\nLocation: /asset\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        "/asset" => {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"real.png\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                png_body.len()
+                            );
+                            let _ = sock.write_all(header.as_bytes()).await;
+                            let _ = sock.write_all(&png_body).await;
+                        }
+                        "/big-cl" => {
+                            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 9999\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        "/big-stream" => {
+                            let header = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(header.as_bytes()).await;
+                            let chunk = vec![b'Z'; 128];
+                            let _ = sock
+                                .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                                .await;
+                            let _ = sock.write_all(&chunk).await;
+                            let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+                        }
+                        "/gzip-bomb" => {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                gz_body.len()
+                            );
+                            let _ = sock.write_all(header.as_bytes()).await;
+                            let _ = sock.write_all(&gz_body).await;
+                        }
+                        "/fake.png" => {
+                            let html = b"<!doctype html><html>login</html>";
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                html.len()
+                            );
+                            let _ = sock.write_all(header.as_bytes()).await;
+                            let _ = sock.write_all(html).await;
+                        }
+                        _ => {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let root = tempfile::tempdir().unwrap();
+
+        // 1. Policy allows explicit loopback port -> redirect + Content-Disposition + PNG + cleanup on drop.
+        let mut allow_pol = crate::agent::sandbox::ExecutionPolicy::default_coding();
+        allow_pol.sandbox.network.web_fetch_mode = crate::agent::sandbox::NetworkMode::Allowlist;
+        allow_pol.sandbox.network.allowed_loopback_ports.push(port);
+        let fetched = fetch_to_temp_file_with_limit_and_root(
+            &format!("http://127.0.0.1:{port}/redir"),
+            &allow_pol,
+            4096,
+            root.path(),
+        )
+        .await
+        .unwrap();
+        let saved_path = fetched.path.clone();
+        let saved_dir = saved_path.parent().unwrap().to_path_buf();
+        assert!(saved_path.exists());
+        assert_eq!(std::fs::read(&saved_path).unwrap(), png_bytes);
+        assert_eq!(
+            fetched.content_disposition.as_deref(),
+            Some("attachment; filename=\"real.png\"")
+        );
+        assert!(fetched.final_url.ends_with("/asset"));
+        let resolved = crate::artifact_mime::resolve_remote_artifact(
+            &std::fs::read(&saved_path).unwrap(),
+            fetched.content_type.as_deref(),
+            fetched.content_disposition.as_deref(),
+            &fetched.final_url,
+            &format!("http://127.0.0.1:{port}/redir"),
+        )
+        .unwrap();
+        assert_eq!(resolved.name, "real.png");
+        assert_eq!(resolved.mime, "image/png");
+        drop(fetched);
+        assert!(!saved_path.exists());
+        assert!(!saved_dir.exists());
+
+        // 2. Size limits: Content-Length, streaming chunk, and gzip decompression leave zero temp dirs.
+        for path in ["/big-cl", "/big-stream", "/gzip-bomb"] {
+            let err = fetch_to_temp_file_with_limit_and_root(
+                &format!("http://127.0.0.1:{port}{path}"),
+                &allow_pol,
+                64,
+                root.path(),
+            )
+            .await
+            .err()
+            .unwrap();
+            assert!(err.contains("exceeds"), "{path}: {err}");
+            assert_eq!(
+                std::fs::read_dir(root.path()).unwrap().count(),
+                0,
+                "leaked temp dir after {path}"
+            );
+        }
+
+        // 3. Disguised 200 OK HTML on .png URL fails artifact resolution.
+        let fake = fetch_to_temp_file_with_limit_and_root(
+            &format!("http://127.0.0.1:{port}/fake.png"),
+            &allow_pol,
+            4096,
+            root.path(),
+        )
+        .await
+        .unwrap();
+        let fake_bytes = std::fs::read(&fake.path).unwrap();
+        let err = crate::artifact_mime::resolve_remote_artifact(
+            &fake_bytes,
+            fake.content_type.as_deref(),
+            fake.content_disposition.as_deref(),
+            &fake.final_url,
+            &fake.final_url,
+        )
+        .unwrap_err();
+        assert!(err.contains("text/html"), "{err}");
+        drop(fake);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+
+        // 4. `web_fetch_mode == Off` blocks even allowed loopback with `/sandbox` hint.
+        let mut off_pol = allow_pol.clone();
+        off_pol.sandbox.network.web_fetch_mode = crate::agent::sandbox::NetworkMode::Off;
+        let off_err = fetch_to_temp_file_with_limit_and_root(
+            &format!("http://127.0.0.1:{port}/asset"),
+            &off_pol,
+            4096,
+            root.path(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(off_err.contains("/sandbox"), "{off_err}");
+
+        // 5. `PrivateNetworkPolicy::Ask` on loopback yields escalation error with `/sandbox` hint.
+        let mut ask_pol = crate::agent::sandbox::ExecutionPolicy::default_coding();
+        ask_pol.sandbox.network.private_network = crate::agent::sandbox::PrivateNetworkPolicy::Ask;
+        let ask_err = fetch_to_temp_file_with_limit_and_root(
+            &format!("http://127.0.0.1:{port}/asset"),
+            &ask_pol,
+            4096,
+            root.path(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(ask_err.contains("/sandbox"), "{ask_err}");
+
+        // 6. `Allowlist` policy distinguishes `UserAttachment` (public allowed) vs `Tool` (blocked/ask),
+        //    while still enforcing `deny_domains`, cloud metadata, and public-to-private redirects.
+        use crate::agent::sandbox::{
+            authorize_with_resolved_ips, NetworkChannel, NetworkMode, NetworkVerdict,
+        };
+        let pub_addr = [SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            443,
+        )];
+        let priv_addr = [SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 80)];
+        let mut al_pol = crate::agent::sandbox::ExecutionPolicy::default_coding();
+        al_pol.sandbox.network.web_fetch_mode = NetworkMode::Allowlist;
+        al_pol
+            .sandbox
+            .network
+            .deny_domains
+            .push("evil.example".into());
+        assert!(matches!(
+            authorize_with_resolved_ips(
+                &al_pol,
+                "school.example.org",
+                443,
+                &pub_addr,
+                NetworkChannel::UserAttachment,
+                "GET",
+                false
+            ),
+            NetworkVerdict::Allowed { .. }
+        ));
+        assert!(!matches!(
+            authorize_with_resolved_ips(
+                &al_pol,
+                "school.example.org",
+                443,
+                &pub_addr,
+                NetworkChannel::WebFetch,
+                "GET",
+                false
+            ),
+            NetworkVerdict::Allowed { .. }
+        ));
+        assert!(matches!(
+            authorize_with_resolved_ips(
+                &al_pol,
+                "evil.example",
+                443,
+                &pub_addr,
+                NetworkChannel::UserAttachment,
+                "GET",
+                false
+            ),
+            NetworkVerdict::DeniedHard { .. }
+        ));
+        assert!(matches!(
+            authorize_with_resolved_ips(
+                &al_pol,
+                "internal.example",
+                80,
+                &priv_addr,
+                NetworkChannel::UserAttachment,
+                "GET",
+                true
+            ),
+            NetworkVerdict::DeniedHard { .. }
+        ));
+        assert!(fetch_to_temp_file_with_limit_and_root(
+            "http://169.254.169.254/latest/meta-data/",
+            &al_pol,
+            4096,
+            root.path(),
+        )
+        .await
+        .is_err());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn aborted_mid_flight_download_cleans_up_temp_dir_and_blocks_https_downgrade() {
+        let https_url = Url::parse("https://example.com/a.png").unwrap();
+        let http_url = Url::parse("http://example.com/a.png").unwrap();
+        let default_pol = crate::agent::sandbox::ExecutionPolicy::default_coding();
+        let yolo_pol = crate::agent::sandbox::ExecutionPolicy::yolo();
+        assert!(is_blocked_https_downgrade(
+            &default_pol,
+            &https_url,
+            &http_url
+        ));
+        assert!(!is_blocked_https_downgrade(
+            &yolo_pol, &https_url, &http_url
+        ));
+        assert!(!is_blocked_https_downgrade(
+            &default_pol,
+            &https_url,
+            &https_url
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1024\r\nConnection: close\r\n\r\npartial";
+            let _ = sock.write_all(header.as_bytes()).await;
+            let _ = sock.flush().await;
+            let _ = hold_rx.await;
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let mut pol = crate::agent::sandbox::ExecutionPolicy::default_coding();
+        pol.sandbox.network.allowed_loopback_ports.push(port);
+        let root_path = root.path().to_path_buf();
+        let task = tokio::spawn(async move {
+            fetch_to_temp_file_with_limit_and_root(
+                &format!("http://127.0.0.1:{port}/slow"),
+                &pol,
+                4096,
+                &root_path,
+            )
+            .await
+        });
+
+        // Wait until the streaming download creates its temp directory and writes the partial chunk.
+        let mut created = false;
+        for _ in 0..100 {
+            if std::fs::read_dir(root.path()).unwrap().count() > 0 {
+                created = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(created, "expected temp dir to be created before abort");
+
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            std::fs::read_dir(root.path()).unwrap().count(),
+            0,
+            "aborted download must clean up temp dir on Drop"
+        );
+
+        let _ = hold_tx.send(());
+        server.abort();
     }
 }
