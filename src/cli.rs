@@ -311,7 +311,7 @@ Modes & options:
   --connect https://HOST:PORT --token STR  connect to a remote Volvox daemon ([--tls-pin SHA256])
 
 Interactive TUI:
-  Type @path, @"path with spaces", or @git:diff+ to attach files or hybrid AST diffs.
+  Type @path, @[path with spaces], @git:diff+, or @https://... to attach files, diffs, or URLs.
   Commands: /help /mode /temp /workspace /provider /account /model /thoughts /usage /permissions
             /browser /status /resume /new /clear /copy /theme /cache /pace /prompts /exit
   Keys: Enter send/steer · Esc cancel · Tab complete/cycle · Shift+Tab switch mode · Alt+Enter newline
@@ -1466,16 +1466,26 @@ fn run_agent(mut o: PromptOptions) -> Result<()> {
     } else {
         None
     };
-    let prepared = crate::input::prepare(&o.words.join(" "), &o.workspace, &o.files)?;
+    let mut prepared = crate::input::prepare(&o.words.join(" "), &o.workspace, &o.files)?;
     for warning in &prepared.warnings {
         eprintln!("warning: {warning}");
     }
     if prepared.text.trim().is_empty() {
+        crate::input::cleanup_temp_attachments(&prepared.attachments);
         return Err(ServiceError::invalid("provide a task or follow-up prompt"));
     }
+    let remote_slots: Vec<crate::input::AttachmentSource> = prepared
+        .attachments
+        .iter()
+        .filter(|a| a.is_remote())
+        .cloned()
+        .collect();
+    let policy = o.effective_policy();
+    let uploaded = client.upload_attachments(&o.account, prepared.attachments, &policy)?;
+    crate::input::resolve_slot_markers(&mut prepared.text, &remote_slots, &uploaded.renamed_slots);
     let cli_temp_override = o.overrides.contains("temporary");
     let mut request = o.agent_request(prepared.text, conversation_id);
-    request.artifacts = client.upload_files(&o.account, &prepared.files, &prepared.temp_files)?;
+    request.artifacts = uploaded.artifact_ids;
     let started = client
         .start_agent(request)
         .map_err(|err| with_temporary_unsupported_hint(err, o.temporary, cli_temp_override))?;
@@ -2304,14 +2314,24 @@ fn session_is_temporary(session: &crate::rpc::pb::ProviderSession) -> Option<boo
 }
 fn image_command(args: &[String]) -> Result<()> {
     let mut o = PromptOptions::parse(args)?;
+    o.load_saved_policy(&root());
     let client = Client::connect()?;
     o.resolve_account(&client)?;
     o.resolve_chat_temporary(&root(), |sid| client.get_session(sid));
     let cli_temp_override = o.overrides.contains("temporary");
-    let prepared = crate::input::prepare(&o.words.join(" "), &o.workspace, &o.files)?;
+    let mut prepared = crate::input::prepare(&o.words.join(" "), &o.workspace, &o.files)?;
     for warning in &prepared.warnings {
         eprintln!("warning: {warning}");
     }
+    let remote_slots: Vec<crate::input::AttachmentSource> = prepared
+        .attachments
+        .iter()
+        .filter(|a| a.is_remote())
+        .cloned()
+        .collect();
+    let policy = o.effective_policy();
+    let uploaded = client.upload_attachments(&o.account, prepared.attachments, &policy)?;
+    crate::input::resolve_slot_markers(&mut prepared.text, &remote_slots, &uploaded.renamed_slots);
     let mut r = TurnRequest::text(prepared.text);
     r.account_id = o.account;
     r.model = o.model;
@@ -2321,9 +2341,7 @@ fn image_command(args: &[String]) -> Result<()> {
     r.retention = SessionRetention::for_turn(o.keep);
     r.timeout_secs = o.timeout;
     r.generate_image = true;
-    for path in prepared.files {
-        r.artifacts.push(client.upload(&r.account_id, &path)?);
-    }
+    r.artifacts = uploaded.artifact_ids;
     let id = client
         .submit(&r)
         .map_err(|err| with_temporary_unsupported_hint(err, o.temporary, cli_temp_override))?;
@@ -2470,16 +2488,33 @@ fn session_command(args: &[String]) -> Result<()> {
                         .map(|m| m.account_id.clone())
                         .filter(|a| !a.is_empty())
                         .unwrap_or_else(default_account);
-                    let prepared = crate::input::prepare(&args[2..].join(" "), &root_dir, &[])?;
+                    let policy = ses
+                        .policy_override
+                        .as_ref()
+                        .or(ws.policy_override.as_ref())
+                        .map(crate::agent::sandbox::ExecutionPolicy::from_proto)
+                        .unwrap_or_else(crate::agent::sandbox::ExecutionPolicy::default_coding);
+                    let mut prepared = crate::input::prepare(&args[2..].join(" "), &root_dir, &[])?;
                     for warning in &prepared.warnings {
                         eprintln!("warning: {warning}");
                     }
-                    let artifacts =
-                        client.upload_files(&account, &prepared.files, &prepared.temp_files)?;
+                    let remote_slots: Vec<crate::input::AttachmentSource> = prepared
+                        .attachments
+                        .iter()
+                        .filter(|a| a.is_remote())
+                        .cloned()
+                        .collect();
+                    let uploaded =
+                        client.upload_attachments(&account, prepared.attachments, &policy)?;
+                    crate::input::resolve_slot_markers(
+                        &mut prepared.text,
+                        &remote_slots,
+                        &uploaded.renamed_slots,
+                    );
                     let mut parts = vec![pb::ContentPart {
                         kind: Some(pb::content_part::Kind::Text(prepared.text)),
                     }];
-                    for art_id in artifacts {
+                    for art_id in uploaded.artifact_ids {
                         parts.push(pb::ContentPart {
                             kind: Some(pb::content_part::Kind::Artifact(pb::ArtifactPart {
                                 artifact_id: art_id,
@@ -3969,20 +4004,9 @@ fn integrate_command(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn upload_mime(path: &Path) -> &'static str {
-    let extension = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    match extension.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "pdf" => "application/pdf",
-        "txt" | "md" | "rs" | "py" | "js" => "text/plain",
-        _ => "application/octet-stream",
-    }
+pub(crate) struct UploadAttachmentsResult {
+    pub artifact_ids: Vec<String>,
+    pub renamed_slots: Vec<(usize, String)>,
 }
 
 impl Client {
@@ -3994,50 +4018,116 @@ impl Client {
     ) -> Result<Value> {
         crate::rpc::workspace_client::presentation(&self.rpc, method, path, body).await
     }
-    pub(crate) async fn upload_files_async(
+    pub(crate) async fn upload_attachments_async(
         &self,
         account: &str,
-        files: &[PathBuf],
-        temp_files: &[PathBuf],
-    ) -> Result<Vec<String>> {
+        attachments: Vec<crate::input::AttachmentSource>,
+        policy: &crate::agent::sandbox::ExecutionPolicy,
+    ) -> Result<UploadAttachmentsResult> {
         // Runs on success, error, and when the TUI aborts this future mid-upload.
-        struct TempFiles<'a>(&'a [PathBuf]);
-        impl Drop for TempFiles<'_> {
+        struct TempAttachmentsGuard(Vec<crate::input::AttachmentSource>);
+        impl Drop for TempAttachmentsGuard {
             fn drop(&mut self) {
-                crate::input::cleanup_temp_files(self.0);
+                crate::input::cleanup_temp_attachments(&self.0);
             }
         }
-        let _temp_files = TempFiles(temp_files);
-        if files.len() > crate::input::MAX_FILES {
+        let guard = TempAttachmentsGuard(attachments);
+        if guard.0.len() > crate::input::MAX_FILES {
             return Err(ServiceError::invalid(format!(
                 "maximum {} attachments",
                 crate::input::MAX_FILES
             )));
         }
-        let mut uploaded = Vec::with_capacity(files.len());
-        {
-            for path in files {
-                let path_owned = path.clone();
-                let (resolved, name, mime) = tokio::task::spawn_blocking(move || {
-                    let resolved = crate::input::file(Path::new("."), &path_owned)?;
-                    let mime = upload_mime(&resolved);
-                    let name = resolved
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    Ok::<_, ServiceError>((resolved, name, mime))
-                })
-                .await
-                .map_err(ServiceError::storage)??;
-                let value = self
-                    .rpc
-                    .put_artifact_file(account, &resolved, &name, mime)
-                    .await?;
-                uploaded.push(value.id);
+        let mut artifact_ids = Vec::with_capacity(guard.0.len());
+        let mut renamed_slots = Vec::new();
+        for attachment in &guard.0 {
+            match attachment {
+                crate::input::AttachmentSource::LocalFile(path) => {
+                    let path_owned = path.clone();
+                    let (resolved, name, mime) = tokio::task::spawn_blocking(move || {
+                        let resolved = crate::input::file(Path::new("."), &path_owned)?;
+                        let mime = crate::artifact_mime::mime_for_path(&resolved);
+                        let name = resolved
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        Ok::<_, ServiceError>((resolved, name, mime))
+                    })
+                    .await
+                    .map_err(ServiceError::storage)??;
+                    let value = self
+                        .rpc
+                        .put_artifact_file(account, &resolved, &name, mime)
+                        .await?;
+                    artifact_ids.push(value.id);
+                }
+                crate::input::AttachmentSource::TempFile {
+                    path, name, mime, ..
+                } => {
+                    let path_owned = path.clone();
+                    let explicit_mime = *mime;
+                    let (resolved, detected_mime) = tokio::task::spawn_blocking(move || {
+                        let resolved = crate::input::file(Path::new("."), &path_owned)?;
+                        let detected = explicit_mime
+                            .unwrap_or_else(|| crate::artifact_mime::mime_for_path(&resolved));
+                        Ok::<_, ServiceError>((resolved, detected))
+                    })
+                    .await
+                    .map_err(ServiceError::storage)??;
+                    let value = self
+                        .rpc
+                        .put_artifact_file(account, &resolved, name, detected_mime)
+                        .await?;
+                    artifact_ids.push(value.id);
+                }
+                crate::input::AttachmentSource::RemoteUrl {
+                    url,
+                    suggested_name,
+                    slot,
+                    ..
+                } => {
+                    // Exclusively owns the downloaded temp dir until PutArtifact finishes or aborts.
+                    let fetched = crate::web::fetch_to_temp_file_async(url, policy)
+                        .await
+                        .map_err(|e| {
+                            ServiceError::invalid(format!("failed to fetch '{url}': {e}"))
+                        })?;
+                    let path_for_sniff = fetched.path.clone();
+                    let head = tokio::task::spawn_blocking(move || {
+                        use std::io::Read as _;
+                        let mut buf = [0u8; 512];
+                        let n = std::fs::File::open(&path_for_sniff)
+                            .and_then(|mut f| f.read(&mut buf))
+                            .map_err(ServiceError::storage)?;
+                        Ok::<_, ServiceError>(buf[..n].to_vec())
+                    })
+                    .await
+                    .map_err(ServiceError::storage)??;
+                    let resolved = crate::artifact_mime::resolve_remote_artifact(
+                        &head,
+                        fetched.content_type.as_deref(),
+                        fetched.content_disposition.as_deref(),
+                        &fetched.final_url,
+                        url,
+                    )
+                    .map_err(ServiceError::invalid)?;
+                    let value = self
+                        .rpc
+                        .put_artifact_file(account, &fetched.path, &resolved.name, &resolved.mime)
+                        .await?;
+                    drop(fetched);
+                    if &resolved.name != suggested_name {
+                        renamed_slots.push((*slot, resolved.name));
+                    }
+                    artifact_ids.push(value.id);
+                }
             }
         }
-        Ok(uploaded)
+        Ok(UploadAttachmentsResult {
+            artifact_ids,
+            renamed_slots,
+        })
     }
     pub(crate) async fn conversations_async(
         &self,
@@ -4364,14 +4454,14 @@ impl Client {
         )
         .await
     }
-    pub fn upload_files(
+    pub(crate) fn upload_attachments(
         &self,
         account: &str,
-        files: &[PathBuf],
-        temp_files: &[PathBuf],
-    ) -> Result<Vec<String>> {
+        attachments: Vec<crate::input::AttachmentSource>,
+        policy: &crate::agent::sandbox::ExecutionPolicy,
+    ) -> Result<UploadAttachmentsResult> {
         self.runtime
-            .block_on(self.upload_files_async(account, files, temp_files))
+            .block_on(self.upload_attachments_async(account, attachments, policy))
     }
     pub fn start_agent(&self, request: crate::domain::AgentRequest) -> Result<StartedAgent> {
         self.runtime.block_on(self.start_agent_async(request))
@@ -4399,10 +4489,6 @@ impl Client {
     }
     pub fn events(&self, id: &str, after: i64) -> Result<Vec<Event>> {
         self.runtime.block_on(self.events_async(id, after))
-    }
-    pub fn upload(&self, account: &str, path: &Path) -> Result<String> {
-        let path = crate::input::file(Path::new("."), path)?;
-        self.put_file(account, &path, upload_mime(&path))
     }
 }
 const THOUGHTS_USAGE: &str = "\

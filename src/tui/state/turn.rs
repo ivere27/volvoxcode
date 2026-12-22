@@ -48,6 +48,9 @@ pub(in crate::tui) struct SubagentView {
 pub(in crate::tui) struct TurnState {
     pub active: Option<String>,
     pub pending: Option<(Draft, Vec<PathBuf>)>,
+    pub fetching_steer: bool,
+    pub upload_seq: u64,
+    pub active_upload_seq: Option<u64>,
     pub started: Instant,
     pub active_model: Option<String>,
     /// Turn input character count for footer / `/status` / API usage formatting.
@@ -75,6 +78,9 @@ impl Default for TurnState {
         Self {
             active: None,
             pending: None,
+            fetching_steer: false,
+            upload_seq: 0,
+            active_upload_seq: None,
             started: Instant::now(),
             active_model: None,
             in_chars: 0,
@@ -116,7 +122,15 @@ impl TurnState {
         self.out_tokens = 0;
     }
 
+    pub(in crate::tui) fn next_upload_seq(&mut self) -> u64 {
+        self.upload_seq = self.upload_seq.wrapping_add(1).max(1);
+        self.active_upload_seq = Some(self.upload_seq);
+        self.upload_seq
+    }
+
     pub(in crate::tui) fn reset_for_conversation(&mut self) {
+        self.fetching_steer = false;
+        self.active_upload_seq = None;
         self.reset_metrics();
         self.last_response.clear();
         self.copy_response.clear();

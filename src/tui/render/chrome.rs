@@ -1420,6 +1420,7 @@ impl State {
                         match matched.kind {
                             crate::tui::mentions::MentionKind::Dir => Face::ACCENT,
                             crate::tui::mentions::MentionKind::Git => Face::HIGHLIGHT,
+                            crate::tui::mentions::MentionKind::Url => Face::ACCENT,
                             crate::tui::mentions::MentionKind::File => Face::MUTED,
                         },
                     ),

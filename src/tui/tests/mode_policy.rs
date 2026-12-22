@@ -346,7 +346,7 @@ fn chat_mode_is_default_and_mode_command_switches_to_agent_yolo_with_full_permis
         .editor
         .set("inspect files without shell".into());
     agent_state.submit(&mut tx);
-    let Command::Start(agent_req, _, _) = rx.try_recv().unwrap() else {
+    let Command::Start(agent_req, _, _, _) = rx.try_recv().unwrap() else {
         panic!("expected Start command");
     };
     assert!(!agent_req.chat_only);
@@ -374,7 +374,7 @@ fn chat_mode_is_default_and_mode_command_switches_to_agent_yolo_with_full_permis
 
     state.composer.editor.set("run agent task".into());
     state.submit(&mut tx);
-    let Command::Start(req2, _, _) = rx.try_recv().unwrap() else {
+    let Command::Start(req2, _, _, _) = rx.try_recv().unwrap() else {
         panic!("expected Start command");
     };
     assert!(!req2.chat_only);
@@ -473,7 +473,7 @@ fn temp_mode_toggles_persists_across_restarts_renders_status_badge_and_respects_
     // 4. Submitting a turn propagates `SessionMode::Temporary` in `AgentRequest`.
     state.composer.editor.set("anonymous prompt".into());
     assert!(!state.submit(&mut tx));
-    let Command::Start(req, _, _) = rx.try_recv().unwrap() else {
+    let Command::Start(req, _, _, _) = rx.try_recv().unwrap() else {
         panic!("expected Start command");
     };
     assert!(req.is_temporary());
@@ -629,7 +629,7 @@ fn exit_conversation_message_tracks_actual_conversation_state_and_grpc_temp_mode
     });
     state.composer.editor.set("normal question".into());
     assert!(!state.submit(&mut tx));
-    let Command::Start(req, _, _) = rx.try_recv().unwrap() else {
+    let Command::Start(req, _, _, _) = rx.try_recv().unwrap() else {
         panic!("expected Start");
     };
     assert!(!req.is_temporary());
@@ -666,7 +666,7 @@ fn exit_conversation_message_tracks_actual_conversation_state_and_grpc_temp_mode
     assert!(!state.submit(&mut tx));
     state.composer.editor.set("temp question".into());
     assert!(!state.submit(&mut tx));
-    let Command::Start(req2, _, _) = rx.try_recv().unwrap() else {
+    let Command::Start(req2, _, _, _) = rx.try_recv().unwrap() else {
         panic!("expected Start");
     };
     assert!(req2.is_temporary());
@@ -842,7 +842,7 @@ fn resume_normal_job_and_finished_pending_fallback_stay_consistent() {
         .editor
         .set("turn without started update".into());
     assert!(!live_state.submit(&mut tx));
-    let Command::Start(started_req, _, _) = rx.try_recv().unwrap() else {
+    let Command::Start(started_req, _, _, _) = rx.try_recv().unwrap() else {
         panic!("expected Start");
     };
     assert!(started_req.is_temporary());
@@ -1645,7 +1645,7 @@ fn shift_tab_toggles_chat_and_yolo_only_when_explicitly_opted_in() {
     assert!(cli_yolo.status_text(120).contains(" · CHAT · "));
     cli_yolo.composer.editor.set("quick chat".into());
     cli_yolo.submit(&mut tx);
-    let Command::Start(chat_req, _, _) = rx.try_recv().unwrap() else {
+    let Command::Start(chat_req, _, _, _) = rx.try_recv().unwrap() else {
         panic!("expected Start");
     };
     assert!(chat_req.chat_only);
@@ -1660,7 +1660,7 @@ fn shift_tab_toggles_chat_and_yolo_only_when_explicitly_opted_in() {
     assert!(cli_yolo.session.options.effective_policy().is_yolo());
     cli_yolo.composer.editor.set("back to yolo".into());
     cli_yolo.submit(&mut tx);
-    let Command::Start(yolo_req, _, _) = rx.try_recv().unwrap() else {
+    let Command::Start(yolo_req, _, _, _) = rx.try_recv().unwrap() else {
         panic!("expected Start");
     };
     assert!(!yolo_req.chat_only);

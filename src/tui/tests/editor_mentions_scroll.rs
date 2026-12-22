@@ -288,7 +288,7 @@ fn paste_submission_history_and_failed_submission_keep_literal_full_payload() {
         !state.submit(&mut tx),
         "a hidden slash command is prompt text"
     );
-    let Command::Start(request, files, _) = rx.try_recv().unwrap() else {
+    let Command::Start(request, files, _, _) = rx.try_recv().unwrap() else {
         panic!("expected prompt submission");
     };
     assert_eq!(request.task, payload);
@@ -313,7 +313,7 @@ fn paste_submission_history_and_failed_submission_keep_literal_full_payload() {
         !restarted.submit(&mut tx),
         "expanded paste keeps literal slash semantics"
     );
-    let Command::Start(request, _, _) = rx.try_recv().unwrap() else {
+    let Command::Start(request, _, _, _) = rx.try_recv().unwrap() else {
         panic!("expected prompt submission");
     };
     assert_eq!(request.task, payload);
@@ -1448,12 +1448,11 @@ fn missing_at_mention_warns_and_submits_prompt_text() {
     assert!(logs.contains("cannot attach"));
     assert!(logs.contains("@[fdsjifdsoidsf]"));
     assert!(!logs.contains("! cannot attach"));
-    let Command::Start(req, files, temp_files) = rx.try_recv().unwrap() else {
+    let Command::Start(req, attachments, _, _) = rx.try_recv().unwrap() else {
         panic!("expected Command::Start");
     };
     assert_eq!(req.task, "@[fdsjifdsoidsf] fdsijdsf");
-    assert!(files.is_empty());
-    assert!(temp_files.is_empty());
+    assert!(attachments.is_empty());
 
     // 2. Mixed valid file + missing @[mention] attaches valid file, warns on missing, preserves text.
     state.turn.active = None;
@@ -1464,15 +1463,18 @@ fn missing_at_mention_warns_and_submits_prompt_text() {
         .editor
         .set("Check @real.txt with @[fdsjifdsoidsf] and @@[real.txt]".into());
     assert!(!state.submit(&mut tx));
-    let Command::Start(req2, files2, _) = rx.try_recv().unwrap() else {
+    let Command::Start(req2, attachments2, _, _) = rx.try_recv().unwrap() else {
         panic!("expected Command::Start");
     };
     assert_eq!(
         req2.task,
         "Check [Attached file: real.txt] with @[fdsjifdsoidsf] and @[real.txt]"
     );
-    assert_eq!(files2.len(), 1);
-    assert_eq!(files2[0].file_name().unwrap(), "real.txt");
+    assert_eq!(attachments2.len(), 1);
+    assert_eq!(
+        attachments2[0].path().unwrap().file_name().unwrap(),
+        "real.txt"
+    );
     // History recall preserves `@@[real.txt]` escape while promoting bare `@real.txt` -> `@[real.txt]`.
     state.previous_input();
     assert_eq!(
@@ -1492,12 +1494,11 @@ fn missing_at_mention_warns_and_submits_prompt_text() {
         "unexpected git warning logs: {git_logs}"
     );
     assert!(git_logs.contains("keeping @git:nonexistent as prompt text"));
-    let Command::Start(req_git, files_git, temp_git) = rx.try_recv().unwrap() else {
+    let Command::Start(req_git, attachments_git, _, _) = rx.try_recv().unwrap() else {
         panic!("expected Command::Start");
     };
     assert_eq!(req_git.task, "@git:nonexistent hello");
-    assert!(files_git.is_empty());
-    assert!(temp_git.is_empty());
+    assert!(attachments_git.is_empty());
 
     // 4. Steering an active turn also warns cleanly and keeps literal text.
     state.turn.active = Some("active-run".into());
@@ -1511,14 +1512,14 @@ fn missing_at_mention_warns_and_submits_prompt_text() {
     assert!(state.logs().contains("@missing_steer"));
     let Command::Steer {
         message,
-        files: steer_files,
+        attachments: steer_attachments,
         ..
     } = rx.try_recv().unwrap()
     else {
         panic!("expected Command::Steer");
     };
     assert_eq!(message, "@missing_steer keep going");
-    assert!(steer_files.is_empty());
+    assert!(steer_attachments.is_empty());
 }
 
 #[test]
@@ -3337,7 +3338,7 @@ fn submit_expands_snippets_in_transcript_while_keeping_history_and_skills_compac
         "#[review_disp_test] #[sec_disp_test] #[review_disp_test] literal"
     );
 
-    let Command::Start(req, _, _) = rx.try_recv().unwrap() else {
+    let Command::Start(req, _, _, _) = rx.try_recv().unwrap() else {
         panic!("expected Command::Start");
     };
     assert!(req.task.contains("Check edge cases and tests."));
@@ -3475,22 +3476,24 @@ fn snippet_macro_expands_and_attaches_git_staged_and_file_mentions() {
     assert!(state.composer.editor.paste(&format!("#[{snip_name}]")));
     assert!(!state.submit(&mut tx));
 
-    let Command::Start(req, files, temp_files) = rx.try_recv().unwrap() else {
+    let Command::Start(req, attachments, _, _) = rx.try_recv().unwrap() else {
         panic!("expected Command::Start");
     };
     assert!(
-        files
+        attachments
             .iter()
+            .filter_map(|a| a.path())
             .any(|p| p.file_name().and_then(|n| n.to_str()) == Some("git-staged+.patch")),
-        "expected git-staged+.patch in {files:?}"
+        "expected git-staged+.patch in {attachments:?}"
     );
     assert!(
-        files
+        attachments
             .iter()
+            .filter_map(|a| a.path())
             .any(|p| p.file_name().and_then(|n| n.to_str()) == Some("note.txt")),
-        "expected note.txt in {files:?}"
+        "expected note.txt in {attachments:?}"
     );
-    assert_eq!(temp_files.len(), 1);
+    assert_eq!(attachments.iter().filter(|a| a.is_temp()).count(), 1);
     assert!(req.task.contains("[Attached file: git-staged+.patch]"));
     assert!(req.task.contains("[Attached file: note.txt]"));
     assert!(req.task.contains(&format!("@[note.txt] #[{snip_name}]")));
@@ -3713,4 +3716,213 @@ fn hash_popup_orders_last_used_entry_first_and_persists_across_tuis() {
     tui_a.refresh_hash_popup();
     assert!(tui_a.select_hash_entry());
     assert_eq!(tui_a.composer.editor.text, "#[mru_hash_a] ");
+}
+
+#[test]
+fn remote_url_mention_short_circuits_popup_excludes_recents_and_handles_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = State::new(PromptOptions {
+        workspace: dir.path().to_path_buf(),
+        account: "default".into(),
+        ..Default::default()
+    });
+    let (mut tx, rx) = mpsc::sync_channel(8);
+
+    // 1. Typing `@https://...` opens URL popup synchronously without dispatching SearchMentions.
+    state
+        .composer
+        .editor
+        .set("@https://example.com/a/b.png".into());
+    state.refresh_mention(&mut tx);
+    assert!(
+        rx.try_recv().is_err(),
+        "URL mention must not wake workspace search thread"
+    );
+    let popup = state.composer.mention.as_ref().expect("URL popup shown");
+    assert!(!popup.loading);
+    assert_eq!(popup.matches.len(), 1);
+    assert_eq!(
+        popup.matches[0].kind,
+        crate::tui::mentions::MentionKind::Url
+    );
+    assert_eq!(popup.matches[0].detail, "fetch & attach on submit");
+    assert!(state.select_mention(&mut tx));
+    assert_eq!(
+        state.composer.editor.text,
+        "@[https://example.com/a/b.png] "
+    );
+    assert!(state.composer.recent_mentions.is_empty());
+
+    // Invalid URL shows inline error detail in popup.
+    state
+        .composer
+        .editor
+        .set("@https://user:pass@example.com/a.png".into());
+    state.refresh_mention(&mut tx);
+    let bad_popup = state.composer.mention.as_ref().expect("invalid URL popup");
+    assert!(bad_popup.matches[0].detail.starts_with("Invalid URL:"));
+    state.dismiss_mention();
+
+    // `recent_mention_from_resolved` excludes http/https URLs.
+    assert!(crate::tui::mentions::recent_mention_from_resolved(
+        dir.path(),
+        "https://example.com/signed?tok=secret"
+    )
+    .is_none());
+    assert!(crate::tui::mentions::recent_mention_from_resolved(
+        dir.path(),
+        "http://example.com/file.png"
+    )
+    .is_none());
+
+    // 2. Submitting Start with remote URL sets Activity::Fetching (distinct from is_loading()).
+    state
+        .composer
+        .editor
+        .set("Describe @[https://example.com/a.png]".into());
+    assert!(!state.submit(&mut tx));
+    assert_eq!(state.activity, Activity::Fetching);
+    assert!(state.activity.is_fetching());
+    assert!(!state.activity.is_loading());
+    assert!(matches!(rx.try_recv().unwrap(), Command::Start(_, _, _, _)));
+
+    // Esc during Start fetch cancels upload, restores draft, and returns to Idle.
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        )),
+        &mut tx,
+    )
+    .unwrap();
+    assert!(matches!(rx.try_recv().unwrap(), Command::CancelUpload));
+    assert_eq!(state.activity, Activity::Idle);
+    assert!(state.turn.pending.is_none());
+    assert_eq!(
+        state.composer.editor.text,
+        "Describe @[https://example.com/a.png]"
+    );
+
+    // 3. Steer with remote URL does NOT overwrite active Activity::Tool; first Esc cancels upload only.
+    state.turn.active = Some("run-1".into());
+    state.activity = Activity::Tool("read_file".into());
+    state
+        .composer
+        .editor
+        .set("Also check @https://example.com/b.png".into());
+    assert!(!state.submit(&mut tx));
+    assert_eq!(state.activity, Activity::Tool("read_file".into()));
+    assert!(state.turn.fetching_steer);
+    assert!(matches!(rx.try_recv().unwrap(), Command::Steer { .. }));
+
+    // First Ctrl+C cancels Steer upload without sending CancelRun.
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('c'),
+            crossterm::event::KeyModifiers::CONTROL,
+        )),
+        &mut tx,
+    )
+    .unwrap();
+    assert!(matches!(rx.try_recv().unwrap(), Command::CancelUpload));
+    assert!(!state.turn.fetching_steer);
+    assert_eq!(state.activity, Activity::Tool("read_file".into()));
+    assert_eq!(
+        state.composer.editor.text,
+        "Also check @[https://example.com/b.png]"
+    );
+
+    // Steer failure via State::error clears fetching_steer and preserves active Activity::Tool.
+    assert!(!state.submit(&mut tx));
+    assert!(state.turn.fetching_steer);
+    assert!(matches!(rx.try_recv().unwrap(), Command::Steer { .. }));
+    state.error("fetch failed");
+    assert!(!state.turn.fetching_steer);
+    assert_eq!(state.activity, Activity::Tool("read_file".into()));
+    assert!(state.turn.pending.is_none());
+
+    // Now with no fetch pending, Esc sends CancelRun for the active turn.
+    crate::tui::input_loop::handle_input(
+        &mut state,
+        crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        )),
+        &mut tx,
+    )
+    .unwrap();
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Command::Rpc {
+            tag: RpcTag::FireAndForget,
+            ..
+        }
+    ));
+    assert_eq!(state.activity, Activity::Cancelling);
+}
+
+#[test]
+fn stale_upload_error_does_not_clobber_newer_submission() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = State::new(PromptOptions {
+        workspace: dir.path().to_path_buf(),
+        account: "default".into(),
+        ..Default::default()
+    });
+    let (mut tx, rx) = mpsc::sync_channel(8);
+
+    // Submit Start #1 (seq1), cancel it, then submit Start #2 (seq2).
+    state
+        .composer
+        .editor
+        .set("first @[https://example.com/1.png]".into());
+    assert!(!state.submit(&mut tx));
+    let Command::Start(_, _, _, seq1) = rx.try_recv().unwrap() else {
+        panic!("expected first Command::Start");
+    };
+    assert!(state.cancel_fetching(&mut tx));
+    assert!(matches!(rx.try_recv().unwrap(), Command::CancelUpload));
+
+    state
+        .composer
+        .editor
+        .set("second @[https://example.com/2.png]".into());
+    assert!(!state.submit(&mut tx));
+    let Command::Start(_, _, _, seq2) = rx.try_recv().unwrap() else {
+        panic!("expected second Command::Start");
+    };
+    assert_ne!(seq1, seq2);
+    assert_eq!(state.activity, Activity::Fetching);
+    assert!(state.turn.pending.is_some());
+
+    // Late error from Start #1 is ignored completely.
+    assert!(!state.update(
+        Update::UploadError {
+            seq: seq1,
+            error: "stale failure".into(),
+        },
+        &mut tx,
+    ));
+    assert_eq!(state.activity, Activity::Fetching);
+    assert!(state.turn.pending.is_some());
+    assert!(state.composer.editor.text.is_empty());
+    assert!(!state.logs().contains("stale failure"));
+
+    // Matching error from Start #2 restores Start #2's draft and resets to Idle.
+    assert!(state.update(
+        Update::UploadError {
+            seq: seq2,
+            error: "real failure".into(),
+        },
+        &mut tx,
+    ));
+    assert_eq!(state.activity, Activity::Idle);
+    assert!(state.turn.pending.is_none());
+    assert_eq!(
+        state.composer.editor.text,
+        "second @[https://example.com/2.png]"
+    );
+    assert!(state.logs().contains("real failure"));
 }

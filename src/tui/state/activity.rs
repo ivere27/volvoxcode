@@ -8,6 +8,7 @@ pub(in crate::tui) enum Activity {
     Loading,
     Deleting,
     Starting,
+    Fetching,
     Uploading,
     Running,
     Working,
@@ -28,6 +29,10 @@ impl Activity {
         matches!(self, Self::Loading)
     }
 
+    pub(in crate::tui) fn is_fetching(&self) -> bool {
+        matches!(self, Self::Fetching)
+    }
+
     pub(in crate::tui) fn is_deleting(&self) -> bool {
         matches!(self, Self::Deleting)
     }
@@ -42,6 +47,7 @@ impl Activity {
             Self::Loading => Cow::Borrowed("loading"),
             Self::Deleting => Cow::Borrowed("deleting"),
             Self::Starting => Cow::Borrowed("starting"),
+            Self::Fetching => Cow::Borrowed("fetching"),
             Self::Uploading => Cow::Borrowed("uploading"),
             Self::Running => Cow::Borrowed("running"),
             Self::Working => Cow::Borrowed("working"),
@@ -69,6 +75,8 @@ impl Activity {
             Self::Running | Self::Working => Cow::Borrowed("working..."),
             Self::Answering => Cow::Borrowed("generating..."),
             Self::Loading => Cow::Borrowed("loading..."),
+            Self::Fetching => Cow::Borrowed("fetching url..."),
+            Self::Uploading => Cow::Borrowed("uploading..."),
             Self::Deleting => Cow::Borrowed("deleting..."),
             other => other.label(),
         }

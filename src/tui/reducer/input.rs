@@ -433,7 +433,18 @@ impl State {
         }
         let request_id = self.composer.next_mention_id;
         self.composer.next_mention_id = self.composer.next_mention_id.saturating_add(1);
-        let popup = MentionPopup::new(&parsed, request_id, self.composer.mention.as_ref());
+        let mut popup = MentionPopup::new(&parsed, request_id, self.composer.mention.as_ref());
+        if let Some(url_match) = mentions::url_mention_match(&parsed.query) {
+            popup.loading = false;
+            popup.matches = vec![url_match];
+            popup.total = 1;
+            popup.selected = 0;
+            popup.scroll = 0;
+            self.composer.mention = Some(popup);
+            self.dirty |=
+                crate::tui::dirty::DirtyFlags::LAYOUT | crate::tui::dirty::DirtyFlags::COMPLETION;
+            return;
+        }
         self.composer.mention = Some(popup);
         self.send(
             sink,
@@ -519,6 +530,7 @@ impl State {
                     &self.session.options.workspace,
                     &matched.display,
                 ),
+                MentionKind::Url => None,
                 MentionKind::Dir => unreachable!(),
             };
             if let Some(recent) = recent {

@@ -12,6 +12,10 @@ use super::policy::{BuiltinWebAllowlistMode, ExecutionPolicy, NetworkMode, Priva
 pub enum NetworkChannel {
     Shell,
     WebFetch,
+    /// Explicit user-initiated `@http(s)://...` attachment download.
+    /// In `Allowlist` mode, public destinations bypass domain allowlists while
+    /// `Off`, cloud metadata, `deny_domains`/`deny_cidrs`, and private-network rules remain enforced.
+    UserAttachment,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -486,6 +490,11 @@ pub fn authorize_with_resolved_ips(
             && net.allowed_loopback_ports.contains(&port);
 
         if explicitly_allowed_cidr || explicitly_allowed_loopback {
+            if channel_mode(policy, channel) == NetworkMode::Off {
+                return NetworkVerdict::DeniedHard {
+                    reason: format!("outbound network is OFF for {channel:?}"),
+                };
+            }
             return NetworkVerdict::Allowed {
                 pinned_addrs: resolved_addrs.to_vec(),
             };
@@ -563,8 +572,11 @@ pub fn authorize_with_resolved_ips(
                 && is_readonly_method
                 && net.builtin_web_allowlist == BuiltinWebAllowlistMode::SearchAndDevDocs
                 && is_builtin_web_allowed(host);
+            let explicit_user_attachment = channel == NetworkChannel::UserAttachment
+                && is_readonly_method
+                && !resolved_addrs.is_empty();
 
-            if domain_allowed || cidr_allowed || builtin_allowed {
+            if domain_allowed || cidr_allowed || builtin_allowed || explicit_user_attachment {
                 NetworkVerdict::Allowed {
                     pinned_addrs: resolved_addrs.to_vec(),
                 }
@@ -589,7 +601,9 @@ pub fn authorize_with_resolved_ips(
 fn channel_mode(policy: &ExecutionPolicy, channel: NetworkChannel) -> NetworkMode {
     match channel {
         NetworkChannel::Shell => policy.sandbox.network.shell_mode,
-        NetworkChannel::WebFetch => policy.sandbox.network.web_fetch_mode,
+        NetworkChannel::WebFetch | NetworkChannel::UserAttachment => {
+            policy.sandbox.network.web_fetch_mode
+        }
     }
 }
 
