@@ -775,17 +775,17 @@ fn apply_native_macos_dock(pid: u32, bounds: ChromeBounds) {
         }
         let attr_windows = CFStringCreateWithCString(
             std::ptr::null(),
-            b"AXWindows\0".as_ptr() as *const _,
+            c"AXWindows".as_ptr(),
             K_CF_STRING_ENCODING_UTF8,
         );
         let attr_pos = CFStringCreateWithCString(
             std::ptr::null(),
-            b"AXPosition\0".as_ptr() as *const _,
+            c"AXPosition".as_ptr(),
             K_CF_STRING_ENCODING_UTF8,
         );
         let attr_size = CFStringCreateWithCString(
             std::ptr::null(),
-            b"AXSize\0".as_ptr() as *const _,
+            c"AXSize".as_ptr(),
             K_CF_STRING_ENCODING_UTF8,
         );
         let mut wins_ref: *mut c_void = std::ptr::null_mut();
@@ -1547,7 +1547,7 @@ extern "C" fn header_mouse_down(this: Id, _cmd: Sel, event: Id) {
                         HubHeaderClick::Account(idx) => state.select_account(idx),
                         HubHeaderClick::Worker(idx) => state.select_worker(idx),
                         HubHeaderClick::LeaseToggle => {
-                            if let Some(ref key) = state
+                            if let Some(key) = state
                                 .entries
                                 .get(state.active_account)
                                 .and_then(|e| e.lease_key.as_ref())
@@ -1597,7 +1597,7 @@ extern "C" fn header_key_down(_this: Id, _cmd: Sel, event: Id) {
             HUB_STATE.with(|cell| {
                 if let Ok(guard) = cell.try_borrow() {
                     if let Some(state) = guard.as_ref() {
-                        if let Some(ref key) = state
+                        if let Some(key) = state
                             .entries
                             .get(state.active_account)
                             .and_then(|e| e.lease_key.as_ref())

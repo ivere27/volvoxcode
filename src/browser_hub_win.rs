@@ -786,7 +786,7 @@ unsafe extern "system" fn hub_wnd_proc(
                             HubHeaderClick::Account(idx) => state.select_account(idx),
                             HubHeaderClick::Worker(idx) => state.select_worker(idx),
                             HubHeaderClick::LeaseToggle => {
-                                if let Some(ref key) = state
+                                if let Some(key) = state
                                     .entries
                                     .get(state.active_account)
                                     .and_then(|e| e.lease_key.as_ref())
@@ -832,7 +832,7 @@ unsafe extern "system" fn hub_wnd_proc(
                 HUB_STATE.with(|cell| {
                     if let Ok(guard) = cell.try_borrow() {
                         if let Some(state) = guard.as_ref() {
-                            if let Some(ref key) = state
+                            if let Some(key) = state
                                 .entries
                                 .get(state.active_account)
                                 .and_then(|e| e.lease_key.as_ref())

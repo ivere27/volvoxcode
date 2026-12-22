@@ -718,12 +718,10 @@ pub fn write_control_lease_in(
             uuid::Uuid::new_v4().simple()
         ));
         if let Ok(json) = serde_json::to_vec(&lease) {
-            if fs::write(&tmp, &json).is_ok() {
-                if fs::rename(&tmp, &path).is_err() {
-                    let _ = fs::remove_file(&tmp);
-                    // Fallback direct write when atomic rename fails (e.g. antivirus/Windows lock).
-                    let _ = fs::write(&path, &json);
-                }
+            if fs::write(&tmp, &json).is_ok() && fs::rename(&tmp, &path).is_err() {
+                let _ = fs::remove_file(&tmp);
+                // Fallback direct write when atomic rename fails (e.g. antivirus/Windows lock).
+                let _ = fs::write(&path, &json);
             }
         }
         lease
@@ -2545,30 +2543,30 @@ pub fn open_surface_backend(
             .as_deref()
             .ok_or("Linux GUI browser backend requires an Xvfb display")?;
         let driver = crate::browser_x11::XvfbDriver::connect(display, None)?;
-        return Ok(Box::new(crate::browser_x11::XvfbSurfaceBackend::new(
+        Ok(Box::new(crate::browser_x11::XvfbSurfaceBackend::new(
             driver,
             target.driver,
-        )));
+        )))
     }
     #[cfg(target_os = "windows")]
     {
         if target.pid == 0 {
             return Err("Windows GUI browser backend requires a live browser PID".into());
         }
-        return Ok(Box::new(win32_surface::Win32SurfaceBackend::new(
+        Ok(Box::new(win32_surface::Win32SurfaceBackend::new(
             target.pid,
             target.driver,
-        )));
+        )))
     }
     #[cfg(target_os = "macos")]
     {
         if target.pid == 0 {
             return Err("macOS GUI browser backend requires a live browser PID".into());
         }
-        return Ok(Box::new(macos_input::MacOsSurfaceBackend::new(
+        Ok(Box::new(macos_input::MacOsSurfaceBackend::new(
             target.pid,
             target.driver,
-        )));
+        )))
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
@@ -3045,22 +3043,22 @@ mod macos_input {
             }
             let k_pid = CFStringCreateWithCString(
                 std::ptr::null(),
-                b"kCGWindowOwnerPID\0".as_ptr() as *const _,
+                c"kCGWindowOwnerPID".as_ptr(),
                 K_CF_STRING_ENCODING_UTF8,
             );
             let k_num = CFStringCreateWithCString(
                 std::ptr::null(),
-                b"kCGWindowNumber\0".as_ptr() as *const _,
+                c"kCGWindowNumber".as_ptr(),
                 K_CF_STRING_ENCODING_UTF8,
             );
             let k_layer = CFStringCreateWithCString(
                 std::ptr::null(),
-                b"kCGWindowLayer\0".as_ptr() as *const _,
+                c"kCGWindowLayer".as_ptr(),
                 K_CF_STRING_ENCODING_UTF8,
             );
             let k_bounds = CFStringCreateWithCString(
                 std::ptr::null(),
-                b"kCGWindowBounds\0".as_ptr() as *const _,
+                c"kCGWindowBounds".as_ptr(),
                 K_CF_STRING_ENCODING_UTF8,
             );
             let count = CFArrayGetCount(list);
