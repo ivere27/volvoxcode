@@ -90,6 +90,8 @@ pub(crate) struct FileStamp {
     pub modified: Option<std::time::SystemTime>,
     #[cfg(unix)]
     pub ino: u64,
+    #[cfg(windows)]
+    pub file_id: Option<(u32, u64)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -328,15 +330,62 @@ struct CatalogSourceFile {
     stamp: FileStamp,
 }
 
-fn file_stamp(path: &Path, meta: &fs::Metadata) -> FileStamp {
+#[cfg(windows)]
+fn windows_file_id(file: &fs::File) -> Option<(u32, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    let index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+    Some((info.dwVolumeSerialNumber, index))
+}
+
+fn stat_file_stamp(path: &Path) -> Option<FileStamp> {
     #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
-    FileStamp {
-        path: path.to_path_buf(),
-        len: meta.len(),
-        modified: meta.modified().ok(),
-        #[cfg(unix)]
-        ino: meta.ino(),
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some(FileStamp {
+            path: path.to_path_buf(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        let file = fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some(FileStamp {
+            path: path.to_path_buf(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            file_id: windows_file_id(&file),
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some(FileStamp {
+            path: path.to_path_buf(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
     }
 }
 
@@ -351,17 +400,14 @@ fn collect_catalog_sources(workspace: &Path) -> Vec<CatalogSourceFile> {
                 .collect();
             paths.sort();
             for path in paths {
-                if let Ok(meta) = fs::metadata(&path) {
-                    if meta.is_file() {
-                        let stamp = file_stamp(&path, &meta);
-                        sources.push(CatalogSourceFile {
-                            kind: EntryKind::Snippet,
-                            source,
-                            path,
-                            root_dir: dir.clone(),
-                            stamp,
-                        });
-                    }
+                if let Some(stamp) = stat_file_stamp(&path) {
+                    sources.push(CatalogSourceFile {
+                        kind: EntryKind::Snippet,
+                        source,
+                        path,
+                        root_dir: dir.clone(),
+                        stamp,
+                    });
                 }
             }
         }
@@ -372,17 +418,14 @@ fn collect_catalog_sources(workspace: &Path) -> Vec<CatalogSourceFile> {
         collect_skill_files(&dir, 0, &mut skill_paths);
         skill_paths.sort();
         for path in skill_paths {
-            if let Ok(meta) = fs::metadata(&path) {
-                if meta.is_file() {
-                    let stamp = file_stamp(&path, &meta);
-                    sources.push(CatalogSourceFile {
-                        kind: EntryKind::Skill,
-                        source,
-                        path,
-                        root_dir: dir.clone(),
-                        stamp,
-                    });
-                }
+            if let Some(stamp) = stat_file_stamp(&path) {
+                sources.push(CatalogSourceFile {
+                    kind: EntryKind::Skill,
+                    source,
+                    path,
+                    root_dir: dir.clone(),
+                    stamp,
+                });
             }
         }
     }
@@ -448,7 +491,7 @@ pub(crate) fn load_catalog(workspace: &Path, generation: u64) -> Catalog {
 }
 
 /// Reloads `current` only if the catalog is uninitialized or any snippet/skill file
-/// metadata (`path`, `len`, `modified`, Unix `ino`) changed on disk. Returns `true` if reloaded.
+/// metadata (`path`, `len`, `modified`, Unix `ino`, Windows `file_id`) changed on disk. Returns `true` if reloaded.
 pub(crate) fn reload_catalog_if_stale(workspace: &Path, current: &mut Option<Catalog>) -> bool {
     let sources = collect_catalog_sources(workspace);
     let fingerprint = CatalogFingerprint {
