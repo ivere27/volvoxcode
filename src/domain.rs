@@ -1022,6 +1022,38 @@ fn path_is_empty(path: &std::path::Path) -> bool {
     path.as_os_str().is_empty()
 }
 
+/// Transport/automation backend for a browser session or web account.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserDriverMode {
+    /// Chrome DevTools Protocol (default: low token cost, DOM refs + optional screenshots).
+    #[default]
+    Cdp,
+    /// Pure OS screenshot + OS input bridge (no CDP port/attachment; explicit opt-in).
+    Gui,
+}
+
+impl BrowserDriverMode {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Cdp)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cdp => "cdp",
+            Self::Gui => "gui",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cdp" => Some(Self::Cdp),
+            "gui" => Some(Self::Gui),
+            _ => None,
+        }
+    }
+}
+
 /// Chrome profile configuration owned exclusively by one Web Account
 /// (1 Account = 1 Profile = 1 CDP Port, launched lazily on demand).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1042,6 +1074,9 @@ pub struct AccountBrowser {
     /// `false` = externally launched Chrome attached via `AttachBrowser`.
     #[serde(default = "default_browser_managed")]
     pub managed: bool,
+    /// Browser backend driver mode (`cdp` default, `gui` explicit opt-in without CDP).
+    #[serde(default, skip_serializing_if = "BrowserDriverMode::is_default")]
+    pub driver: BrowserDriverMode,
 }
 
 impl AccountBrowser {
@@ -1051,6 +1086,7 @@ impl AccountBrowser {
             user_data_dir: crate::browser_host::account_profile_dir(account_id),
             profile_directory: None,
             managed: true,
+            driver: BrowserDriverMode::Cdp,
         }
     }
 
@@ -1060,6 +1096,7 @@ impl AccountBrowser {
             user_data_dir,
             profile_directory,
             managed: false,
+            driver: BrowserDriverMode::Cdp,
         }
     }
 

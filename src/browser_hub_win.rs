@@ -31,7 +31,7 @@ use windows_sys::Win32::{
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
-    UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_MENU},
+    UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT},
     UI::WindowsAndMessaging::{
         AdjustWindowRectEx, CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW,
         DestroyWindow, DispatchMessageW, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId,
@@ -45,13 +45,13 @@ use windows_sys::Win32::{
 };
 
 use crate::browser_surface::{
-    clear_hub_viewer_pid_if_matches_in, format_hub_title, hub_header_hit_test, hub_tab_width,
-    ico_png_frame, list_hub_entries_in, take_hub_focus_request_in, take_hub_stop_request_in,
-    truncate_tab_label, windows_cloak_hwnd, windows_detach_and_cloak_hwnd, windows_embed_hwnd,
-    windows_is_top_level_chrome_window, windows_list_chrome_windows_in, write_hub_viewer_pid_in,
-    BrowserHubEntry, HubHeaderClick, WinChromeWindow, HUB_ACCOUNT_BAR_HEIGHT,
-    HUB_COLOR_ACCOUNT_ACCENT, HUB_COLOR_ACCOUNT_ACTIVE, HUB_COLOR_ACCOUNT_BG,
-    HUB_COLOR_ACCOUNT_INACTIVE, HUB_COLOR_BORDER, HUB_COLOR_TEXT_ACTIVE, HUB_COLOR_TEXT_INACTIVE,
+    clear_hub_viewer_pid_if_matches_in, format_hub_account_tab, format_hub_title_for_entry,
+    hub_account_tab_colors, hub_header_hit_test, hub_tab_width, ico_png_frame, list_hub_entries_in,
+    take_hub_focus_request_in, take_hub_stop_request_in, truncate_tab_label, windows_cloak_hwnd,
+    windows_detach_and_cloak_hwnd, windows_embed_hwnd, windows_is_top_level_chrome_window,
+    windows_list_chrome_windows_in, write_hub_viewer_pid_in, BrowserDriverMode, BrowserHubEntry,
+    BrowserHubTarget, HubHeaderClick, WinChromeWindow, HUB_ACCOUNT_BAR_HEIGHT,
+    HUB_COLOR_ACCOUNT_BG, HUB_COLOR_BORDER, HUB_COLOR_TEXT_ACTIVE, HUB_COLOR_TEXT_INACTIVE,
     HUB_COLOR_WORKER_ACCENT, HUB_COLOR_WORKER_ACTIVE, HUB_COLOR_WORKER_BG,
     HUB_COLOR_WORKER_INACTIVE, HUB_HEADER_HEIGHT, HUB_ICON_ICO, VIEWER_SUBCOMMAND,
 };
@@ -85,9 +85,13 @@ pub fn spawn_viewer(entry: &BrowserHubEntry) -> Result<u32, String> {
         .args(["--port", &entry.port.to_string()])
         .args(["--pid", &entry.pid.to_string()])
         .args(["--label", &entry.label])
+        .args(["--driver", entry.driver.as_str()])
         .args(["--width", &entry.width.to_string()])
-        .args(["--height", &entry.height.to_string()])
-        .creation_flags(CREATE_NO_WINDOW)
+        .args(["--height", &entry.height.to_string()]);
+    if let Some(ref key) = entry.lease_key {
+        cmd.args(["--lease-key", key]);
+    }
+    cmd.creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -104,6 +108,8 @@ pub fn run_viewer_cli(args: &[String]) -> Result<(), String> {
     let mut label = String::new();
     let mut width: u32 = 1280;
     let mut height: u32 = 900;
+    let mut driver = BrowserDriverMode::Cdp;
+    let mut lease_key: Option<String> = None;
     let mut discover_hub = true;
 
     let mut i = 0;
@@ -125,6 +131,21 @@ pub fn run_viewer_cli(args: &[String]) -> Result<(), String> {
                 i += 1;
                 if let Some(v) = args.get(i) {
                     label = v.clone();
+                }
+            }
+            "--driver" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    driver = BrowserDriverMode::parse(v)
+                        .ok_or_else(|| format!("invalid --driver '{v}'"))?;
+                }
+            }
+            "--lease-key" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    if !v.trim().is_empty() {
+                        lease_key = Some(v.clone());
+                    }
                 }
             }
             "--width" => {
@@ -152,11 +173,15 @@ pub fn run_viewer_cli(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    if port == 0 {
-        return Err(format!("{VIEWER_SUBCOMMAND}: missing --port"));
+    if port == 0 && pid == 0 {
+        return Err(format!("{VIEWER_SUBCOMMAND}: missing --port or --pid"));
     }
     if label.is_empty() {
-        label = format!("port-{port}");
+        label = if port != 0 {
+            format!("port-{port}")
+        } else {
+            format!("browser-{pid}")
+        };
     }
 
     let seed = BrowserHubEntry {
@@ -166,6 +191,8 @@ pub fn run_viewer_cli(args: &[String]) -> Result<(), String> {
         xvfb_display: String::new(),
         width: width.max(320),
         height: height.max(240),
+        driver,
+        lease_key,
     };
 
     let home = crate::browser_host::volvoxcode_home();
@@ -198,6 +225,7 @@ struct WinHubState {
     active_chrome_hwnd: Option<isize>,
     last_refresh: Instant,
     empty_refresh_streak: u8,
+    last_lease_owner: Option<crate::browser_surface::ControlOwner>,
 }
 
 thread_local! {
@@ -262,7 +290,7 @@ impl WinHubState {
 
     fn update_title(&self) {
         if let Some(entry) = self.entries.get(self.active_account) {
-            let title = format_hub_title(&entry.label, self.active_worker, self.workers.len());
+            let title = format_hub_title_for_entry(entry, self.active_worker, self.workers.len());
             let wide = to_wide(&title);
             unsafe {
                 SetWindowTextW(self.hwnd, wide.as_ptr());
@@ -351,14 +379,24 @@ impl WinHubState {
             return action;
         }
 
-        if let Some(focus_port) = take_hub_focus_request_in(&self.home) {
+        let cur_owner = self
+            .entries
+            .get(self.active_account)
+            .and_then(|e| e.lease_key.as_deref())
+            .map(|k| crate::browser_surface::read_control_lease_in(&self.home, k).owner);
+        if cur_owner != self.last_lease_owner {
+            self.last_lease_owner = cur_owner;
+            self.repaint();
+        }
+
+        if let Some(focus_target) = take_hub_focus_request_in(&self.home) {
             if self.discover_hub {
                 let refreshed = list_hub_entries_in(&self.home);
                 if !refreshed.is_empty() {
                     self.entries = refreshed;
                 }
             }
-            if let Some(idx) = self.entries.iter().position(|e| e.port == focus_port) {
+            if let Some(idx) = self.entries.iter().position(|e| focus_target.matches(e)) {
                 self.active_account = idx;
                 self.active_worker = 0;
                 self.apply_active_selection(true);
@@ -378,7 +416,13 @@ impl WinHubState {
                     return action;
                 }
                 self.empty_refresh_streak = 0;
-                let active_port = self.entries.get(self.active_account).map(|e| e.port);
+                let active_target =
+                    self.entries
+                        .get(self.active_account)
+                        .map(|e| BrowserHubTarget {
+                            port: e.port,
+                            pid: e.pid,
+                        });
                 let ports_changed = refreshed.len() != self.entries.len()
                     || refreshed
                         .iter()
@@ -387,7 +431,7 @@ impl WinHubState {
                 if ports_changed {
                     self.entries = refreshed;
                     let still_same_active =
-                        active_port.and_then(|p| self.entries.iter().position(|e| e.port == p));
+                        active_target.and_then(|t| self.entries.iter().position(|e| t.matches(e)));
                     if let Some(idx) = still_same_active {
                         self.active_account = idx;
                         // Pull newly added accounts into the Hub without stealing focus.
@@ -522,15 +566,13 @@ fn paint_header(hwnd: HWND, state: &WinHubState) {
             }
             let x1 = (x0 + acc_tab_w).min(w);
             let is_active = idx == state.active_account;
-            let bg = if is_active {
-                HUB_COLOR_ACCOUNT_ACTIVE
-            } else {
-                HUB_COLOR_ACCOUNT_INACTIVE
-            };
+            let is_gui = entry.driver == BrowserDriverMode::Gui;
+            let (bg, accent) = hub_account_tab_colors(entry.driver, is_active);
             fill_rect(hdc, x0, 0, x1 - 1, acc_h - 1, bg);
             fill_rect(hdc, x1 - 1, 0, x1, acc_h, HUB_COLOR_BORDER);
-            if is_active {
-                fill_rect(hdc, x0, acc_h - 3, x1 - 1, acc_h, HUB_COLOR_ACCOUNT_ACCENT);
+            if is_active || is_gui {
+                let h = if is_active { 3 } else { 2 };
+                fill_rect(hdc, x0, acc_h - h, x1 - 1, acc_h, accent);
             }
 
             let old_font = SelectObject(
@@ -543,20 +585,68 @@ fn paint_header(hwnd: HWND, state: &WinHubState) {
             );
             SetTextColor(
                 hdc,
-                rgb_to_colorref(if is_active {
+                rgb_to_colorref(if is_active || is_gui {
                     HUB_COLOR_TEXT_ACTIVE
                 } else {
                     HUB_COLOR_TEXT_INACTIVE
                 }),
             );
             let max_chars = ((x1 - x0 - 16) / 7).max(4) as usize;
-            let text = truncate_tab_label(&format!("{}: {}", idx + 1, entry.label), max_chars);
+            let text = truncate_tab_label(
+                &format_hub_account_tab(idx, &entry.label, entry.driver),
+                max_chars,
+            );
             let mut wide = to_wide(&text);
             let mut text_rc = RECT {
                 left: x0 + 10,
                 top: 0,
                 right: x1 - 6,
                 bottom: acc_h - 2,
+            };
+            DrawTextW(
+                hdc,
+                wide.as_mut_ptr(),
+                (wide.len() - 1) as i32,
+                &mut text_rc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            SelectObject(hdc, old_font);
+        }
+
+        // Right-side Control Lease badge / toggle chip (Ctrl+Shift+H or click)
+        if let Some((lx, ly, lw, lh)) = crate::browser_surface::hub_lease_chip_rect(state.view_w) {
+            let owner = state
+                .entries
+                .get(state.active_account)
+                .and_then(|e| e.lease_key.as_deref())
+                .map(|k| crate::browser_surface::read_control_lease_in(&state.home, k).owner)
+                .unwrap_or(crate::browser_surface::ControlOwner::Agent);
+            let (chip_bg, chip_accent, chip_fg) =
+                crate::browser_surface::hub_lease_badge_colors(owner);
+            fill_rect(
+                hdc,
+                lx as i32,
+                ly as i32,
+                (lx + lw) as i32,
+                (ly + lh) as i32,
+                chip_bg,
+            );
+            fill_rect(
+                hdc,
+                lx as i32,
+                ly as i32,
+                (lx + lw) as i32,
+                (ly + 2) as i32,
+                chip_accent,
+            );
+            let old_font = SelectObject(hdc, font_bold as _);
+            SetTextColor(hdc, rgb_to_colorref(chip_fg));
+            let mut wide = to_wide(crate::browser_surface::hub_lease_badge_text(owner));
+            let mut text_rc = RECT {
+                left: lx as i32 + 6,
+                top: ly as i32,
+                right: (lx + lw) as i32 - 4,
+                bottom: (ly + lh) as i32,
             };
             DrawTextW(
                 hdc,
@@ -695,6 +785,37 @@ unsafe extern "system" fn hub_wnd_proc(
                         ) {
                             HubHeaderClick::Account(idx) => state.select_account(idx),
                             HubHeaderClick::Worker(idx) => state.select_worker(idx),
+                            HubHeaderClick::LeaseToggle => {
+                                if let Some(key) = state
+                                    .entries
+                                    .get(state.active_account)
+                                    .and_then(|e| e.lease_key.as_ref())
+                                {
+                                    let cur = crate::browser_surface::read_control_lease_in(
+                                        &state.home,
+                                        key,
+                                    )
+                                    .owner;
+                                    let next = match cur {
+                                        crate::browser_surface::ControlOwner::Human => {
+                                            crate::browser_surface::ControlOwner::Agent
+                                        }
+                                        crate::browser_surface::ControlOwner::Agent => {
+                                            crate::browser_surface::ControlOwner::Human
+                                        }
+                                    };
+                                    let reason = (next
+                                        == crate::browser_surface::ControlOwner::Human)
+                                        .then_some("user claimed control in Browser Hub");
+                                    crate::browser_surface::write_control_lease_in(
+                                        &state.home,
+                                        key,
+                                        next,
+                                        reason,
+                                    );
+                                    state.repaint();
+                                }
+                            }
                             HubHeaderClick::None => {}
                         }
                     }
@@ -704,10 +825,33 @@ unsafe extern "system" fn hub_wnd_proc(
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wparam as u32;
+            let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+            let alt = GetKeyState(VK_MENU as i32) < 0;
+            let shift = GetKeyState(VK_SHIFT as i32) < 0;
+            if ctrl && shift && !alt && vk == u32::from(b'H') {
+                HUB_STATE.with(|cell| {
+                    if let Ok(guard) = cell.try_borrow() {
+                        if let Some(state) = guard.as_ref() {
+                            if let Some(key) = state
+                                .entries
+                                .get(state.active_account)
+                                .and_then(|e| e.lease_key.as_ref())
+                            {
+                                crate::browser_surface::write_control_lease_in(
+                                    &state.home,
+                                    key,
+                                    crate::browser_surface::ControlOwner::Agent,
+                                    None,
+                                );
+                                state.repaint();
+                            }
+                        }
+                    }
+                });
+                return 0;
+            }
             if (b'1' as u32..=b'9' as u32).contains(&vk) {
                 let idx = (vk - b'1' as u32) as usize;
-                let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
-                let alt = GetKeyState(VK_MENU as i32) < 0;
                 HUB_STATE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(state) = guard.as_mut() {
@@ -869,17 +1013,24 @@ fn run_hub_loop(home: PathBuf, seed: BrowserHubEntry, discover_hub: bool) -> Res
     } else {
         Vec::new()
     };
-    if let Some(existing) = entries.iter_mut().find(|e| e.port == seed.port) {
+    let seed_target = BrowserHubTarget {
+        port: seed.port,
+        pid: seed.pid,
+    };
+    if let Some(existing) = entries.iter_mut().find(|e| seed_target.matches(e)) {
         if seed.pid != 0 && existing.pid != seed.pid {
             existing.pid = seed.pid;
         }
+        if existing.lease_key.is_none() && seed.lease_key.is_some() {
+            existing.lease_key = seed.lease_key.clone();
+        }
     } else {
         entries.push(seed.clone());
-        entries.sort_by_key(|e| e.port);
+        entries.sort_by_key(|e| (e.port == 0, e.port, e.pid));
     }
     let active_account = entries
         .iter()
-        .position(|e| e.port == seed.port)
+        .position(|e| seed_target.matches(e))
         .unwrap_or(0);
 
     let view_w = seed.width.clamp(320, 3840) as u16;
@@ -920,7 +1071,7 @@ fn run_hub_loop(home: PathBuf, seed: BrowserHubEntry, discover_hub: bool) -> Res
         let win_w = rc.right - rc.left;
         let win_h = rc.bottom - rc.top;
 
-        let title = to_wide(&format_hub_title(&entries[active_account].label, 0, 1));
+        let title = to_wide(&format_hub_title_for_entry(&entries[active_account], 0, 1));
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -953,6 +1104,7 @@ fn run_hub_loop(home: PathBuf, seed: BrowserHubEntry, discover_hub: bool) -> Res
                 active_chrome_hwnd: None,
                 last_refresh: Instant::now(),
                 empty_refresh_streak: 0,
+                last_lease_owner: None,
             };
             state.apply_active_selection(false);
             let active = state.active_chrome_hwnd;

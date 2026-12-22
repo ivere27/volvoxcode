@@ -104,6 +104,11 @@ impl Host {
             )))?;
         Ok(file)
     }
+    pub(crate) fn shared_browser_control(
+        &self,
+    ) -> Arc<crate::browser_control::BrowserControlRegistry> {
+        Arc::clone(&self.browser_control)
+    }
     pub fn provider_with_service(
         service: Arc<Service>,
         providers: Arc<ProviderRegistry>,
@@ -113,6 +118,7 @@ impl Host {
             service,
             HostRole::Provider(ProviderHostState::new(providers)),
             lease,
+            None,
         )
     }
     pub fn workspace_with_service(
@@ -120,6 +126,21 @@ impl Host {
         remote: Option<RpcClient>,
         lease: Option<fs::File>,
         provider_connection: Option<pb::ProviderConnection>,
+    ) -> Result<Arc<Self>> {
+        Self::workspace_with_shared_browser_control(
+            service,
+            remote,
+            lease,
+            provider_connection,
+            None,
+        )
+    }
+    pub(crate) fn workspace_with_shared_browser_control(
+        service: Arc<Service>,
+        remote: Option<RpcClient>,
+        lease: Option<fs::File>,
+        provider_connection: Option<pb::ProviderConnection>,
+        shared_browser_control: Option<Arc<crate::browser_control::BrowserControlRegistry>>,
     ) -> Result<Arc<Self>> {
         Self::build(
             service,
@@ -129,9 +150,15 @@ impl Host {
                 session_leases: Arc::new(super::session_leases::WorkspaceLeaseAggregator::new()),
             }),
             lease,
+            shared_browser_control,
         )
     }
-    fn build(service: Arc<Service>, role: HostRole, lease: Option<fs::File>) -> Result<Arc<Self>> {
+    fn build(
+        service: Arc<Service>,
+        role: HostRole,
+        lease: Option<fs::File>,
+        shared_browser_control: Option<Arc<crate::browser_control::BrowserControlRegistry>>,
+    ) -> Result<Arc<Self>> {
         if matches!(role, HostRole::Provider(_)) {
             crate::account::login::Monitors::recover(&service.store)?;
         }
@@ -145,7 +172,8 @@ impl Host {
             Err(error) => return Err(error),
         };
         let secrets = SecretStore::for_home(service.store.root());
-        let browser_control = Arc::new(crate::browser_control::BrowserControlRegistry::default());
+        let browser_control = shared_browser_control
+            .unwrap_or_else(|| Arc::new(crate::browser_control::BrowserControlRegistry::default()));
         struct HostLeaseBridge {
             leases: Arc<super::session_leases::WorkspaceLeaseAggregator>,
             store: Store,

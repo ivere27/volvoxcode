@@ -549,15 +549,17 @@ pub(crate) async fn workspace_with_provider(
 ) -> Result<Arc<super::host::Host>> {
     let store = Store::open(root)?;
     let lease = super::host::Host::lease(root)?;
-    let client = match &connection {
-        super::client::Connection::Local => RpcClient::embedded(
-            match provider {
+    let (client, embedded_provider) = match &connection {
+        super::client::Connection::Local => {
+            let embedded = match provider {
                 Some(host) => host,
                 None => super::host::Host::provider(&super::server_cmd::state_dir())?,
-            },
-            tokio::runtime::Handle::current(),
-        )?,
-        _ => RpcClient::connect(&connection).await?,
+            };
+            let client =
+                RpcClient::embedded(Arc::clone(&embedded), tokio::runtime::Handle::current())?;
+            (client, Some(embedded))
+        }
+        _ => (RpcClient::connect(&connection).await?, None),
     };
     let info = client.get_info(pb::Empty {}).await.map_err(|mut error| {
         error.message = format!(
@@ -621,11 +623,14 @@ pub(crate) async fn workspace_with_provider(
         peer: info.server_id,
     });
     let service = crate::service::Service::new(store, backend)?;
-    super::host::Host::workspace_with_service(
+    super::host::Host::workspace_with_shared_browser_control(
         service,
         Some(client),
         Some(lease),
         Some(provider_connection),
+        embedded_provider
+            .as_ref()
+            .map(|host| host.shared_browser_control()),
     )
 }
 
@@ -1237,6 +1242,12 @@ mod tests {
         assert!(ws_host.is_workspace());
         assert!(!ws_host.is_provider());
         assert!(ws_host.provider_state().is_err());
+
+        // Local daemon shares one BrowserControlRegistry across workspace and provider hosts.
+        assert!(Arc::ptr_eq(
+            &ws_host.shared_browser_control(),
+            &provider_host.shared_browser_control()
+        ));
 
         // Stale cache entries must be pruned on startup.
         assert!(ws_host.service.provider_info("stale-provider").is_none());

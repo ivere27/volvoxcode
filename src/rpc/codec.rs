@@ -899,12 +899,27 @@ pub fn module_error(e: ServiceError) -> synurang_call::RpcError {
         details: detail.encode_to_vec(),
     }
 }
+pub fn browser_driver_to(mode: d::BrowserDriverMode) -> i32 {
+    match mode {
+        d::BrowserDriverMode::Cdp => pb::BrowserDriverMode::Cdp as i32,
+        d::BrowserDriverMode::Gui => pb::BrowserDriverMode::Gui as i32,
+    }
+}
+pub fn browser_driver_from(raw: i32) -> Result<d::BrowserDriverMode> {
+    match pb::BrowserDriverMode::try_from(raw).unwrap_or(pb::BrowserDriverMode::Unspecified) {
+        pb::BrowserDriverMode::Unspecified | pb::BrowserDriverMode::Cdp => {
+            Ok(d::BrowserDriverMode::Cdp)
+        }
+        pb::BrowserDriverMode::Gui => Ok(d::BrowserDriverMode::Gui),
+    }
+}
 pub fn account_browser_to(b: d::AccountBrowser) -> pb::AccountBrowser {
     pb::AccountBrowser {
         port: u32::from(b.port),
         user_data_dir: b.user_data_dir.to_string_lossy().into_owned(),
         profile_directory: b.profile_directory,
         managed: b.managed,
+        driver: browser_driver_to(b.driver),
     }
 }
 pub fn account_browser_from(b: pb::AccountBrowser) -> Result<d::AccountBrowser> {
@@ -914,6 +929,7 @@ pub fn account_browser_from(b: pb::AccountBrowser) -> Result<d::AccountBrowser> 
         user_data_dir: PathBuf::from(b.user_data_dir),
         profile_directory: b.profile_directory.filter(|s| !s.trim().is_empty()),
         managed: b.managed,
+        driver: browser_driver_from(b.driver)?,
     })
 }
 pub fn account_to(a: d::Account) -> pb::Account {

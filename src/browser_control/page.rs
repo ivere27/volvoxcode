@@ -100,6 +100,8 @@ impl ControlledTab {
                     | Command::Screenshot(_)
                     | Command::ClickPoint(_)
                     | Command::Wheel(_)
+                    | Command::Fill(_)
+                    | Command::Type(_)
             ) {
                 visual.invalidate();
             }
@@ -197,6 +199,14 @@ impl ControlledTab {
                 }
                 Command::Fill(p) | Command::Type(p) => {
                     let clear = matches!(command, Command::Fill(_));
+                    if let Some(point) = &p.point {
+                        let (x, y) = visual.point(cdp, point)?;
+                        visual.invalidate();
+                        click_at(cdp, x, y)?;
+                        settle(cdp, cancel, deadline)?;
+                    } else {
+                        visual.invalidate();
+                    }
                     let element = if let Some(target) = &p.target {
                         format!(
                             "let el=resolve({}); actionable(el); el.focus();",
@@ -229,6 +239,9 @@ impl ControlledTab {
                         key(cdp, "Backspace", &[])?;
                     } else if !p.text.is_empty() {
                         cdp.call("Input.insertText", json!({"text":p.text}))?;
+                    }
+                    if p.submit {
+                        key(cdp, "Enter", &[])?;
                     }
                     settle(cdp, cancel, deadline)?;
                 }
@@ -311,16 +324,28 @@ impl ControlledTab {
                         return Err("cancelled".into());
                     }
                 }
-                let mut page = snapshot(cdp, max_chars, matches!(command, Command::Screenshot(_)))?;
-                if visual.enabled || matches!(command, Command::Screenshot(_)) {
-                    let region = if let Command::Screenshot(p) = command {
-                        p.region.as_ref()
-                    } else {
-                        None
-                    };
-                    page.screenshot = Some(visual.capture(cdp, region)?);
+                for attempt in 0..3 {
+                    let res = (|| -> Result<pb::BrowserSnapshot, String> {
+                        let mut page =
+                            snapshot(cdp, max_chars, matches!(command, Command::Screenshot(_)))?;
+                        if visual.enabled || matches!(command, Command::Screenshot(_)) {
+                            let region = if let Command::Screenshot(p) = command {
+                                p.region.as_ref()
+                            } else {
+                                None
+                            };
+                            page.screenshot = Some(visual.capture(cdp, region)?);
+                        }
+                        Ok(page)
+                    })();
+                    match res {
+                        Err(e) if attempt < 2 && context_changed(&e) => {
+                            settle(cdp, cancel, deadline)?;
+                        }
+                        other => return other,
+                    }
                 }
-                Ok(page)
+                unreachable!()
             };
             let page=observe().map_err(|e| {
                 if matches!(command,Command::Snapshot(_)|Command::UseTab(_)|Command::Wait(_)|Command::Screenshot(_)) {e}
@@ -370,16 +395,33 @@ fn settle(cdp: &mut CdpClient, cancel: &CancelToken, deadline: Instant) -> Resul
     ) {
         return Err("cancelled".into());
     }
+    let content_deadline = deadline.min(Instant::now() + Duration::from_secs(2));
+    let mut ready = false;
     loop {
         cancel.check()?;
         if Instant::now() >= deadline {
             return Err("deadline exceeded waiting for page readiness; action may already have completed, use snapshot before retrying".into());
         }
-        match eval(cdp, "return document.readyState !== 'loading';") {
-            Ok(v) if v == true => return Ok(()),
-            Ok(_) => {}
-            Err(e) if context_changed(&e) => {}
-            Err(e) => return Err(e),
+        if !ready {
+            match eval(cdp, "return document.readyState !== 'loading';") {
+                Ok(v) if v == true => ready = true,
+                Ok(_) => {}
+                Err(e) if context_changed(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if ready {
+            // Wait briefly for empty SPA shells to populate or begin redirecting.
+            match eval(
+                cdp,
+                "return location.href === 'about:blank' || location.href.startsWith('chrome-error://') || (document.body?.innerText || '').trim().length > 0 || !!document.querySelector('a[href],button,input:not([type=\"hidden\"]),textarea,select,iframe');",
+            ) {
+                Ok(v) if v == true => return Ok(()),
+                Ok(_) if Instant::now() >= content_deadline => return Ok(()),
+                Ok(_) => {}
+                Err(e) if context_changed(&e) => ready = false,
+                Err(e) => return Err(e),
+            }
         }
         if cancel.sleep_or_cancelled(Duration::from_millis(80)) {
             return Err("cancelled".into());

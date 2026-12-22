@@ -1427,7 +1427,10 @@ fn account_session_and_browser_commands_with_subcommand_completion() {
     state.render_frame(&mut frame_buf, 110, 26).unwrap();
     let rendered = String::from_utf8(frame_buf).unwrap();
     assert!(
-        rendered.contains("Sessions expire after 15 idle minutes."),
+        state
+            .logs()
+            .contains("Sessions expire after 15 idle minutes.")
+            && rendered.contains("ask the user to complete it directly in the Browser Hub window."),
         "rendered tail did not contain end of browser HELP"
     );
 

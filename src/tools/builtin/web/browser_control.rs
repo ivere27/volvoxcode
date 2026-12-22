@@ -43,7 +43,11 @@ impl Tool for BrowserControlTool {
     }
 
     fn initial_parameters_schema(&self) -> Value {
-        crate::browser_control::help_schema()
+        if self.runtime.as_ref().is_some_and(|r| r.help_acknowledged()) {
+            crate::browser_control::schema()
+        } else {
+            crate::browser_control::help_schema()
+        }
     }
 
     fn execute(&self, args: &Value, ctx: &ToolContext) -> ToolResult {
@@ -51,10 +55,11 @@ impl Tool for BrowserControlTool {
         if args["action"] == "help" {
             return Ok(crate::browser_control::agent_help().into());
         }
-        let unlocked = ctx
-            .run_state()
-            .get_cloned::<BrowserHelpUnlocked>()
-            .is_some_and(|s| s.0);
+        let unlocked = self.runtime.as_ref().is_some_and(|r| r.help_acknowledged())
+            || ctx
+                .run_state()
+                .get_cloned::<BrowserHelpUnlocked>()
+                .is_some_and(|s| s.0);
         if !unlocked {
             return Err(ToolError::exec(
                 "First call browser_control with {\"action\":\"help\"} on its own and read the result before requesting browser actions. This action was not executed.",

@@ -60,6 +60,10 @@ pub(super) const SPEC_BROWSER: CommandSpec = CommandSpec {
         "select",
         "scroll",
         "wait",
+        "view",
+        "hide",
+        "handoff",
+        "hand-back",
         "close",
         "reset",
         "help",
@@ -197,17 +201,34 @@ fn run_browser(state: &mut State, arg: &str, sink: &mut dyn EffectSink) -> bool 
     let parsed = crate::browser_control::terminal::parse(arg);
     match parsed {
         Ok(args) if args["action"] == "help" => state.log(crate::browser_control::HELP),
-        Ok(_) if state.busy() => {
+        Ok(args)
+            if state.busy()
+                && !matches!(
+                    args["action"].as_str(),
+                    Some("view" | "hide" | "handoff" | "hand_back")
+                ) =>
+        {
             state.log("Interrupt the current task before controlling the browser session.")
         }
         Ok(args) => {
+            let concurrent = matches!(
+                args["action"].as_str(),
+                Some("view" | "hide" | "handoff" | "hand_back")
+            );
             let session =
                 crate::browser_control::workspace_session(&state.session.options.workspace);
             match crate::browser_control::request(&args, &state.session.options.account, &session) {
-                Ok(request) => state.send(
-                    sink,
-                    Command::rpc(RpcTag::BrowserControl, RpcRequest::BrowserControl(request)),
-                ),
+                Ok(request) => {
+                    let cmd = if concurrent {
+                        Command::rpc_concurrent(
+                            RpcTag::BrowserControl,
+                            RpcRequest::BrowserControl(request),
+                        )
+                    } else {
+                        Command::rpc(RpcTag::BrowserControl, RpcRequest::BrowserControl(request))
+                    };
+                    state.send(sink, cmd);
+                }
                 Err(error) => state.log(&error),
             }
         }

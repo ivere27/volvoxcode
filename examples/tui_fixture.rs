@@ -905,6 +905,7 @@ async fn start(root: PathBuf) -> (Arc<Host>, String, tokio::task::JoinHandle<()>
                     user_data_dir: root.join("profile"),
                     profile_directory: None,
                     managed: true,
+                    driver: volvoxcode::domain::BrowserDriverMode::Cdp,
                 }),
                 api_key_env: None,
                 user_field: None,

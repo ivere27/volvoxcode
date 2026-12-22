@@ -219,6 +219,38 @@ fn web_tools_progressive_browser_control_schema_and_ssrf_checks() {
         bad_args.output
     );
 
+    // When BrowserRuntime reports help_acknowledged() == true (continuing session),
+    // browser_control unlocks full schema and execution without requiring help again.
+    struct UnlockedRuntime;
+    impl crate::tools::BrowserRuntime for UnlockedRuntime {
+        fn control(
+            &self,
+            args: &Value,
+            _cancel: &crate::agent::CancelToken,
+        ) -> Result<crate::tools::ToolResponse, crate::tools::ToolError> {
+            Ok(crate::tools::ToolResponse::text(format!(
+                "ran {}",
+                args["action"]
+            )))
+        }
+        fn help_acknowledged(&self) -> bool {
+            true
+        }
+    }
+    let tool = crate::tools::builtin::web::BrowserControlTool::new(Some(std::sync::Arc::new(
+        UnlockedRuntime,
+    )));
+    use crate::tools::Tool as _;
+    assert_eq!(
+        tool.initial_parameters_schema(),
+        crate::browser_control::schema()
+    );
+    let fresh_ctx = crate::tools::ToolContext::new(h.ctx.workspace_root.clone());
+    let resp = tool
+        .execute(&json!({"action": "tabs"}), &fresh_ctx)
+        .expect("continuing session should not require help again");
+    assert!(resp.text.contains("tabs"), "{}", resp.text);
+
     // SSRF guard blocks loopback endpoints and classifies policy denial as ToolError::PermissionDenied.
     let ssrf = h.call_err(
         "web_fetch",

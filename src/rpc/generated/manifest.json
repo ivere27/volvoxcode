@@ -7,5 +7,5 @@
     "volvox/v1/runtime.proto"
   ],
   "runtime_commit": "53180b484cf7ca07a1e7d6f24e58b8a19a2dcfa8",
-  "schema_sha256": "5a9f24c70baed6fc1416d873aeddc7f67e06b7ebe8239b5a1350b7c8424479b4"
+  "schema_sha256": "eb685afd001a85d0017acedc47f325023bee155dc004aa670224c0bc42f0ce75"
 }

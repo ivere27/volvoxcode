@@ -30,6 +30,36 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_PROVIDER_ID: &str = "gemini-web";
 pub const DEFAULT_INLINE_PROMPT_CHARS: u32 = 8_000;
 
+/// Exports both persistent (`artifacts`) and single-step tool (`ephemeral_artifacts`) attachments
+/// into `upload_root`, preserving order and deduplicating repeated artifact IDs.
+pub(crate) fn export_turn_artifacts(
+    store: &Store,
+    account_id: &str,
+    request: &TurnRequest,
+    upload_root: &std::path::Path,
+) -> Result<Vec<std::path::PathBuf>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut files = Vec::new();
+    for artifact_id in request
+        .artifacts
+        .iter()
+        .chain(request.ephemeral_artifacts.iter())
+    {
+        if !seen.insert(artifact_id.as_str()) {
+            continue;
+        }
+        let idx = files.len();
+        let target = store.export_artifact_under(
+            account_id,
+            artifact_id,
+            upload_root,
+            &format!("{idx}-"),
+        )?;
+        files.push(target);
+    }
+    Ok(files)
+}
+
 pub const fn default_inline_prompt_chars() -> u32 {
     DEFAULT_INLINE_PROMPT_CHARS
 }
@@ -1559,5 +1589,28 @@ mod tests {
         assert_eq!(prep7, 2);
         assert!(closed7.is_empty());
         assert_eq!(pool7.stats(&store).closed_frozen_total, 0);
+    }
+
+    #[test]
+    fn export_turn_artifacts_includes_ephemeral_and_deduplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let a1 = store
+            .artifact("gemini", "first.txt", "text/plain", b"hello", "prompt")
+            .unwrap();
+        let shot = store
+            .artifact("gemini", "shot.png", "image/png", b"png-bytes", "browser")
+            .unwrap();
+        let mut req = TurnRequest::text("hi");
+        req.artifacts = vec![a1.id.clone()];
+        req.ephemeral_artifacts = vec![a1.id.clone(), shot.id.clone(), shot.id.clone()];
+
+        let upload_dir = dir.path().join("upload");
+        std::fs::create_dir_all(&upload_dir).unwrap();
+        let files = export_turn_artifacts(&store, "gemini", &req, &upload_dir).unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(files[0].file_name().unwrap().to_string_lossy() == "0-first.txt");
+        assert!(files[1].file_name().unwrap().to_string_lossy() == "1-shot.png");
+        assert_eq!(std::fs::read(&files[1]).unwrap(), b"png-bytes");
     }
 }
