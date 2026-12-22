@@ -2,7 +2,7 @@
 use crate::domain::{Result, ServiceError};
 use std::{
     collections::HashMap,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     ops::Range,
     path::{Path, PathBuf},
 };
@@ -1234,22 +1234,353 @@ fn push_warning(warnings: &mut Vec<String>, warning: String) {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LineRangeSpec<'a> {
+    base: &'a str,
+    start: usize,
+    end: usize,
+}
+
+/// Split a trailing `:LINE` or `:START-END` suffix when it syntactically matches a line range.
+/// Returns `None` when there is no trailing numeric range suffix; returns `Some(Err(...))` when
+/// the suffix looks like a line range (digits or digits-digits) but is invalid (0, reversed, overflow).
+fn split_line_range_suffix(raw: &str) -> Option<Result<LineRangeSpec<'_>>> {
+    let (base, suffix) = raw.rsplit_once(':')?;
+    if base.is_empty() || suffix.is_empty() {
+        return None;
+    }
+    let (start_str, end_str) = match suffix.split_once('-') {
+        Some((s, e)) => (s, e),
+        None => (suffix, suffix),
+    };
+    if start_str.is_empty()
+        || end_str.is_empty()
+        || !start_str.bytes().all(|b| b.is_ascii_digit())
+        || !end_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let start = match start_str.parse::<usize>() {
+        Ok(n) => n,
+        Err(_) => {
+            return Some(Err(ServiceError::invalid(format!(
+                "invalid line range '{suffix}': line number is out of range"
+            ))));
+        }
+    };
+    let end = match end_str.parse::<usize>() {
+        Ok(n) => n,
+        Err(_) => {
+            return Some(Err(ServiceError::invalid(format!(
+                "invalid line range '{suffix}': line number is out of range"
+            ))));
+        }
+    };
+    if start == 0 || end == 0 {
+        return Some(Err(ServiceError::invalid(format!(
+            "invalid line range '{suffix}': line numbers are 1-based"
+        ))));
+    }
+    if start > end {
+        return Some(Err(ServiceError::invalid(format!(
+            "invalid line range '{suffix}': start line exceeds end line"
+        ))));
+    }
+    Some(Ok(LineRangeSpec { base, start, end }))
+}
+
+fn local_candidate_path(workspace: &Path, raw: &str) -> PathBuf {
+    if let Some(tail) = raw.strip_prefix("~/") {
+        home_dir().unwrap_or_default().join(tail)
+    } else {
+        workspace.join(raw)
+    }
+}
+
+fn sliced_temp_filename(resolved_path: &Path, start: usize, end: usize) -> String {
+    let range_tag = if start == end {
+        format!("L{start}")
+    } else {
+        format!("L{start}-{end}")
+    };
+    let stem = resolved_path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let stem = if stem.is_empty() {
+        "slice"
+    } else {
+        stem.as_ref()
+    };
+    match resolved_path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => format!("{stem}-{range_tag}.{ext}"),
+        _ => format!("{stem}-{range_tag}"),
+    }
+}
+
+fn write_file_line_range(
+    display_base: &str,
+    resolved_path: &Path,
+    start: usize,
+    end: usize,
+    writer: &mut impl Write,
+) -> Result<()> {
+    let f = std::fs::File::open(resolved_path)
+        .map_err(|e| ServiceError::invalid(format!("cannot attach {display_base}: {e}")))?;
+    let mut reader = BufReader::new(f);
+    let mut line_buf = Vec::new();
+    let mut line_no = 0usize;
+    let width = end.to_string().len();
+    let range_label = if start == end {
+        start.to_string()
+    } else {
+        format!("{start}-{end}")
+    };
+    let header = format!("# {display_base}:{range_label}\n");
+    let mut written_bytes = header.len() as u64;
+    if written_bytes > MAX_FILE_BYTES {
+        return Err(ServiceError::invalid(format!(
+            "attachments must be regular files of at most {}",
+            crate::domain::MAX_ARTIFACT_LABEL
+        )));
+    }
+    writer
+        .write_all(header.as_bytes())
+        .map_err(ServiceError::storage)?;
+    loop {
+        line_buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut line_buf)
+            .map_err(|e| ServiceError::invalid(format!("cannot read {display_base}: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        line_no += 1;
+        if line_no < start {
+            continue;
+        }
+        if line_no > end {
+            break;
+        }
+        if line_buf.last() == Some(&b'\n') {
+            line_buf.pop();
+            if line_buf.last() == Some(&b'\r') {
+                line_buf.pop();
+            }
+        }
+        let text = String::from_utf8_lossy(&line_buf);
+        let prefix = format!("{line_no:>width$}: ");
+        written_bytes = written_bytes
+            .saturating_add(prefix.len() as u64)
+            .saturating_add(text.len() as u64)
+            .saturating_add(1);
+        if written_bytes > MAX_FILE_BYTES {
+            return Err(ServiceError::invalid(format!(
+                "attachments must be regular files of at most {}",
+                crate::domain::MAX_ARTIFACT_LABEL
+            )));
+        }
+        writer
+            .write_all(prefix.as_bytes())
+            .and_then(|()| writer.write_all(text.as_bytes()))
+            .and_then(|()| writer.write_all(b"\n"))
+            .map_err(ServiceError::storage)?;
+    }
+    if line_no < end {
+        return if line_no == 0 {
+            Err(ServiceError::invalid(format!(
+                "line range {range_label} is outside {display_base} (file is empty)"
+            )))
+        } else {
+            Err(ServiceError::invalid(format!(
+                "line range {range_label} is outside {display_base} ({line_no} lines)"
+            )))
+        };
+    }
+    writer.flush().map_err(ServiceError::storage)?;
+    Ok(())
+}
+
+fn resolve_sliced_file_mention(
+    workspace: &Path,
+    resolved_path: PathBuf,
+    spec: LineRangeSpec<'_>,
+    slice_cache: &mut HashMap<(PathBuf, usize, usize), PathBuf>,
+    attachments: &mut Vec<AttachmentSource>,
+) -> Result<AttachmentSource> {
+    let key = (resolved_path.clone(), spec.start, spec.end);
+    if let Some(existing) = slice_cache.get(&key) {
+        return Ok(AttachmentSource::temp_from_path(
+            existing.clone(),
+            Some("text/plain"),
+        ));
+    }
+    let display_base = normalize_resolved_file_mention(workspace, spec.base, &resolved_path);
+    if is_binary_file(&resolved_path) {
+        return Err(ServiceError::invalid(format!(
+            "cannot attach line range from binary file {display_base}"
+        )));
+    }
+    let temp_dir = std::env::temp_dir().join(format!(
+        "volvoxcode-slice-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&temp_dir).map_err(ServiceError::storage)?;
+    let filename = sliced_temp_filename(&resolved_path, spec.start, spec.end);
+    let out_path = temp_dir.join(filename);
+    let cleanup = || {
+        let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_dir(&temp_dir);
+    };
+    let out_file = match std::fs::File::create(&out_path) {
+        Ok(f) => f,
+        Err(e) => {
+            cleanup();
+            return Err(ServiceError::storage(e));
+        }
+    };
+    let mut writer = std::io::BufWriter::new(out_file);
+    let write_res = write_file_line_range(
+        &display_base,
+        &resolved_path,
+        spec.start,
+        spec.end,
+        &mut writer,
+    );
+    drop(writer);
+    if let Err(e) = write_res {
+        cleanup();
+        return Err(e);
+    }
+    slice_cache.insert(key, out_path.clone());
+    let temp = AttachmentSource::temp_from_path(out_path, Some("text/plain"));
+    if !attachments.iter().any(|a| a.path() == temp.path()) {
+        attachments.push(temp.clone());
+    }
+    Ok(temp)
+}
+
+enum MentionResolution {
+    Source {
+        source: AttachmentSource,
+        sliced: bool,
+    },
+    Error {
+        err: ServiceError,
+        /// True for errors that should warn even in bare `@target` mentions
+        /// (virtual mentions or line-range errors against an existing base file).
+        warn_if_bare: bool,
+        /// True when a syntactic `:START-END` / `:LINE` suffix was handled (suppresses glob fallback).
+        had_line_range: bool,
+    },
+    LimitExceeded(ServiceError),
+}
+
 fn resolve_mention_target(
     workspace: &Path,
     path: &str,
     git_cache: &mut HashMap<GitPatchTarget, PathBuf>,
+    slice_cache: &mut HashMap<(PathBuf, usize, usize), PathBuf>,
     attachments: &mut Vec<AttachmentSource>,
     warnings: &mut Vec<String>,
-) -> Result<AttachmentSource> {
+) -> MentionResolution {
     if let Some(spec) = path.strip_prefix("git:") {
-        resolve_git_mention(workspace, spec, git_cache, attachments, warnings)
-    } else if let Some(spec) = path.strip_prefix("thoughts:") {
-        resolve_thoughts_mention(spec, attachments)
-    } else {
-        Ok(AttachmentSource::LocalFile(file(
+        return match resolve_git_mention(workspace, spec, git_cache, attachments, warnings) {
+            Ok(source) => MentionResolution::Source {
+                source,
+                sliced: false,
+            },
+            Err(err) => MentionResolution::Error {
+                err,
+                warn_if_bare: true,
+                had_line_range: false,
+            },
+        };
+    }
+    if let Some(spec) = path.strip_prefix("thoughts:") {
+        return match resolve_thoughts_mention(spec, attachments) {
+            Ok(source) => MentionResolution::Source {
+                source,
+                sliced: false,
+            },
+            Err(err) => MentionResolution::Error {
+                err,
+                warn_if_bare: true,
+                had_line_range: false,
+            },
+        };
+    }
+    if let Some(range_res) = split_line_range_suffix(path) {
+        // Prefer an existing literal file whose name literally contains `:START-END` / `:LINE`.
+        if std::fs::symlink_metadata(local_candidate_path(workspace, path)).is_ok() {
+            return match file(workspace, Path::new(path)) {
+                Ok(p) => MentionResolution::Source {
+                    source: AttachmentSource::LocalFile(p),
+                    sliced: false,
+                },
+                Err(err) => MentionResolution::Error {
+                    err,
+                    warn_if_bare: false,
+                    had_line_range: true,
+                },
+            };
+        }
+        let spec = match range_res {
+            Ok(spec) => spec,
+            Err(err) => {
+                // Only warn on bare `@...` when the base file exists, so prose like `@time:10` stays silent.
+                let base = path.rsplit_once(':').map(|(b, _)| b).unwrap_or("");
+                let base_exists = !base.is_empty() && local_candidate_path(workspace, base).is_file();
+                return MentionResolution::Error {
+                    err,
+                    warn_if_bare: base_exists,
+                    had_line_range: true,
+                };
+            }
+        };
+        let base_exists = local_candidate_path(workspace, spec.base).is_file();
+        let resolved_base = match file(workspace, Path::new(spec.base)) {
+            Ok(p) => p,
+            Err(err) => {
+                return MentionResolution::Error {
+                    err,
+                    warn_if_bare: base_exists,
+                    had_line_range: true,
+                };
+            }
+        };
+        let key = (resolved_base.clone(), spec.start, spec.end);
+        if !slice_cache.contains_key(&key) && attachments.len() >= MAX_FILES {
+            return MentionResolution::LimitExceeded(max_files_error());
+        }
+        return match resolve_sliced_file_mention(
             workspace,
-            Path::new(path),
-        )?))
+            resolved_base,
+            spec,
+            slice_cache,
+            attachments,
+        ) {
+            Ok(source) => MentionResolution::Source {
+                source,
+                sliced: true,
+            },
+            Err(err) => MentionResolution::Error {
+                err,
+                warn_if_bare: base_exists,
+                had_line_range: true,
+            },
+        };
+    }
+    match file(workspace, Path::new(path)) {
+        Ok(p) => MentionResolution::Source {
+            source: AttachmentSource::LocalFile(p),
+            sliced: false,
+        },
+        Err(err) => MentionResolution::Error {
+            err,
+            warn_if_bare: false,
+            had_line_range: false,
+        },
     }
 }
 
@@ -1310,6 +1641,7 @@ fn prepare_internal(
     let mut paste_fenced = None;
     let mut line_offset = 0;
     let mut git_cache = HashMap::new();
+    let mut slice_cache = HashMap::new();
     let mut slot_nonce: Option<String> = None;
     let mut next_slot = 0usize;
     for line in text.split_inclusive('\n') {
@@ -1431,19 +1763,15 @@ fn prepare_internal(
                             workspace,
                             path,
                             &mut git_cache,
+                            &mut slice_cache,
                             attachments,
                             &mut warnings,
                         ) {
-                            Ok(source) => {
+                            MentionResolution::Source { source, sliced } => {
                                 let resolved_path = source
                                     .path()
                                     .expect("local/virtual mention has path")
                                     .to_path_buf();
-                                let mention_display = if is_virtual_mention {
-                                    path.to_owned()
-                                } else {
-                                    normalize_resolved_file_mention(workspace, path, &resolved_path)
-                                };
                                 output.push_str(&format!(
                                     "[Attached file: {}]",
                                     resolved_path
@@ -1453,9 +1781,23 @@ fn prepare_internal(
                                 ));
                                 display_text.push_str(raw_mention);
                                 add_attachment(attachments, source)?;
-                                resolved_mentions.push(mention_display);
+                                if !sliced {
+                                    let mention_display = if is_virtual_mention {
+                                        path.to_owned()
+                                    } else {
+                                        normalize_resolved_file_mention(
+                                            workspace,
+                                            path,
+                                            &resolved_path,
+                                        )
+                                    };
+                                    resolved_mentions.push(mention_display);
+                                }
                             }
-                            Err(_) if !is_virtual_mention && is_glob_pattern(path) => {
+                            MentionResolution::Error {
+                                had_line_range: false,
+                                ..
+                            } if !is_virtual_mention && is_glob_pattern(path) => {
                                 let glob_res = resolve_glob_files(workspace, path);
                                 if glob_res.total_matched == 0 {
                                     if !in_paste {
@@ -1540,7 +1882,7 @@ fn prepare_internal(
                                     }
                                 }
                             }
-                            Err(e) => {
+                            MentionResolution::Error { err: e, .. } => {
                                 if !in_paste {
                                     push_warning(
                                         &mut warnings,
@@ -1550,6 +1892,7 @@ fn prepare_internal(
                                 output.push_str(raw_mention);
                                 display_text.push_str(raw_mention);
                             }
+                            MentionResolution::LimitExceeded(e) => return Err(e),
                         }
                         pos += end_rel;
                         continue;
@@ -1625,26 +1968,25 @@ fn prepare_internal(
                 }
                 let is_virtual_mention = path.starts_with("git:") || path.starts_with("thoughts:");
                 let resolved = match pasted_file_override {
-                    Some(resolved_path) => Ok(AttachmentSource::LocalFile(resolved_path)),
+                    Some(resolved_path) => MentionResolution::Source {
+                        source: AttachmentSource::LocalFile(resolved_path),
+                        sliced: false,
+                    },
                     None => resolve_mention_target(
                         workspace,
                         path,
                         &mut git_cache,
+                        &mut slice_cache,
                         attachments,
                         &mut warnings,
                     ),
                 };
                 match resolved {
-                    Ok(source) => {
+                    MentionResolution::Source { source, sliced } => {
                         let resolved_path = source
                             .path()
                             .expect("local/virtual mention has path")
                             .to_path_buf();
-                        let mention_display = if is_virtual_mention {
-                            path.to_owned()
-                        } else {
-                            normalize_resolved_file_mention(workspace, path, &resolved_path)
-                        };
                         output.push_str(&format!(
                             "[Attached file: {}]",
                             resolved_path
@@ -1656,10 +1998,21 @@ fn prepare_internal(
                         promotions.push(offset + pos..offset + pos + end_rel);
                         display_edits.push((offset + pos..offset + pos + end_rel, end_rel + 2));
                         add_attachment(attachments, source)?;
-                        resolved_mentions.push(mention_display);
+                        if !sliced {
+                            let mention_display = if is_virtual_mention {
+                                path.to_owned()
+                            } else {
+                                normalize_resolved_file_mention(workspace, path, &resolved_path)
+                            };
+                            resolved_mentions.push(mention_display);
+                        }
                     }
-                    Err(e) => {
-                        if is_virtual_mention {
+                    MentionResolution::Error {
+                        err: e,
+                        warn_if_bare,
+                        ..
+                    } => {
+                        if warn_if_bare {
                             push_warning(
                                 &mut warnings,
                                 format!("{e}; keeping {raw_mention} as prompt text"),
@@ -1668,6 +2021,7 @@ fn prepare_internal(
                         output.push_str(raw_mention);
                         display_text.push_str(raw_mention);
                     }
+                    MentionResolution::LimitExceeded(e) => return Err(e),
                 }
                 pos += end_rel;
                 continue;
@@ -1783,6 +2137,12 @@ fn resolve_thoughts_mention(
     Ok(temp)
 }
 
+fn max_files_error() -> ServiceError {
+    ServiceError::invalid(format!(
+        "at most {MAX_FILES} attachments per conversation; start /new to attach a different set"
+    ))
+}
+
 fn add_attachment(attachments: &mut Vec<AttachmentSource>, source: AttachmentSource) -> Result<()> {
     let duplicate = match &source {
         AttachmentSource::LocalFile(path) | AttachmentSource::TempFile { path, .. } => {
@@ -1796,9 +2156,7 @@ fn add_attachment(attachments: &mut Vec<AttachmentSource>, source: AttachmentSou
         attachments.push(source);
     }
     if attachments.len() > MAX_FILES {
-        return Err(ServiceError::invalid(format!(
-            "at most {MAX_FILES} attachments per conversation; start /new to attach a different set"
-        )));
+        return Err(max_files_error());
     }
     Ok(())
 }
@@ -3474,5 +3832,198 @@ fn other() -> i32 {
         assert!(err
             .to_string()
             .contains(&format!("at most {MAX_FILES} attachments")));
+    }
+
+    #[test]
+    fn line_range_mentions_slice_with_numbers_dedup_and_prefer_literal_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let lines: Vec<String> = (1..=12).map(|i| format!("line {i}")).collect();
+        std::fs::write(
+            dir.path().join("src/main.rs"),
+            format!("{}\n", lines.join("\n")),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("Makefile"), "all:\n\techo hi\n\techo bye\n").unwrap();
+        std::fs::write(dir.path().join("crlf.txt"), "one\r\ntwo\r\nthree").unwrap();
+
+        // 1. Bracketed range with original line numbers, header, and deduplication
+        let p = prepare(
+            "Check @[src/main.rs:9-11] and @[./src/main.rs:9-11]",
+            dir.path(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(p.attachments.len(), 1);
+        assert!(p.attachments[0].is_temp());
+        assert!(p.resolved_mentions.is_empty());
+        assert!(p.warnings.is_empty());
+        assert_eq!(
+            p.text,
+            "Check [Attached file: main-L9-11.rs] and [Attached file: main-L9-11.rs]"
+        );
+        let body = std::fs::read_to_string(p.attachments[0].path().unwrap()).unwrap();
+        assert_eq!(
+            body,
+            "# src/main.rs:9-11\n 9: line 9\n10: line 10\n11: line 11\n"
+        );
+        cleanup_temp_attachments(&p.attachments);
+        assert!(!p.attachments[0].path().unwrap().exists());
+
+        // 2. Bare @path:START-END promotes, single-line :LINE works, distinct ranges stay separate
+        let bare = prepare("See @src/main.rs:2 and @[src/main.rs:4-5]", dir.path(), &[]).unwrap();
+        assert_eq!(bare.attachments.len(), 2);
+        assert_eq!(
+            bare.display_text,
+            "See @[src/main.rs:2] and @[src/main.rs:4-5]"
+        );
+        assert_eq!(bare.promotions, vec![4..18]);
+        assert_eq!(
+            bare.text,
+            "See [Attached file: main-L2.rs] and [Attached file: main-L4-5.rs]"
+        );
+        assert_eq!(
+            std::fs::read_to_string(bare.attachments[0].path().unwrap()).unwrap(),
+            "# src/main.rs:2\n2: line 2\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(bare.attachments[1].path().unwrap()).unwrap(),
+            "# src/main.rs:4-5\n4: line 4\n5: line 5\n"
+        );
+        cleanup_temp_attachments(&bare.attachments);
+
+        // 3. Extensionless file and CRLF without trailing newline
+        let misc = prepare("@[Makefile:1-3] @[crlf.txt:2-3]", dir.path(), &[]).unwrap();
+        assert_eq!(misc.attachments.len(), 2);
+        assert_eq!(
+            misc.attachments[0].path().unwrap().file_name().unwrap(),
+            "Makefile-L1-3"
+        );
+        assert_eq!(
+            std::fs::read_to_string(misc.attachments[1].path().unwrap()).unwrap(),
+            "# crlf.txt:2-3\n2: two\n3: three\n"
+        );
+        cleanup_temp_attachments(&misc.attachments);
+
+        // 4. Pasted explicit @[path:START-END] attaches; escaped @@[...] stays literal
+        let pasted = "Take @[src/main.rs:1-2] and @@[src/main.rs:3-4]";
+        let lit_range = 0..pasted.len();
+        let pasted_res =
+            prepare_with_literals(pasted, dir.path(), &[], std::slice::from_ref(&lit_range))
+                .unwrap();
+        assert_eq!(pasted_res.attachments.len(), 1);
+        assert_eq!(
+            pasted_res.text,
+            "Take [Attached file: main-L1-2.rs] and @[src/main.rs:3-4]"
+        );
+        cleanup_temp_attachments(&pasted_res.attachments);
+
+        // 5. Literal file with `:START-END` in its name takes precedence over slicing
+        if std::fs::write(dir.path().join("src/main.rs:1-2"), "LITERAL CONTENT").is_ok() {
+            let lit = prepare("@[src/main.rs:1-2]", dir.path(), &[]).unwrap();
+            assert_eq!(lit.attachments.len(), 1);
+            assert!(!lit.attachments[0].is_temp());
+            assert_eq!(lit.resolved_mentions, vec!["src/main.rs:1-2"]);
+            assert_eq!(
+                std::fs::read_to_string(lit.attachments[0].path().unwrap()).unwrap(),
+                "LITERAL CONTENT"
+            );
+        }
+    }
+
+    #[test]
+    fn line_range_mentions_validate_bounds_binary_missing_and_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "1\n2\n3\n").unwrap();
+        std::fs::write(dir.path().join("empty.txt"), "").unwrap();
+        std::fs::write(dir.path().join("bin.dat"), b"abc\0def\n").unwrap();
+
+        for (prompt, expected) in [
+            ("@[a.rs:1-4]", "outside a.rs (3 lines)"),
+            ("@[a.rs:5-6]", "outside a.rs (3 lines)"),
+            ("@[a.rs:4]", "outside a.rs (3 lines)"),
+            ("@[empty.txt:1-1]", "file is empty"),
+            ("@[a.rs:0-2]", "1-based"),
+            ("@[a.rs:3-1]", "start line exceeds end line"),
+            ("@[a.rs:99999999999999999999999999-1]", "out of range"),
+            ("@[bin.dat:1-1]", "binary file"),
+            ("@[missing.rs:1-2]", "cannot attach"),
+            ("@[src/*.rs:1-2]", "cannot attach"),
+        ] {
+            let p = prepare(prompt, dir.path(), &[]).unwrap();
+            assert!(p.attachments.is_empty(), "{prompt} should not attach");
+            assert_eq!(p.text, prompt);
+            assert_eq!(p.warnings.len(), 1, "{prompt} warnings={:?}", p.warnings);
+            assert!(
+                p.warnings[0].contains(expected),
+                "{prompt}: {:?} should contain {expected:?}",
+                p.warnings[0]
+            );
+        }
+
+        // Bare out-of-range on existing file warns; bare missing base stays silent
+        let bare_bad = prepare("@a.rs:1-9", dir.path(), &[]).unwrap();
+        assert!(bare_bad.attachments.is_empty());
+        assert_eq!(bare_bad.warnings.len(), 1);
+        assert!(bare_bad.warnings[0].contains("outside a.rs (3 lines)"));
+
+        let bare_missing = prepare("@time:10 and @id:1-5", dir.path(), &[]).unwrap();
+        assert!(bare_missing.attachments.is_empty());
+        assert!(bare_missing.warnings.is_empty());
+
+        // Dangling symlink does not trigger bare line-range warnings
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join("nope.rs"), dir.path().join("broken.rs"))
+                .unwrap();
+            let bare_dangling =
+                prepare("@broken.rs:0-2 and @broken.rs:1-2", dir.path(), &[]).unwrap();
+            assert!(bare_dangling.attachments.is_empty());
+            assert!(bare_dangling.warnings.is_empty());
+        }
+
+        // MAX_FILES already reached: errors without creating a slice temp file
+        let mut explicit = Vec::new();
+        for i in 0..MAX_FILES {
+            let f = dir.path().join(format!("f_{i}.txt"));
+            std::fs::write(&f, "x").unwrap();
+            explicit.push(f);
+        }
+        let mut recorded = Vec::new();
+        let err =
+            prepare_internal("@[a.rs:1-2]", dir.path(), &explicit, &[], &mut recorded).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains(&format!("at most {MAX_FILES} attachments")));
+        assert!(recorded.iter().all(|a| !a.is_temp()));
+
+        // MAX_FILES - 1: first slice is recorded for cleanup, second errors without creating a second temp file
+        let mut recorded_one_left = Vec::new();
+        let err = prepare_internal(
+            "@[a.rs:1-2] @[a.rs:2-3]",
+            dir.path(),
+            &explicit[..MAX_FILES - 1],
+            &[],
+            &mut recorded_one_left,
+        )
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains(&format!("at most {MAX_FILES} attachments")));
+        assert_eq!(
+            recorded_one_left.iter().filter(|a| a.is_temp()).count(),
+            1
+        );
+        let temp_path = recorded_one_left
+            .iter()
+            .find(|a| a.is_temp())
+            .unwrap()
+            .path()
+            .unwrap()
+            .to_path_buf();
+        assert!(temp_path.exists());
+        cleanup_temp_attachments(&recorded_one_left);
+        assert!(!temp_path.exists());
+        assert!(!temp_path.parent().unwrap().exists());
     }
 }
