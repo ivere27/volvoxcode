@@ -311,7 +311,7 @@ Modes & options:
   --connect https://HOST:PORT --token STR  connect to a remote Volvox daemon ([--tls-pin SHA256])
 
 Interactive TUI:
-  Type @path, @[path with spaces], @git:diff+, or @https://... to attach files, diffs, or URLs.
+  Type @path, @path:10-20, @[path with spaces], @git:diff+, or @https://... to attach files, ranges, diffs, or URLs.
   Commands: /help /mode /temp /workspace /provider /account /model /thoughts /usage /permissions
             /browser /status /resume /new /clear /copy /theme /cache /pace /prompts /exit
   Keys: Enter send/steer · Esc cancel · Tab complete/cycle · Shift+Tab switch mode · Alt+Enter newline
