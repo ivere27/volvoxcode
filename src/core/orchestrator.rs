@@ -99,17 +99,27 @@ impl RuntimeToolBridges {
             .is_some_and(|info| info.transport == ProviderTransport::Api)
     }
 
-    /// Build a session-scoped [`BrowserRuntime`] port backed by live Chrome CDP bridges.
+    /// Build a session-scoped [`BrowserRuntime`] port backed by live Chrome CDP/GUI bridges.
     pub fn browser_runtime(
         &self,
         default_account_id: String,
         default_session: String,
+    ) -> Arc<dyn BrowserRuntime> {
+        self.browser_runtime_with_help(default_account_id, default_session, false)
+    }
+
+    pub fn browser_runtime_with_help(
+        &self,
+        default_account_id: String,
+        default_session: String,
+        help_unlocked: bool,
     ) -> Arc<dyn BrowserRuntime> {
         Arc::new(ScopedBrowserRuntime {
             service: Arc::clone(&self.service),
             browser_control: Arc::clone(&self.browser_control),
             default_account_id,
             default_session,
+            help_unlocked,
         })
     }
 }
@@ -119,6 +129,7 @@ struct ScopedBrowserRuntime {
     browser_control: Arc<crate::browser_control::BrowserControlRegistry>,
     default_account_id: String,
     default_session: String,
+    help_unlocked: bool,
 }
 
 impl ScopedBrowserRuntime {
@@ -222,6 +233,10 @@ impl BrowserRuntime for ScopedBrowserRuntime {
             ToolResponse::text(crate::browser_control::format_response(&out))
                 .with_artifacts(artifacts),
         )
+    }
+
+    fn help_acknowledged(&self) -> bool {
+        self.help_unlocked
     }
 }
 
@@ -1148,10 +1163,28 @@ impl SessionOrchestrator {
             run_id: run_id.to_string(),
             subagent_registry: Arc::clone(&self.subagent_registry),
         });
-        let browser_runtime = self
+        let expected_mode_for_help = crate::domain::SessionMode::from_temporary(temporary);
+        let is_web_for_help = self
             .bridges
             .as_ref()
-            .map(|b| b.browser_runtime(account_id.clone(), format!("ses:{session_id}")));
+            .is_some_and(|b| !b.is_api_account(&account_id));
+        let has_live_web_for_help = is_web_for_help
+            && crate::core::service_backend::resolvable_provider_session_id(
+                &self.store,
+                session_id,
+                &account_id,
+                expected_mode_for_help,
+            )
+            .is_some();
+        let browser_help_unlocked = (!is_web_for_help || has_live_web_for_help)
+            && has_prior_browser_help(&self.store, session_id, user_item_seq);
+        let browser_runtime = self.bridges.as_ref().map(|b| {
+            b.browser_runtime_with_help(
+                account_id.clone(),
+                format!("ses:{session_id}"),
+                browser_help_unlocked,
+            )
+        });
 
         let mut registry = assemble_for_policy(
             &policy,
@@ -1852,6 +1885,31 @@ pub(crate) fn spawn_approval_bridge(
             }
         }
     });
+}
+
+/// True if this session has already successfully executed a `browser_control` `help`
+/// call (or any subsequent browser action) strictly before `current_user_seq`.
+fn has_prior_browser_help(store: &Store, session_id: &str, current_user_seq: i64) -> bool {
+    if current_user_seq <= 1 {
+        return false;
+    }
+    let Ok(page) = store.get_timeline(&pb::GetTimelineRequest {
+        session_id: session_id.to_string(),
+        before_seq: Some(current_user_seq),
+        after_seq: None,
+        limit: 200,
+    }) else {
+        return false;
+    };
+    page.items.iter().any(|item| {
+        if item.seq >= current_user_seq {
+            return false;
+        }
+        let Some(pb::timeline_item::Body::ToolExecution(te)) = &item.body else {
+            return false;
+        };
+        te.ok && te.tool_name == "browser_control"
+    })
 }
 
 /// Loads bounded prior user/assistant conversation turns from durable `timeline_items`

@@ -38,6 +38,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::browser_host::RunningCdpMeta;
+pub use crate::domain::BrowserDriverMode;
 
 /// Raw 32-bit BGRX framebuffer snapshot captured from a display surface.
 #[derive(Debug, Clone)]
@@ -45,6 +46,87 @@ pub struct CapturedFrame {
     pub width: u16,
     pub height: u16,
     pub bgrx: Vec<u8>,
+}
+
+/// Optional viewport sub-rectangle in surface pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurfaceRegion {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// One OS-level browser window visible on a display surface (CDP-free equivalent of tabs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceWindow {
+    pub id: String,
+    pub title: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Current controller of an interactive browser surface (prevents human/AI cursor contention).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlOwner {
+    #[default]
+    Agent,
+    Human,
+}
+
+/// Cross-process control lease persisted under `<VOLVOXCODE_HOME>/browser-lease-<key>.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ControlLease {
+    pub owner: ControlOwner,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub updated_ms: i64,
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+impl Default for ControlLease {
+    fn default() -> Self {
+        Self {
+            owner: ControlOwner::Agent,
+            reason: None,
+            updated_ms: 0,
+            generation: 0,
+            token: None,
+        }
+    }
+}
+
+/// Identifies a running browser surface across Linux, Windows, and macOS (with or without CDP).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserSurfaceTarget {
+    pub port: u16,
+    pub pid: u32,
+    pub xvfb_display: Option<String>,
+    pub driver: BrowserDriverMode,
+    pub lease_key: Option<String>,
+}
+
+/// Identifies a Hub tab to focus (matches CDP `port` when nonzero, otherwise `pid`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrowserHubTarget {
+    pub port: u16,
+    pub pid: u32,
+}
+
+impl BrowserHubTarget {
+    pub fn matches(self, entry: &BrowserHubEntry) -> bool {
+        if self.port != 0 {
+            entry.port == self.port
+        } else {
+            self.pid != 0 && entry.pid == self.pid
+        }
+    }
 }
 
 /// Mouse buttons supported by [`SurfaceInput`].
@@ -69,8 +151,8 @@ impl MouseButton {
     }
 }
 
-/// Pixel-level frame capture abstraction (implemented by `XvfbDriver`, and extensible to
-/// CDP `Page.captureScreenshot` or Win32/macOS capture backends).
+/// Pixel-level frame capture abstraction (implemented by Linux `XvfbDriver`, Windows
+/// `PrintWindow`/`BitBlt`, and macOS `CGWindowListCreateImage`).
 pub trait SurfaceCapture {
     fn capture_rect(
         &self,
@@ -81,8 +163,8 @@ pub trait SurfaceCapture {
     ) -> Result<CapturedFrame, String>;
 }
 
-/// OS-level input injection abstraction (implemented by `XvfbDriver` via `XTEST`, and
-/// extensible to Win32 `SendInput`, macOS `CGEvent`, or humanized motion wrappers).
+/// OS-level input injection abstraction shared across Linux (`XTEST`), Windows (`SendInput`),
+/// and macOS (`CGEvent`).
 pub trait SurfaceInput {
     fn move_mouse(&self, x: i16, y: i16) -> Result<(), String>;
     fn mouse_button(
@@ -94,6 +176,18 @@ pub trait SurfaceInput {
     ) -> Result<(), String>;
     fn key_event(&self, keycode: u8, pressed: bool) -> Result<(), String>;
 
+    fn wheel(&self, _x: i16, _y: i16, _delta_x: f64, _delta_y: f64) -> Result<(), String> {
+        Err("wheel input is not implemented for this surface".into())
+    }
+
+    fn press_key(&self, _key: &str, _modifiers: &[String]) -> Result<(), String> {
+        Err("named key input is not implemented for this surface".into())
+    }
+
+    fn type_text(&self, _text: &str) -> Result<(), String> {
+        Err("Unicode text input is not implemented for this surface".into())
+    }
+
     fn click(&self, button: MouseButton, x: i16, y: i16) -> Result<(), String> {
         self.move_mouse(x, y)?;
         self.mouse_button(button, true, x, y)?;
@@ -104,6 +198,97 @@ pub trait SurfaceInput {
         self.key_event(keycode, true)?;
         self.key_event(keycode, false)
     }
+}
+
+/// Shared cross-platform browser GUI backend used by both `browser_control` (`driver = "gui"`)
+/// and future CDP-free web provider adapters.
+pub trait BrowserSurfaceBackend: Send + Sync {
+    fn kind(&self) -> SurfaceKind;
+    fn driver_mode(&self) -> BrowserDriverMode;
+    fn windows(&self) -> Result<Vec<SurfaceWindow>, String>;
+    fn focus_window(&self, window_id: &str) -> Result<(), String>;
+    fn viewport_size(&self) -> Result<(u32, u32), String>;
+    fn capture(&self, region: Option<SurfaceRegion>) -> Result<CapturedFrame, String>;
+    fn with_input(
+        &self,
+        f: &mut dyn FnMut(&dyn SurfaceInput) -> Result<(), String>,
+    ) -> Result<(), String>;
+}
+
+/// Encodes a BGRX frame (optionally cropped to `region`) as an RGB PNG without extra crates.
+pub fn encode_bgrx_to_png(
+    frame: &CapturedFrame,
+    region: Option<SurfaceRegion>,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let fw = u32::from(frame.width);
+    let fh = u32::from(frame.height);
+    if fw == 0 || fh == 0 || frame.bgrx.len() < (fw as usize) * (fh as usize) * 4 {
+        return Err("invalid BGRX framebuffer dimensions".into());
+    }
+    let reg = region.unwrap_or(SurfaceRegion {
+        x: 0,
+        y: 0,
+        width: fw,
+        height: fh,
+    });
+    if reg.width == 0
+        || reg.height == 0
+        || reg.width > 4096
+        || reg.height > 4096
+        || reg.x.saturating_add(reg.width) > fw
+        || reg.y.saturating_add(reg.height) > fh
+    {
+        return Err("capture region must lie inside the current viewport (max 4096x4096)".into());
+    }
+    let mut raw = Vec::with_capacity((reg.height as usize) * (1 + (reg.width as usize) * 3));
+    for row in 0..reg.height {
+        raw.push(0); // PNG filter type: None
+        let src_row = ((reg.y + row) as usize) * (fw as usize) * 4;
+        for col in 0..reg.width {
+            let off = src_row + ((reg.x + col) as usize) * 4;
+            raw.push(frame.bgrx[off + 2]); // R
+            raw.push(frame.bgrx[off + 1]); // G
+            raw.push(frame.bgrx[off]); // B
+        }
+    }
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut encoder, &raw)
+        .map_err(|e| format!("compress PNG scanlines: {e}"))?;
+    let idat = encoder
+        .finish()
+        .map_err(|e| format!("finish PNG zlib stream: {e}"))?;
+
+    let mut png = Vec::with_capacity(64 + idat.len());
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&reg.width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&reg.height.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 2; // RGB color type
+    write_png_chunk(&mut png, b"IHDR", &ihdr);
+    write_png_chunk(&mut png, b"IDAT", &idat);
+    write_png_chunk(&mut png, b"IEND", &[]);
+    Ok((reg.width, reg.height, png))
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc = crc32_update(!0u32, kind);
+    crc = crc32_update(crc, data);
+    out.extend_from_slice(&(!crc).to_be_bytes());
+}
+
+fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    crc
 }
 
 /// Platform strategy for rendering and hiding/showing managed Chrome windows.
@@ -147,6 +332,10 @@ pub struct BrowserSurfaceMeta {
     pub width: u32,
     #[serde(default = "default_height")]
     pub height: u32,
+    #[serde(default, skip_serializing_if = "BrowserDriverMode::is_default")]
+    pub driver: BrowserDriverMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_key: Option<String>,
 }
 
 fn default_width() -> u32 {
@@ -165,6 +354,8 @@ impl Default for BrowserSurfaceMeta {
             viewer_pid: None,
             width: default_width(),
             height: default_height(),
+            driver: BrowserDriverMode::Cdp,
+            lease_key: None,
         }
     }
 }
@@ -180,6 +371,11 @@ pub const HUB_COLOR_ACCOUNT_ACTIVE: u32 = 0x262936;
 pub const HUB_COLOR_ACCOUNT_INACTIVE: u32 = 0x1C1E26;
 pub const HUB_COLOR_ACCOUNT_ACCENT: u32 = 0x7AA2F7;
 
+// Distinct teal palette so CDP-free (`driver = "gui"`) tabs stand out immediately.
+pub const HUB_COLOR_GUI_ACTIVE: u32 = 0x20332C;
+pub const HUB_COLOR_GUI_INACTIVE: u32 = 0x1A2622;
+pub const HUB_COLOR_GUI_ACCENT: u32 = 0x2EC4B6;
+
 pub const HUB_COLOR_WORKER_BG: u32 = 0x1E2029;
 pub const HUB_COLOR_WORKER_ACTIVE: u32 = 0x303547;
 pub const HUB_COLOR_WORKER_INACTIVE: u32 = 0x242733;
@@ -194,7 +390,33 @@ pub const HUB_COLOR_TEXT_INACTIVE: u32 = 0x9AA2B8;
 pub enum HubHeaderClick {
     Account(usize),
     Worker(usize),
+    LeaseToggle,
     None,
+}
+
+pub const HUB_LEASE_CHIP_WIDTH: u16 = 96;
+
+pub fn hub_lease_chip_rect(view_width: u16) -> Option<(u16, u16, u16, u16)> {
+    if view_width < HUB_LEASE_CHIP_WIDTH.saturating_add(160) {
+        return None;
+    }
+    let w = HUB_LEASE_CHIP_WIDTH;
+    let x = view_width.saturating_sub(w.saturating_add(6));
+    Some((x, 4, w, HUB_ACCOUNT_BAR_HEIGHT.saturating_sub(8)))
+}
+
+pub fn hub_lease_badge_text(owner: ControlOwner) -> &'static str {
+    match owner {
+        ControlOwner::Human => "HUMAN [H]",
+        ControlOwner::Agent => "AGENT [GUI]",
+    }
+}
+
+pub fn hub_lease_badge_colors(owner: ControlOwner) -> (u32, u32, u32) {
+    match owner {
+        ControlOwner::Human => (0x3A2416, 0xF59E0B, 0xFDE68A),
+        ControlOwner::Agent => (0x172E2A, 0x2EC4B6, 0xCCFBF1),
+    }
 }
 
 pub fn hub_tab_width(view_width: u16, count: usize, min_w: u16, max_w: u16) -> u16 {
@@ -217,6 +439,11 @@ pub fn hub_header_hit_test(
     let ux = x as u16;
     let uy = y as u16;
     if uy < HUB_ACCOUNT_BAR_HEIGHT {
+        if let Some((lx, ly, lw, lh)) = hub_lease_chip_rect(view_width) {
+            if ux >= lx && ux < lx.saturating_add(lw) && uy >= ly && uy < ly.saturating_add(lh) {
+                return HubHeaderClick::LeaseToggle;
+            }
+        }
         let w = hub_tab_width(view_width, account_count, 110, 190);
         let idx = (ux / w.max(1)) as usize;
         if idx < account_count {
@@ -234,6 +461,26 @@ pub fn hub_header_hit_test(
     HubHeaderClick::None
 }
 
+/// Returns `(background_rgb, accent_rgb)` for a Row 1 Hub tab.
+/// CDP-free (`BrowserDriverMode::Gui`) tabs use a distinct teal palette even when inactive.
+pub fn hub_account_tab_colors(driver: BrowserDriverMode, active: bool) -> (u32, u32) {
+    match (driver, active) {
+        (BrowserDriverMode::Gui, true) => (HUB_COLOR_GUI_ACTIVE, HUB_COLOR_GUI_ACCENT),
+        (BrowserDriverMode::Gui, false) => (HUB_COLOR_GUI_INACTIVE, HUB_COLOR_GUI_ACCENT),
+        (BrowserDriverMode::Cdp, true) => (HUB_COLOR_ACCOUNT_ACTIVE, HUB_COLOR_ACCOUNT_ACCENT),
+        (BrowserDriverMode::Cdp, false) => (HUB_COLOR_ACCOUNT_INACTIVE, HUB_COLOR_ACCOUNT_ACCENT),
+    }
+}
+
+/// Formats a Row 1 Hub tab label, tagging CDP-free (`BrowserDriverMode::Gui`) tabs explicitly.
+pub fn format_hub_account_tab(idx: usize, label: &str, driver: BrowserDriverMode) -> String {
+    if driver == BrowserDriverMode::Gui {
+        format!("{}: {} [CDP-free]", idx + 1, label)
+    } else {
+        format!("{}: {}", idx + 1, label)
+    }
+}
+
 pub fn format_hub_title(label: &str, worker_idx: usize, worker_total: usize) -> String {
     if worker_total > 1 {
         format!(
@@ -244,6 +491,22 @@ pub fn format_hub_title(label: &str, worker_idx: usize, worker_total: usize) -> 
         )
     } else {
         format!("VolvoxCode Browser — {} (close hides)", label)
+    }
+}
+
+pub fn format_hub_title_for_entry(
+    entry: &BrowserHubEntry,
+    worker_idx: usize,
+    worker_total: usize,
+) -> String {
+    if entry.driver == BrowserDriverMode::Gui {
+        format_hub_title(
+            &format!("{} [CDP-free]", entry.label),
+            worker_idx,
+            worker_total,
+        )
+    } else {
+        format_hub_title(&entry.label, worker_idx, worker_total)
     }
 }
 
@@ -269,6 +532,8 @@ pub struct BrowserHubEntry {
     pub xvfb_display: String,
     pub width: u32,
     pub height: u32,
+    pub driver: BrowserDriverMode,
+    pub lease_key: Option<String>,
 }
 
 /// Derives a clean, human-readable account label from a managed profile path.
@@ -301,7 +566,9 @@ pub fn list_hub_entries_in(home: &Path) -> Vec<BrowserHubEntry> {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !(name.starts_with("cdp-port-") && name.ends_with(".json")) {
+        let is_cdp = name.starts_with("cdp-port-") && name.ends_with(".json");
+        let is_gui = name.starts_with("browser-surface-") && name.ends_with(".json");
+        if !(is_cdp || is_gui) {
             continue;
         }
         let Ok(raw) = fs::read_to_string(entry.path()) else {
@@ -310,7 +577,7 @@ pub fn list_hub_entries_in(home: &Path) -> Vec<BrowserHubEntry> {
         let Ok(meta) = serde_json::from_str::<RunningCdpMeta>(&raw) else {
             continue;
         };
-        if meta.port == 0 || meta.headless {
+        if (meta.port == 0 && meta.pid == 0) || meta.headless {
             continue;
         }
         #[cfg(target_os = "linux")]
@@ -345,14 +612,151 @@ pub fn list_hub_entries_in(home: &Path) -> Vec<BrowserHubEntry> {
             xvfb_display,
             width: meta.surface.width.max(320),
             height: meta.surface.height.max(240),
+            driver: meta.surface.driver,
+            lease_key: meta.surface.lease_key,
         });
     }
-    result.sort_by_key(|e| e.port);
+    result.sort_by_key(|e| (e.port == 0, e.port, e.pid));
     result
 }
 
 pub fn list_hub_entries() -> Vec<BrowserHubEntry> {
     list_hub_entries_in(&crate::browser_host::volvoxcode_home())
+}
+
+// --- Cross-Process Control Lease (`Agent` <-> `Human`) ---
+
+pub fn sanitize_lease_key(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
+    for ch in raw.chars().take(64) {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "default".to_string()
+    } else {
+        out
+    }
+}
+
+fn control_lease_path_in(home: &Path, key: &str) -> PathBuf {
+    home.join(format!("browser-lease-{}.json", sanitize_lease_key(key)))
+}
+
+fn control_lease_lock_path_in(home: &Path, key: &str) -> PathBuf {
+    home.join(format!(".browser-lease-{}.lock", sanitize_lease_key(key)))
+}
+
+fn with_control_lease_lock<T>(home: &Path, key: &str, f: impl FnOnce() -> T) -> T {
+    use fs2::FileExt;
+    let _ = fs::create_dir_all(home);
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(control_lease_lock_path_in(home, key))
+        .ok();
+    if let Some(ref file) = lock_file {
+        let _ = file.lock_exclusive();
+    }
+    let out = f();
+    if let Some(ref file) = lock_file {
+        let _ = file.unlock();
+    }
+    out
+}
+
+pub fn read_control_lease_in(home: &Path, key: &str) -> ControlLease {
+    let path = control_lease_path_in(home, key);
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return ControlLease::default(),
+        Err(_) => {
+            // Fail closed when a lease file exists but cannot be read.
+            return ControlLease {
+                owner: ControlOwner::Human,
+                reason: Some("control lease file unreadable".to_string()),
+                updated_ms: 0,
+                generation: 0,
+                token: None,
+            };
+        }
+    };
+    serde_json::from_str::<ControlLease>(&raw).unwrap_or_else(|_| ControlLease {
+        owner: ControlOwner::Human,
+        reason: Some("control lease file corrupt".to_string()),
+        updated_ms: 0,
+        generation: 0,
+        token: None,
+    })
+}
+
+pub fn write_control_lease_in(
+    home: &Path,
+    key: &str,
+    owner: ControlOwner,
+    reason: Option<&str>,
+) -> ControlLease {
+    with_control_lease_lock(home, key, || {
+        let prev = read_control_lease_in(home, key);
+        let lease = ControlLease {
+            owner,
+            reason: reason.map(str::to_owned),
+            updated_ms: crate::domain::now_ms(),
+            generation: prev.generation.saturating_add(1),
+            token: Some(uuid::Uuid::new_v4().simple().to_string()),
+        };
+        let path = control_lease_path_in(home, key);
+        let tmp = home.join(format!(
+            ".browser-lease-{}.{}.{}.tmp",
+            sanitize_lease_key(key),
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        if let Ok(json) = serde_json::to_vec(&lease) {
+            if fs::write(&tmp, &json).is_ok() {
+                if fs::rename(&tmp, &path).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                    // Fallback direct write when atomic rename fails (e.g. antivirus/Windows lock).
+                    let _ = fs::write(&path, &json);
+                }
+            }
+        }
+        lease
+    })
+}
+
+pub fn clear_control_lease_in(home: &Path, key: &str) {
+    with_control_lease_lock(home, key, || {
+        let _ = fs::remove_file(control_lease_path_in(home, key));
+    });
+}
+
+pub fn clear_control_lease_if_matches_in(
+    home: &Path,
+    key: &str,
+    expected_generation: u64,
+    expected_token: Option<&str>,
+) {
+    if expected_generation == 0 {
+        return;
+    }
+    with_control_lease_lock(home, key, || {
+        let path = control_lease_path_in(home, key);
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(lease) = serde_json::from_str::<ControlLease>(&raw) else {
+            return;
+        };
+        if lease.generation == expected_generation && lease.token.as_deref() == expected_token {
+            let _ = fs::remove_file(path);
+        }
+    });
 }
 
 // --- Singleton Hub Viewer Coordination Files ---
@@ -404,22 +808,24 @@ pub fn clear_hub_viewer_pid_if_matches_in(home: &Path, expected_pid: u32) {
     }
 }
 
-pub fn request_hub_focus_in(home: &Path, port: u16) {
+pub fn request_hub_focus_in(home: &Path, target: BrowserHubTarget) {
     let path = hub_focus_path(home);
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let _ = fs::write(path, port.to_string());
+    if let Ok(raw) = serde_json::to_string(&target) {
+        let _ = fs::write(path, raw);
+    }
 }
 
-pub fn take_hub_focus_request_in(home: &Path) -> Option<u16> {
+pub fn take_hub_focus_request_in(home: &Path) -> Option<BrowserHubTarget> {
     let path = hub_focus_path(home);
-    let port = fs::read_to_string(&path)
+    let raw = fs::read_to_string(&path).ok()?;
+    let target = serde_json::from_str::<BrowserHubTarget>(&raw)
         .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok())
-        .filter(|&p| p > 0)?;
+        .filter(|t| t.port > 0 || t.pid > 0)?;
     let _ = fs::remove_file(&path);
-    Some(port)
+    Some(target)
 }
 
 // --- Embedded App Icons (generated by `make icons` from `src/tui/logo.rs`) ---
@@ -780,7 +1186,7 @@ pub fn target_window_policy(meta: Option<&RunningCdpMeta>) -> TargetWindowPolicy
 
 #[cfg(target_os = "windows")]
 mod win32_surface {
-    use super::{MouseButton, SurfaceInput};
+    use super::{windows_list_chrome_windows_in, BrowserDriverMode, MouseButton, SurfaceInput};
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     use windows_sys::Win32::{
@@ -797,55 +1203,68 @@ mod win32_surface {
             MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
         },
         UI::WindowsAndMessaging::{
-            DispatchMessageW, EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW,
-            GetMessageW, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect,
-            GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-            IsWindowVisible, IsZoomed, PeekMessageW, PostThreadMessageW, SetForegroundWindow,
-            SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-            TranslateMessage, CHILDID_SELF, EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, GA_PARENT,
-            GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_BOTTOM, HWND_TOP, LWA_ALPHA, MSG, OBJID_WINDOW,
-            PM_NOREMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-            SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, WINEVENT_OUTOFCONTEXT, WM_QUIT,
-            WM_USER, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_LAYERED,
-            WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-            WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+            DispatchMessageW, EnumChildWindows, EnumWindows, FindWindowW, GetAncestor,
+            GetClassNameW, GetMessageW, GetSystemMetrics, GetWindow, GetWindowLongPtrW,
+            GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+            IsIconic, IsWindow, IsWindowVisible, IsZoomed, PeekMessageW, PostThreadMessageW,
+            SetForegroundWindow, SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW,
+            SetWindowPos, ShowWindow, TranslateMessage, CHILDID_SELF, EVENT_OBJECT_CREATE,
+            EVENT_OBJECT_SHOW, GA_PARENT, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_BOTTOM,
+            HWND_TOP, LWA_ALPHA, MSG, OBJID_WINDOW, PM_NOREMOVE, SM_CXVIRTUALSCREEN,
+            SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE,
+            SW_SHOW, WINEVENT_OUTOFCONTEXT, WM_QUIT, WM_USER, WS_CAPTION, WS_CHILD,
+            WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+            WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
+            WS_THICKFRAME,
         },
     };
 
     pub struct Win32SendInput;
 
-    fn to_virtual_abs(x: i16, y: i16) -> (i32, i32) {
+    fn to_virtual_abs(x: i32, y: i32) -> (i32, i32) {
         unsafe {
-            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
-            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
-            let ax = ((i32::from(x) - vx) * 65535) / vw;
-            let ay = ((i32::from(y) - vy) * 65535) / vh;
-            (ax.clamp(0, 65535), ay.clamp(0, 65535))
+            let vx = i64::from(GetSystemMetrics(SM_XVIRTUALSCREEN));
+            let vy = i64::from(GetSystemMetrics(SM_YVIRTUALSCREEN));
+            let vw = i64::from(GetSystemMetrics(SM_CXVIRTUALSCREEN) - 1).max(1);
+            let vh = i64::from(GetSystemMetrics(SM_CYVIRTUALSCREEN) - 1).max(1);
+            let ax = ((i64::from(x) - vx) * 65535) / vw;
+            let ay = ((i64::from(y) - vy) * 65535) / vh;
+            (ax.clamp(0, 65535) as i32, ay.clamp(0, 65535) as i32)
         }
     }
 
-    impl SurfaceInput for Win32SendInput {
-        fn move_mouse(&self, x: i16, y: i16) -> Result<(), String> {
-            let (dx, dy) = to_virtual_abs(x, y);
-            let input = INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx,
-                        dy,
-                        mouseData: 0,
-                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
+    fn send_mouse_abs(dx: i32, dy: i32, flag: u32) {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouseData: 0,
+                    dwFlags: flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    time: 0,
+                    dwExtraInfo: 0,
                 },
-            };
-            unsafe {
-                SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
-            }
+            },
+        };
+        unsafe {
+            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    struct Win32WindowInput {
+        origin_x: i32,
+        origin_y: i32,
+    }
+
+    impl SurfaceInput for Win32WindowInput {
+        fn move_mouse(&self, x: i16, y: i16) -> Result<(), String> {
+            let (dx, dy) = to_virtual_abs(
+                self.origin_x.saturating_add(i32::from(x)),
+                self.origin_y.saturating_add(i32::from(y)),
+            );
+            send_mouse_abs(dx, dy, MOUSEEVENTF_MOVE);
             Ok(())
         }
 
@@ -856,34 +1275,100 @@ mod win32_surface {
             x: i16,
             y: i16,
         ) -> Result<(), String> {
-            let (dx, dy) = to_virtual_abs(x, y);
+            let (dx, dy) = to_virtual_abs(
+                self.origin_x.saturating_add(i32::from(x)),
+                self.origin_y.saturating_add(i32::from(y)),
+            );
             let flag = match (button, pressed) {
-                (MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
-                (MouseButton::Left, false) => MOUSEEVENTF_LEFTUP,
-                (MouseButton::Right, true) => MOUSEEVENTF_RIGHTDOWN,
-                (MouseButton::Right, false) => MOUSEEVENTF_RIGHTUP,
-                (MouseButton::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
-                (MouseButton::Middle, false) => MOUSEEVENTF_MIDDLEUP,
+                (MouseButton::Left, true) => MOUSEEVENTF_MOVE | MOUSEEVENTF_LEFTDOWN,
+                (MouseButton::Left, false) => MOUSEEVENTF_MOVE | MOUSEEVENTF_LEFTUP,
+                (MouseButton::Right, true) => MOUSEEVENTF_MOVE | MOUSEEVENTF_RIGHTDOWN,
+                (MouseButton::Right, false) => MOUSEEVENTF_MOVE | MOUSEEVENTF_RIGHTUP,
+                (MouseButton::Middle, true) => MOUSEEVENTF_MOVE | MOUSEEVENTF_MIDDLEDOWN,
+                (MouseButton::Middle, false) => MOUSEEVENTF_MOVE | MOUSEEVENTF_MIDDLEUP,
                 (MouseButton::WheelUp | MouseButton::WheelDown, _) => {
                     return Err("wheel events are not supported via Win32 mouse_button".into());
                 }
             };
-            let input = INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx,
-                        dy,
-                        mouseData: 0,
-                        dwFlags: flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                        time: 0,
-                        dwExtraInfo: 0,
+            send_mouse_abs(dx, dy, flag);
+            Ok(())
+        }
+
+        fn key_event(&self, keycode: u8, pressed: bool) -> Result<(), String> {
+            Win32SendInput.key_event(keycode, pressed)
+        }
+
+        fn wheel(&self, x: i16, y: i16, delta_x: f64, delta_y: f64) -> Result<(), String> {
+            self.move_mouse(x, y)?;
+            Win32SendInput.wheel_at_current(delta_x, delta_y)
+        }
+
+        fn press_key(&self, key: &str, modifiers: &[String]) -> Result<(), String> {
+            Win32SendInput.press_key(key, modifiers)
+        }
+
+        fn type_text(&self, text: &str) -> Result<(), String> {
+            Win32SendInput.type_text(text)
+        }
+    }
+
+    impl Win32SendInput {
+        fn wheel_at_current(&self, delta_x: f64, delta_y: f64) -> Result<(), String> {
+            let send = |flag: u32, amount: f64| {
+                let input = INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: 0,
+                            dy: 0,
+                            mouseData: (-amount.round() as i32) as u32,
+                            dwFlags: flag,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
                     },
-                },
+                };
+                unsafe {
+                    SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+                }
             };
-            unsafe {
-                SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+            if delta_y != 0.0 {
+                send(0x0800, delta_y); // MOUSEEVENTF_WHEEL
             }
+            if delta_x != 0.0 {
+                send(0x1000, -delta_x); // MOUSEEVENTF_HWHEEL
+            }
+            Ok(())
+        }
+    }
+
+    impl SurfaceInput for Win32SendInput {
+        fn move_mouse(&self, x: i16, y: i16) -> Result<(), String> {
+            let (dx, dy) = to_virtual_abs(i32::from(x), i32::from(y));
+            send_mouse_abs(dx, dy, MOUSEEVENTF_MOVE);
+            Ok(())
+        }
+
+        fn mouse_button(
+            &self,
+            button: MouseButton,
+            pressed: bool,
+            x: i16,
+            y: i16,
+        ) -> Result<(), String> {
+            let (dx, dy) = to_virtual_abs(i32::from(x), i32::from(y));
+            let flag = match (button, pressed) {
+                (MouseButton::Left, true) => MOUSEEVENTF_MOVE | MOUSEEVENTF_LEFTDOWN,
+                (MouseButton::Left, false) => MOUSEEVENTF_MOVE | MOUSEEVENTF_LEFTUP,
+                (MouseButton::Right, true) => MOUSEEVENTF_MOVE | MOUSEEVENTF_RIGHTDOWN,
+                (MouseButton::Right, false) => MOUSEEVENTF_MOVE | MOUSEEVENTF_RIGHTUP,
+                (MouseButton::Middle, true) => MOUSEEVENTF_MOVE | MOUSEEVENTF_MIDDLEDOWN,
+                (MouseButton::Middle, false) => MOUSEEVENTF_MOVE | MOUSEEVENTF_MIDDLEUP,
+                (MouseButton::WheelUp | MouseButton::WheelDown, _) => {
+                    return Err("wheel events are not supported via Win32 mouse_button".into());
+                }
+            };
+            send_mouse_abs(dx, dy, flag);
             Ok(())
         }
 
@@ -904,6 +1389,352 @@ mod win32_surface {
                 SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
             }
             Ok(())
+        }
+
+        fn wheel(&self, x: i16, y: i16, delta_x: f64, delta_y: f64) -> Result<(), String> {
+            self.move_mouse(x, y)?;
+            self.wheel_at_current(delta_x, delta_y)
+        }
+
+        fn press_key(&self, key: &str, modifiers: &[String]) -> Result<(), String> {
+            let vk = win32_vk(key).ok_or_else(|| format!("unsupported Win32 key '{key}'"))?;
+            let mods: Vec<u8> = modifiers.iter().filter_map(|m| win32_mod_vk(m)).collect();
+            for &m in &mods {
+                self.key_event(m, true)?;
+            }
+            self.key_event(vk, true)?;
+            self.key_event(vk, false)?;
+            for &m in mods.iter().rev() {
+                self.key_event(m, false)?;
+            }
+            Ok(())
+        }
+
+        fn type_text(&self, text: &str) -> Result<(), String> {
+            const KEYEVENTF_UNICODE: u32 = 0x0004;
+            let units: Vec<u16> = text.encode_utf16().collect();
+            for chunk in units.chunks(32) {
+                let mut inputs = Vec::with_capacity(chunk.len() * 2);
+                for &unit in chunk {
+                    for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+                        inputs.push(INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: 0,
+                                    wScan: unit,
+                                    dwFlags: flags,
+                                    time: 0,
+                                    dwExtraInfo: 0,
+                                },
+                            },
+                        });
+                    }
+                }
+                if !inputs.is_empty() {
+                    unsafe {
+                        SendInput(
+                            inputs.len() as u32,
+                            inputs.as_ptr(),
+                            std::mem::size_of::<INPUT>() as i32,
+                        );
+                    }
+                }
+                if units.len() > 32 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn win32_mod_vk(name: &str) -> Option<u8> {
+        match name {
+            "Alt" => Some(0x12),
+            "Control" => Some(0x11),
+            "Meta" => Some(0x5B),
+            "Shift" => Some(0x10),
+            _ => None,
+        }
+    }
+
+    fn win32_vk(key: &str) -> Option<u8> {
+        match key {
+            "Enter" => Some(0x0D),
+            "Tab" => Some(0x09),
+            "Escape" => Some(0x1B),
+            "Backspace" => Some(0x08),
+            "Delete" => Some(0x2E),
+            "Home" => Some(0x24),
+            "End" => Some(0x23),
+            "PageUp" => Some(0x21),
+            "PageDown" => Some(0x22),
+            "ArrowLeft" => Some(0x25),
+            "ArrowUp" => Some(0x26),
+            "ArrowRight" => Some(0x27),
+            "ArrowDown" => Some(0x28),
+            "Space" | " " => Some(0x20),
+            ";" | ":" => Some(0xBA),
+            "=" | "+" => Some(0xBB),
+            "," | "<" => Some(0xBC),
+            "-" | "_" => Some(0xBD),
+            "." | ">" => Some(0xBE),
+            "/" | "?" => Some(0xBF),
+            "`" | "~" => Some(0xC0),
+            "[" | "{" => Some(0xDB),
+            "\\" | "|" => Some(0xDC),
+            "]" | "}" => Some(0xDD),
+            "'" | "\"" => Some(0xDE),
+            s if s.len() == 1 && s.as_bytes()[0].is_ascii_alphanumeric() => {
+                Some(s.as_bytes()[0].to_ascii_uppercase())
+            }
+            _ => None,
+        }
+    }
+
+    fn find_hub_hwnd() -> Option<isize> {
+        let class_name: Vec<u16> = "VolvoxCodeBrowserHubClass"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let hwnd = unsafe { FindWindowW(class_name.as_ptr(), std::ptr::null()) };
+        if hwnd.is_null() {
+            None
+        } else {
+            Some(hwnd as isize)
+        }
+    }
+
+    pub struct Win32SurfaceBackend {
+        pid: u32,
+        driver: BrowserDriverMode,
+    }
+
+    impl Win32SurfaceBackend {
+        pub fn new(pid: u32, driver: BrowserDriverMode) -> Self {
+            Self { pid, driver }
+        }
+
+        fn active_hwnd(&self) -> Result<isize, String> {
+            let list = windows_list_chrome_windows_in(self.pid, find_hub_hwnd());
+            list.first()
+                .map(|w| w.hwnd)
+                .ok_or_else(|| format!("no visible Chrome window found for PID {}", self.pid))
+        }
+    }
+
+    extern "system" {
+        fn PrintWindow(hwnd: HWND, hdc: *mut std::ffi::c_void, flags: u32) -> BOOL;
+    }
+
+    impl super::BrowserSurfaceBackend for Win32SurfaceBackend {
+        fn kind(&self) -> super::SurfaceKind {
+            super::SurfaceKind::WindowsCloakedVisible
+        }
+
+        fn driver_mode(&self) -> BrowserDriverMode {
+            self.driver
+        }
+
+        fn windows(&self) -> Result<Vec<super::SurfaceWindow>, String> {
+            Ok(windows_list_chrome_windows_in(self.pid, find_hub_hwnd())
+                .into_iter()
+                .map(|w| {
+                    let mut r = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    unsafe {
+                        GetWindowRect(w.hwnd as HWND, &mut r);
+                    }
+                    super::SurfaceWindow {
+                        id: w.hwnd.to_string(),
+                        title: w.label,
+                        x: r.left,
+                        y: r.top,
+                        width: (r.right - r.left).max(0) as u32,
+                        height: (r.bottom - r.top).max(0) as u32,
+                    }
+                })
+                .collect())
+        }
+
+        fn focus_window(&self, window_id: &str) -> Result<(), String> {
+            let hwnd: isize = window_id
+                .parse()
+                .map_err(|_| format!("invalid window id '{window_id}'"))?;
+            unsafe {
+                let target = hwnd as HWND;
+                let root = GetAncestor(target, GA_ROOT);
+                let activate = if root.is_null() { target } else { root };
+                if IsIconic(activate) != 0 {
+                    ShowWindow(activate, SW_RESTORE);
+                }
+                SetForegroundWindow(activate);
+            }
+            Ok(())
+        }
+
+        fn viewport_size(&self) -> Result<(u32, u32), String> {
+            let hwnd = self.active_hwnd()?;
+            let mut r = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            unsafe {
+                GetWindowRect(hwnd as HWND, &mut r);
+            }
+            Ok((
+                (r.right - r.left).max(1) as u32,
+                (r.bottom - r.top).max(1) as u32,
+            ))
+        }
+
+        fn capture(
+            &self,
+            region: Option<super::SurfaceRegion>,
+        ) -> Result<super::CapturedFrame, String> {
+            use windows_sys::Win32::Graphics::Gdi::{
+                CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+                GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+                DIB_RGB_COLORS,
+            };
+            let hwnd = self.active_hwnd()? as HWND;
+            let mut r = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if unsafe { GetWindowRect(hwnd, &mut r) } == 0 {
+                return Err("GetWindowRect failed for browser window".into());
+            }
+            let w = r.right.saturating_sub(r.left);
+            let h = r.bottom.saturating_sub(r.top);
+            if w <= 0 || h <= 0 || w > i32::from(u16::MAX) || h > i32::from(u16::MAX) {
+                return Err(format!(
+                    "invalid browser window bounds for capture: {w}x{h}"
+                ));
+            }
+            let byte_len = (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|px| px.checked_mul(4))
+                .ok_or("browser window capture buffer overflow")?;
+            let full = unsafe {
+                let hdc_screen = GetDC(std::ptr::null_mut());
+                if hdc_screen.is_null() {
+                    return Err("GetDC failed for browser window capture".into());
+                }
+                let hdc_mem = CreateCompatibleDC(hdc_screen);
+                if hdc_mem.is_null() {
+                    ReleaseDC(std::ptr::null_mut(), hdc_screen);
+                    return Err("CreateCompatibleDC failed for browser window capture".into());
+                }
+                let bmp = CreateCompatibleBitmap(hdc_screen, w, h);
+                if bmp.is_null() {
+                    DeleteDC(hdc_mem);
+                    ReleaseDC(std::ptr::null_mut(), hdc_screen);
+                    return Err("CreateCompatibleBitmap failed for browser window capture".into());
+                }
+                let prev = SelectObject(hdc_mem, bmp);
+                if prev.is_null() || prev == (-1isize as *mut _) {
+                    DeleteObject(bmp);
+                    DeleteDC(hdc_mem);
+                    ReleaseDC(std::ptr::null_mut(), hdc_screen);
+                    return Err("SelectObject failed for browser window capture".into());
+                }
+                let ok = PrintWindow(hwnd, hdc_mem, 2) != 0; // PW_RENDERFULLCONTENT
+                let mut bi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: w,
+                        biHeight: -h,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB,
+                        biSizeImage: 0,
+                        biXPelsPerMeter: 0,
+                        biYPelsPerMeter: 0,
+                        biClrUsed: 0,
+                        biClrImportant: 0,
+                    },
+                    bmiColors: [std::mem::zeroed(); 1],
+                };
+                let mut buf = vec![0u8; byte_len];
+                let rows = if ok {
+                    GetDIBits(
+                        hdc_mem,
+                        bmp,
+                        0,
+                        h as u32,
+                        buf.as_mut_ptr() as *mut _,
+                        &mut bi,
+                        DIB_RGB_COLORS,
+                    )
+                } else {
+                    0
+                };
+                SelectObject(hdc_mem, prev);
+                DeleteObject(bmp);
+                DeleteDC(hdc_mem);
+                ReleaseDC(std::ptr::null_mut(), hdc_screen);
+                if !ok {
+                    return Err("PrintWindow failed to capture browser window".into());
+                }
+                if rows == 0 {
+                    return Err("GetDIBits failed to read browser window pixels".into());
+                }
+                super::CapturedFrame {
+                    width: w as u16,
+                    height: h as u16,
+                    bgrx: buf,
+                }
+            };
+            match region {
+                None => Ok(full),
+                Some(reg) => super::crop_bgrx(&full, reg),
+            }
+        }
+
+        fn with_input(
+            &self,
+            f: &mut dyn FnMut(&dyn SurfaceInput) -> Result<(), String>,
+        ) -> Result<(), String> {
+            let hwnd = self.active_hwnd()? as HWND;
+            unsafe {
+                let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                if (ex_style & (WS_EX_TRANSPARENT as isize)) != 0 {
+                    return Err(
+                        "Windows browser window is currently cloaked/hidden; open it with view before injecting OS input"
+                            .into(),
+                    );
+                }
+                let root = GetAncestor(hwnd, GA_ROOT);
+                let activate = if root.is_null() { hwnd } else { root };
+                if IsIconic(activate) != 0 {
+                    ShowWindow(activate, SW_RESTORE);
+                }
+                SetForegroundWindow(activate);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(35));
+            let mut r = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if unsafe { GetWindowRect(hwnd, &mut r) } == 0 {
+                return Err("GetWindowRect failed for browser window".into());
+            }
+            let input = Win32WindowInput {
+                origin_x: r.left,
+                origin_y: r.top,
+            };
+            f(&input)
         }
     }
 
@@ -1680,6 +2511,72 @@ pub fn macos_set_visible(pid: u32, visible: bool) -> Result<bool, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim() == "true")
 }
 
+pub fn crop_bgrx(frame: &CapturedFrame, reg: SurfaceRegion) -> Result<CapturedFrame, String> {
+    let fw = u32::from(frame.width);
+    let fh = u32::from(frame.height);
+    if reg.width == 0
+        || reg.height == 0
+        || reg.x.saturating_add(reg.width) > fw
+        || reg.y.saturating_add(reg.height) > fh
+    {
+        return Err("capture region must lie inside the current viewport".into());
+    }
+    let mut out = Vec::with_capacity((reg.width as usize) * (reg.height as usize) * 4);
+    for row in 0..reg.height {
+        let start = ((reg.y + row) as usize * fw as usize + reg.x as usize) * 4;
+        let end = start + (reg.width as usize) * 4;
+        out.extend_from_slice(&frame.bgrx[start..end]);
+    }
+    Ok(CapturedFrame {
+        width: reg.width.min(u32::from(u16::MAX)) as u16,
+        height: reg.height.min(u32::from(u16::MAX)) as u16,
+        bgrx: out,
+    })
+}
+
+/// Opens the shared cross-platform [`BrowserSurfaceBackend`] for a running browser target.
+pub fn open_surface_backend(
+    target: &BrowserSurfaceTarget,
+) -> Result<Box<dyn BrowserSurfaceBackend>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let display = target
+            .xvfb_display
+            .as_deref()
+            .ok_or("Linux GUI browser backend requires an Xvfb display")?;
+        let driver = crate::browser_x11::XvfbDriver::connect(display, None)?;
+        return Ok(Box::new(crate::browser_x11::XvfbSurfaceBackend::new(
+            driver,
+            target.driver,
+        )));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if target.pid == 0 {
+            return Err("Windows GUI browser backend requires a live browser PID".into());
+        }
+        return Ok(Box::new(win32_surface::Win32SurfaceBackend::new(
+            target.pid,
+            target.driver,
+        )));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if target.pid == 0 {
+            return Err("macOS GUI browser backend requires a live browser PID".into());
+        }
+        return Ok(Box::new(macos_input::MacOsSurfaceBackend::new(
+            target.pid,
+            target.driver,
+        )));
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        let _ = target;
+        Err("GUI browser surface backend is not supported on this OS".into())
+    }
+}
+
 /// Returns an OS-level [`SurfaceInput`] driver for `port` when `/pace os` is active:
 /// - **Linux**: connects `XvfbDriver` (`XTEST`) to the account's isolated `Xvfb` display (does not touch host cursor).
 /// - **Windows**: returns Win32 `SendInput` driver (best for dedicated/remote `vxc server` / `mstsc` hosts).
@@ -1735,7 +2632,26 @@ mod macos_input {
     const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
     const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
     const K_CG_HID_EVENT_TAP: u32 = 0;
+    const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
+    const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 1 << 17;
+    const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 1 << 18;
+    const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 1 << 19;
+    const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 1 << 20;
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    #[allow(dead_code)]
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGEventCreateMouseEvent(
@@ -1749,7 +2665,34 @@ mod macos_input {
             virtual_key: u16,
             key_down: bool,
         ) -> *mut c_void;
+        fn CGEventCreateScrollWheelEvent(
+            source: *const c_void,
+            units: u32,
+            wheel_count: u32,
+            wheel1: i32,
+            wheel2: i32,
+        ) -> *mut c_void;
+        fn CGEventKeyboardSetUnicodeString(
+            event: *mut c_void,
+            string_length: usize,
+            unicode_string: *const u16,
+        );
+        fn CGEventSetFlags(event: *mut c_void, flags: u64);
         fn CGEventPost(tap: u32, event: *mut c_void);
+        fn CGWindowListCreateImage(
+            screen_bounds: CGRect,
+            list_option: u32,
+            window_id: u32,
+            image_option: u32,
+        ) -> *mut c_void;
+        fn CGRectMakeWithDictionaryRepresentation(dict: *const c_void, rect: *mut CGRect) -> bool;
+        fn CGImageGetWidth(image: *const c_void) -> usize;
+        fn CGImageGetHeight(image: *const c_void) -> usize;
+        fn CGImageGetBytesPerRow(image: *const c_void) -> usize;
+        fn CGImageGetDataProvider(image: *const c_void) -> *const c_void;
+        fn CGDataProviderCopyData(provider: *const c_void) -> *const c_void;
+        fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
+        fn CFDataGetLength(data: *const c_void) -> isize;
         fn CFRelease(cf: *mut c_void);
     }
 
@@ -1824,6 +2767,589 @@ mod macos_input {
             }
             Ok(())
         }
+
+        fn wheel(&self, x: i16, y: i16, delta_x: f64, delta_y: f64) -> Result<(), String> {
+            self.move_mouse(x, y)?;
+            unsafe {
+                let ev = CGEventCreateScrollWheelEvent(
+                    std::ptr::null(),
+                    K_CG_SCROLL_EVENT_UNIT_PIXEL,
+                    2,
+                    -delta_y.round() as i32,
+                    -delta_x.round() as i32,
+                );
+                if ev.is_null() {
+                    return Err("CGEventCreateScrollWheelEvent returned null".into());
+                }
+                CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                CFRelease(ev);
+            }
+            Ok(())
+        }
+
+        fn press_key(&self, key: &str, modifiers: &[String]) -> Result<(), String> {
+            let code =
+                macos_keycode(key).ok_or_else(|| format!("unsupported macOS key '{key}'"))?;
+            let flags = modifiers.iter().fold(0u64, |acc, m| {
+                acc | match m.as_str() {
+                    "Shift" => K_CG_EVENT_FLAG_MASK_SHIFT,
+                    "Control" => K_CG_EVENT_FLAG_MASK_CONTROL,
+                    "Alt" => K_CG_EVENT_FLAG_MASK_ALTERNATE,
+                    "Meta" => K_CG_EVENT_FLAG_MASK_COMMAND,
+                    _ => 0,
+                }
+            });
+            for down in [true, false] {
+                unsafe {
+                    let ev = CGEventCreateKeyboardEvent(std::ptr::null(), code, down);
+                    if ev.is_null() {
+                        return Err("CGEventCreateKeyboardEvent returned null".into());
+                    }
+                    CGEventSetFlags(ev, flags);
+                    CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                    CFRelease(ev);
+                }
+            }
+            Ok(())
+        }
+
+        fn type_text(&self, text: &str) -> Result<(), String> {
+            // CoreGraphics truncates CGEventKeyboardSetUnicodeString payloads above ~20 UTF-16
+            // code units. Chunk into <= 16-unit slices without splitting surrogate pairs.
+            let utf16: Vec<u16> = text.encode_utf16().collect();
+            let mut start = 0usize;
+            while start < utf16.len() {
+                let mut end = (start + 16).min(utf16.len());
+                if end < utf16.len() && (0xD800..=0xDBFF).contains(&utf16[end - 1]) {
+                    end = (end - 1).max(start + 1);
+                }
+                let slice = &utf16[start..end];
+                for down in [true, false] {
+                    unsafe {
+                        let ev = CGEventCreateKeyboardEvent(std::ptr::null(), 0, down);
+                        if ev.is_null() {
+                            return Err("CGEventCreateKeyboardEvent returned null".into());
+                        }
+                        CGEventSetFlags(ev, 0);
+                        CGEventKeyboardSetUnicodeString(ev, slice.len(), slice.as_ptr());
+                        CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                        CFRelease(ev);
+                    }
+                }
+                start = end;
+                if start < utf16.len() {
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    struct MacOsWindowInput {
+        origin_x: f64,
+        origin_y: f64,
+    }
+
+    impl MacOsWindowInput {
+        fn screen_point(&self, x: i16, y: i16) -> CGPoint {
+            CGPoint {
+                x: self.origin_x + f64::from(x),
+                y: self.origin_y + f64::from(y),
+            }
+        }
+    }
+
+    impl SurfaceInput for MacOsWindowInput {
+        fn move_mouse(&self, x: i16, y: i16) -> Result<(), String> {
+            unsafe {
+                let ev = CGEventCreateMouseEvent(
+                    std::ptr::null(),
+                    K_CG_EVENT_MOUSE_MOVED,
+                    self.screen_point(x, y),
+                    0,
+                );
+                if ev.is_null() {
+                    return Err("CGEventCreateMouseEvent returned null".into());
+                }
+                CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                CFRelease(ev);
+            }
+            Ok(())
+        }
+
+        fn mouse_button(
+            &self,
+            button: MouseButton,
+            pressed: bool,
+            x: i16,
+            y: i16,
+        ) -> Result<(), String> {
+            let (ev_type, btn_code) = match (button, pressed) {
+                (MouseButton::Left, true) => (K_CG_EVENT_LEFT_MOUSE_DOWN, 0),
+                (MouseButton::Left, false) => (K_CG_EVENT_LEFT_MOUSE_UP, 0),
+                (MouseButton::Right, true) => (K_CG_EVENT_RIGHT_MOUSE_DOWN, 1),
+                (MouseButton::Right, false) => (K_CG_EVENT_RIGHT_MOUSE_UP, 1),
+                (MouseButton::Middle, true) => (K_CG_EVENT_OTHER_MOUSE_DOWN, 2),
+                (MouseButton::Middle, false) => (K_CG_EVENT_OTHER_MOUSE_UP, 2),
+                (MouseButton::WheelUp | MouseButton::WheelDown, _) => {
+                    return Err("wheel events are not supported via macOS mouse_button".into());
+                }
+            };
+            unsafe {
+                let ev = CGEventCreateMouseEvent(
+                    std::ptr::null(),
+                    ev_type,
+                    self.screen_point(x, y),
+                    btn_code,
+                );
+                if ev.is_null() {
+                    return Err("CGEventCreateMouseEvent returned null".into());
+                }
+                CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                CFRelease(ev);
+            }
+            Ok(())
+        }
+
+        fn key_event(&self, keycode: u8, pressed: bool) -> Result<(), String> {
+            MacOsCgEventInput.key_event(keycode, pressed)
+        }
+
+        fn wheel(&self, x: i16, y: i16, delta_x: f64, delta_y: f64) -> Result<(), String> {
+            self.move_mouse(x, y)?;
+            unsafe {
+                let ev = CGEventCreateScrollWheelEvent(
+                    std::ptr::null(),
+                    K_CG_SCROLL_EVENT_UNIT_PIXEL,
+                    2,
+                    -delta_y.round() as i32,
+                    -delta_x.round() as i32,
+                );
+                if ev.is_null() {
+                    return Err("CGEventCreateScrollWheelEvent returned null".into());
+                }
+                CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                CFRelease(ev);
+            }
+            Ok(())
+        }
+
+        fn press_key(&self, key: &str, modifiers: &[String]) -> Result<(), String> {
+            MacOsCgEventInput.press_key(key, modifiers)
+        }
+
+        fn type_text(&self, text: &str) -> Result<(), String> {
+            MacOsCgEventInput.type_text(text)
+        }
+    }
+
+    fn macos_keycode(key: &str) -> Option<u16> {
+        match key {
+            "Enter" => Some(36),
+            "Tab" => Some(48),
+            "Escape" => Some(53),
+            "Backspace" => Some(51),
+            "Delete" => Some(117),
+            "Home" => Some(115),
+            "End" => Some(119),
+            "PageUp" => Some(116),
+            "PageDown" => Some(121),
+            "ArrowLeft" => Some(123),
+            "ArrowRight" => Some(124),
+            "ArrowDown" => Some(125),
+            "ArrowUp" => Some(126),
+            "Space" | " " => Some(49),
+            "a" | "A" => Some(0),
+            "s" | "S" => Some(1),
+            "d" | "D" => Some(2),
+            "f" | "F" => Some(3),
+            "h" | "H" => Some(4),
+            "g" | "G" => Some(5),
+            "z" | "Z" => Some(6),
+            "x" | "X" => Some(7),
+            "c" | "C" => Some(8),
+            "v" | "V" => Some(9),
+            "b" | "B" => Some(11),
+            "q" | "Q" => Some(12),
+            "w" | "W" => Some(13),
+            "e" | "E" => Some(14),
+            "r" | "R" => Some(15),
+            "y" | "Y" => Some(16),
+            "t" | "T" => Some(17),
+            "1" | "!" => Some(18),
+            "2" | "@" => Some(19),
+            "3" | "#" => Some(20),
+            "4" | "$" => Some(21),
+            "6" | "^" => Some(22),
+            "5" | "%" => Some(23),
+            "=" | "+" => Some(24),
+            "9" | "(" => Some(25),
+            "7" | "&" => Some(26),
+            "-" | "_" => Some(27),
+            "8" | "*" => Some(28),
+            "0" | ")" => Some(29),
+            "]" | "}" => Some(30),
+            "o" | "O" => Some(31),
+            "u" | "U" => Some(32),
+            "[" | "{" => Some(33),
+            "i" | "I" => Some(34),
+            "p" | "P" => Some(35),
+            "l" | "L" => Some(37),
+            "j" | "J" => Some(38),
+            "'" | "\"" => Some(39),
+            "k" | "K" => Some(40),
+            ";" | ":" => Some(41),
+            "\\" | "|" => Some(42),
+            "," | "<" => Some(43),
+            "/" | "?" => Some(44),
+            "n" | "N" => Some(45),
+            "m" | "M" => Some(46),
+            "." | ">" => Some(47),
+            "`" | "~" => Some(50),
+            _ => None,
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct MacWindowInfo {
+        wid: u32,
+        bounds: CGRect,
+    }
+
+    fn find_macos_windows(pid: u32) -> Result<Vec<MacWindowInfo>, String> {
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            fn CFArrayGetCount(array: *const c_void) -> isize;
+            fn CFArrayGetValueAtIndex(array: *const c_void, idx: isize) -> *const c_void;
+            fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
+            fn CFNumberGetValue(num: *const c_void, num_type: i32, value_ptr: *mut c_void) -> bool;
+            fn CFStringCreateWithCString(
+                alloc: *const c_void,
+                c_str: *const std::ffi::c_char,
+                encoding: u32,
+            ) -> *const c_void;
+        }
+        const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
+        const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
+        const K_CG_NULL_WINDOW_ID: u32 = 0;
+        const K_CF_NUMBER_SINT32_TYPE: i32 = 3;
+        const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+        unsafe {
+            let list = CGWindowListCopyWindowInfo(
+                K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+                K_CG_NULL_WINDOW_ID,
+            );
+            if list.is_null() {
+                return Err(format!("CGWindowListCopyWindowInfo failed for PID {pid}"));
+            }
+            let k_pid = CFStringCreateWithCString(
+                std::ptr::null(),
+                b"kCGWindowOwnerPID\0".as_ptr() as *const _,
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            let k_num = CFStringCreateWithCString(
+                std::ptr::null(),
+                b"kCGWindowNumber\0".as_ptr() as *const _,
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            let k_layer = CFStringCreateWithCString(
+                std::ptr::null(),
+                b"kCGWindowLayer\0".as_ptr() as *const _,
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            let k_bounds = CFStringCreateWithCString(
+                std::ptr::null(),
+                b"kCGWindowBounds\0".as_ptr() as *const _,
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            let count = CFArrayGetCount(list);
+            let mut out = Vec::new();
+            for i in 0..count {
+                let dict = CFArrayGetValueAtIndex(list, i);
+                if dict.is_null() {
+                    continue;
+                }
+                let pid_ref = CFDictionaryGetValue(dict, k_pid);
+                if pid_ref.is_null() {
+                    continue;
+                }
+                let mut owner_pid: i32 = 0;
+                if !CFNumberGetValue(
+                    pid_ref,
+                    K_CF_NUMBER_SINT32_TYPE,
+                    (&mut owner_pid as *mut i32).cast(),
+                ) || owner_pid != pid as i32
+                {
+                    continue;
+                }
+                let mut layer: i32 = 0;
+                let layer_ref = CFDictionaryGetValue(dict, k_layer);
+                if !layer_ref.is_null() {
+                    let _ = CFNumberGetValue(
+                        layer_ref,
+                        K_CF_NUMBER_SINT32_TYPE,
+                        (&mut layer as *mut i32).cast(),
+                    );
+                }
+                if layer != 0 {
+                    continue;
+                }
+                let wid_ref = CFDictionaryGetValue(dict, k_num);
+                if wid_ref.is_null() {
+                    continue;
+                }
+                let mut wid: i32 = 0;
+                if !CFNumberGetValue(
+                    wid_ref,
+                    K_CF_NUMBER_SINT32_TYPE,
+                    (&mut wid as *mut i32).cast(),
+                ) || wid <= 0
+                {
+                    continue;
+                }
+                let mut bounds = CGRect {
+                    origin: CGPoint { x: 0.0, y: 0.0 },
+                    size: CGSize {
+                        width: 0.0,
+                        height: 0.0,
+                    },
+                };
+                let bounds_ref = CFDictionaryGetValue(dict, k_bounds);
+                if bounds_ref.is_null()
+                    || !CGRectMakeWithDictionaryRepresentation(bounds_ref, &mut bounds)
+                {
+                    continue;
+                }
+                // Skip tiny utility/status windows.
+                if bounds.size.width < 200.0 || bounds.size.height < 150.0 {
+                    continue;
+                }
+                out.push(MacWindowInfo {
+                    wid: wid as u32,
+                    bounds,
+                });
+            }
+            if !k_pid.is_null() {
+                CFRelease(k_pid as *mut c_void);
+            }
+            if !k_num.is_null() {
+                CFRelease(k_num as *mut c_void);
+            }
+            if !k_layer.is_null() {
+                CFRelease(k_layer as *mut c_void);
+            }
+            if !k_bounds.is_null() {
+                CFRelease(k_bounds as *mut c_void);
+            }
+            CFRelease(list as *mut c_void);
+            Ok(out)
+        }
+    }
+
+    fn capture_macos_pid_frame(pid: u32) -> Result<(super::CapturedFrame, f64, f64), String> {
+        const K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW: u32 = 1 << 3;
+        const K_CG_WINDOW_IMAGE_BOUNDS_IGNORE_FRAMING: u32 = 1 << 0;
+
+        let wins = find_macos_windows(pid)?;
+        let Some(win) = wins.first().copied() else {
+            return Err(format!(
+                "no on-screen macOS window found for PID {pid} (ensure Screen Recording permission is granted and the window is not hidden)"
+            ));
+        };
+        let wid = win.wid;
+        let logical_w = win.bounds.size.width.max(1.0);
+        let logical_h = win.bounds.size.height.max(1.0);
+        unsafe {
+            // CGRectNull tells CoreGraphics to use the exact tight bounds of the single window.
+            let cg_rect_null = CGRect {
+                origin: CGPoint {
+                    x: f64::INFINITY,
+                    y: f64::INFINITY,
+                },
+                size: CGSize {
+                    width: 0.0,
+                    height: 0.0,
+                },
+            };
+            let img = CGWindowListCreateImage(
+                cg_rect_null,
+                K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW,
+                wid,
+                K_CG_WINDOW_IMAGE_BOUNDS_IGNORE_FRAMING,
+            );
+            if img.is_null() {
+                return Err(format!(
+                    "CGWindowListCreateImage failed for PID {pid} window {wid} (check macOS Screen Recording permission)"
+                ));
+            }
+            let w = CGImageGetWidth(img);
+            let h = CGImageGetHeight(img);
+            let bpr = CGImageGetBytesPerRow(img);
+            let provider = CGImageGetDataProvider(img);
+            if provider.is_null() {
+                CFRelease(img);
+                return Err(format!(
+                    "CGImageGetDataProvider returned null for PID {pid} window {wid}"
+                ));
+            }
+            let data = CGDataProviderCopyData(provider);
+            if data.is_null() {
+                CFRelease(img);
+                return Err(format!(
+                    "CGDataProviderCopyData returned null for PID {pid} window {wid}"
+                ));
+            }
+            let ptr = CFDataGetBytePtr(data);
+            let len = CFDataGetLength(data);
+            let out_w = w.min(usize::from(u16::MAX));
+            let out_h = h.min(usize::from(u16::MAX));
+            let mut bgrx = vec![0u8; out_w.saturating_mul(out_h).saturating_mul(4)];
+            if !ptr.is_null() && len > 0 && out_w > 0 && out_h > 0 && bpr > 0 {
+                let src = std::slice::from_raw_parts(ptr, len as usize);
+                for y in 0..out_h {
+                    let row_off = y.saturating_mul(bpr);
+                    for x in 0..out_w {
+                        let s = row_off.saturating_add(x.saturating_mul(4));
+                        let d = (y.saturating_mul(out_w).saturating_add(x)).saturating_mul(4);
+                        if s + 3 < src.len() && d + 3 < bgrx.len() {
+                            bgrx[d] = src[s];
+                            bgrx[d + 1] = src[s + 1];
+                            bgrx[d + 2] = src[s + 2];
+                            bgrx[d + 3] = 0xFF;
+                        }
+                    }
+                }
+            }
+            CFRelease(data as *mut c_void);
+            CFRelease(img);
+            Ok((
+                super::CapturedFrame {
+                    width: out_w as u16,
+                    height: out_h as u16,
+                    bgrx,
+                },
+                logical_w,
+                logical_h,
+            ))
+        }
+    }
+
+    extern "C" {
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const c_void;
+    }
+
+    pub struct MacOsSurfaceBackend {
+        pid: u32,
+        driver: super::BrowserDriverMode,
+    }
+
+    impl MacOsSurfaceBackend {
+        pub fn new(pid: u32, driver: super::BrowserDriverMode) -> Self {
+            Self { pid, driver }
+        }
+    }
+
+    impl super::BrowserSurfaceBackend for MacOsSurfaceBackend {
+        fn kind(&self) -> super::SurfaceKind {
+            super::SurfaceKind::MacOsOcclusionDisabled
+        }
+
+        fn driver_mode(&self) -> super::BrowserDriverMode {
+            self.driver
+        }
+
+        fn windows(&self) -> Result<Vec<super::SurfaceWindow>, String> {
+            let wins = find_macos_windows(self.pid)?;
+            Ok(wins
+                .into_iter()
+                .enumerate()
+                .map(|(idx, w)| super::SurfaceWindow {
+                    id: w.wid.to_string(),
+                    title: if idx == 0 {
+                        "1: Main".into()
+                    } else {
+                        format!("{}: Worker", idx + 1)
+                    },
+                    x: w.bounds.origin.x.round() as i32,
+                    y: w.bounds.origin.y.round() as i32,
+                    width: w.bounds.size.width.round().max(1.0) as u32,
+                    height: w.bounds.size.height.round().max(1.0) as u32,
+                })
+                .collect())
+        }
+
+        fn focus_window(&self, _window_id: &str) -> Result<(), String> {
+            let _ = super::macos_set_visible(self.pid, true)?;
+            Ok(())
+        }
+
+        fn viewport_size(&self) -> Result<(u32, u32), String> {
+            let wins = find_macos_windows(self.pid)?;
+            let Some(win) = wins.first() else {
+                return Err(format!(
+                    "no on-screen macOS window found for PID {}",
+                    self.pid
+                ));
+            };
+            Ok((
+                win.bounds.size.width.round().max(1.0) as u32,
+                win.bounds.size.height.round().max(1.0) as u32,
+            ))
+        }
+
+        fn capture(
+            &self,
+            region: Option<super::SurfaceRegion>,
+        ) -> Result<super::CapturedFrame, String> {
+            let (frame, logical_w, logical_h) = capture_macos_pid_frame(self.pid)?;
+            match region {
+                None => Ok(frame),
+                Some(reg) => {
+                    let fw = u32::from(frame.width);
+                    let fh = u32::from(frame.height);
+                    let sx = f64::from(fw) / logical_w.max(1.0);
+                    let sy = f64::from(fh) / logical_h.max(1.0);
+                    let x = ((reg.x as f64) * sx)
+                        .round()
+                        .clamp(0.0, f64::from(fw.saturating_sub(1)))
+                        as u32;
+                    let y = ((reg.y as f64) * sy)
+                        .round()
+                        .clamp(0.0, f64::from(fh.saturating_sub(1)))
+                        as u32;
+                    let w = ((reg.width as f64) * sx).round().max(1.0) as u32;
+                    let h = ((reg.height as f64) * sy).round().max(1.0) as u32;
+                    let scaled = super::SurfaceRegion {
+                        x,
+                        y,
+                        width: w.min(fw.saturating_sub(x)).max(1),
+                        height: h.min(fh.saturating_sub(y)).max(1),
+                    };
+                    super::crop_bgrx(&frame, scaled)
+                }
+            }
+        }
+
+        fn with_input(
+            &self,
+            f: &mut dyn FnMut(&dyn SurfaceInput) -> Result<(), String>,
+        ) -> Result<(), String> {
+            let _ = super::macos_set_visible(self.pid, true);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let wins = find_macos_windows(self.pid)?;
+            let Some(win) = wins.first() else {
+                return Err(format!(
+                    "no on-screen macOS browser window found for PID {}; open it with view before injecting OS input",
+                    self.pid
+                ));
+            };
+            let input = MacOsWindowInput {
+                origin_x: win.bounds.origin.x,
+                origin_y: win.bounds.origin.y,
+            };
+            f(&input)
+        }
     }
 }
 
@@ -1868,6 +3394,7 @@ mod tests {
                 viewer_pid: None,
                 width: 1280,
                 height: 900,
+                ..Default::default()
             },
         };
         #[cfg(target_os = "linux")]
@@ -1886,9 +3413,14 @@ mod tests {
         write_hub_viewer_pid_in(dir.path(), 4242);
         assert_eq!(read_hub_viewer_pid_in(dir.path()), Some(4242));
 
-        request_hub_focus_in(dir.path(), 9333);
-        assert_eq!(take_hub_focus_request_in(dir.path()), Some(9333));
+        let target = BrowserHubTarget { port: 9333, pid: 0 };
+        request_hub_focus_in(dir.path(), target);
+        assert_eq!(take_hub_focus_request_in(dir.path()), Some(target));
         assert_eq!(take_hub_focus_request_in(dir.path()), None);
+
+        let gui_target = BrowserHubTarget { port: 0, pid: 5555 };
+        request_hub_focus_in(dir.path(), gui_target);
+        assert_eq!(take_hub_focus_request_in(dir.path()), Some(gui_target));
 
         assert!(!take_hub_stop_request_in(dir.path()));
         request_hub_stop_in(dir.path());
@@ -1900,6 +3432,104 @@ mod tests {
 
         clear_hub_viewer_pid_if_matches_in(dir.path(), 4242);
         assert_eq!(read_hub_viewer_pid_in(dir.path()), None);
+    }
+
+    #[test]
+    fn control_lease_and_png_encoding_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            read_control_lease_in(dir.path(), "ws/one").owner,
+            ControlOwner::Agent
+        );
+        write_control_lease_in(dir.path(), "ws/one", ControlOwner::Human, Some("captcha"));
+        let lease = read_control_lease_in(dir.path(), "ws/one");
+        assert_eq!(lease.owner, ControlOwner::Human);
+        assert_eq!(lease.reason.as_deref(), Some("captcha"));
+        assert_eq!(lease.generation, 1);
+        assert!(lease.token.is_some());
+        let newer = write_control_lease_in(dir.path(), "ws/one", ControlOwner::Agent, None);
+        assert_eq!(newer.generation, 2);
+        assert_ne!(newer.token, lease.token);
+        // Stale generation/token must not delete a newer lease.
+        clear_control_lease_if_matches_in(
+            dir.path(),
+            "ws/one",
+            lease.generation,
+            lease.token.as_deref(),
+        );
+        assert_eq!(read_control_lease_in(dir.path(), "ws/one").generation, 2);
+        // Same generation with a different token (e.g. after corrupt-file reset) must not delete.
+        clear_control_lease_if_matches_in(
+            dir.path(),
+            "ws/one",
+            newer.generation,
+            lease.token.as_deref(),
+        );
+        assert_eq!(read_control_lease_in(dir.path(), "ws/one").generation, 2);
+        clear_control_lease_if_matches_in(
+            dir.path(),
+            "ws/one",
+            newer.generation,
+            newer.token.as_deref(),
+        );
+        assert_eq!(
+            read_control_lease_in(dir.path(), "ws/one").owner,
+            ControlOwner::Agent
+        );
+        assert_eq!(read_control_lease_in(dir.path(), "ws/one").generation, 0);
+        // Concurrent writers must not lose generation increments under the lock file.
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let p = dir.path();
+                s.spawn(move || {
+                    for _ in 0..10 {
+                        write_control_lease_in(p, "ws/race", ControlOwner::Human, None);
+                    }
+                });
+            }
+        });
+        assert_eq!(read_control_lease_in(dir.path(), "ws/race").generation, 40);
+        // Corrupt lease files fail closed to Human.
+        std::fs::write(
+            control_lease_path_in(dir.path(), "ws/corrupt"),
+            b"{not-json",
+        )
+        .unwrap();
+        assert_eq!(
+            read_control_lease_in(dir.path(), "ws/corrupt").owner,
+            ControlOwner::Human
+        );
+
+        let frame = CapturedFrame {
+            width: 4,
+            height: 3,
+            bgrx: vec![0x33u8; 4 * 3 * 4],
+        };
+        let (w, h, png) = encode_bgrx_to_png(
+            &frame,
+            Some(SurfaceRegion {
+                x: 1,
+                y: 1,
+                width: 2,
+                height: 2,
+            }),
+        )
+        .unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 2);
+        assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 2);
+        assert!(encode_bgrx_to_png(
+            &frame,
+            Some(SurfaceRegion {
+                x: 3,
+                y: 0,
+                width: 2,
+                height: 1
+            })
+        )
+        .is_err());
     }
 
     #[test]
@@ -1927,6 +3557,40 @@ mod tests {
         assert_eq!(
             format_hub_title("gemini", 1, 3),
             "VolvoxCode Browser — gemini [Window 2/3] (close hides)"
+        );
+        let gui_entry = BrowserHubEntry {
+            port: 0,
+            pid: 1234,
+            label: "browser".into(),
+            xvfb_display: ":118".into(),
+            width: 1280,
+            height: 900,
+            driver: BrowserDriverMode::Gui,
+            lease_key: None,
+        };
+        assert_eq!(
+            format_hub_account_tab(0, "browser", BrowserDriverMode::Cdp),
+            "1: browser"
+        );
+        assert_eq!(
+            format_hub_account_tab(0, "browser", BrowserDriverMode::Gui),
+            "1: browser [CDP-free]"
+        );
+        assert_eq!(
+            format_hub_title_for_entry(&gui_entry, 0, 1),
+            "VolvoxCode Browser — browser [CDP-free] (close hides)"
+        );
+        assert_eq!(
+            hub_account_tab_colors(BrowserDriverMode::Gui, true),
+            (HUB_COLOR_GUI_ACTIVE, HUB_COLOR_GUI_ACCENT)
+        );
+        assert_eq!(
+            hub_account_tab_colors(BrowserDriverMode::Gui, false),
+            (HUB_COLOR_GUI_INACTIVE, HUB_COLOR_GUI_ACCENT)
+        );
+        assert_eq!(
+            hub_account_tab_colors(BrowserDriverMode::Cdp, true),
+            (HUB_COLOR_ACCOUNT_ACTIVE, HUB_COLOR_ACCOUNT_ACCENT)
         );
         assert_eq!(truncate_tab_label("abcdef", 10), "abcdef");
         assert_eq!(truncate_tab_label("abcdefghijk", 8), "abcdef..");

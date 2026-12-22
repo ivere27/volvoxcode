@@ -91,6 +91,7 @@ pub fn parse_words(words: &[String]) -> std::result::Result<Value, String> {
     // Options precede the verb; option-looking form text is always literal.
     while let Some(option) = words.get(i).filter(|s| s.starts_with("--")) {
         let key = match option.as_str() {
+            "--driver" => "driver",
             "--session" => "session",
             "--tab" => "tab",
             "--timeout-ms" => "timeout_ms",
@@ -112,7 +113,11 @@ pub fn parse_words(words: &[String]) -> std::result::Result<Value, String> {
     }
     let action = words.get(i).map(String::as_str).unwrap_or("help");
     let rest = words.get(i + 1..).unwrap_or_default();
-    args["action"] = json!(action);
+    args["action"] = json!(if action == "hand-back" {
+        "hand_back"
+    } else {
+        action
+    });
     let arity = |min: usize, max: usize| -> std::result::Result<(), String> {
         if !(min..=max).contains(&rest.len()) {
             Err(format!("wrong arguments for '{action}'; use help"))
@@ -153,9 +158,8 @@ pub fn parse_words(words: &[String]) -> std::result::Result<Value, String> {
                 args["delta_y"] = json!(number(4)?);
             }
         }
-        "help" | "tabs" | "snapshot" | "back" | "forward" | "reload" | "close" | "reset" => {
-            arity(0, 0)?
-        }
+        "help" | "tabs" | "snapshot" | "back" | "forward" | "reload" | "view" | "hide"
+        | "handoff" | "hand-back" | "hand_back" | "close" | "reset" => arity(0, 0)?,
         "open" | "navigate" => {
             arity(1, 1)?;
             args["url"] = json!(rest[0]);
@@ -254,6 +258,7 @@ pub fn run(input: &[String]) -> Result<()> {
         match option.as_str() {
             "--account" => account = value.clone(),
             "-C" | "--cd" => workspace = PathBuf::from(value),
+            "--driver" => defaults["driver"] = json!(value),
             "--session" => defaults["session"] = json!(value),
             "--tab" => defaults["tab"] = json!(value),
             "--timeout-ms" | "--max-chars" | "--wait-ms" => {
@@ -433,7 +438,18 @@ mod tests {
             parse("press Enter css:#search").unwrap()["target"],
             json!({"css":"#search"})
         );
+        assert_eq!(parse("view").unwrap(), json!({"action":"view"}));
+        assert_eq!(parse("hide").unwrap(), json!({"action":"hide"}));
+        assert_eq!(parse("handoff").unwrap(), json!({"action":"handoff"}));
+        assert_eq!(parse("hand-back").unwrap(), json!({"action":"hand_back"}));
+        assert_eq!(
+            parse("--driver gui open https://example.com").unwrap(),
+            json!({"driver":"gui","action":"open","url":"https://example.com"})
+        );
         for line in [
+            "view extra",
+            "hide extra",
+            "--driver invalid tabs",
             "fill Search",
             "click 'unclosed",
             "click a b",

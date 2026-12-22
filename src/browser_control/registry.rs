@@ -1,7 +1,10 @@
-use super::{page::ControlledTab, validate_request};
+use super::{gui::GuiSession, page::ControlledTab, validate_request};
 use crate::{
     agent::CancelToken,
     browser_host as browser,
+    browser_surface::{
+        clear_control_lease_in, read_control_lease_in, write_control_lease_in, ControlOwner,
+    },
     domain::*,
     rpc::pb::{self, browser_control_request::Command},
 };
@@ -25,15 +28,28 @@ struct Session {
     // Tabs must close before their context and outbound proxy are disposed.
     tabs: BTreeMap<String, ControlledTab>,
     context: Option<browser::BrowserContextGuard>,
+    gui: Option<GuiSession>,
+    driver: BrowserDriverMode,
+    lease_key: String,
     port: u16,
     active: String,
     last_used: Instant,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        if self.gui.is_none() && self.port != 0 && !self.lease_key.is_empty() {
+            clear_control_lease_in(&browser::volvoxcode_home(), &self.lease_key);
+        }
+    }
 }
 impl Default for Session {
     fn default() -> Self {
         Self {
             tabs: BTreeMap::new(),
             context: None,
+            gui: None,
+            driver: BrowserDriverMode::Cdp,
+            lease_key: String::new(),
             port: 0,
             active: String::new(),
             last_used: Instant::now(),
@@ -186,7 +202,14 @@ impl BrowserControlRegistry {
             &req.session_id,
             matches!(command, Command::Open(_)),
         )?;
+        let lease_key = crate::browser_surface::sanitize_lease_key(&format!(
+            "{}-{}",
+            account.id, req.session_id
+        ));
         let Some(handle) = handle else {
+            if matches!(command, Command::Reset(_)) {
+                clear_control_lease_in(&browser::volvoxcode_home(), &lease_key);
+            }
             if matches!(command, Command::Tabs(_) | Command::Reset(_)) {
                 return Ok(pb::BrowserControlResponse {
                     session_id: req.session_id.clone(),
@@ -194,24 +217,205 @@ impl BrowserControlRegistry {
                     ..Default::default()
                 });
             }
+            if matches!(command, Command::Hide(_)) {
+                return Ok(pb::BrowserControlResponse {
+                    session_id: req.session_id.clone(),
+                    message: "No active browser session to hide.".into(),
+                    ..Default::default()
+                });
+            }
+            if matches!(command, Command::HandBack(_)) {
+                clear_control_lease_in(&browser::volvoxcode_home(), &lease_key);
+                return Ok(pb::BrowserControlResponse {
+                    session_id: req.session_id.clone(),
+                    message: "Control lease reset; no active browser session.".into(),
+                    ..Default::default()
+                });
+            }
+            if matches!(command, Command::Handoff(_)) {
+                return Err(error(
+                    "no active browser session to hand off; open a page first",
+                ));
+            }
+            if matches!(command, Command::View(_)) {
+                return Err(error(
+                    "no active browser session to view; open a page first",
+                ));
+            }
             return Err(error(
                 "browser session is missing or expired; open a page first",
             ));
         };
+        if matches!(command, Command::Handoff(_)) {
+            let existing = self.session(&account.id, &req.session_id, false)?;
+            if existing.is_some() {
+                // Preemptively claim the Human control lease before waiting on the session mutex so
+                // an in-flight agent action observes the handoff immediately.
+                write_control_lease_in(
+                    &browser::volvoxcode_home(),
+                    &lease_key,
+                    ControlOwner::Human,
+                    Some("agent requested human handoff"),
+                );
+            }
+        }
         let mut session = lock_session(&handle, &cancel, deadline)?;
         session.last_used = Instant::now();
+        if session.lease_key.is_empty() {
+            session.lease_key = lease_key;
+        }
+        let requested_driver = match pb::BrowserDriverMode::try_from(req.driver)
+            .unwrap_or(pb::BrowserDriverMode::Unspecified)
+        {
+            pb::BrowserDriverMode::Gui => BrowserDriverMode::Gui,
+            pb::BrowserDriverMode::Cdp => BrowserDriverMode::Cdp,
+            pb::BrowserDriverMode::Unspecified => {
+                if session.gui.is_some() {
+                    BrowserDriverMode::Gui
+                } else {
+                    browser_cfg.driver
+                }
+            }
+        };
         let result = (|| {
-            // Reset can always dispose a crashed browser without first reconnecting.
-            if !matches!(command, Command::Reset(_)) {
+            if matches!(command, Command::Reset(_)) {
+                let lease_key = session.lease_key.clone();
+                clear_control_lease_in(&browser::volvoxcode_home(), &lease_key);
+                *session = Session::default();
+                let mut response = session.response(&req.session_id);
+                response.message =
+                    "Session reset; all tabs and session cookies were cleared.".into();
+                return Ok(response);
+            }
+            // Never silently switch a live CDP session into GUI mode (or vice versa).
+            if session.port != 0 && requested_driver == BrowserDriverMode::Gui {
+                return Err(error(
+                    "this session is running in driver=\"cdp\" mode; reset first before switching to driver=\"gui\"",
+                ));
+            }
+            if session.gui.is_some() && requested_driver == BrowserDriverMode::Cdp {
+                return Err(error(
+                    "this session is running in driver=\"gui\" mode; reset first before switching to driver=\"cdp\"",
+                ));
+            }
+            if requested_driver == BrowserDriverMode::Gui {
+                if let Command::Open(p) = command {
+                    if session.gui.is_none() {
+                        crate::web::validate_public_url(&p.url, crate::web::allow_private_env())
+                            .map_err(error)?;
+                        session.driver = BrowserDriverMode::Gui;
+                        session.gui = Some(
+                            GuiSession::open(&p.url, &session.lease_key, &cancel, deadline)
+                                .map_err(error)?,
+                        );
+                        return match session.gui.as_mut().unwrap().execute(
+                            &req.session_id,
+                            &Command::Screenshot(pb::BrowserCapture { region: None }),
+                            req.wait_ms,
+                            &cancel,
+                            deadline,
+                        ) {
+                            Ok(resp) => Ok(resp),
+                            Err(err) => {
+                                // Roll back partial open so retries start cleanly and release the slot.
+                                session.gui = None;
+                                session.driver = BrowserDriverMode::Cdp;
+                                Err(error(err))
+                            }
+                        };
+                    }
+                }
+                let gui = session
+                    .gui
+                    .as_mut()
+                    .ok_or_else(|| error("no active GUI browser session; open a page first"))?;
+                return gui
+                    .execute(&req.session_id, command, req.wait_ms, &cancel, deadline)
+                    .map_err(error);
+            }
+            // Reset, hide, and lease commands never need to reconnect or disturb a live page.
+            if !matches!(command, Command::Hide(_) | Command::Handoff(_)) {
                 session.refresh_tabs()?;
             }
             match command {
                 Command::Tabs(_) => Ok(session.response(&req.session_id)),
-                Command::Reset(_) => {
-                    *session = Session::default();
+                Command::View(_) => {
+                    if session.port == 0 {
+                        return Err(error(
+                            "no active browser session to view; open a page first",
+                        ));
+                    }
+                    let target_id = session
+                        .tabs
+                        .get(&session.active)
+                        .map(ControlledTab::target_id);
+                    browser::set_browser_window_visible_for_target(session.port, target_id, true)
+                        .map_err(error)?;
+                    let mut response = session.response(&req.session_id);
+                    response.message = "Browser Hub opened on this session's [browser] tab. Complete any sign-in or CAPTCHA directly in the visible window, then run snapshot (or close the window / run hide when done).".into();
+                    Ok(response)
+                }
+                Command::Handoff(_) => {
+                    if session.port == 0 {
+                        return Err(error(
+                            "no active browser session to hand off; open a page first",
+                        ));
+                    }
+                    write_control_lease_in(
+                        &browser::volvoxcode_home(),
+                        &session.lease_key,
+                        ControlOwner::Human,
+                        Some("agent requested human handoff"),
+                    );
+                    let target_id = session
+                        .tabs
+                        .get(&session.active)
+                        .map(ControlledTab::target_id);
+                    browser::set_browser_window_visible_for_target(session.port, target_id, true)
+                        .map_err(error)?;
+                    let mut response = session.response(&req.session_id);
+                    response.message = "Control handed to human on this session's [browser] tab. Complete any sign-in or CAPTCHA directly, then press Ctrl+Shift+H in the Hub or run hand_back.".into();
+                    Ok(response)
+                }
+                Command::HandBack(_) => {
+                    write_control_lease_in(
+                        &browser::volvoxcode_home(),
+                        &session.lease_key,
+                        ControlOwner::Agent,
+                        None,
+                    );
+                    let id = session.active.clone();
+                    if id.is_empty() || !session.tabs.contains_key(&id) {
+                        let mut response = session.response(&req.session_id);
+                        response.message = "Control returned to agent.".into();
+                        return Ok(response);
+                    }
+                    let tab = session.tabs.get_mut(&id).unwrap();
+                    let page = tab
+                        .execute(
+                            &Command::Snapshot(pb::Empty {}),
+                            req.max_chars,
+                            req.wait_ms,
+                            &cancel,
+                            deadline,
+                        )
+                        .map_err(error)?;
+                    let mut response = session.response(&req.session_id);
+                    response.page = Some(pb::BrowserSnapshot { tab_id: id, ..page });
+                    response.message = "Control returned to agent.".into();
+                    Ok(response)
+                }
+                Command::Hide(_) => {
+                    if session.port == 0 {
+                        let mut response = session.response(&req.session_id);
+                        response.message = "No active browser session to hide.".into();
+                        return Ok(response);
+                    }
+                    browser::set_browser_window_visible_for_target(session.port, None, false)
+                        .map_err(error)?;
                     let mut response = session.response(&req.session_id);
                     response.message =
-                        "Session reset; all tabs and session cookies were cleared.".into();
+                        "Browser window hidden; open tabs and session state remain active.".into();
                     Ok(response)
                 }
                 Command::Open(p) => {
@@ -219,8 +423,10 @@ impl BrowserControlRegistry {
                         return Err(error("tab limit (8) reached; close an unused tab first"));
                     }
                     let target = if session.port == 0 {
-                        let (port, target, context) =
-                            crate::account::browser_tool_tab(browser_cfg)?;
+                        let (port, target, context) = crate::account::browser_tool_tab_with_lease(
+                            browser_cfg,
+                            Some(&session.lease_key),
+                        )?;
                         session.port = port;
                         session.context = context;
                         target
@@ -260,6 +466,18 @@ impl BrowserControlRegistry {
                     Ok(response)
                 }
                 _ => {
+                    if !matches!(
+                        command,
+                        Command::Snapshot(_) | Command::UseTab(_) | Command::Screenshot(_)
+                    ) {
+                        let lease =
+                            read_control_lease_in(&browser::volvoxcode_home(), &session.lease_key);
+                        if lease.owner == ControlOwner::Human {
+                            return Err(error(
+                                "human currently holds control of the browser; wait for Ctrl+Shift+H in the Hub or run hand_back",
+                            ));
+                        }
+                    }
                     let id = if req.tab_id.is_empty() {
                         session.active.clone()
                     } else {
@@ -304,10 +522,14 @@ impl BrowserControlRegistry {
         session.last_used = Instant::now();
         // Reset and failures before browser creation release scarce session slots. A queued operation
         // keeps the same mutex and cannot race with a replacement session.
-        let empty = session.port == 0 || matches!(command, Command::Reset(_));
+        let empty =
+            (session.port == 0 && session.gui.is_none()) || matches!(command, Command::Reset(_));
         if empty {
             if let Ok(mut map) = self.sessions.lock() {
                 if Arc::strong_count(&handle) == 2 {
+                    if !session.lease_key.is_empty() {
+                        clear_control_lease_in(&browser::volvoxcode_home(), &session.lease_key);
+                    }
                     map.remove(&(account.id.clone(), req.session_id.clone()));
                 }
             }

@@ -20,6 +20,7 @@ fn main() -> ExitCode {
         user_data_dir: std::env::temp_dir().join("volvoxcode-unused-diagnostic-profile"),
         profile_directory: None,
         managed: true,
+        driver: volvoxcode::domain::BrowserDriverMode::Cdp,
     };
     let account = Account {
         id: "browser-diagnostic".into(),

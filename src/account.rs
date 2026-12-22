@@ -21,6 +21,17 @@ pub(crate) fn browser_tool_tab(
     browser::TargetInfo,
     Option<browser::BrowserContextGuard>,
 )> {
+    browser_tool_tab_with_lease(browser_cfg, None)
+}
+
+pub(crate) fn browser_tool_tab_with_lease(
+    browser_cfg: &AccountBrowser,
+    lease_key: Option<&str>,
+) -> Result<(
+    u16,
+    browser::TargetInfo,
+    Option<browser::BrowserContextGuard>,
+)> {
     let port = if crate::web::allow_private_env() {
         let opts = browser::LaunchOptions::headless_browser(browser_cfg, "about:blank");
         browser::ensure_browser(&opts)
@@ -29,7 +40,8 @@ pub(crate) fn browser_tool_tab(
     } else {
         browser_cfg.effective_port()
     };
-    browser::create_browser_tool_tab(port).map_err(|e| ServiceError::backend(e, false))
+    browser::create_browser_tool_tab_with_lease(port, lease_key)
+        .map_err(|e| ServiceError::backend(e, false))
 }
 
 /// Render an external page in an isolated browser without touching provider chats.

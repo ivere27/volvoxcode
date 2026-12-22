@@ -78,7 +78,8 @@ impl VisualMode {
                 "page changed since screenshot; take a new screenshot before acting".into(),
             );
         }
-        map_point(&frame.region, frame.width, frame.height, point.x, point.y)
+        let (px, py) = super::resolve_point_pixels(frame.width, frame.height, point)?;
+        map_point(&frame.region, frame.width, frame.height, px, py)
     }
 
     pub fn capture(
@@ -188,18 +189,19 @@ fn map_point(
     x: f64,
     y: f64,
 ) -> Result<(f64, f64), String> {
-    if !x.is_finite()
-        || !y.is_finite()
-        || x < 0.0
-        || y < 0.0
-        || x >= f64::from(width)
-        || y >= f64::from(height)
-    {
-        return Err("point is outside the screenshot; use image pixel coordinates".into());
-    }
+    let (px, py) = super::resolve_point_pixels(
+        width,
+        height,
+        &pb::BrowserPoint {
+            screenshot_id: String::new(),
+            x,
+            y,
+            unit: pb::BrowserPointUnit::Pixels as i32,
+        },
+    )?;
     Ok((
-        region.x + x * region.width / f64::from(width),
-        region.y + y * region.height / f64::from(height),
+        region.x + px * region.width / f64::from(width),
+        region.y + py * region.height / f64::from(height),
     ))
 }
 

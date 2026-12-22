@@ -36,13 +36,15 @@ use crate::browser_host::{
     fetch_version, list_cdp_windows, ws_path_from_url, CdpClient, CdpWindowTab,
 };
 use crate::browser_surface::{
-    clear_hub_viewer_pid_if_matches_in, format_hub_title, hub_header_hit_test, hub_tab_width,
-    list_hub_entries_in, take_hub_focus_request_in, take_hub_stop_request_in, truncate_tab_label,
-    write_hub_viewer_pid_in, BrowserHubEntry, HubHeaderClick, HUB_ACCOUNT_BAR_HEIGHT,
-    HUB_COLOR_ACCOUNT_ACCENT, HUB_COLOR_ACCOUNT_ACTIVE, HUB_COLOR_ACCOUNT_BG,
-    HUB_COLOR_ACCOUNT_INACTIVE, HUB_COLOR_BORDER, HUB_COLOR_TEXT_ACTIVE, HUB_COLOR_TEXT_INACTIVE,
-    HUB_COLOR_WORKER_ACCENT, HUB_COLOR_WORKER_ACTIVE, HUB_COLOR_WORKER_BG,
-    HUB_COLOR_WORKER_INACTIVE, HUB_HEADER_HEIGHT, HUB_ICON_ICNS, VIEWER_SUBCOMMAND,
+    clear_hub_viewer_pid_if_matches_in, format_hub_account_tab, format_hub_title_for_entry,
+    hub_account_tab_colors, hub_header_hit_test, hub_lease_badge_colors, hub_lease_badge_text,
+    hub_lease_chip_rect, hub_tab_width, list_hub_entries_in, read_control_lease_in,
+    take_hub_focus_request_in, take_hub_stop_request_in, truncate_tab_label,
+    write_control_lease_in, write_hub_viewer_pid_in, BrowserDriverMode, BrowserHubEntry,
+    BrowserHubTarget, ControlOwner, HubHeaderClick, HUB_ACCOUNT_BAR_HEIGHT, HUB_COLOR_ACCOUNT_BG,
+    HUB_COLOR_BORDER, HUB_COLOR_TEXT_ACTIVE, HUB_COLOR_TEXT_INACTIVE, HUB_COLOR_WORKER_ACCENT,
+    HUB_COLOR_WORKER_ACTIVE, HUB_COLOR_WORKER_BG, HUB_COLOR_WORKER_INACTIVE, HUB_HEADER_HEIGHT,
+    HUB_ICON_ICNS, VIEWER_SUBCOMMAND,
 };
 
 type Id = *mut c_void;
@@ -52,6 +54,7 @@ type BoolObjC = i8;
 const NO: BoolObjC = 0;
 const YES: BoolObjC = 1;
 
+const MOD_SHIFT: u64 = 1 << 17;
 const MOD_CONTROL: u64 = 1 << 18;
 const MOD_OPTION: u64 = 1 << 19;
 const MOD_COMMAND: u64 = 1 << 20;
@@ -537,6 +540,12 @@ enum DockCmd {
         window_id: i64,
         generation: u64,
     },
+    /// Native macOS GUI-mode (`port == 0`) window docking/resize/bounds sync via AXUIElement.
+    DockNativeGui {
+        pid: u32,
+        bounds: ChromeBounds,
+        generation: u64,
+    },
     Shutdown,
 }
 
@@ -719,6 +728,110 @@ impl CachedBrowserCdp {
     }
 }
 
+fn apply_native_macos_dock(pid: u32, bounds: ChromeBounds) {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXUIElementCreateApplication(pid: i32) -> *mut c_void;
+        fn AXUIElementCopyAttributeValue(
+            element: *mut c_void,
+            attribute: *const c_void,
+            value: *mut *mut c_void,
+        ) -> i32;
+        fn AXUIElementSetAttributeValue(
+            element: *mut c_void,
+            attribute: *const c_void,
+            value: *const c_void,
+        ) -> i32;
+        fn AXValueCreate(value_type: u32, value_ptr: *const c_void) -> *mut c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFArrayGetCount(array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(array: *const c_void, idx: isize) -> *const c_void;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const std::ffi::c_char,
+            encoding: u32,
+        ) -> *const c_void;
+        fn CFRelease(cf: *mut c_void);
+    }
+    const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
+    const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    #[repr(C)]
+    struct AxPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    struct AxSize {
+        width: f64,
+        height: f64,
+    }
+    unsafe {
+        let app = AXUIElementCreateApplication(pid as i32);
+        if app.is_null() {
+            return;
+        }
+        let attr_windows = CFStringCreateWithCString(
+            std::ptr::null(),
+            b"AXWindows\0".as_ptr() as *const _,
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        let attr_pos = CFStringCreateWithCString(
+            std::ptr::null(),
+            b"AXPosition\0".as_ptr() as *const _,
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        let attr_size = CFStringCreateWithCString(
+            std::ptr::null(),
+            b"AXSize\0".as_ptr() as *const _,
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        let mut wins_ref: *mut c_void = std::ptr::null_mut();
+        if AXUIElementCopyAttributeValue(app, attr_windows, &mut wins_ref) == 0
+            && !wins_ref.is_null()
+        {
+            let count = CFArrayGetCount(wins_ref);
+            let pos = AxPoint {
+                x: f64::from(bounds.left),
+                y: f64::from(bounds.top),
+            };
+            let size = AxSize {
+                width: f64::from(bounds.width.clamp(MIN_HUB_WIDTH, MAX_HUB_WIDTH)),
+                height: f64::from(bounds.height.max(MIN_DOCK_HEIGHT)),
+            };
+            let pos_val = AXValueCreate(K_AX_VALUE_CGPOINT_TYPE, (&pos as *const AxPoint).cast());
+            let size_val = AXValueCreate(K_AX_VALUE_CGSIZE_TYPE, (&size as *const AxSize).cast());
+            for i in 0..count {
+                let win = CFArrayGetValueAtIndex(wins_ref, i) as *mut c_void;
+                if win.is_null() {
+                    continue;
+                }
+                if !pos_val.is_null() {
+                    let _ = AXUIElementSetAttributeValue(win, attr_pos, pos_val);
+                }
+                if !size_val.is_null() {
+                    let _ = AXUIElementSetAttributeValue(win, attr_size, size_val);
+                }
+            }
+            if !pos_val.is_null() {
+                CFRelease(pos_val);
+            }
+            if !size_val.is_null() {
+                CFRelease(size_val);
+            }
+            CFRelease(wins_ref);
+        }
+        for k in [attr_windows, attr_pos, attr_size] {
+            if !k.is_null() {
+                CFRelease(k as *mut c_void);
+            }
+        }
+        CFRelease(app);
+    }
+}
+
 fn run_dock_worker(rx: mpsc::Receiver<DockCmd>, workers_out: WorkersSlot, bounds_out: BoundsSlot) {
     let mut cached_cdp = CachedBrowserCdp::new();
 
@@ -727,6 +840,7 @@ fn run_dock_worker(rx: mpsc::Receiver<DockCmd>, workers_out: WorkersSlot, bounds
         let mut latest_dock: Option<(u16, Vec<i64>, Option<String>, ChromeBounds)> = None;
         let mut refresh_req: Option<(u16, bool)> = None;
         let mut poll_bounds: Option<(u16, i64, u64)> = None;
+        let mut native_gui_dock: Option<(u32, ChromeBounds, u64)> = None;
         let mut shutdown = false;
 
         let mut consume = |cmd: DockCmd| match cmd {
@@ -761,6 +875,13 @@ fn run_dock_worker(rx: mpsc::Receiver<DockCmd>, workers_out: WorkersSlot, bounds
             } => {
                 poll_bounds = Some((port, window_id, generation));
             }
+            DockCmd::DockNativeGui {
+                pid,
+                bounds,
+                generation,
+            } => {
+                native_gui_dock = Some((pid, bounds, generation));
+            }
             DockCmd::Shutdown => {
                 shutdown = true;
             }
@@ -785,10 +906,15 @@ fn run_dock_worker(rx: mpsc::Receiver<DockCmd>, workers_out: WorkersSlot, bounds
             }
         }
         if let Some((port, window_id, generation)) = poll_bounds {
-            if let Some(b) = cached_cdp.get_window_bounds(port, window_id) {
+            if let Some(bounds) = cached_cdp.get_window_bounds(port, window_id) {
                 if let Ok(mut g) = bounds_out.lock() {
-                    *g = Some((port, window_id, generation, b));
+                    *g = Some((port, window_id, generation, bounds));
                 }
+            }
+        }
+        if let Some((pid, bounds, _generation)) = native_gui_dock {
+            if pid != 0 {
+                apply_native_macos_dock(pid, bounds);
             }
         }
     }
@@ -817,6 +943,7 @@ struct MacHubState {
     bridge: DockBridge,
     last_refresh: Instant,
     last_bounds_poll: Instant,
+    last_lease_owner: Option<ControlOwner>,
     closing: bool,
 }
 
@@ -843,7 +970,7 @@ impl MacHubState {
 
     unsafe fn update_title(&self) {
         if let Some(entry) = self.entries.get(self.active_account) {
-            let title = format_hub_title(&entry.label, self.active_worker, self.workers.len());
+            let title = format_hub_title_for_entry(entry, self.active_worker, self.workers.len());
             msg1_void_id(self.window, "setTitle:", nsstring(&title));
         }
     }
@@ -897,11 +1024,8 @@ impl MacHubState {
             }
             let tw = acc_tab_w.min(w - x0);
             let is_active = idx == self.active_account;
-            let bg = if is_active {
-                HUB_COLOR_ACCOUNT_ACTIVE
-            } else {
-                HUB_COLOR_ACCOUNT_INACTIVE
-            };
+            let is_gui = entry.driver == BrowserDriverMode::Gui;
+            let (bg, accent) = hub_account_tab_colors(entry.driver, is_active);
             add_colored_box(self.header_view, x0, wrk_h + 1.0, tw - 1.0, acc_h - 1.0, bg);
             add_colored_box(
                 self.header_view,
@@ -911,18 +1035,21 @@ impl MacHubState {
                 acc_h,
                 HUB_COLOR_BORDER,
             );
-            if is_active {
+            if is_active || is_gui {
                 add_colored_box(
                     self.header_view,
                     x0,
                     wrk_h,
                     tw - 1.0,
-                    3.0,
-                    HUB_COLOR_ACCOUNT_ACCENT,
+                    if is_active { 3.0 } else { 2.0 },
+                    accent,
                 );
             }
             let max_chars = ((tw - 16.0) / 7.0).max(4.0) as usize;
-            let text = truncate_tab_label(&format!("{}: {}", idx + 1, entry.label), max_chars);
+            let text = truncate_tab_label(
+                &format_hub_account_tab(idx, &entry.label, entry.driver),
+                max_chars,
+            );
             add_label(
                 self.header_view,
                 x0 + 8.0,
@@ -930,12 +1057,50 @@ impl MacHubState {
                 (tw - 14.0).max(20.0),
                 18.0,
                 &text,
-                if is_active {
+                if is_active || is_gui {
                     HUB_COLOR_TEXT_ACTIVE
                 } else {
                     HUB_COLOR_TEXT_INACTIVE
                 },
                 is_active,
+            );
+        }
+
+        // Right-side Control Lease badge / toggle chip (Ctrl+Shift+H or click)
+        if let Some((lx, ly, lw, lh)) = hub_lease_chip_rect(self.header_w) {
+            let owner = self
+                .entries
+                .get(self.active_account)
+                .and_then(|e| e.lease_key.as_deref())
+                .map(|k| read_control_lease_in(&self.home, k).owner)
+                .unwrap_or(ControlOwner::Agent);
+            let (chip_bg, chip_accent, chip_fg) = hub_lease_badge_colors(owner);
+            let appkit_y = f64::from(HUB_HEADER_HEIGHT - (ly + lh));
+            add_colored_box(
+                self.header_view,
+                f64::from(lx),
+                appkit_y,
+                f64::from(lw),
+                f64::from(lh),
+                chip_bg,
+            );
+            add_colored_box(
+                self.header_view,
+                f64::from(lx),
+                appkit_y,
+                f64::from(lw),
+                2.0,
+                chip_accent,
+            );
+            add_label(
+                self.header_view,
+                f64::from(lx + 6),
+                appkit_y + 3.0,
+                f64::from(lw.saturating_sub(10)),
+                f64::from(lh.saturating_sub(4)),
+                hub_lease_badge_text(owner),
+                chip_fg,
+                true,
             );
         }
 
@@ -946,13 +1111,22 @@ impl MacHubState {
         let worker_count = self.workers.len().max(1);
         let worker_tab_w = f64::from(hub_tab_width(self.header_w, worker_count, 84, 160));
         if self.workers.is_empty() {
+            let is_gui_active = self
+                .entries
+                .get(self.active_account)
+                .is_some_and(|e| e.port == 0);
+            let msg = if is_gui_active {
+                "CDP-free GUI session · Click chip or press Ctrl+Shift+H to toggle control"
+            } else {
+                "Waiting for Chrome window..."
+            };
             add_label(
                 self.header_view,
                 10.0,
                 5.0,
                 w - 20.0,
                 18.0,
-                "Waiting for Chrome window...",
+                msg,
                 HUB_COLOR_TEXT_INACTIVE,
                 false,
             );
@@ -1030,12 +1204,20 @@ impl MacHubState {
         self.dock_generation = self.dock_generation.wrapping_add(1);
         self.suppress_poll_until = Instant::now() + Duration::from_millis(500);
 
-        self.bridge.send(DockCmd::DockWindows {
-            port: entry.port,
-            window_ids: all_window_ids,
-            target_id: activate_target.then_some(worker.target_id),
-            bounds,
-        });
+        if entry.port != 0 {
+            self.bridge.send(DockCmd::DockWindows {
+                port: entry.port,
+                window_ids: all_window_ids,
+                target_id: activate_target.then_some(worker.target_id),
+                bounds,
+            });
+        } else if entry.pid != 0 {
+            self.bridge.send(DockCmd::DockNativeGui {
+                pid: entry.pid,
+                bounds,
+                generation: self.dock_generation,
+            });
+        }
         if entry.pid != 0 {
             show_running_app(entry.pid, activate_chrome);
         }
@@ -1056,10 +1238,20 @@ impl MacHubState {
         if active_entry.pid != 0 {
             show_running_app(active_entry.pid, activate_chrome);
         }
-        self.bridge.send(DockCmd::RefreshWorkers {
-            port: active_entry.port,
-            activate_after: activate_chrome,
-        });
+        if active_entry.port != 0 {
+            self.bridge.send(DockCmd::RefreshWorkers {
+                port: active_entry.port,
+                activate_after: activate_chrome,
+            });
+        } else if active_entry.pid != 0 {
+            let bounds = self.current_dock_bounds();
+            self.last_docked_bounds = Some(bounds);
+            self.bridge.send(DockCmd::DockNativeGui {
+                pid: active_entry.pid,
+                bounds,
+                generation: self.dock_generation,
+            });
+        }
         self.update_title();
         self.rebuild_header_views();
         msg0_void(self.window, "orderFrontRegardless");
@@ -1120,16 +1312,24 @@ impl MacHubState {
             // Chrome was dragged right under the menu bar; nudge Chrome down so the header does
             // not cover Chrome's tab bar.
             self.last_docked_bounds = Some(nudged);
-            if let Some(port) = self.entries.get(self.active_account).map(|e| e.port) {
-                let all_wids: Vec<i64> = self.workers.iter().map(|w| w.window_id).collect();
+            if let Some(entry) = self.entries.get(self.active_account).cloned() {
                 self.dock_generation = self.dock_generation.wrapping_add(1);
                 self.suppress_poll_until = Instant::now() + Duration::from_millis(500);
-                self.bridge.send(DockCmd::DockWindows {
-                    port,
-                    window_ids: all_wids,
-                    target_id: None,
-                    bounds: nudged,
-                });
+                if entry.port != 0 {
+                    let all_wids: Vec<i64> = self.workers.iter().map(|w| w.window_id).collect();
+                    self.bridge.send(DockCmd::DockWindows {
+                        port: entry.port,
+                        window_ids: all_wids,
+                        target_id: None,
+                        bounds: nudged,
+                    });
+                } else if entry.pid != 0 {
+                    self.bridge.send(DockCmd::DockNativeGui {
+                        pid: entry.pid,
+                        bounds: nudged,
+                        generation: self.dock_generation,
+                    });
+                }
             }
         } else {
             self.last_docked_bounds = Some(bounds);
@@ -1194,15 +1394,26 @@ impl MacHubState {
             }
         }
 
-        // Handle `/account show` focus requests.
-        if let Some(focus_port) = take_hub_focus_request_in(&self.home) {
+        // Refresh lease badge promptly when external `handoff`/`hand_back` changes owner.
+        let cur_owner = self
+            .entries
+            .get(self.active_account)
+            .and_then(|e| e.lease_key.as_deref())
+            .map(|k| read_control_lease_in(&self.home, k).owner);
+        if cur_owner != self.last_lease_owner {
+            self.last_lease_owner = cur_owner;
+            self.rebuild_header_views();
+        }
+
+        // Handle `/account show` / `/browser view` focus requests.
+        if let Some(focus_target) = take_hub_focus_request_in(&self.home) {
             if self.discover_hub {
                 let refreshed = list_hub_entries_in(&self.home);
                 if !refreshed.is_empty() {
                     self.entries = refreshed;
                 }
             }
-            if let Some(idx) = self.entries.iter().position(|e| e.port == focus_port) {
+            if let Some(idx) = self.entries.iter().position(|e| focus_target.matches(e)) {
                 if idx == self.active_account && !self.workers.is_empty() {
                     // Already on this account: preserve current active worker and raise both.
                     self.dock_active_chrome(true, true);
@@ -1221,15 +1432,23 @@ impl MacHubState {
             && self.last_bounds_poll.elapsed() >= Duration::from_millis(250)
         {
             self.last_bounds_poll = Instant::now();
-            if let (Some(port), Some(wid)) = (
-                self.entries.get(self.active_account).map(|e| e.port),
-                self.active_window_id,
-            ) {
-                self.bridge.send(DockCmd::PollBounds {
-                    port,
-                    window_id: wid,
-                    generation: self.dock_generation,
-                });
+            if let Some(entry) = self.entries.get(self.active_account).cloned() {
+                if entry.port != 0 {
+                    if let Some(wid) = self.active_window_id {
+                        self.bridge.send(DockCmd::PollBounds {
+                            port: entry.port,
+                            window_id: wid,
+                            generation: self.dock_generation,
+                        });
+                    }
+                } else if entry.pid != 0 {
+                    let bounds = self.current_dock_bounds();
+                    self.bridge.send(DockCmd::DockNativeGui {
+                        pid: entry.pid,
+                        bounds,
+                        generation: self.dock_generation,
+                    });
+                }
             }
         }
 
@@ -1243,10 +1462,15 @@ impl MacHubState {
                     stop_nsapp_immediately();
                     return;
                 }
-                let prev_active = self
-                    .entries
-                    .get(self.active_account)
-                    .map(|e| (e.port, e.pid));
+                let prev_active = self.entries.get(self.active_account).map(|e| {
+                    (
+                        BrowserHubTarget {
+                            port: e.port,
+                            pid: e.pid,
+                        },
+                        e.pid,
+                    )
+                });
                 let ports_changed = refreshed.len() != self.entries.len()
                     || refreshed
                         .iter()
@@ -1254,8 +1478,9 @@ impl MacHubState {
                         .any(|(a, b)| a.port != b.port || a.pid != b.pid);
                 if ports_changed {
                     self.entries = refreshed;
-                    if let Some((prev_port, prev_pid)) = prev_active {
-                        if let Some(idx) = self.entries.iter().position(|e| e.port == prev_port) {
+                    if let Some((prev_target, prev_pid)) = prev_active {
+                        if let Some(idx) = self.entries.iter().position(|e| prev_target.matches(e))
+                        {
                             self.active_account = idx;
                             if self.entries[idx].pid != prev_pid {
                                 // Chrome restarted on the same port: re-show and re-dock it.
@@ -1279,7 +1504,12 @@ impl MacHubState {
                     self.rebuild_header_views();
                 }
             }
-            if let Some(port) = self.entries.get(self.active_account).map(|e| e.port) {
+            if let Some(port) = self
+                .entries
+                .get(self.active_account)
+                .map(|e| e.port)
+                .filter(|&p| p != 0)
+            {
                 self.bridge.send(DockCmd::RefreshWorkers {
                     port,
                     activate_after: false,
@@ -1316,6 +1546,23 @@ extern "C" fn header_mouse_down(this: Id, _cmd: Sel, event: Id) {
                     ) {
                         HubHeaderClick::Account(idx) => state.select_account(idx),
                         HubHeaderClick::Worker(idx) => state.select_worker(idx),
+                        HubHeaderClick::LeaseToggle => {
+                            if let Some(ref key) = state
+                                .entries
+                                .get(state.active_account)
+                                .and_then(|e| e.lease_key.as_ref())
+                            {
+                                let cur = read_control_lease_in(&state.home, key).owner;
+                                let next = match cur {
+                                    ControlOwner::Human => ControlOwner::Agent,
+                                    ControlOwner::Agent => ControlOwner::Human,
+                                };
+                                let reason = (next == ControlOwner::Human)
+                                    .then_some("user claimed control in Browser Hub");
+                                write_control_lease_in(&state.home, key, next, reason);
+                                state.rebuild_header_views();
+                            }
+                        }
                         HubHeaderClick::None => {}
                     }
                 }
@@ -1340,6 +1587,32 @@ extern "C" fn header_key_down(_this: Id, _cmd: Sel, event: Id) {
                 }
             });
             stop_nsapp_immediately();
+            return;
+        }
+        if (mods & MOD_CONTROL) != 0
+            && (mods & MOD_SHIFT) != 0
+            && (mods & MOD_OPTION) == 0
+            && matches!(ch, 'h' | 'H')
+        {
+            HUB_STATE.with(|cell| {
+                if let Ok(guard) = cell.try_borrow() {
+                    if let Some(state) = guard.as_ref() {
+                        if let Some(ref key) = state
+                            .entries
+                            .get(state.active_account)
+                            .and_then(|e| e.lease_key.as_ref())
+                        {
+                            crate::browser_surface::write_control_lease_in(
+                                &state.home,
+                                key,
+                                crate::browser_surface::ControlOwner::Agent,
+                                None,
+                            );
+                            state.rebuild_header_views();
+                        }
+                    }
+                }
+            });
             return;
         }
         if ('1'..='9').contains(&ch) {
@@ -1492,9 +1765,13 @@ pub fn spawn_viewer(entry: &BrowserHubEntry) -> Result<u32, String> {
         .args(["--port", &entry.port.to_string()])
         .args(["--pid", &entry.pid.to_string()])
         .args(["--label", &entry.label])
+        .args(["--driver", entry.driver.as_str()])
         .args(["--width", &entry.width.to_string()])
-        .args(["--height", &entry.height.to_string()])
-        .stdin(Stdio::null())
+        .args(["--height", &entry.height.to_string()]);
+    if let Some(ref key) = entry.lease_key {
+        cmd.args(["--lease-key", key]);
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     cmd.process_group(0);
@@ -1517,6 +1794,8 @@ pub fn run_viewer_cli(args: &[String]) -> Result<(), String> {
     let mut label = String::new();
     let mut width: u32 = 1280;
     let mut height: u32 = 900;
+    let mut driver = BrowserDriverMode::Cdp;
+    let mut lease_key: Option<String> = None;
     let mut discover_hub = true;
 
     let mut i = 0;
@@ -1538,6 +1817,21 @@ pub fn run_viewer_cli(args: &[String]) -> Result<(), String> {
                 i += 1;
                 if let Some(v) = args.get(i) {
                     label = v.clone();
+                }
+            }
+            "--driver" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    driver = BrowserDriverMode::parse(v)
+                        .ok_or_else(|| format!("invalid --driver '{v}'"))?;
+                }
+            }
+            "--lease-key" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    if !v.trim().is_empty() {
+                        lease_key = Some(v.clone());
+                    }
                 }
             }
             "--width" => {
@@ -1565,11 +1859,15 @@ pub fn run_viewer_cli(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    if port == 0 {
-        return Err(format!("{VIEWER_SUBCOMMAND}: missing --port"));
+    if port == 0 && pid == 0 {
+        return Err(format!("{VIEWER_SUBCOMMAND}: missing --port or --pid"));
     }
     if label.is_empty() {
-        label = format!("port-{port}");
+        label = if port != 0 {
+            format!("port-{port}")
+        } else {
+            format!("browser-{pid}")
+        };
     }
 
     let seed = BrowserHubEntry {
@@ -1579,6 +1877,8 @@ pub fn run_viewer_cli(args: &[String]) -> Result<(), String> {
         xvfb_display: String::new(),
         width: width.max(320),
         height: height.max(240),
+        driver,
+        lease_key,
     };
 
     let home = crate::browser_host::volvoxcode_home();
@@ -1610,13 +1910,21 @@ fn run_macos_hub(home: PathBuf, seed: BrowserHubEntry, discover_hub: bool) -> Re
     } else {
         Vec::new()
     };
-    if !entries.iter().any(|e| e.port == seed.port) {
+    let seed_target = BrowserHubTarget {
+        port: seed.port,
+        pid: seed.pid,
+    };
+    if let Some(existing) = entries.iter_mut().find(|e| seed_target.matches(e)) {
+        if existing.lease_key.is_none() && seed.lease_key.is_some() {
+            existing.lease_key = seed.lease_key.clone();
+        }
+    } else {
         entries.push(seed.clone());
-        entries.sort_by_key(|e| e.port);
+        entries.sort_by_key(|e| (e.port == 0, e.port, e.pid));
     }
     let active_account = entries
         .iter()
-        .position(|e| e.port == seed.port)
+        .position(|e| seed_target.matches(e))
         .unwrap_or(0);
 
     unsafe {
@@ -1764,6 +2072,7 @@ fn run_macos_hub(home: PathBuf, seed: BrowserHubEntry, discover_hub: bool) -> Re
             bridge,
             last_refresh: Instant::now(),
             last_bounds_poll: Instant::now(),
+            last_lease_owner: None,
             closing: false,
         };
         state.apply_active_selection(true);

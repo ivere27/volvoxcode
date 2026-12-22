@@ -36,7 +36,7 @@ impl BrowserNetworkProxy {
         Self::start_with_policy(false)
     }
 
-    fn start_with_policy(allow_private: bool) -> Result<Self, String> {
+    pub(crate) fn start_with_policy(allow_private: bool) -> Result<Self, String> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let address = listener.local_addr().map_err(|e| e.to_string())?;

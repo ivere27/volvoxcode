@@ -29,6 +29,7 @@ pub struct LaunchOptions {
     pub window_size: Option<(u32, u32)>,
     pub initial_url: String,
     pub detached: bool,
+    pub driver: crate::domain::BrowserDriverMode,
 }
 
 impl LaunchOptions {
@@ -46,6 +47,7 @@ impl LaunchOptions {
             window_size: Some((1280, 900)),
             initial_url: initial_url.into(),
             detached: true,
+            driver: browser.driver,
         }
     }
 
@@ -299,22 +301,39 @@ fn cdp_meta_path_in(home: &Path, port: u16) -> PathBuf {
     home.join(format!("cdp-port-{port}.json"))
 }
 
-fn save_running_meta_in(home: &Path, meta: &RunningCdpMeta) {
-    let path = cdp_meta_path_in(home, meta.port);
+fn surface_meta_path_in(home: &Path, pid: u32) -> PathBuf {
+    home.join(format!("browser-surface-{pid}.json"))
+}
+
+fn save_surface_meta_in(home: &Path, meta: &RunningCdpMeta) {
+    let path = if meta.port != 0 {
+        cdp_meta_path_in(home, meta.port)
+    } else {
+        surface_meta_path_in(home, meta.pid)
+    };
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
     let Ok(body) = serde_json::to_string_pretty(meta) else {
         return;
     };
-    let tmp = home.join(format!(
-        ".cdp-port-{}.{}.tmp",
-        meta.port,
-        uuid::Uuid::new_v4().simple()
-    ));
+    let tag = if meta.port != 0 {
+        format!("cdp-port-{}", meta.port)
+    } else {
+        format!("browser-surface-{}", meta.pid)
+    };
+    let tmp = home.join(format!(".{tag}.{}.tmp", uuid::Uuid::new_v4().simple()));
     if fs::write(&tmp, body).is_err() || fs::rename(&tmp, &path).is_err() {
         let _ = fs::remove_file(&tmp);
     }
+}
+
+fn save_running_meta_in(home: &Path, meta: &RunningCdpMeta) {
+    save_surface_meta_in(home, meta);
+}
+
+fn remove_surface_meta_in(home: &Path, pid: u32) {
+    let _ = fs::remove_file(surface_meta_path_in(home, pid));
 }
 
 pub fn save_running_meta(meta: &RunningCdpMeta) {
@@ -691,9 +710,11 @@ pub fn list_targets(port: u16) -> Result<Vec<TargetInfo>, String> {
 
 /// A browser process owned exclusively by one external browsing session. Its
 /// profile is never shared with the signed-in browser used by providers.
-struct PublicBrowser {
-    port: u16,
+pub(crate) struct PublicBrowser {
+    pub(crate) port: u16,
     ws_path: String,
+    driver: crate::domain::BrowserDriverMode,
+    lease_key: Option<String>,
     child: Option<Child>,
     profile: PathBuf,
     registered_hub_meta: bool,
@@ -706,7 +727,67 @@ struct PublicBrowser {
 }
 
 impl PublicBrowser {
-    fn start(proxy: SocketAddr) -> Result<Self, String> {
+    fn start(proxy: SocketAddr, lease_key: Option<&str>) -> Result<Self, String> {
+        Self::start_with_mode(
+            proxy,
+            crate::domain::BrowserDriverMode::Cdp,
+            None,
+            lease_key,
+        )
+    }
+
+    pub(crate) fn start_gui(
+        proxy: SocketAddr,
+        initial_url: Option<&str>,
+        lease_key: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::start_with_mode(
+            proxy,
+            crate::domain::BrowserDriverMode::Gui,
+            initial_url,
+            lease_key,
+        )
+    }
+
+    pub(crate) fn pid(&self) -> u32 {
+        self.child.as_ref().map(Child::id).unwrap_or(0)
+    }
+
+    pub(crate) fn surface_target(&self) -> crate::browser_surface::BrowserSurfaceTarget {
+        crate::browser_surface::BrowserSurfaceTarget {
+            port: self.port,
+            pid: self.pid(),
+            #[cfg(target_os = "linux")]
+            xvfb_display: self.xvfb_display.clone(),
+            #[cfg(not(target_os = "linux"))]
+            xvfb_display: None,
+            driver: self.driver,
+            lease_key: self.lease_key.clone(),
+        }
+    }
+
+    pub(crate) fn hub_entry(&self) -> crate::browser_surface::BrowserHubEntry {
+        crate::browser_surface::BrowserHubEntry {
+            port: self.port,
+            pid: self.pid(),
+            label: "browser".to_string(),
+            #[cfg(target_os = "linux")]
+            xvfb_display: self.xvfb_display.clone().unwrap_or_default(),
+            #[cfg(not(target_os = "linux"))]
+            xvfb_display: String::new(),
+            width: 1280,
+            height: 900,
+            driver: self.driver,
+            lease_key: self.lease_key.clone(),
+        }
+    }
+
+    fn start_with_mode(
+        proxy: SocketAddr,
+        driver: crate::domain::BrowserDriverMode,
+        initial_url: Option<&str>,
+        lease_key: Option<&str>,
+    ) -> Result<Self, String> {
         let chrome = find_chrome_binary().ok_or("Chrome/Chromium executable not found")?;
         let profile =
             crate::domain::strip_windows_verbatim_prefix(std::env::temp_dir()).join(format!(
@@ -727,6 +808,8 @@ impl PublicBrowser {
         let mut browser = Self {
             port: 0,
             ws_path: String::new(),
+            driver,
+            lease_key: lease_key.map(str::to_owned),
             child: None,
             profile,
             registered_hub_meta: false,
@@ -739,30 +822,57 @@ impl PublicBrowser {
         };
         fs::create_dir(browser.profile.join("Default"))
             .map_err(|e| format!("create isolated browser preferences: {e}"))?;
-        // HTTP proxies do not carry ICE/STUN UDP. Apply Chromium's WebRTC
-        // policy before any page runs, as both a preference and launch switch.
+        // HTTP proxies do not carry ICE/STUN UDP. Apply Chromium's WebRTC policy and
+        // disable noisy browser bubbles (Translate, password save, notifications) that
+        // intercept GUI clicks or cover page controls.
         fs::write(
             browser.profile.join("Default/Preferences"),
-            json!({"webrtc": {
-                "ip_handling_policy": "disable_non_proxied_udp",
-                "multiple_routes_enabled": false,
-                "nonproxied_udp_enabled": false
-            }})
+            json!({
+                "webrtc": {
+                    "ip_handling_policy": "disable_non_proxied_udp",
+                    "multiple_routes_enabled": false,
+                    "nonproxied_udp_enabled": false
+                },
+                "translate": {
+                    "enabled": false
+                },
+                "credentials_enable_service": false,
+                "profile": {
+                    "password_manager_enabled": false,
+                    "default_content_setting_values": {
+                        "notifications": 2
+                    }
+                }
+            })
             .to_string(),
         )
         .map_err(|e| format!("write isolated browser preferences: {e}"))?;
 
         let surface_kind = crate::browser_surface::detect_surface_kind(has_gui_display(), false);
         let mut command = Command::new(chrome);
+        let mut disabled_features: Vec<String> = vec!["Translate".into()];
+        let mut push_surface_flags =
+            |cmd: &mut Command, kind: crate::browser_surface::SurfaceKind| {
+                for flag in crate::browser_surface::chrome_surface_flags(kind) {
+                    if let Some(rest) = flag.strip_prefix("--disable-features=") {
+                        for feat in rest.split(',').filter(|s| !s.is_empty()) {
+                            if !disabled_features.iter().any(|existing| existing == feat) {
+                                disabled_features.push(feat.to_owned());
+                            }
+                        }
+                    } else {
+                        cmd.arg(flag);
+                    }
+                }
+            };
 
         #[cfg(target_os = "linux")]
         let use_xvfb = if surface_kind == crate::browser_surface::SurfaceKind::LinuxXvfbBridge {
             if let Ok(xvfb) = crate::browser_x11::spawn_xvfb(1280, 900) {
-                for flag in crate::browser_surface::chrome_surface_flags(
+                push_surface_flags(
+                    &mut command,
                     crate::browser_surface::SurfaceKind::LinuxXvfbBridge,
-                ) {
-                    command.arg(flag);
-                }
+                );
                 if crate::browser_x11::should_enable_llvmpipe_webgl() {
                     command.arg("--ignore-gpu-blocklist");
                 }
@@ -787,9 +897,7 @@ impl PublicBrowser {
             crate::browser_surface::SurfaceKind::WindowsCloakedVisible
                 | crate::browser_surface::SurfaceKind::MacOsOcclusionDisabled
         ) {
-            for flag in crate::browser_surface::chrome_surface_flags(surface_kind) {
-                command.arg(flag);
-            }
+            push_surface_flags(&mut command, surface_kind);
             true
         } else {
             command.arg("--headless=new");
@@ -798,12 +906,23 @@ impl PublicBrowser {
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         let use_cloaked_gui = false;
         #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-        command.arg("--headless=new");
+        {
+            let _ = &mut push_surface_flags;
+            command.arg("--headless=new");
+        }
 
-        command
-            .args([
+        if driver == crate::domain::BrowserDriverMode::Cdp {
+            command.args([
                 "--remote-debugging-port=0",
                 "--remote-debugging-address=127.0.0.1",
+            ]);
+        }
+        command
+            .arg(format!(
+                "--disable-features={}",
+                disabled_features.join(",")
+            ))
+            .args([
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-background-networking",
@@ -817,7 +936,7 @@ impl PublicBrowser {
             ])
             .arg(format!("--proxy-server=http://{proxy}"))
             .arg(format!("--user-data-dir={}", browser.profile.display()))
-            .arg("about:blank")
+            .arg(initial_url.unwrap_or("about:blank"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -836,18 +955,77 @@ impl PublicBrowser {
                 .spawn()
                 .map_err(|e| format!("launch isolated Chrome: {e}"))?,
         );
+        // On Windows, OS-level SendInput cannot target a WS_EX_TRANSPARENT cloaked window, so
+        // only cloak CDP sessions at launch; CDP-free GUI sessions launch visible and interactive.
         #[cfg(target_os = "windows")]
-        let _launch_cloak_guard = if use_cloaked_gui {
-            browser
-                .child
-                .as_ref()
-                .map(|c| crate::browser_surface::windows_start_launch_cloak_guard(c.id()))
-        } else {
-            None
-        };
+        let _launch_cloak_guard =
+            if use_cloaked_gui && driver == crate::domain::BrowserDriverMode::Cdp {
+                browser
+                    .child
+                    .as_ref()
+                    .map(|c| crate::browser_surface::windows_start_launch_cloak_guard(c.id()))
+            } else {
+                None
+            };
         #[cfg(windows)]
         {
             browser.job = Some(BrowserJob::attach(browser.child.as_ref().unwrap())?);
+        }
+        if driver == crate::domain::BrowserDriverMode::Gui {
+            sleep(Duration::from_millis(250));
+            if let Some(status) = browser
+                .child
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .map_err(|e| format!("inspect isolated Chrome: {e}"))?
+            {
+                return Err(format!(
+                    "isolated GUI Chrome exited before becoming ready: {status}"
+                ));
+            }
+            if use_xvfb || use_cloaked_gui {
+                let pid = browser.pid();
+                #[cfg(target_os = "linux")]
+                let surface = crate::browser_surface::BrowserSurfaceMeta {
+                    account_label: Some("browser".to_string()),
+                    xvfb_pid: browser.xvfb_pid,
+                    xvfb_display: browser.xvfb_display.clone(),
+                    viewer_pid: None,
+                    width: 1280,
+                    height: 900,
+                    driver: crate::domain::BrowserDriverMode::Gui,
+                    lease_key: browser.lease_key.clone(),
+                };
+                #[cfg(not(target_os = "linux"))]
+                let surface = crate::browser_surface::BrowserSurfaceMeta {
+                    account_label: Some("browser".to_string()),
+                    driver: crate::domain::BrowserDriverMode::Gui,
+                    lease_key: browser.lease_key.clone(),
+                    ..Default::default()
+                };
+                save_surface_meta_in(
+                    &volvoxcode_home(),
+                    &RunningCdpMeta {
+                        port: 0,
+                        user_data_dir: browser.profile.to_string_lossy().to_string(),
+                        profile_dir: "Default".to_string(),
+                        mode: if cfg!(target_os = "linux") {
+                            "hidden"
+                        } else {
+                            "visible"
+                        }
+                        .to_string(),
+                        headless: false,
+                        window_hidden: cfg!(target_os = "linux"),
+                        xvfb: use_xvfb,
+                        pid,
+                        surface,
+                    },
+                );
+                browser.registered_hub_meta = true;
+            }
+            return Ok(browser);
         }
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
@@ -883,10 +1061,13 @@ impl PublicBrowser {
                                         viewer_pid: None,
                                         width: 1280,
                                         height: 900,
+                                        driver: crate::domain::BrowserDriverMode::Cdp,
+                                        lease_key: browser.lease_key.clone(),
                                     };
                                     #[cfg(not(target_os = "linux"))]
                                     let surface = crate::browser_surface::BrowserSurfaceMeta {
                                         account_label: Some("browser".to_string()),
+                                        lease_key: browser.lease_key.clone(),
                                         ..Default::default()
                                     };
                                     save_running_meta(&RunningCdpMeta {
@@ -961,8 +1142,15 @@ impl Drop for PublicBrowser {
                 let _ = child.wait();
             }
         }
-        if self.registered_hub_meta && self.port != 0 {
-            remove_running_meta(self.port);
+        if self.registered_hub_meta {
+            if self.port != 0 {
+                remove_running_meta(self.port);
+            } else {
+                let pid = self.pid();
+                if pid != 0 {
+                    remove_surface_meta_in(&volvoxcode_home(), pid);
+                }
+            }
         }
         #[cfg(target_os = "linux")]
         if let Some(xpid) = self.xvfb_pid.take() {
@@ -1110,6 +1298,13 @@ impl Drop for BrowserContextGuard {
 pub fn create_browser_tool_tab(
     port: u16,
 ) -> Result<(u16, TargetInfo, Option<BrowserContextGuard>), String> {
+    create_browser_tool_tab_with_lease(port, None)
+}
+
+pub fn create_browser_tool_tab_with_lease(
+    port: u16,
+    lease_key: Option<&str>,
+) -> Result<(u16, TargetInfo, Option<BrowserContextGuard>), String> {
     if crate::web::allow_private_env() {
         // Opting into private destinations does not opt into provider cookies.
         let version = fetch_version(port)?;
@@ -1128,7 +1323,7 @@ pub fn create_browser_tool_tab(
         return Ok((port, target, Some(guard)));
     }
     let proxy = crate::browser_network::BrowserNetworkProxy::start()?;
-    let browser = PublicBrowser::start(proxy.address())?;
+    let browser = PublicBrowser::start(proxy.address(), lease_key)?;
     let port = browser.port;
     let mut cdp = browser.connect()?;
     let result = cdp.call(
@@ -1295,6 +1490,17 @@ pub fn close_tab(port: u16, target_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn activate_target(port: u16, target_id: &str) -> Result<(), String> {
+    let version = fetch_version(port)?;
+    let mut cdp = CdpClient::connect(port, &ws_path_from_url(&version.ws_url)?)?;
+    cdp.set_control(
+        crate::agent::CancelToken::new(),
+        Instant::now() + Duration::from_secs(3),
+    );
+    cdp.call("Target.activateTarget", json!({"targetId": target_id}))?;
+    Ok(())
+}
+
 pub fn focus_browser_tab(port: u16) -> Result<(), String> {
     let targets = list_targets(port)?;
     let Some(target) = targets
@@ -1369,38 +1575,79 @@ fn update_running_window_hidden_in(home: &Path, port: u16, hidden: bool) {
     update_running_viewer_state_in(home, port, hidden, None);
 }
 
+fn update_surface_viewer_state_in(home: &Path, pid: u32, hidden: bool, viewer_pid: Option<u32>) {
+    let path = surface_meta_path_in(home, pid);
+    let Some(mut meta) = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<RunningCdpMeta>(&raw).ok())
+    else {
+        return;
+    };
+    if !meta.headless {
+        meta.window_hidden = hidden;
+        if meta.surface.xvfb_display.is_some()
+            || cfg!(any(target_os = "windows", target_os = "macos"))
+        {
+            meta.surface.viewer_pid = if hidden { None } else { viewer_pid };
+        }
+        meta.mode = if hidden { "hidden" } else { "visible" }.to_string();
+        save_surface_meta_in(home, &meta);
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 pub(crate) fn mark_viewer_closed(port: u16) {
     update_running_viewer_state_in(&volvoxcode_home(), port, true, None);
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-pub(crate) fn mark_all_hub_viewers_closed() {
-    let home = volvoxcode_home();
-    let Ok(entries) = fs::read_dir(&home) else {
+fn mark_all_hub_viewers_closed_in(home: &Path) {
+    let Ok(entries) = fs::read_dir(home) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let Some(port_str) = name
+        if let Some(port_str) = name
             .strip_prefix("cdp-port-")
             .and_then(|s| s.strip_suffix(".json"))
-        else {
-            continue;
-        };
-        if let Ok(port) = port_str.parse::<u16>() {
-            if let Some(meta) = read_cached_meta_in(&home, port) {
-                #[cfg(target_os = "linux")]
-                let managed_by_hub = meta.surface.xvfb_display.is_some();
-                #[cfg(not(target_os = "linux"))]
-                let managed_by_hub = !meta.headless;
-                if managed_by_hub {
-                    update_running_viewer_state_in(&home, port, true, None);
+        {
+            if let Ok(port) = port_str.parse::<u16>() {
+                if let Some(meta) = read_cached_meta_in(home, port) {
+                    #[cfg(target_os = "linux")]
+                    let managed_by_hub = meta.surface.xvfb_display.is_some();
+                    #[cfg(not(target_os = "linux"))]
+                    let managed_by_hub = !meta.headless;
+                    if managed_by_hub {
+                        update_running_viewer_state_in(home, port, true, None);
+                    }
+                }
+            }
+        } else if let Some(pid_str) = name
+            .strip_prefix("browser-surface-")
+            .and_then(|s| s.strip_suffix(".json"))
+        {
+            if let Ok(pid) = pid_str.parse::<u32>() {
+                if let Some(meta) = fs::read_to_string(surface_meta_path_in(home, pid))
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<RunningCdpMeta>(&raw).ok())
+                {
+                    #[cfg(target_os = "linux")]
+                    let managed_by_hub = meta.surface.xvfb_display.is_some();
+                    #[cfg(not(target_os = "linux"))]
+                    let managed_by_hub = !meta.headless;
+                    if managed_by_hub {
+                        update_surface_viewer_state_in(home, pid, true, None);
+                    }
                 }
             }
         }
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+pub(crate) fn mark_all_hub_viewers_closed() {
+    mark_all_hub_viewers_closed_in(&volvoxcode_home());
 }
 
 #[cfg(target_os = "linux")]
@@ -1415,7 +1662,13 @@ fn open_or_focus_hub_viewer(
 ) -> Result<u32, String> {
     if let Some(hpid) = crate::browser_surface::read_hub_viewer_pid_in(home) {
         if crate::browser_surface::is_hub_viewer_alive(hpid) {
-            crate::browser_surface::request_hub_focus_in(home, entry.port);
+            crate::browser_surface::request_hub_focus_in(
+                home,
+                crate::browser_surface::BrowserHubTarget {
+                    port: entry.port,
+                    pid: entry.pid,
+                },
+            );
             return Ok(hpid);
         }
     }
@@ -1469,7 +1722,43 @@ fn hide_background_browser_window_only(port: u16) -> Result<(), String> {
     }
 }
 
+/// Show or hide a Hub-registered browser entry regardless of whether it uses CDP or GUI mode.
+pub fn set_browser_entry_visible(
+    entry: &crate::browser_surface::BrowserHubEntry,
+    visible: bool,
+) -> Result<(), String> {
+    if entry.port != 0 {
+        return set_browser_window_visible(entry.port, visible);
+    }
+    let home = volvoxcode_home();
+    if !visible {
+        if let Some(hpid) = crate::browser_surface::read_hub_viewer_pid_in(&home) {
+            crate::browser_surface::stop_hub_viewer_gracefully(&home, hpid);
+        }
+        crate::browser_surface::clear_hub_viewer_pid_in(&home);
+        mark_all_hub_viewers_closed();
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if !crate::browser_x11::has_host_x11_display() {
+        return Err("no host DISPLAY available to open Xvfb browser viewer window".to_string());
+    }
+    let vpid = open_or_focus_hub_viewer(&home, entry)?;
+    update_surface_viewer_state_in(&home, entry.pid, false, Some(vpid));
+    Ok(())
+}
+
 pub fn set_browser_window_visible(port: u16, visible: bool) -> Result<(), String> {
+    set_browser_window_visible_for_target(port, None, visible)
+}
+
+/// Show or hide the managed browser window. When `target_id` is supplied, activates that exact
+/// tab via browser-level CDP instead of falling back to the first page tab (such as `about:blank`).
+pub fn set_browser_window_visible_for_target(
+    port: u16,
+    target_id: Option<&str>,
+    visible: bool,
+) -> Result<(), String> {
     let meta = inspect_running_cdp(port);
 
     #[cfg(target_os = "linux")]
@@ -1501,9 +1790,14 @@ pub fn set_browser_window_visible(port: u16, visible: bool) -> Result<(), String
                 xvfb_display: xvfb_display.clone(),
                 width: m.surface.width.max(320),
                 height: m.surface.height.max(240),
+                driver: m.surface.driver,
+                lease_key: m.surface.lease_key.clone(),
             };
             let vpid = open_or_focus_hub_viewer(&home, &entry)?;
-            let _ = focus_browser_tab(port);
+            let _ = match target_id {
+                Some(id) => activate_target(port, id),
+                None => focus_browser_tab(port),
+            };
             update_running_viewer_state_with_pid_in(&home, port, false, Some(vpid), Some(m));
             return Ok(());
         }
@@ -1539,8 +1833,13 @@ pub fn set_browser_window_visible(port: u16, visible: bool) -> Result<(), String
                     xvfb_display: String::new(),
                     width: m.surface.width.max(320),
                     height: m.surface.height.max(240),
+                    driver: m.surface.driver,
+                    lease_key: m.surface.lease_key.clone(),
                 };
                 if let Ok(vpid) = open_or_focus_hub_viewer(&home, &entry) {
+                    if let Some(id) = target_id {
+                        let _ = activate_target(port, id);
+                    }
                     update_running_viewer_state_with_pid_in(
                         &home,
                         port,
@@ -1569,7 +1868,10 @@ pub fn set_browser_window_visible(port: u16, visible: bool) -> Result<(), String
 
     let os_shown = pid != 0 && os_set_window_visible(port, pid, true).unwrap_or(false);
     let cdp_res = cdp_set_window_state(port, "normal");
-    let _ = focus_browser_tab(port);
+    let _ = match target_id {
+        Some(id) => activate_target(port, id),
+        None => focus_browser_tab(port),
+    };
     let res = if os_shown { Ok(()) } else { cdp_res };
     if res.is_ok() {
         update_running_window_hidden_in(&volvoxcode_home(), port, false);
@@ -2341,6 +2643,12 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 }
 
 pub fn ensure_browser(opts: &LaunchOptions) -> Result<BrowserSession, String> {
+    if opts.driver == crate::domain::BrowserDriverMode::Gui {
+        return Err(
+            "this provider operation currently requires driver=\"cdp\" (GUI-only web-chat adapter not implemented yet; BrowserSurfaceBackend is available for driver=\"gui\" in browser_control)"
+                .into(),
+        );
+    }
     if let Ok(version) = fetch_version(opts.port) {
         let meta = inspect_running_cdp_alive(opts.port)
             .ok_or("cannot verify the profile of the existing CDP browser")?;
@@ -2486,9 +2794,11 @@ pub fn launch_browser(opts: &LaunchOptions) -> Result<BrowserSession, String> {
         }
     }
 
-    cmd.arg(format!("--window-size={win_w},{win_h}"))
-        .arg(format!("--remote-debugging-port={}", opts.port))
-        .arg(format!("--user-data-dir={}", clean_profile_dir.display()));
+    cmd.arg(format!("--window-size={win_w},{win_h}"));
+    if opts.driver == crate::domain::BrowserDriverMode::Cdp {
+        cmd.arg(format!("--remote-debugging-port={}", opts.port));
+    }
+    cmd.arg(format!("--user-data-dir={}", clean_profile_dir.display()));
     if let Some(sub) = sub_dir {
         cmd.arg(format!("--profile-directory={sub}"));
     }
@@ -2549,6 +2859,8 @@ pub fn launch_browser(opts: &LaunchOptions) -> Result<BrowserSession, String> {
                 xvfb_display: xvfb.display.clone(),
                 width: win_w,
                 height: win_h,
+                driver: opts.driver,
+                lease_key: None,
             };
             let vpid = if use_xvfb_bridge && !opts.headless {
                 open_or_focus_hub_viewer(&volvoxcode_home(), &entry).ok()
@@ -2572,6 +2884,8 @@ pub fn launch_browser(opts: &LaunchOptions) -> Result<BrowserSession, String> {
                     viewer_pid: vpid,
                     width: win_w,
                     height: win_h,
+                    driver: opts.driver,
+                    lease_key: None,
                 },
                 hidden,
                 mode,
@@ -3334,6 +3648,7 @@ mod tests {
                     user_data_dir: managed_profile,
                     profile_directory: None,
                     managed: true,
+                    driver: crate::domain::BrowserDriverMode::Cdp,
                 }),
                 api_key_env: None,
                 user_field: None,
@@ -3425,12 +3740,14 @@ mod tests {
             user_data_dir: profile_a.clone(),
             profile_directory: None,
             managed: true,
+            driver: crate::domain::BrowserDriverMode::Cdp,
         };
         let browser_b = crate::domain::AccountBrowser {
             port: srv.port,
             user_data_dir: profile_b,
             profile_directory: None,
             managed: true,
+            driver: crate::domain::BrowserDriverMode::Cdp,
         };
         assert!(is_browser_active_fast_in(home.path(), &browser_a));
         assert!(!is_browser_active_fast_in(home.path(), &browser_b));
@@ -3481,6 +3798,7 @@ mod tests {
                 viewer_pid: None,
                 width: 1280,
                 height: 900,
+                ..Default::default()
             },
         };
         let merged = merge_cached_window_state(live, Some(&cached));
@@ -3511,6 +3829,7 @@ mod tests {
                 viewer_pid: None,
                 width: 1280,
                 height: 900,
+                ..Default::default()
             },
         };
         fs::write(
@@ -3527,6 +3846,52 @@ mod tests {
 
         update_running_viewer_state_in(home.path(), 9444, true, None);
         let hidden = read_cached_meta_in(home.path(), 9444).unwrap();
+        assert!(hidden.window_hidden);
+        assert_eq!(hidden.surface.viewer_pid, None);
+        assert_eq!(hidden.mode, "hidden");
+    }
+
+    #[test]
+    fn gui_surface_viewer_state_updates_and_closes_atomically() {
+        let home = tempfile::tempdir().unwrap();
+        let meta = RunningCdpMeta {
+            port: 0,
+            user_data_dir: "/tmp/volvoxcode-public-browser-gui".into(),
+            profile_dir: "Default".into(),
+            mode: "hidden".into(),
+            headless: false,
+            window_hidden: true,
+            xvfb: true,
+            pid: 55123,
+            surface: crate::browser_surface::BrowserSurfaceMeta {
+                account_label: Some("browser".into()),
+                xvfb_pid: Some(55120),
+                xvfb_display: Some(":119".into()),
+                viewer_pid: None,
+                width: 1280,
+                height: 900,
+                driver: crate::domain::BrowserDriverMode::Gui,
+                lease_key: Some("gemini-test-gui".into()),
+            },
+        };
+        save_surface_meta_in(home.path(), &meta);
+
+        update_surface_viewer_state_in(home.path(), 55123, false, Some(8888));
+        let shown: RunningCdpMeta = serde_json::from_str(
+            &fs::read_to_string(surface_meta_path_in(home.path(), 55123)).unwrap(),
+        )
+        .unwrap();
+        assert!(!shown.window_hidden);
+        assert_eq!(shown.surface.viewer_pid, Some(8888));
+        assert_eq!(shown.mode, "visible");
+        assert_eq!(shown.surface.driver, crate::domain::BrowserDriverMode::Gui);
+        assert_eq!(shown.surface.lease_key.as_deref(), Some("gemini-test-gui"));
+
+        mark_all_hub_viewers_closed_in(home.path());
+        let hidden: RunningCdpMeta = serde_json::from_str(
+            &fs::read_to_string(surface_meta_path_in(home.path(), 55123)).unwrap(),
+        )
+        .unwrap();
         assert!(hidden.window_hidden);
         assert_eq!(hidden.surface.viewer_pid, None);
         assert_eq!(hidden.mode, "hidden");

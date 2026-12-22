@@ -43,4 +43,10 @@ pub trait BrowserRuntime: Send + Sync {
             "browser_control is unavailable in this agent context (no browser runtime attached)",
         ))
     }
+
+    /// True when this session has already received `browser_control` `{"action":"help"}`
+    /// in an earlier turn of the same conversation so follow-up turns do not re-lock.
+    fn help_acknowledged(&self) -> bool {
+        false
+    }
 }

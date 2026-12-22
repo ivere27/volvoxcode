@@ -502,11 +502,18 @@ message AccountRef {
   string account_id = 1;
 }
 
+enum BrowserDriverMode {
+  BROWSER_DRIVER_MODE_UNSPECIFIED = 0;
+  BROWSER_DRIVER_MODE_CDP = 1;
+  BROWSER_DRIVER_MODE_GUI = 2;
+}
+
 message AccountBrowser {
   uint32 port = 1;
   string user_data_dir = 2;
   optional string profile_directory = 3;
   bool managed = 4;
+  BrowserDriverMode driver = 5;
 }
 
 message Account {
@@ -683,10 +690,17 @@ message BrowserRegion {
   double height = 4;
 }
 
+enum BrowserPointUnit {
+  BROWSER_POINT_UNIT_UNSPECIFIED = 0;
+  BROWSER_POINT_UNIT_PIXELS = 1;
+  BROWSER_POINT_UNIT_NORM_1000 = 2;
+}
+
 message BrowserPoint {
   string screenshot_id = 1;
   double x = 2;
   double y = 3;
+  BrowserPointUnit unit = 4;
 }
 
 message BrowserCapture {
@@ -696,6 +710,8 @@ message BrowserCapture {
 message BrowserTextInput {
   BrowserTarget target = 1;
   string text = 2;
+  BrowserPoint point = 3;
+  bool submit = 4;
 }
 
 message BrowserKey {
@@ -758,7 +774,12 @@ message BrowserControlRequest {
     BrowserScroll scroll = 24;
     BrowserWheel wheel = 25;
     BrowserWait wait = 26;
+    Empty view = 27;
+    Empty hide = 28;
+    Empty handoff = 30;
+    Empty hand_back = 31;
   }
+  BrowserDriverMode driver = 29;
 }
 
 message BrowserSelectOption {

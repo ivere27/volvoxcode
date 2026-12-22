@@ -25,7 +25,10 @@ use x11rb::rust_connection::{DefaultStream, RustConnection};
 use x11rb::wrapper::ConnectionExt as WrapperExt;
 use x11rb::COPY_DEPTH_FROM_PARENT;
 
-use crate::browser_surface::{CapturedFrame, MouseButton, SurfaceCapture, SurfaceInput};
+use crate::browser_surface::{
+    BrowserDriverMode, BrowserSurfaceBackend, CapturedFrame, MouseButton, SurfaceCapture,
+    SurfaceInput, SurfaceKind, SurfaceRegion, SurfaceWindow,
+};
 
 #[derive(Debug, Clone)]
 pub struct XvfbInstance {
@@ -541,6 +544,7 @@ pub fn read_selection_property(
 /// injection) so both the interactive Browser Hub viewer (`browser_bridge`) and future
 /// headless pixel-based automation share a single clean driver.
 pub struct XvfbDriver {
+    pub display_name: String,
     pub conn: RustConnection,
     pub root: Window,
     pub depth: u8,
@@ -646,6 +650,7 @@ impl XvfbDriver {
         let _ = conn.flush();
 
         Ok(Self {
+            display_name: display.to_owned(),
             conn,
             root,
             depth,
@@ -656,6 +661,47 @@ impl XvfbDriver {
             clip_atoms,
             shm_seg,
         })
+    }
+
+    /// Resolves an X11 keysym (e.g. `XK_Return = 0xFF0D`) to `(keycode, needs_shift)` on this Xvfb keymap.
+    pub fn find_keycode_for_keysym(&self, target_sym: u32) -> Option<(u8, bool)> {
+        let setup = self.conn.setup();
+        let min_kc = setup.min_keycode;
+        let max_kc = setup.max_keycode;
+        let count = max_kc.saturating_sub(min_kc).saturating_add(1);
+        let reply = self
+            .conn
+            .get_keyboard_mapping(min_kc, count)
+            .ok()?
+            .reply()
+            .ok()?;
+        let per = usize::from(reply.keysyms_per_keycode);
+        if per == 0 {
+            return None;
+        }
+        let mut shifted_match = None;
+        for i in 0..usize::from(count) {
+            let base = i * per;
+            let row = reply.keysyms.get(base..base + per)?;
+            let kc = min_kc.saturating_add(i as u8);
+            if row.first() == Some(&target_sym) {
+                return Some((kc, false));
+            }
+            if shifted_match.is_none() && row.get(1) == Some(&target_sym) {
+                shifted_match = Some((kc, true));
+            }
+        }
+        if shifted_match.is_some() {
+            return shifted_match;
+        }
+        for i in 0..usize::from(count) {
+            let base = i * per;
+            let row = reply.keysyms.get(base..base + per)?;
+            if row.contains(&target_sym) {
+                return Some((min_kc.saturating_add(i as u8), false));
+            }
+        }
+        None
     }
 
     /// Captures a rectangle directly into the attached `MIT-SHM` segment (zero-copy viewer path).
@@ -706,9 +752,12 @@ impl XvfbDriver {
         &self,
         detail: u8,
         pressed: bool,
-        _x: i16,
-        _y: i16,
+        x: i16,
+        y: i16,
     ) -> Result<(), String> {
+        if pressed {
+            self.raw_motion(x, y)?;
+        }
         let kind = if pressed {
             xproto::BUTTON_PRESS_EVENT
         } else {
@@ -819,7 +868,13 @@ impl XvfbDriver {
         let _ = self
             .conn
             .set_input_focus(InputFocus::POINTER_ROOT, win, x11rb::CURRENT_TIME);
-        self.flush()
+        self.flush()?;
+        let _ = self
+            .conn
+            .get_input_focus()
+            .ok()
+            .and_then(|c| c.reply().ok());
+        Ok(())
     }
 
     pub fn detach_shm(&mut self) {
@@ -892,6 +947,321 @@ impl SurfaceInput for XvfbDriver {
             .xtest_fake_input(kind, keycode, 0, self.root, 0, 0, 0)
             .map_err(|e| format!("xtest key: {e}"))?;
         self.flush()
+    }
+
+    fn wheel(&self, x: i16, y: i16, delta_x: f64, delta_y: f64) -> Result<(), String> {
+        self.move_mouse(x, y)?;
+        let tap_steps = |detail: u8, delta: f64| -> Result<(), String> {
+            let steps = (delta.abs() / 100.0).ceil().clamp(1.0, 20.0) as usize;
+            for _ in 0..steps {
+                self.raw_button_event(detail, true, x, y)?;
+                self.raw_button_event(detail, false, x, y)?;
+            }
+            Ok(())
+        };
+        if delta_y > 0.0 {
+            tap_steps(5, delta_y)?; // Button 5: scroll down
+        } else if delta_y < 0.0 {
+            tap_steps(4, delta_y)?; // Button 4: scroll up
+        }
+        if delta_x > 0.0 {
+            tap_steps(7, delta_x)?; // Button 7: scroll right
+        } else if delta_x < 0.0 {
+            tap_steps(6, delta_x)?; // Button 6: scroll left
+        }
+        self.flush()
+    }
+
+    fn press_key(&self, key: &str, modifiers: &[String]) -> Result<(), String> {
+        let keysym = x11_keysym(key).ok_or_else(|| format!("unsupported X11 key '{key}'"))?;
+        let (keycode, needs_shift) = self
+            .find_keycode_for_keysym(keysym)
+            .ok_or_else(|| format!("no X11 keycode mapped for key '{key}'"))?;
+        let mut mod_codes = Vec::new();
+        let mut has_shift = false;
+        for m in modifiers {
+            let mod_sym = match m.as_str() {
+                "Shift" => {
+                    has_shift = true;
+                    0xFFE1u32 // XK_Shift_L
+                }
+                "Control" => 0xFFE3u32, // XK_Control_L
+                "Alt" => 0xFFE9u32,     // XK_Alt_L
+                "Meta" => 0xFFEBu32,    // XK_Super_L
+                _ => continue,
+            };
+            if let Some((code, _)) = self.find_keycode_for_keysym(mod_sym) {
+                if !mod_codes.contains(&code) {
+                    mod_codes.push(code);
+                }
+            }
+        }
+        if needs_shift && !has_shift {
+            if let Some((shift_code, _)) = self.find_keycode_for_keysym(0xFFE1u32) {
+                if !mod_codes.contains(&shift_code) {
+                    mod_codes.push(shift_code);
+                }
+            }
+        }
+        for &code in &mod_codes {
+            self.raw_key_event(code, true)?;
+        }
+        if !mod_codes.is_empty() {
+            self.flush()?;
+            sleep(Duration::from_millis(8));
+        }
+        self.raw_key_event(keycode, true)?;
+        self.flush()?;
+        sleep(Duration::from_millis(10));
+        self.raw_key_event(keycode, false)?;
+        self.flush()?;
+        if !mod_codes.is_empty() {
+            sleep(Duration::from_millis(8));
+            for &code in mod_codes.iter().rev() {
+                self.raw_key_event(code, false)?;
+            }
+            self.flush()?;
+        }
+        let _ = self
+            .conn
+            .get_input_focus()
+            .ok()
+            .and_then(|c| c.reply().ok());
+        Ok(())
+    }
+
+    fn type_text(&self, text: &str) -> Result<(), String> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        // Serve the UTF-8 payload briefly via an X11 CLIPBOARD owner window and send Ctrl+V.
+        // This handles arbitrary Unicode (including Korean Hangul) inside Xvfb without IME state.
+        let display = self.display_name.clone();
+        let payload = text.as_bytes().to_vec();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let paste_started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let paste_started_thread = std::sync::Arc::clone(&paste_started);
+        let served_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let served_thread = std::sync::Arc::clone(&served_flag);
+        let owner_thread = std::thread::Builder::new()
+            .name("xvfb-clip-paste".into())
+            .spawn(move || {
+                let Ok((conn, screen_num)) = connect_xvfb_x11(&display) else {
+                    let _ = ready_tx.send(Err("connect Xvfb for clipboard paste".into()));
+                    return;
+                };
+                let root = conn.setup().roots[screen_num].root;
+                let Ok(win) = conn.generate_id() else {
+                    let _ = ready_tx.send(Err("generate clipboard window id".into()));
+                    return;
+                };
+                let Ok(atoms) = intern_clipboard_atoms(&conn) else {
+                    let _ = ready_tx.send(Err("intern clipboard atoms".into()));
+                    return;
+                };
+                if conn
+                    .create_window(
+                        COPY_DEPTH_FROM_PARENT,
+                        win,
+                        root,
+                        0,
+                        0,
+                        1,
+                        1,
+                        0,
+                        WindowClass::INPUT_ONLY,
+                        0,
+                        &CreateWindowAux::new(),
+                    )
+                    .is_err()
+                    || conn
+                        .set_selection_owner(win, atoms.clipboard, x11rb::CURRENT_TIME)
+                        .is_err()
+                    || conn.flush().is_err()
+                    || conn
+                        .get_selection_owner(atoms.clipboard)
+                        .ok()
+                        .and_then(|c| c.reply().ok())
+                        .is_none_or(|r| r.owner != win)
+                {
+                    let _ = ready_tx.send(Err("claim Xvfb CLIPBOARD selection".into()));
+                    return;
+                }
+                let _ = ready_tx.send(Ok(()));
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let mut served_after_paste = false;
+                let mut served_after_paste_at: Option<Instant> = None;
+                let mut paste_done_at: Option<Instant> = None;
+                let mut lost_selection = false;
+                while Instant::now() < deadline {
+                    while let Ok(Some(ev)) = conn.poll_for_event() {
+                        match ev {
+                            x11rb::protocol::Event::SelectionRequest(req) => {
+                                serve_selection_request(&conn, &req, &atoms, &payload);
+                                if (req.target == atoms.utf8_string || req.target == atoms.string)
+                                    && paste_started_thread
+                                        .load(std::sync::atomic::Ordering::SeqCst)
+                                {
+                                    served_after_paste = true;
+                                    served_after_paste_at.get_or_insert_with(Instant::now);
+                                    served_thread.store(true, std::sync::atomic::Ordering::SeqCst);
+                                }
+                            }
+                            x11rb::protocol::Event::SelectionClear(_) => {
+                                lost_selection = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if lost_selection {
+                        break;
+                    }
+                    if paste_done_at.is_none() && done_rx.try_recv().is_ok() {
+                        paste_done_at = Some(Instant::now());
+                    }
+                    if let Some(done_at) = paste_done_at {
+                        // Keep serving briefly after the first post-Ctrl+V request so that if
+                        // Browser Hub's XFixes listener requests CLIPBOARD first, Chrome's own
+                        // SelectionRequest still gets answered cleanly.
+                        if served_after_paste
+                            && served_after_paste_at
+                                .is_some_and(|t| t.elapsed() >= Duration::from_millis(120))
+                        {
+                            break;
+                        }
+                        if !served_after_paste && done_at.elapsed() >= Duration::from_millis(1000) {
+                            break;
+                        }
+                    }
+                    sleep(Duration::from_millis(10));
+                }
+            })
+            .map_err(|e| format!("spawn clipboard helper: {e}"))?;
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "clipboard helper timed out".to_string())??;
+        paste_started.store(true, std::sync::atomic::Ordering::SeqCst);
+        let paste_res = self.press_key("v", &["Control".to_string()]);
+        let _ = done_tx.send(());
+        let _ = owner_thread.join();
+        paste_res?;
+        if !served_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("browser did not request clipboard payload during X11 text input (click/focus an editable input field first)".into());
+        }
+        Ok(())
+    }
+}
+
+fn x11_keysym(key: &str) -> Option<u32> {
+    match key {
+        "Enter" => Some(0xFF0D),
+        "Tab" => Some(0xFF09),
+        "Escape" => Some(0xFF1B),
+        "Backspace" => Some(0xFF08),
+        "Delete" => Some(0xFFFF),
+        "Home" => Some(0xFF50),
+        "End" => Some(0xFF57),
+        "PageUp" => Some(0xFF55),
+        "PageDown" => Some(0xFF56),
+        "ArrowLeft" => Some(0xFF51),
+        "ArrowUp" => Some(0xFF52),
+        "ArrowRight" => Some(0xFF53),
+        "ArrowDown" => Some(0xFF54),
+        "Space" | " " => Some(0x0020),
+        s if s.chars().count() == 1 => {
+            let ch = s.chars().next()?;
+            if ch.is_ascii() {
+                Some(u32::from(ch))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Shared Linux `BrowserSurfaceBackend` backed by an isolated `Xvfb` display.
+pub struct XvfbSurfaceBackend {
+    driver: std::sync::Mutex<XvfbDriver>,
+    mode: BrowserDriverMode,
+}
+
+impl XvfbSurfaceBackend {
+    pub fn new(driver: XvfbDriver, mode: BrowserDriverMode) -> Self {
+        Self {
+            driver: std::sync::Mutex::new(driver),
+            mode,
+        }
+    }
+}
+
+impl BrowserSurfaceBackend for XvfbSurfaceBackend {
+    fn kind(&self) -> SurfaceKind {
+        SurfaceKind::LinuxXvfbBridge
+    }
+
+    fn driver_mode(&self) -> BrowserDriverMode {
+        self.mode
+    }
+
+    fn windows(&self) -> Result<Vec<SurfaceWindow>, String> {
+        let driver = self.driver.lock().map_err(|_| "XvfbDriver lock poisoned")?;
+        let (tabs, _) = driver.list_open_windows();
+        Ok(tabs
+            .into_iter()
+            .map(|t| SurfaceWindow {
+                id: t.window.to_string(),
+                title: t.label,
+                x: 0,
+                y: 0,
+                width: u32::from(driver.width),
+                height: u32::from(driver.height),
+            })
+            .collect())
+    }
+
+    fn focus_window(&self, window_id: &str) -> Result<(), String> {
+        let win: Window = window_id
+            .parse()
+            .map_err(|_| format!("invalid X11 window id '{window_id}'"))?;
+        let driver = self.driver.lock().map_err(|_| "XvfbDriver lock poisoned")?;
+        driver.raise_window(win)
+    }
+
+    fn viewport_size(&self) -> Result<(u32, u32), String> {
+        let driver = self.driver.lock().map_err(|_| "XvfbDriver lock poisoned")?;
+        Ok((u32::from(driver.width), u32::from(driver.height)))
+    }
+
+    fn capture(&self, region: Option<SurfaceRegion>) -> Result<CapturedFrame, String> {
+        let driver = self.driver.lock().map_err(|_| "XvfbDriver lock poisoned")?;
+        match region {
+            None => driver.capture_rect(0, 0, driver.width, driver.height),
+            Some(reg) => {
+                if reg.width == 0
+                    || reg.height == 0
+                    || reg.x.saturating_add(reg.width) > u32::from(driver.width)
+                    || reg.y.saturating_add(reg.height) > u32::from(driver.height)
+                {
+                    return Err("capture region must lie inside the current viewport".into());
+                }
+                driver.capture_rect(
+                    reg.x as i16,
+                    reg.y as i16,
+                    reg.width as u16,
+                    reg.height as u16,
+                )
+            }
+        }
+    }
+
+    fn with_input(
+        &self,
+        f: &mut dyn FnMut(&dyn SurfaceInput) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let driver = self.driver.lock().map_err(|_| "XvfbDriver lock poisoned")?;
+        f(&*driver)
     }
 }
 

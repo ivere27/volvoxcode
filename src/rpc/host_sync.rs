@@ -547,6 +547,7 @@ mod login_cache_tests {
             user_data_dir: directory.path().join("profiles/fixture"),
             profile_directory: None,
             managed: true,
+            driver: BrowserDriverMode::Cdp,
         };
         let account = Account {
             id: "fixture".into(),

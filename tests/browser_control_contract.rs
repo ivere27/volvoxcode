@@ -592,3 +592,141 @@ fn browser_sessions_forms_refs_history_popups_and_cleanup() {
         "controlled pages must close: {targets:?}"
     );
 }
+
+#[test]
+#[ignore = "requires local Chrome (and Xvfb on Linux); exercises CDP-free driver=\"gui\" end-to-end"]
+fn gui_driver_open_fill_submit_navigate_scroll_and_feedback() {
+    use std::sync::Mutex;
+
+    let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = stop.clone();
+    let reqs_srv = requests.clone();
+    let server = thread::spawn(move || {
+        let gui_html = r#"<!doctype html><html><head><meta charset="utf-8"><title>GUI Fixture</title>
+<style>body{margin:0;background:#1e293b;color:#fff;font-family:sans-serif;min-height:2400px}
+.box{position:fixed;left:20%;top:35%;width:60%;height:22%;background:#0f172a;display:flex;align-items:center;justify-content:center;border:4px solid #38bdf8}
+input{width:85%;height:70%;font-size:32px;padding:8px}</style></head>
+<body><form class="box" action="/submitted" method="GET"><input name="q" value="initial"></form></body></html>"#;
+        let submitted_html = r#"<!doctype html><html><head><meta charset="utf-8"><title>Submitted</title></head>
+<body style="margin:0;background:#16a34a;color:#fff;font-size:64px;padding:120px;min-height:2400px">SUBMITTED OK</body></html>"#;
+        let second_html = r#"<!doctype html><html><head><meta charset="utf-8"><title>Second</title></head>
+<body style="margin:0;background:#9333ea;color:#fff;font-size:64px;padding:120px;min-height:2400px">SECOND PAGE</body></html>"#;
+        while !stop_srv.load(Ordering::Relaxed) {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                reqs_srv.lock().unwrap().push(path.clone());
+                let body = if path.starts_with("/submitted") {
+                    submitted_html
+                } else if path.starts_with("/second") {
+                    second_html
+                } else {
+                    gui_html
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    std::env::set_var("VOLVOXCODE_HOME", temp.path());
+    std::env::set_var("VOLVOXCODE_ALLOW_PRIVATE_FETCH", "1");
+
+    let browser_profile = AccountBrowser::external(0, temp.path().join("profile"), None);
+    let account = Account {
+        id: "gui-fixture".into(),
+        provider: "gemini-web".into(),
+        state: "ready".into(),
+        identity: None,
+        label: None,
+        browser: Some(browser_profile.clone()),
+        api_key_env: None,
+        user_field: None,
+        header_names: Vec::new(),
+        credentials_configured: false,
+    };
+    let registry = BrowserControlRegistry::default();
+    let call = |args: Value| {
+        let req = browser_control::request(&args, &account.id, "gui-e2e").unwrap();
+        registry.execute(&browser_profile, &account, &req, CancelToken::new())
+    };
+
+    let base_url = format!("http://127.0.0.1:{port}");
+    // 1. Open in CDP-free GUI mode (waits for initial paint automatically).
+    let opened =
+        call(json!({"action":"open","driver":"gui","url":format!("{base_url}/gui")})).unwrap();
+    let shot1 = opened.page.as_ref().unwrap().screenshot.as_ref().unwrap();
+    assert!(shot1.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let formatted = browser_control::format_response(&opened);
+    assert!(formatted.contains("gui default = norm1000"), "{formatted}");
+
+    // 2. Atomic fill(point, text, submit:true) omitting `unit` (defaults to norm1000 in GUI mode)
+    //    with Korean Unicode text ("부산광역시").
+    let filled = call(json!({
+        "action": "fill",
+        "point": {"screenshot_id": shot1.id, "x": 500, "y": 500},
+        "text": "부산광역시",
+        "submit": true
+    }))
+    .unwrap();
+    assert!(
+        filled.message.contains("red ring marks click"),
+        "{}",
+        filled.message
+    );
+    assert!(
+        filled.message.contains("screen change:"),
+        "{}",
+        filled.message
+    );
+    let saw_submit = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|p| p.contains("/submitted?q=%EB%B6%80%EC%82%B0%EA%B4%91%EC%97%AD%EC%8B%9C"));
+    assert!(
+        saw_submit,
+        "expected Chrome GUI fill+submit to navigate with Korean UTF-8 query, saw: {:?}",
+        *requests.lock().unwrap()
+    );
+
+    // 3. Navigate via address bar (tests OS shortcut + clipboard/Unicode input on existing session).
+    let nav = call(json!({"action":"navigate","url":format!("{base_url}/second")})).unwrap();
+    assert!(nav.page.as_ref().unwrap().screenshot.is_some());
+    assert!(
+        requests.lock().unwrap().iter().any(|p| p == "/second"),
+        "expected navigate to hit /second, saw: {:?}",
+        *requests.lock().unwrap()
+    );
+
+    // 4. Back, reload, and viewport-center scroll all work in GUI mode.
+    call(json!({"action":"back"})).unwrap();
+    call(json!({"action":"reload"})).unwrap();
+    let scrolled = call(json!({"action":"scroll","y":400})).unwrap();
+    assert!(scrolled.page.as_ref().unwrap().screenshot.is_some());
+
+    // 5. Clean reset.
+    call(json!({"action":"reset"})).unwrap();
+    registry.close_all();
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+}

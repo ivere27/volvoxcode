@@ -772,18 +772,10 @@ impl ManifestWebProvider {
             &json!({"model": model, "at": now_ms()}),
         )?;
         emit("model_info", json!({"model": model}))?;
-        let mut files = Vec::new();
         let upload_root = store.root().join("uploads").join(id("turn"));
         let _cleanup = TempDirGuard::new(upload_root.clone())?;
-        for (idx, artifact_id) in request.artifacts.iter().enumerate() {
-            let target = store.export_artifact_under(
-                &account.id,
-                artifact_id,
-                &upload_root,
-                &format!("{idx}-"),
-            )?;
-            files.push(target);
-        }
+        let files =
+            crate::provider::export_turn_artifacts(store, &account.id, request, &upload_root)?;
         if !files.is_empty() {
             if !self.manifest.capabilities.file_uploads {
                 return Err(ServiceError::new(
@@ -1330,6 +1322,16 @@ impl WebProvider for ManifestWebProvider {
         cancel
             .check()
             .map_err(|e| ServiceError::backend(e, false))?;
+        if browser_cfg.driver == BrowserDriverMode::Gui {
+            return Err(ServiceError::new(
+                ErrorCode::UnsupportedCapability,
+                "provider",
+                format!(
+                    "{} web-chat adapter currently requires driver=\"cdp\" (GUI-only web-chat adapter not implemented yet)",
+                    self.manifest.id
+                ),
+            ));
+        }
         let port = browser_cfg.effective_port();
         let Some(meta) = browser::inspect_running_cdp(port) else {
             return Ok((false, None));

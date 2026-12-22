@@ -323,6 +323,7 @@ async fn live_profile_web_provider_full_cycle_e2e() {
                     user_data_dir,
                     profile_directory: None,
                     managed: true,
+                    driver: volvoxcode::domain::BrowserDriverMode::Cdp,
                 },
                 BrowserGuard {
                     port,

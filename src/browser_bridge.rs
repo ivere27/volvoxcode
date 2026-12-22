@@ -30,13 +30,12 @@ use x11rb::wrapper::ConnectionExt as WrapperExt;
 use x11rb::COPY_DEPTH_FROM_PARENT;
 
 use crate::browser_surface::{
-    clear_hub_viewer_pid_if_matches_in, format_hub_title as format_shared_hub_title,
+    clear_hub_viewer_pid_if_matches_in, format_hub_account_tab,
+    format_hub_title_for_entry as format_shared_hub_title, hub_account_tab_colors,
     hub_header_hit_test as header_hit_test, hub_tab_width as tab_width, list_hub_entries_in,
-    take_hub_focus_request_in, write_hub_viewer_pid_in, BrowserHubEntry,
+    take_hub_focus_request_in, write_hub_viewer_pid_in, BrowserDriverMode, BrowserHubEntry,
     HubHeaderClick as HeaderClick, SurfaceCapture, HUB_ACCOUNT_BAR_HEIGHT as ACCOUNT_BAR_HEIGHT,
-    HUB_COLOR_ACCOUNT_ACCENT as COLOR_ACCOUNT_ACCENT,
-    HUB_COLOR_ACCOUNT_ACTIVE as COLOR_ACCOUNT_ACTIVE, HUB_COLOR_ACCOUNT_BG as COLOR_ACCOUNT_BG,
-    HUB_COLOR_ACCOUNT_INACTIVE as COLOR_ACCOUNT_INACTIVE, HUB_COLOR_BORDER as COLOR_BORDER,
+    HUB_COLOR_ACCOUNT_BG as COLOR_ACCOUNT_BG, HUB_COLOR_BORDER as COLOR_BORDER,
     HUB_COLOR_TEXT_ACTIVE as COLOR_TEXT_ACTIVE, HUB_COLOR_TEXT_INACTIVE as COLOR_TEXT_INACTIVE,
     HUB_COLOR_WORKER_ACCENT as COLOR_WORKER_ACCENT, HUB_COLOR_WORKER_ACTIVE as COLOR_WORKER_ACTIVE,
     HUB_COLOR_WORKER_BG as COLOR_WORKER_BG, HUB_COLOR_WORKER_INACTIVE as COLOR_WORKER_INACTIVE,
@@ -62,7 +61,7 @@ pub struct ViewerConfig {
 }
 
 fn format_hub_title(entry: &BrowserHubEntry, worker_idx: usize, worker_total: usize) -> String {
-    format_shared_hub_title(&entry.label, worker_idx, worker_total)
+    format_shared_hub_title(entry, worker_idx, worker_total)
 }
 
 /// Spawns the singleton `vxc __browser-viewer` Hub focused on `entry`.
@@ -72,10 +71,15 @@ pub fn spawn_viewer(entry: &BrowserHubEntry) -> Result<u32, String> {
     cmd.arg(VIEWER_SUBCOMMAND)
         .args(["--xvfb-display", &entry.xvfb_display])
         .args(["--port", &entry.port.to_string()])
+        .args(["--pid", &entry.pid.to_string()])
         .args(["--label", &entry.label])
+        .args(["--driver", entry.driver.as_str()])
         .args(["--width", &entry.width.to_string()])
-        .args(["--height", &entry.height.to_string()])
-        .stdin(Stdio::null())
+        .args(["--height", &entry.height.to_string()]);
+    if let Some(ref key) = entry.lease_key {
+        cmd.args(["--lease-key", key]);
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     cmd.process_group(0);
@@ -91,9 +95,12 @@ pub fn spawn_viewer(entry: &BrowserHubEntry) -> Result<u32, String> {
 pub fn run_viewer_cli(args: &[String]) -> Result<(), String> {
     let mut xvfb_display = String::new();
     let mut port: u16 = 0;
+    let mut pid: u32 = 0;
     let mut label = String::new();
     let mut width: u32 = 1280;
     let mut height: u32 = 900;
+    let mut driver = BrowserDriverMode::Cdp;
+    let mut lease_key: Option<String> = None;
     let mut discover_hub = true;
 
     let mut i = 0;
@@ -111,10 +118,31 @@ pub fn run_viewer_cli(args: &[String]) -> Result<(), String> {
                     port = v.parse().map_err(|_| format!("invalid --port '{v}'"))?;
                 }
             }
+            "--pid" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    pid = v.parse().map_err(|_| format!("invalid --pid '{v}'"))?;
+                }
+            }
             "--label" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
                     label = v.clone();
+                }
+            }
+            "--driver" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    driver = BrowserDriverMode::parse(v)
+                        .ok_or_else(|| format!("invalid --driver '{v}'"))?;
+                }
+            }
+            "--lease-key" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    if !v.trim().is_empty() {
+                        lease_key = Some(v.clone());
+                    }
                 }
             }
             "--width" => {
@@ -153,11 +181,13 @@ pub fn run_viewer_cli(args: &[String]) -> Result<(), String> {
     let cfg = ViewerConfig {
         seed_entry: BrowserHubEntry {
             port,
-            pid: 0,
+            pid,
             label,
             xvfb_display,
             width: width.max(320),
             height: height.max(240),
+            driver,
+            lease_key,
         },
         discover_hub,
     };
@@ -275,11 +305,8 @@ fn draw_header(
     for (idx, entry) in entries.iter().enumerate() {
         let x = (idx as u16 * acc_w) as i16;
         let active = idx == active_account;
-        let fill = if active {
-            COLOR_ACCOUNT_ACTIVE
-        } else {
-            COLOR_ACCOUNT_INACTIVE
-        };
+        let is_gui = entry.driver == BrowserDriverMode::Gui;
+        let (fill, accent) = hub_account_tab_colors(entry.driver, active);
         let _ = conn.change_gc(gc, &ChangeGCAux::new().foreground(fill));
         let _ = conn.poly_fill_rectangle(
             win,
@@ -302,8 +329,8 @@ fn draw_header(
                 height: ACCOUNT_BAR_HEIGHT,
             }],
         );
-        if active {
-            let _ = conn.change_gc(gc, &ChangeGCAux::new().foreground(COLOR_ACCOUNT_ACCENT));
+        if active || is_gui {
+            let _ = conn.change_gc(gc, &ChangeGCAux::new().foreground(accent));
             let _ = conn.poly_fill_rectangle(
                 win,
                 gc,
@@ -311,17 +338,21 @@ fn draw_header(
                     x,
                     y: 0,
                     width: acc_w.saturating_sub(1),
-                    height: 3,
+                    height: if active { 3 } else { 2 },
                 }],
             );
         }
         if has_font {
-            let fg = if active {
+            let fg = if active || is_gui {
                 COLOR_TEXT_ACTIVE
             } else {
                 COLOR_TEXT_INACTIVE
             };
-            let label = format!("{}: {}", idx + 1, ascii_tab_text(&entry.label, entry.port));
+            let label = format_hub_account_tab(
+                idx,
+                &ascii_tab_text(&entry.label, entry.port),
+                entry.driver,
+            );
             let _ = conn.change_gc(gc, &ChangeGCAux::new().foreground(fg).background(fill));
             let _ = conn.image_text8(
                 win,
@@ -334,26 +365,82 @@ fn draw_header(
     }
 
     let acc_end = (entries.len() as u16).saturating_mul(acc_w);
-    if has_font && view_width > acc_end.saturating_add(240) {
-        let hint = if entries.len() > 1 {
-            "Ctrl+1..9 accounts | X hides"
-        } else {
-            "Close window (X) hides browser"
-        };
-        let _ = conn.change_gc(
-            gc,
-            &ChangeGCAux::new()
-                .foreground(COLOR_TEXT_INACTIVE)
-                .background(COLOR_ACCOUNT_BG),
-        );
-        let hx = view_width.saturating_sub((hint.len() as u16) * 7 + 12) as i16;
-        let _ = conn.image_text8(
+    let home = crate::browser_host::volvoxcode_home();
+    let active_owner = entries
+        .get(active_account)
+        .and_then(|e| e.lease_key.as_deref())
+        .map(|k| crate::browser_surface::read_control_lease_in(&home, k).owner)
+        .unwrap_or(crate::browser_surface::ControlOwner::Agent);
+    let lease_rect = crate::browser_surface::hub_lease_chip_rect(view_width);
+    if let Some((lx, ly, lw, lh)) = lease_rect {
+        let (chip_bg, chip_accent, chip_fg) =
+            crate::browser_surface::hub_lease_badge_colors(active_owner);
+        let _ = conn.change_gc(gc, &ChangeGCAux::new().foreground(chip_bg));
+        let _ = conn.poly_fill_rectangle(
             win,
             gc,
-            hx,
-            (ACCOUNT_BAR_HEIGHT as i16 / 2) + 4,
-            hint.as_bytes(),
+            &[Rectangle {
+                x: lx as i16,
+                y: ly as i16,
+                width: lw,
+                height: lh,
+            }],
         );
+        let _ = conn.change_gc(gc, &ChangeGCAux::new().foreground(chip_accent));
+        let _ = conn.poly_fill_rectangle(
+            win,
+            gc,
+            &[Rectangle {
+                x: lx as i16,
+                y: ly as i16,
+                width: lw,
+                height: 2,
+            }],
+        );
+        if has_font {
+            let badge = crate::browser_surface::hub_lease_badge_text(active_owner);
+            let _ = conn.change_gc(
+                gc,
+                &ChangeGCAux::new().foreground(chip_fg).background(chip_bg),
+            );
+            let _ = conn.image_text8(
+                win,
+                gc,
+                (lx + 6) as i16,
+                (ly + lh / 2 + 4) as i16,
+                badge.as_bytes(),
+            );
+        }
+    }
+    if has_font {
+        let right_edge = lease_rect
+            .map(|(lx, _, _, _)| lx.saturating_sub(10))
+            .unwrap_or_else(|| view_width.saturating_sub(12));
+        let candidates: &[&str] = if entries.len() > 1 {
+            &["Ctrl+1..9 | X", "X hides"]
+        } else {
+            &["X hides"]
+        };
+        let chosen = candidates.iter().copied().find(|hint| {
+            let hint_w = (hint.len() as u16).saturating_mul(7);
+            right_edge > acc_end.saturating_add(hint_w).saturating_add(24)
+        });
+        if let Some(hint) = chosen {
+            let _ = conn.change_gc(
+                gc,
+                &ChangeGCAux::new()
+                    .foreground(COLOR_TEXT_INACTIVE)
+                    .background(COLOR_ACCOUNT_BG),
+            );
+            let hx = right_edge.saturating_sub((hint.len() as u16).saturating_mul(7)) as i16;
+            let _ = conn.image_text8(
+                win,
+                gc,
+                hx,
+                (ACCOUNT_BAR_HEIGHT as i16 / 2) + 4,
+                hint.as_bytes(),
+            );
+        }
     }
 
     let _ = conn.change_gc(gc, &ChangeGCAux::new().foreground(COLOR_BORDER));
@@ -493,12 +580,40 @@ fn build_entry_list(seed: &BrowserHubEntry, discover: bool) -> Vec<BrowserHubEnt
         return vec![seed.clone()];
     }
     let mut entries = list_hub_entries_in(&crate::browser_host::volvoxcode_home());
-    // Only re-insert `seed` when it is a standalone (port 0) display; for managed CDP ports,
-    // `list_hub_entries_in` is authoritative so exited accounts do not linger as ghost tabs.
-    if seed.port == 0 && !entries.iter().any(|e| e.xvfb_display == seed.xvfb_display) {
+    // Only re-insert `seed` when it is an unmanaged standalone display (port 0, pid 0);
+    // for managed CDP/GUI entries, `list_hub_entries_in` is authoritative so exited
+    // sessions do not linger as ghost tabs.
+    if seed.port == 0
+        && seed.pid == 0
+        && !entries.iter().any(|e| e.xvfb_display == seed.xvfb_display)
+    {
         entries.insert(0, seed.clone());
     }
     entries
+}
+
+fn find_host_keycode(conn: &x11rb::rust_connection::RustConnection, target_sym: u32) -> Option<u8> {
+    let setup = conn.setup();
+    let min_kc = setup.min_keycode;
+    let max_kc = setup.max_keycode;
+    let count = max_kc.saturating_sub(min_kc).saturating_add(1);
+    let reply = conn
+        .get_keyboard_mapping(min_kc, count)
+        .ok()?
+        .reply()
+        .ok()?;
+    let per = usize::from(reply.keysyms_per_keycode);
+    if per == 0 {
+        return None;
+    }
+    for i in 0..usize::from(count) {
+        let base = i * per;
+        let row = reply.keysyms.get(base..base + per)?;
+        if row.contains(&target_sym) {
+            return Some(min_kc.saturating_add(i as u8));
+        }
+    }
+    None
 }
 
 pub fn run_viewer(cfg: &ViewerConfig) -> Result<(), String> {
@@ -522,6 +637,7 @@ pub fn run_viewer(cfg: &ViewerConfig) -> Result<(), String> {
         .iter()
         .position(|e| {
             (cfg.seed_entry.port != 0 && e.port == cfg.seed_entry.port)
+                || (cfg.seed_entry.pid != 0 && e.pid == cfg.seed_entry.pid)
                 || e.xvfb_display == cfg.seed_entry.xvfb_display
         })
         .unwrap_or(0);
@@ -544,6 +660,9 @@ pub fn run_viewer(cfg: &ViewerConfig) -> Result<(), String> {
     let host_screen = &host_conn.setup().roots[host_screen_num];
     let host_root = host_screen.root;
     let host_depth = host_screen.root_depth;
+    let hand_back_keycode = find_host_keycode(&host_conn, u32::from(b'h'))
+        .or_else(|| find_host_keycode(&host_conn, u32::from(b'H')))
+        .unwrap_or(43);
 
     let host_win = host_conn
         .generate_id()
@@ -692,6 +811,7 @@ pub fn run_viewer(cfg: &ViewerConfig) -> Result<(), String> {
     let mut last_hub_poll = Instant::now();
     let mut last_entry_refresh = Instant::now();
     let mut last_window_refresh = Instant::now();
+    let mut last_lease_owner: Option<crate::browser_surface::ControlOwner> = None;
     let home = crate::browser_host::volvoxcode_home();
 
     'event_loop: while !STOP_REQUESTED.load(Ordering::SeqCst) {
@@ -744,10 +864,46 @@ pub fn run_viewer(cfg: &ViewerConfig) -> Result<(), String> {
                                         HeaderClick::Worker(idx) => {
                                             switch_worker_to = Some(idx);
                                         }
+                                        HeaderClick::LeaseToggle => {
+                                            if let Some(ref key) = entries[active_account].lease_key
+                                            {
+                                                let cur =
+                                                    crate::browser_surface::read_control_lease_in(
+                                                        &home, key,
+                                                    )
+                                                    .owner;
+                                                let next = match cur {
+                                                    crate::browser_surface::ControlOwner::Human => {
+                                                        crate::browser_surface::ControlOwner::Agent
+                                                    }
+                                                    crate::browser_surface::ControlOwner::Agent => {
+                                                        crate::browser_surface::ControlOwner::Human
+                                                    }
+                                                };
+                                                let reason = (next
+                                                    == crate::browser_surface::ControlOwner::Human)
+                                                    .then_some(
+                                                        "user claimed control in Browser Hub",
+                                                    );
+                                                crate::browser_surface::write_control_lease_in(
+                                                    &home, key, next, reason,
+                                                );
+                                                header_dirty = true;
+                                            }
+                                        }
                                         _ => {}
                                     }
                                 }
                                 continue;
+                            }
+                            if let Some(ref key) = entries[active_account].lease_key {
+                                crate::browser_surface::write_control_lease_in(
+                                    &home,
+                                    key,
+                                    crate::browser_surface::ControlOwner::Human,
+                                    Some("user interacting in Browser Hub"),
+                                );
+                                header_dirty = true;
                             }
                             let x = e.event_x.clamp(0, view_w.saturating_sub(1) as i16);
                             let y = (e.event_y - HEADER_HEIGHT as i16)
@@ -782,6 +938,21 @@ pub fn run_viewer(cfg: &ViewerConfig) -> Result<(), String> {
                             let state = u16::from(e.state);
                             let alt_down = (state & u16::from(xproto::KeyButMask::MOD1)) != 0;
                             let ctrl_down = (state & u16::from(xproto::KeyButMask::CONTROL)) != 0;
+                            let shift_down = (state & u16::from(xproto::KeyButMask::SHIFT)) != 0;
+                            // Ctrl+Shift+H explicitly hands control back to the AI agent.
+                            if ctrl_down && shift_down && !alt_down && e.detail == hand_back_keycode
+                            {
+                                if let Some(ref key) = entries[active_account].lease_key {
+                                    crate::browser_surface::write_control_lease_in(
+                                        &home,
+                                        key,
+                                        crate::browser_surface::ControlOwner::Agent,
+                                        None,
+                                    );
+                                    header_dirty = true;
+                                }
+                                continue;
+                            }
                             if ctrl_down
                                 && !alt_down
                                 && entries.len() > 1
@@ -861,36 +1032,46 @@ pub fn run_viewer(cfg: &ViewerConfig) -> Result<(), String> {
             let _ = source.conn.flush();
         }
 
-        // 2. Poll external `/account view` focus requests, account list, and open windows.
-        if cfg.discover_hub && last_hub_poll.elapsed() >= Duration::from_millis(250) {
+        // 2. Poll external `/account view` focus requests, account list, lease changes, and open windows.
+        if last_hub_poll.elapsed() >= Duration::from_millis(250) {
             last_hub_poll = Instant::now();
-            if let Some(focus_port) = take_hub_focus_request_in(&home) {
-                entries = build_entry_list(&cfg.seed_entry, true);
-                if let Some(idx) = entries.iter().position(|e| e.port == focus_port) {
-                    if idx != active_account {
-                        switch_account_to = Some(idx);
-                    }
-                }
-                let _ = host_conn.configure_window(
-                    host_win,
-                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-                );
-                if let Some(active_atom) = net_active_window {
-                    let ev = ClientMessageEvent::new(
-                        32,
-                        host_win,
-                        active_atom,
-                        [1u32, x11rb::CURRENT_TIME, 0, 0, 0],
-                    );
-                    let _ = host_conn.send_event(
-                        false,
-                        host_root,
-                        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-                        ev,
-                    );
-                }
-                let _ = host_conn.flush();
+            let cur_owner = entries
+                .get(active_account)
+                .and_then(|e| e.lease_key.as_deref())
+                .map(|k| crate::browser_surface::read_control_lease_in(&home, k).owner);
+            if cur_owner != last_lease_owner {
+                last_lease_owner = cur_owner;
                 header_dirty = true;
+            }
+            if cfg.discover_hub {
+                if let Some(focus_target) = take_hub_focus_request_in(&home) {
+                    entries = build_entry_list(&cfg.seed_entry, true);
+                    if let Some(idx) = entries.iter().position(|e| focus_target.matches(e)) {
+                        if idx != active_account {
+                            switch_account_to = Some(idx);
+                        }
+                    }
+                    let _ = host_conn.configure_window(
+                        host_win,
+                        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                    );
+                    if let Some(active_atom) = net_active_window {
+                        let ev = ClientMessageEvent::new(
+                            32,
+                            host_win,
+                            active_atom,
+                            [1u32, x11rb::CURRENT_TIME, 0, 0, 0],
+                        );
+                        let _ = host_conn.send_event(
+                            false,
+                            host_root,
+                            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                            ev,
+                        );
+                    }
+                    let _ = host_conn.flush();
+                    header_dirty = true;
+                }
             }
         }
         if cfg.discover_hub && last_entry_refresh.elapsed() >= Duration::from_millis(1500) {
