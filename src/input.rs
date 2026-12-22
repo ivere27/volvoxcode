@@ -1530,7 +1530,8 @@ fn resolve_mention_target(
             Err(err) => {
                 // Only warn on bare `@...` when the base file exists, so prose like `@time:10` stays silent.
                 let base = path.rsplit_once(':').map(|(b, _)| b).unwrap_or("");
-                let base_exists = !base.is_empty() && local_candidate_path(workspace, base).is_file();
+                let base_exists =
+                    !base.is_empty() && local_candidate_path(workspace, base).is_file();
                 return MentionResolution::Error {
                     err,
                     warn_if_bare: base_exists,
@@ -4010,10 +4011,7 @@ fn other() -> i32 {
         assert!(err
             .to_string()
             .contains(&format!("at most {MAX_FILES} attachments")));
-        assert_eq!(
-            recorded_one_left.iter().filter(|a| a.is_temp()).count(),
-            1
-        );
+        assert_eq!(recorded_one_left.iter().filter(|a| a.is_temp()).count(), 1);
         let temp_path = recorded_one_left
             .iter()
             .find(|a| a.is_temp())
