@@ -241,7 +241,7 @@ pub(in crate::tui) enum Command {
     },
     Pace(crate::gemini::HumanPace),
     Start(
-        AgentRequest,
+        Box<AgentRequest>,
         Vec<crate::input::AttachmentSource>,
         crate::agent::sandbox::ExecutionPolicy,
         u64,
@@ -377,7 +377,7 @@ struct UploadOutcome {
 
 enum UploadOutcomeKind {
     Start {
-        request: AgentRequest,
+        request: Box<AgentRequest>,
         workspace_id: Option<String>,
         remote_slots: Vec<crate::input::AttachmentSource>,
         result: Result<crate::cli::UploadAttachmentsResult>,
@@ -1080,7 +1080,7 @@ pub(in crate::tui) async fn worker(
                             request.artifacts = uploaded.artifact_ids;
                             let started = client
                                 .start_agent_in_workspace_async(
-                                    request,
+                                    *request,
                                     workspace_id.as_deref(),
                                     "tui:local",
                                 )

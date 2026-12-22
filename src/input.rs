@@ -2074,7 +2074,7 @@ mod tests {
             "Review [Attached file: git-diff.patch] please"
         );
         let patch_content =
-            std::fs::read_to_string(&unstaged.attachments[0].path().unwrap()).unwrap();
+            std::fs::read_to_string(unstaged.attachments[0].path().unwrap()).unwrap();
         assert!(patch_content.contains("+fn main() { println!(\"hello\"); }"));
 
         // Cleanup deletes temp patch and its isolated folder
@@ -2363,7 +2363,7 @@ fn other() -> i32 {
         );
 
         let patch_content =
-            std::fs::read_to_string(&unstaged.attachments[0].path().unwrap()).unwrap();
+            std::fs::read_to_string(unstaged.attachments[0].path().unwrap()).unwrap();
         // Supported Rust file expanded to include enclosing function `fn compute`
         assert!(patch_content.contains("fn compute(a: i32, b: i32) -> i32 {"));
         assert!(patch_content.contains("+    x * 2 + y"));
@@ -2393,7 +2393,7 @@ fn other() -> i32 {
             staged.text,
             "Commit [Attached file: git-staged+.patch] please"
         );
-        let staged_patch = std::fs::read_to_string(&staged.attachments[0].path().unwrap()).unwrap();
+        let staged_patch = std::fs::read_to_string(staged.attachments[0].path().unwrap()).unwrap();
         assert!(staged_patch.contains("fn compute(a: i32, b: i32) -> i32 {"));
         assert!(staged_patch.contains("+    x * 2 + y"));
         assert!(staged_patch.contains("+    padding: 20px;"));
@@ -2516,7 +2516,7 @@ fn other() -> i32 {
         );
 
         let patch_content =
-            std::fs::read_to_string(&prepared.attachments[0].path().unwrap()).unwrap();
+            std::fs::read_to_string(prepared.attachments[0].path().unwrap()).unwrap();
         // Preserves commit message
         assert!(patch_content.contains("commit with tree-sitter changes"));
         // Supported Rust file expanded to include enclosing function `fn compute`
@@ -2630,7 +2630,7 @@ fn other() -> i32 {
                 "Compare [Attached file: {expected_merge_file}] [Attached file: {expected_merge_file}] and [Attached file: {expected_branch_file}]"
             )
         );
-        let merge_patch = std::fs::read_to_string(&p.attachments[0].path().unwrap()).unwrap();
+        let merge_patch = std::fs::read_to_string(p.attachments[0].path().unwrap()).unwrap();
         assert!(merge_patch.contains("merge feat/login"));
         assert!(
             merge_patch.contains("+pub fn login() {}"),
@@ -2657,7 +2657,7 @@ fn other() -> i32 {
                 .to_string_lossy(),
             expected_first_file
         );
-        let first_patch = std::fs::read_to_string(&dedup.attachments[0].path().unwrap()).unwrap();
+        let first_patch = std::fs::read_to_string(dedup.attachments[0].path().unwrap()).unwrap();
         assert!(first_patch.contains("initial commit"));
         assert!(first_patch.contains("+fn main() {}"));
         cleanup_temp_attachments(&dedup.attachments);
@@ -3068,7 +3068,7 @@ fn other() -> i32 {
             scoped.attachments[0].path().unwrap().file_name().unwrap(),
             "git-diff-proto.patch"
         );
-        let patch = std::fs::read_to_string(&scoped.attachments[0].path().unwrap()).unwrap();
+        let patch = std::fs::read_to_string(scoped.attachments[0].path().unwrap()).unwrap();
         assert!(patch.contains("proto/api.proto"));
         assert!(!patch.contains("src/lib.rs"));
         cleanup_temp_attachments(&scoped.attachments);
@@ -3085,7 +3085,7 @@ fn other() -> i32 {
                 .unwrap(),
             "git-staged+-src.patch"
         );
-        let sp = std::fs::read_to_string(&staged_plus.attachments[0].path().unwrap()).unwrap();
+        let sp = std::fs::read_to_string(staged_plus.attachments[0].path().unwrap()).unwrap();
         assert!(sp.contains("fn alpha() -> i32"));
         assert!(!sp.contains("proto/api.proto"));
         cleanup_temp_attachments(&staged_plus.attachments);
@@ -3099,7 +3099,7 @@ fn other() -> i32 {
         run(&["commit", "-m", "update proto and src"]);
         let commit_scoped = prepare("Check @[git:head proto/]", dir.path(), &[]).unwrap();
         assert_eq!(commit_scoped.attachments.len(), 1);
-        let cp = std::fs::read_to_string(&commit_scoped.attachments[0].path().unwrap()).unwrap();
+        let cp = std::fs::read_to_string(commit_scoped.attachments[0].path().unwrap()).unwrap();
         assert!(cp.contains("proto/api.proto"));
         assert!(!cp.contains("src/lib.rs"));
         cleanup_temp_attachments(&commit_scoped.attachments);
@@ -3166,7 +3166,7 @@ fn other() -> i32 {
                 "{prompt} should attach 1 patch, warnings={:?}",
                 res.warnings
             );
-            let body = std::fs::read_to_string(&res.attachments[0].path().unwrap()).unwrap();
+            let body = std::fs::read_to_string(res.attachments[0].path().unwrap()).unwrap();
             for item in must_have {
                 assert!(body.contains(item), "{prompt} missing {item}\n{body}");
             }

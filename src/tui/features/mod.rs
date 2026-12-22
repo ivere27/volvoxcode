@@ -415,7 +415,7 @@ impl State {
                 .options
                 .agent_request(prepared.text, self.session.conversation_id.clone());
             self.session.pending_temporary = Some(request.is_temporary());
-            Command::Start(request, prepared.attachments, policy, upload_seq)
+            Command::Start(Box::new(request), prepared.attachments, policy, upload_seq)
         };
         self.send(sink, command);
         false
