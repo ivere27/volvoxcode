@@ -108,6 +108,8 @@ pub struct AgentStepRecord {
     /// Harness-side remarks for this step (malformed tool blocks, repeated calls, steering ...).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

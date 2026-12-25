@@ -210,3 +210,57 @@ fn sse_finish_does_not_fail_when_web_stream_prefix_drifts() {
         .iter()
         .any(|f| f.event.as_deref() == Some("response.completed")));
 }
+
+#[test]
+fn wire_formats_preserve_length_finish_reason() {
+    let result = TurnResult {
+        session_id: "s1".into(),
+        text: "PARTIAL answer".into(),
+        tool_calls: vec![],
+        artifacts: vec![],
+        model: Some("test-model".into()),
+        elapsed_ms: 5,
+        usage: None,
+        finish_reason: Some("length".into()),
+        thoughts: vec![],
+        timing: StepTiming::default(),
+    };
+
+    // 1. OpenAI Chat Completions SSE
+    let mut chat_sse = wire::SseStream::new(wire::WireFormat::Chat, "run_len_chat".into());
+    let chat_frames = chat_sse.finish(&result, 10);
+    let final_chat_chunk: serde_json::Value = serde_json::from_str(&chat_frames[1].data).unwrap();
+    assert_eq!(final_chat_chunk["choices"][0]["finish_reason"], "length");
+
+    // 2. OpenAI Responses (non-stream + SSE)
+    let resp_json = wire::responses_result("run_len_resp", &result);
+    assert_eq!(resp_json["status"], "incomplete");
+    assert_eq!(
+        resp_json["incomplete_details"]["reason"],
+        "max_output_tokens"
+    );
+    let mut resp_sse = wire::SseStream::new(wire::WireFormat::Responses, "run_len_resp".into());
+    let resp_frames = resp_sse.finish(&result, 10);
+    assert!(resp_frames
+        .iter()
+        .any(|f| f.event.as_deref() == Some("response.incomplete")));
+    assert!(resp_frames
+        .iter()
+        .all(|f| f.event.as_deref() != Some("response.completed")));
+
+    // 3. Anthropic Messages (non-stream + SSE)
+    let msg_json = wire::messages_result("run_len_msg", &result, 10);
+    assert_eq!(msg_json["stop_reason"], "max_tokens");
+    let mut msg_sse = wire::SseStream::new(wire::WireFormat::Messages, "run_len_msg".into());
+    let msg_frames = msg_sse.finish(&result, 10);
+    let delta_frame = msg_frames
+        .iter()
+        .find(|f| f.event.as_deref() == Some("message_delta"))
+        .unwrap();
+    let delta_json: serde_json::Value = serde_json::from_str(&delta_frame.data).unwrap();
+    assert_eq!(delta_json["delta"]["stop_reason"], "max_tokens");
+
+    // 4. Gemini
+    let gem_json = wire::gemini_result(&result);
+    assert_eq!(gem_json["candidates"][0]["finishReason"], "MAX_TOKENS");
+}

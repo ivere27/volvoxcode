@@ -4,8 +4,8 @@ use crate::{
         builtin_profiles, channel_kind_str, default_profile_for_kind, interaction_state_str,
         parse_channel_kind, parse_interaction_state, parse_principal_kind, parse_routing_policy,
         parse_session_isolation, parse_session_status, parse_workspace_kind, principal_kind_str,
-        routing_policy_str, session_isolation_str, session_status_str, workspace_kind_str,
-        PERSONAL_WORKSPACE_ID,
+        routing_policy_str, run_state_from_str, session_isolation_str, session_status_str,
+        workspace_kind_str, PERSONAL_WORKSPACE_ID,
     },
     domain::{digest, id, now_ms, Result, ServiceError},
     rpc::pb,
@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS runs (
   model_used TEXT,
   usage_json TEXT,
   error_json TEXT,
+  finish_reason TEXT,
   elapsed_ms INTEGER NOT NULL DEFAULT 0,
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL
@@ -201,6 +202,7 @@ pub struct RunRecord {
     pub model_used: Option<String>,
     pub usage: Option<pb::TokenUsage>,
     pub error: Option<pb::ErrorDetail>,
+    pub finish_reason: Option<String>,
     pub elapsed_ms: u64,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
@@ -1378,6 +1380,7 @@ impl Store {
             model_used: None,
             usage: None,
             error: None,
+            finish_reason: None,
             elapsed_ms: 0,
             created_at_ms: now,
             updated_at_ms: now,
@@ -1408,6 +1411,7 @@ impl Store {
         model_used: Option<&str>,
         usage: Option<&pb::TokenUsage>,
         error: Option<&pb::ErrorDetail>,
+        finish_reason: Option<&str>,
         elapsed_ms: u64,
     ) -> Result<()> {
         let usage_json = usage
@@ -1421,7 +1425,7 @@ impl Store {
         let conn = self.lock_conn();
         conn.execute(
             "UPDATE runs
-             SET state = ?2, model_used = ?3, usage_json = ?4, error_json = ?5, elapsed_ms = ?6, updated_at_ms = ?7
+             SET state = ?2, model_used = ?3, usage_json = ?4, error_json = ?5, finish_reason = ?6, elapsed_ms = ?7, updated_at_ms = ?8
              WHERE id = ?1",
             params![
                 run_id,
@@ -1429,12 +1433,63 @@ impl Store {
                 model_used,
                 usage_json,
                 error_json,
+                finish_reason,
                 elapsed_ms as i64,
                 now_ms()
             ],
         )
         .map_err(ServiceError::storage)?;
         Ok(())
+    }
+
+    pub fn get_session_run_status(
+        &self,
+        session_id: &str,
+        run_id: &str,
+    ) -> Result<Option<pb::RunStatusChanged>> {
+        let conn = self.lock_conn();
+        let row = conn
+            .query_row(
+                "SELECT id, state, error_json, usage_json, elapsed_ms, finish_reason
+                 FROM runs
+                 WHERE id = ?1 AND session_id = ?2",
+                params![run_id, session_id],
+                |row| {
+                    let id: String = row.get(0)?;
+                    let state_str: String = row.get(1)?;
+                    let error_json: Option<String> = row.get(2)?;
+                    let usage_json: Option<String> = row.get(3)?;
+                    let elapsed_ms: i64 = row.get(4)?;
+                    let finish_reason: Option<String> = row.get(5)?;
+                    Ok((
+                        id,
+                        state_str,
+                        error_json,
+                        usage_json,
+                        elapsed_ms,
+                        finish_reason,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(ServiceError::storage)?;
+        let Some((id, state_str, error_json, usage_json, elapsed_ms, finish_reason)) = row else {
+            return Ok(None);
+        };
+        let error: Option<pb::ErrorDetail> = error_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+        let usage: Option<pb::TokenUsage> = usage_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+        Ok(Some(pb::RunStatusChanged {
+            run_id: id,
+            state: run_state_from_str(&state_str),
+            error,
+            usage,
+            elapsed_ms: elapsed_ms.max(0) as u64,
+            finish_reason,
+        }))
     }
 
     // =========================================================================

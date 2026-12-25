@@ -4742,3 +4742,59 @@ fn step1_initial_prompt_preserved_across_retries_and_includes_pre_step1_steering
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn coding_agent_records_step_finish_reason() {
+    let ws = temp_ws("finish_reason");
+    fs::write(ws.join("data.txt"), "ok").unwrap();
+
+    struct FinishReasonBackend;
+    impl AgentBackend for FinishReasonBackend {
+        fn supports_native_tools(&mut self) -> bool {
+            true
+        }
+
+        fn ask_step(
+            &mut self,
+            _: &str,
+            _: bool,
+            _: &mut dyn FnMut(&str),
+        ) -> Result<String, String> {
+            unreachable!("native_tools uses ask_structured")
+        }
+
+        fn ask_structured(
+            &mut self,
+            req: &crate::agent::AgentStepRequest,
+            _: &mut dyn FnMut(&str),
+        ) -> Result<crate::agent::AgentStepResponse, String> {
+            if req.step == 1 {
+                return Ok(crate::agent::AgentStepResponse {
+                    tool_calls: vec![crate::domain::ToolCall {
+                        kind: crate::domain::ToolKind::Function,
+                        id: "c1".into(),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path": "data.txt"}),
+                    }],
+                    finish_reason: Some("tool_calls".into()),
+                    ..Default::default()
+                });
+            }
+            Ok(crate::agent::AgentStepResponse {
+                text: "cut off".into(),
+                finish_reason: Some("length".into()),
+                ..Default::default()
+            })
+        }
+    }
+
+    let control = RunControl::default();
+    let mut agent = CodingAgent::new(FinishReasonBackend, cfg(&ws));
+    let res = agent.run("Read data.txt", &control).unwrap();
+    assert_eq!(res.status, AgentStatus::Completed);
+    assert_eq!(res.steps.len(), 2);
+    assert_eq!(res.steps[0].finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(res.steps[1].finish_reason.as_deref(), Some("length"));
+
+    let _ = fs::remove_dir_all(&ws);
+}

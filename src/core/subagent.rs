@@ -2294,6 +2294,7 @@ mod tests {
                     subagent_trace: None,
                 }],
                 notes: vec![],
+                finish_reason: None,
             });
         }
         let trace = SubagentTrace {

@@ -943,6 +943,7 @@ message RunStatusChanged {
   optional ErrorDetail error = 3;
   optional TokenUsage usage = 4;
   uint64 elapsed_ms = 5;
+  optional string finish_reason = 6;
 }
 
 message TextDelta {

@@ -25,6 +25,7 @@ pub struct CompletedSse {
     pub model: Option<String>,
     pub finish_reason: Option<String>,
     pub usage: Option<TokenUsage>,
+    pub done: bool,
 }
 
 pub struct SseAccumulator {
@@ -56,6 +57,14 @@ impl SseAccumulator {
 
     pub fn is_done(&self) -> bool {
         self.done
+    }
+
+    pub fn finish_reason(&self) -> Option<&str> {
+        self.finish_reason.as_deref()
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
     }
 
     pub fn feed_data(&mut self, data: &str, emit: Emit<'_>) -> Result<()> {
@@ -181,10 +190,18 @@ impl SseAccumulator {
                 tc.arguments.trim()
             };
             let arguments: Value = serde_json::from_str(raw_args).map_err(|e| {
+                let trunc_note = if self.finish_reason.as_deref() == Some("length") {
+                    " (truncated: finish_reason=length)"
+                } else {
+                    ""
+                };
                 ServiceError::new(
                     ErrorCode::ToolProtocolInvalid,
                     "sse",
-                    format!("invalid tool_call arguments JSON for '{}': {e}", tc.name),
+                    format!(
+                        "invalid tool_call arguments JSON for '{}': {e}{trunc_note}",
+                        tc.name
+                    ),
                 )
             })?;
             tool_calls.push(ToolCall {
@@ -211,6 +228,7 @@ impl SseAccumulator {
             model: self.model,
             finish_reason: self.finish_reason,
             usage: self.usage,
+            done: self.done,
         })
     }
 }
@@ -305,5 +323,55 @@ mod tests {
         assert_eq!(events[0].1["text"], "step 1 ");
         assert_eq!(events[1].0, "text_delta");
         assert_eq!(events[1].1["text"], "hello ");
+    }
+
+    #[test]
+    fn sse_reports_done_false_when_missing_done_marker() {
+        let mut acc = SseAccumulator::new(vec![]);
+        let mut emit = |_kind: &str, _data: Value| Ok(());
+        acc.feed_data(
+            r#"{"choices":[{"delta":{"content":"partial"}}]}"#,
+            &mut emit,
+        )
+        .unwrap();
+        let out = acc.finish().unwrap();
+        assert_eq!(out.text, "partial");
+        assert_eq!(out.finish_reason, None);
+        assert!(!out.done);
+    }
+
+    #[test]
+    fn sse_preserves_length_finish_reason() {
+        let mut acc = SseAccumulator::new(vec![]);
+        let mut emit = |_kind: &str, _data: Value| Ok(());
+        acc.feed_data(
+            r#"{"choices":[{"delta":{"content":"cut"},"finish_reason":"length"}]}"#,
+            &mut emit,
+        )
+        .unwrap();
+        acc.feed_data("[DONE]", &mut emit).unwrap();
+        let out = acc.finish().unwrap();
+        assert_eq!(out.text, "cut");
+        assert_eq!(out.finish_reason.as_deref(), Some("length"));
+        assert!(out.done);
+    }
+
+    #[test]
+    fn sse_annotates_truncated_tool_call_json_when_finish_reason_is_length() {
+        let mut acc = SseAccumulator::new(vec![]);
+        let mut emit = |_kind: &str, _data: Value| Ok(());
+        acc.feed_data(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"a.rs\""}}]},"finish_reason":"length"}]}"#,
+            &mut emit,
+        )
+        .unwrap();
+        acc.feed_data("[DONE]", &mut emit).unwrap();
+        let err = acc.finish().unwrap_err();
+        assert_eq!(err.code, ErrorCode::ToolProtocolInvalid);
+        assert!(
+            err.message.contains("finish_reason=length"),
+            "expected truncation note, got: {}",
+            err.message
+        );
     }
 }

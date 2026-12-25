@@ -392,6 +392,18 @@ impl ServiceAgentBackend {
                     emitted.push_str(txt);
                 }
             }
+            "partial_text" => {
+                if let Some(txt) = ev.data.get("text").and_then(|v| v.as_str()) {
+                    if txt.starts_with(emitted.as_str()) && txt.len() > emitted.len() {
+                        let suffix = &txt[emitted.len()..];
+                        on_chunk(suffix);
+                        emitted.push_str(suffix);
+                    } else if emitted.is_empty() && !txt.is_empty() {
+                        on_chunk(txt);
+                        emitted.push_str(txt);
+                    }
+                }
+            }
             "thought_delta" => {
                 if let Some(txt) = ev.data.get("text").and_then(|v| v.as_str()) {
                     if !txt.is_empty() {
@@ -739,6 +751,18 @@ impl AgentBackend for ServiceAgentBackend {
                     });
                 }
                 "failed" | "cancelled" | "interrupted" => {
+                    // Drain any trailing events (e.g. text_delta / partial_text) written
+                    // right before the terminal failure so callers preserve partial text.
+                    while let Ok(tail) = self.service.read_events(&turn_id, after_seq) {
+                        let count = tail.len();
+                        for ev in tail {
+                            after_seq = ev.sequence;
+                            self.forward_event(req.step.max(1), &ev, &mut emitted, on_chunk);
+                        }
+                        if count < 256 {
+                            break;
+                        }
+                    }
                     if run
                         .error
                         .as_ref()
@@ -1378,5 +1402,124 @@ mod tests {
         let observed_stages = stages.lock().unwrap();
         assert!(observed_stages.iter().any(|s| s == "context_attachment"));
         assert!(observed_stages.iter().any(|s| s == "prompt_attachment"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_turn_drains_partial_text_into_on_chunk_without_duplication() {
+        struct CutStreamBackend;
+        impl Backend for CutStreamBackend {
+            fn provider_info(&self, provider_id: &str) -> Option<ProviderInfo> {
+                ApiStubBackend.provider_info(provider_id)
+            }
+            fn generate(
+                &self,
+                _: &Account,
+                _: &mut Session,
+                _: &TurnRequest,
+                _: CancelToken,
+                emit: Emit<'_>,
+            ) -> crate::domain::Result<TurnResult> {
+                emit("text_delta", serde_json::json!({"text": "PARTIAL "}))?;
+                emit(
+                    "partial_text",
+                    serde_json::json!({"text": "PARTIAL answer", "chars": 14}),
+                )?;
+                Err(crate::domain::ServiceError::new(
+                    ErrorCode::TransportDisconnected,
+                    "sse",
+                    "stream ended without finish_reason or [DONE] (partial text: 14 chars)",
+                ))
+            }
+            fn close(&self, _: &Account, _: &Session) -> crate::domain::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .put(
+                "local",
+                "account",
+                "deepseek",
+                &Account {
+                    id: "deepseek".into(),
+                    provider: "deepseek".into(),
+                    state: "ready".into(),
+                    identity: None,
+                    label: None,
+                    browser: None,
+                    api_key_env: None,
+                    user_field: None,
+                    header_names: Vec::new(),
+                    credentials_configured: true,
+                },
+            )
+            .unwrap();
+        let ws = store
+            .create_workspace(pb::CreateWorkspaceRequest {
+                name: "cut-drain-ws".into(),
+                root_path: Some(dir.path().to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        let core_ses = store
+            .create_session(
+                pb::CreateSessionRequest {
+                    workspace_id: ws.id.clone(),
+                    title: Some("cut-drain".into()),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .unwrap();
+
+        let service = Service::new(store.clone(), Arc::new(CutStreamBackend)).unwrap();
+        let factory = service_backend_factory(service);
+        let spec = RunBackendSpec {
+            workspace: ws,
+            session: core_ses,
+            profile: pb::AgentProfile {
+                id: "chat".into(),
+                ..Default::default()
+            },
+            model_selection: Some(pb::ModelSelection {
+                account_id: "deepseek".into(),
+                model: Some("deepseek-chat".into()),
+                thinking: None,
+            }),
+            temporary: true,
+            lifecycle: ProviderSessionLifecycle::RetainForSession,
+        };
+
+        let (streamed, err) = tokio::task::spawn_blocking(move || {
+            let mut backend = factory(&spec).unwrap();
+            let mut out = String::new();
+            let req = AgentStepRequest {
+                step: 1,
+                messages: vec![crate::domain::Message::user("hi")],
+                compacted_messages: None,
+                tools: vec![],
+                tool_choice: crate::domain::ToolChoice::Unspecified,
+                is_first_step: true,
+                fallback_prompt: "hi".into(),
+                initial_prompt: None,
+                idle_timeout_secs: None,
+                first_byte_timeout_secs: None,
+            };
+            let err = backend
+                .ask_structured(&req, &mut |chunk| out.push_str(chunk))
+                .unwrap_err();
+            (out, err)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(streamed, "PARTIAL answer");
+        assert!(
+            err.contains("stream ended without finish_reason or [DONE]"),
+            "unexpected err: {err}"
+        );
     }
 }

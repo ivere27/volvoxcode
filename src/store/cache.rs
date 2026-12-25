@@ -1169,7 +1169,7 @@ mod tests {
         assert!(!abandoned.exists());
         assert!(active_path.exists() && legacy.exists() && orphan.exists() && partial.exists());
         store
-            .finish_run(&active_run.id, "completed", None, None, None, 10)
+            .finish_run(&active_run.id, "completed", None, None, None, None, 10)
             .unwrap();
         let idle = store.cache_at(options, now, None).unwrap().unwrap();
         assert!(!idle.busy);
@@ -1543,7 +1543,7 @@ mod tests {
             .unwrap()
             .id;
         store
-            .finish_run(&run_old, "completed", None, None, None, 100)
+            .finish_run(&run_old, "completed", None, None, None, None, 100)
             .unwrap();
         let old_item = store
             .append_timeline_item(make_tool_item(&ses_old.id, &run_old, old_ts))
@@ -1564,7 +1564,7 @@ mod tests {
             .unwrap()
             .id;
         store
-            .finish_run(&run_recent, "completed", None, None, None, 100)
+            .finish_run(&run_recent, "completed", None, None, None, None, 100)
             .unwrap();
         let recent_item = store
             .append_timeline_item(make_tool_item(&ses_recent.id, &run_recent, recent_ts))
@@ -2369,7 +2369,7 @@ mod tests {
         // Finish active run -> busy == false: leaked Ready sessions are now reclaimed,
         // `remote/turn` and its artifact are freed, while `remote/other` and its artifact stay intact.
         store
-            .finish_run(&active_run.id, "completed", None, None, None, 10)
+            .finish_run(&active_run.id, "completed", None, None, None, None, 10)
             .unwrap();
         let idle_stats = store
             .cache_at(

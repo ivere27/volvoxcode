@@ -997,6 +997,7 @@ async fn phase7_rbac_hardening_runtime_thoughts_knowledge_and_bindings() {
         ),
         timing: StepTiming::default(),
         usage: None,
+        finish_reason: None,
     };
     store
         .record_run_thoughts(

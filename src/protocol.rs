@@ -229,7 +229,7 @@ pub fn openai_result(run_id: &str, result: &TurnResult) -> serde_json::Value {
     }
     serde_json::json!({"id":run_id,"object":"chat.completion","created":now_ms()/1000,
         "model":result.model.as_deref().unwrap_or(GATEWAY_DEFAULT_MODEL),"choices":[{"index":0,"message":message,
-        "finish_reason":if calls.is_empty(){"stop"}else{"tool_calls"}}],"usage":null})
+        "finish_reason":result.finish_reason.as_deref().unwrap_or(if calls.is_empty(){"stop"}else{"tool_calls"})}],"usage":null})
 }
 
 #[cfg(test)]
@@ -330,5 +330,23 @@ mod tests {
         fb_too_long.timeout_secs = 300;
         fb_too_long.first_byte_timeout_secs = Some(7201);
         assert!(validate(&fb_too_long).is_err());
+    }
+
+    #[test]
+    fn openai_result_preserves_length_finish_reason() {
+        let result = TurnResult {
+            session_id: "s1".into(),
+            text: "partial".into(),
+            tool_calls: Vec::new(),
+            artifacts: Vec::new(),
+            model: Some("gpt-test".into()),
+            elapsed_ms: 10,
+            usage: None,
+            finish_reason: Some("length".into()),
+            thoughts: Vec::new(),
+            timing: StepTiming::default(),
+        };
+        let val = openai_result("run_1", &result);
+        assert_eq!(val["choices"][0]["finish_reason"], "length");
     }
 }

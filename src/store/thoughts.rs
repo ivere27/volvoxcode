@@ -920,6 +920,7 @@ mod tests {
                 cached_tokens: None,
                 reasoning_tokens: Some(420),
             }),
+            finish_reason: None,
         };
         let rec1 = make_agent("ag-1", "conv-1", "/ws/a", false, now, vec![step1]);
         store.record_agent_thoughts(&rec1, "anthropic").unwrap();
@@ -950,6 +951,7 @@ mod tests {
                 cached_tokens: None,
                 reasoning_tokens: Some(300),
             }),
+            finish_reason: None,
         };
         let rec2 = make_agent("ag-2", "conv-2", "/ws/a", true, now + 10, vec![step2]);
         store.record_agent_thoughts(&rec2, "anthropic").unwrap();
@@ -1039,6 +1041,7 @@ mod tests {
                 tools_ms: 0,
             },
             usage: None,
+            finish_reason: None,
         };
         let old_rec = make_agent(
             "ag-old",

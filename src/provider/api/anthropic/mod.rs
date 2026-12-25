@@ -255,6 +255,27 @@ impl Provider for AnthropicApiProvider {
             |data_line, emit| acc.feed_data(data_line, emit),
         )?;
 
+        if !acc.is_done() && acc.finish_reason().is_none() {
+            let partial_text = acc.text();
+            let partial_chars = partial_text.chars().count();
+            if partial_chars > 0 {
+                let _ = emit(
+                    "partial_text",
+                    json!({"text": partial_text, "chars": partial_chars}),
+                );
+            }
+            let partial = if partial_chars == 0 {
+                String::new()
+            } else {
+                format!(" (partial text: {partial_chars} chars)")
+            };
+            return Err(ServiceError::new(
+                ErrorCode::TransportDisconnected,
+                "sse",
+                format!("stream ended without stop_reason or message_stop{partial}"),
+            ));
+        }
+
         let completed = acc.finish()?;
         session.transport = ProviderTransport::Api;
         session.model = Some(model.clone());
@@ -320,5 +341,110 @@ impl ApiProvider for AnthropicApiProvider {
             account,
             cancel,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn generate_rejects_premature_eof_without_leaking_text() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = sock.read(&mut req_buf);
+            let body = concat!(
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"secret-anthropic-cut\"}}\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+            sock.flush().unwrap();
+        });
+
+        let provider = AnthropicApiProvider::new(ProviderManifest {
+            id: "test-anthropic".into(),
+            name: "Test Anthropic".into(),
+            version: "v1".into(),
+            kind: "anthropic_api".into(),
+            default_model: Some("claude-test".into()),
+            anthropic_api: Some(AnthropicApiConfig {
+                base_url: format!("http://{addr}"),
+                auth_mode: AuthMode::Optional,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        let account = Account {
+            id: "acct-anth".into(),
+            provider: "test-anthropic".into(),
+            state: "ready".into(),
+            identity: None,
+            label: None,
+            browser: None,
+            api_key_env: None,
+            user_field: None,
+            header_names: Vec::new(),
+            credentials_configured: false,
+        };
+        let mut session = Session {
+            id: "sess-anth".into(),
+            provider: "test-anthropic".into(),
+            account_id: account.id.clone(),
+            mode: SessionMode::Chat,
+            target_id: None,
+            remote_url: None,
+            remote_session_id: None,
+            history: Vec::new(),
+            state: SessionState::Ready,
+            model: None,
+            thinking: None,
+            tool_digest: String::new(),
+            remote_turns: 0,
+            last_used: 0,
+            reuse_scope: None,
+            transport: ProviderTransport::Api,
+        };
+        let ctx = ProviderContext {
+            store: None,
+            secrets: None,
+            inline_secret: None,
+            input_lock: None,
+            tab_pool: None,
+        };
+        let mut events = Vec::new();
+        let mut emit = |kind: &str, data: serde_json::Value| {
+            events.push((kind.to_owned(), data));
+            Ok(())
+        };
+        let err = provider
+            .generate(
+                &ctx,
+                &account,
+                &mut session,
+                &TurnRequest::text("hi"),
+                CancelToken::new(),
+                &mut emit,
+            )
+            .unwrap_err();
+        server.join().unwrap();
+
+        assert_eq!(err.code, ErrorCode::TransportDisconnected);
+        assert!(
+            err.message.contains("partial text: 20 chars"),
+            "got: {}",
+            err.message
+        );
+        assert!(!err.message.contains("secret-anthropic-cut"));
+        assert!(events
+            .iter()
+            .any(|(k, v)| k == "partial_text" && v["text"] == "secret-anthropic-cut"));
     }
 }

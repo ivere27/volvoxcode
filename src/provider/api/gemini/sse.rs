@@ -37,6 +37,14 @@ impl GeminiSseAccumulator {
         Self::default()
     }
 
+    pub fn finish_reason(&self) -> Option<&str> {
+        self.finish_reason.as_deref()
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
     pub fn feed_data(&mut self, data: &str, emit: Emit<'_>) -> Result<()> {
         let trimmed = data.trim();
         if trimmed.is_empty() || trimmed == "[DONE]" {
@@ -74,6 +82,16 @@ impl GeminiSseAccumulator {
         }
         if let Some(usage_val) = chunk.get("usageMetadata").filter(|u| u.is_object()) {
             self.usage = Some(parse_usage(usage_val));
+        }
+        if self.finish_reason.is_none() {
+            if let Some(block_reason) = chunk
+                .get("promptFeedback")
+                .and_then(|pf| pf.get("blockReason"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                self.finish_reason = Some(map_finish_reason(block_reason));
+            }
         }
         if let Some(candidate) = chunk
             .get("candidates")
@@ -281,5 +299,19 @@ mod tests {
         );
         assert_eq!(events[0].0, "thought_delta");
         assert_eq!(events[1].0, "text_delta");
+    }
+
+    #[test]
+    fn maps_prompt_feedback_block_reason_to_content_filter() {
+        let mut acc = GeminiSseAccumulator::new();
+        let mut emit = |_kind: &str, _data: Value| Ok(());
+        acc.feed_data(
+            &json!({"promptFeedback": {"blockReason": "SAFETY"}}).to_string(),
+            &mut emit,
+        )
+        .unwrap();
+        assert_eq!(acc.finish_reason(), Some("content_filter"));
+        let out = acc.finish().unwrap();
+        assert_eq!(out.finish_reason.as_deref(), Some("content_filter"));
     }
 }
