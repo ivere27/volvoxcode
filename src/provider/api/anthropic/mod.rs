@@ -358,9 +358,7 @@ mod tests {
             let (mut sock, _) = listener.accept().unwrap();
             let mut req_buf = [0u8; 4096];
             let _ = sock.read(&mut req_buf);
-            let body = concat!(
-                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"secret-anthropic-cut\"}}\n\n"
-            );
+            let body = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"secret-anthropic-cut\"}}\n\n";
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
             );

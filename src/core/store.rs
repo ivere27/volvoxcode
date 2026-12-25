@@ -208,6 +208,15 @@ pub struct RunRecord {
     pub updated_at_ms: i64,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RunFinish<'a> {
+    pub model_used: Option<&'a str>,
+    pub usage: Option<&'a pb::TokenUsage>,
+    pub error: Option<&'a pb::ErrorDetail>,
+    pub finish_reason: Option<&'a str>,
+    pub elapsed_ms: u64,
+}
+
 fn timeline_item_kind(item: &pb::TimelineItem) -> &'static str {
     match item.body.as_ref() {
         Some(pb::timeline_item::Body::UserMessage(_)) => "user_message",
@@ -1404,21 +1413,14 @@ impl Store {
         Ok(run)
     }
 
-    pub fn finish_run(
-        &self,
-        run_id: &str,
-        state: &str,
-        model_used: Option<&str>,
-        usage: Option<&pb::TokenUsage>,
-        error: Option<&pb::ErrorDetail>,
-        finish_reason: Option<&str>,
-        elapsed_ms: u64,
-    ) -> Result<()> {
-        let usage_json = usage
+    pub fn finish_run(&self, run_id: &str, state: &str, finish: RunFinish<'_>) -> Result<()> {
+        let usage_json = finish
+            .usage
             .map(serde_json::to_string)
             .transpose()
             .map_err(ServiceError::storage)?;
-        let error_json = error
+        let error_json = finish
+            .error
             .map(serde_json::to_string)
             .transpose()
             .map_err(ServiceError::storage)?;
@@ -1430,11 +1432,11 @@ impl Store {
             params![
                 run_id,
                 state,
-                model_used,
+                finish.model_used,
                 usage_json,
                 error_json,
-                finish_reason,
-                elapsed_ms as i64,
+                finish.finish_reason,
+                finish.elapsed_ms as i64,
                 now_ms()
             ],
         )

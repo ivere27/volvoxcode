@@ -11,6 +11,7 @@ use crate::{
         event_bus::{GlobalEventBus, SessionEventBus},
         interaction_gate::InteractionGate,
         model::{effective_policy, retry_hint_from_str, run_state_from_str},
+        store::RunFinish,
         subagent::{CoreSubagentRunner, SubagentRegistry},
     },
     domain::{
@@ -592,7 +593,7 @@ impl SessionOrchestrator {
             Err(err) => {
                 let _ = self
                     .store
-                    .finish_run(&run.id, "failed", None, None, None, None, 0);
+                    .finish_run(&run.id, "failed", RunFinish::default());
                 return Err(err);
             }
         };
@@ -806,15 +807,23 @@ impl SessionOrchestrator {
 
             let elapsed_ms = started.elapsed().as_millis() as u64;
             let (terminal_run_event, activity_preview) = match outcome {
-                Ok(Ok((state, answer_preview, usage, model_used, finish_reason))) => {
+                Ok(Ok(RunBlockingOutcome {
+                    state,
+                    answer_preview,
+                    usage,
+                    model_used,
+                    finish_reason,
+                })) => {
                     let _ = orch.store.finish_run(
                         &run_id,
                         &state,
-                        model_used.as_deref(),
-                        usage.as_ref(),
-                        None,
-                        finish_reason.as_deref(),
-                        elapsed_ms,
+                        RunFinish {
+                            model_used: model_used.as_deref(),
+                            usage: usage.as_ref(),
+                            error: None,
+                            finish_reason: finish_reason.as_deref(),
+                            elapsed_ms,
+                        },
                     );
                     (
                         Some(pb::RunStatusChanged {
@@ -883,11 +892,11 @@ impl SessionOrchestrator {
                     let _ = orch.store.finish_run(
                         &run_id,
                         "failed",
-                        None,
-                        None,
-                        Some(&err_detail),
-                        None,
-                        elapsed_ms,
+                        RunFinish {
+                            error: Some(&err_detail),
+                            elapsed_ms,
+                            ..Default::default()
+                        },
                     );
                     (
                         Some(pb::RunStatusChanged {
@@ -912,11 +921,11 @@ impl SessionOrchestrator {
                     let _ = orch.store.finish_run(
                         &run_id,
                         "failed",
-                        None,
-                        None,
-                        Some(&err_detail),
-                        None,
-                        elapsed_ms,
+                        RunFinish {
+                            error: Some(&err_detail),
+                            elapsed_ms,
+                            ..Default::default()
+                        },
                     );
                     (
                         Some(pb::RunStatusChanged {
@@ -1065,13 +1074,7 @@ impl SessionOrchestrator {
         inbox: SteerInbox,
         runtime: tokio::runtime::Handle,
         partial_text_buf: Arc<Mutex<String>>,
-    ) -> Result<(
-        String,
-        String,
-        Option<pb::TokenUsage>,
-        Option<String>,
-        Option<String>,
-    )> {
+    ) -> Result<RunBlockingOutcome> {
         let session = self.store.get_session(session_id)?;
         let workspace = self.store.get_workspace(&session.workspace_id)?;
         let profile = self.store.get_profile(&session.profile_id)?;
@@ -1820,8 +1823,22 @@ impl SessionOrchestrator {
         let state = run_result.status.as_str().to_string();
         let preview: String = run_result.final_response.chars().take(120).collect();
         let model_used = model_selection.and_then(|m| m.model);
-        Ok((state, preview, pb_usage, model_used, finish_reason))
+        Ok(RunBlockingOutcome {
+            state,
+            answer_preview: preview,
+            usage: pb_usage,
+            model_used,
+            finish_reason,
+        })
     }
+}
+
+struct RunBlockingOutcome {
+    state: String,
+    answer_preview: String,
+    usage: Option<pb::TokenUsage>,
+    model_used: Option<String>,
+    finish_reason: Option<String>,
 }
 
 /// Evaluates a resolved `ToolApprovalDecision` into an `ApprovalOutcome`,
@@ -2416,10 +2433,10 @@ mod approval_bridge_tests {
                             saw_text = join_text_parts(&a.parts);
                         }
                     }
-                    Some(pb::session_event::Payload::RunChanged(r)) => {
-                        if r.state == pb::RunState::Completed as i32 {
-                            return r;
-                        }
+                    Some(pb::session_event::Payload::RunChanged(r))
+                        if r.state == pb::RunState::Completed as i32 =>
+                    {
+                        return r;
                     }
                     _ => {}
                 }
@@ -2541,10 +2558,10 @@ mod approval_bridge_tests {
                         }
                         _ => {}
                     },
-                    Some(pb::session_event::Payload::RunChanged(r)) => {
-                        if r.state == pb::RunState::Failed as i32 {
-                            return r;
-                        }
+                    Some(pb::session_event::Payload::RunChanged(r))
+                        if r.state == pb::RunState::Failed as i32 =>
+                    {
+                        return r;
                     }
                     _ => {}
                 }

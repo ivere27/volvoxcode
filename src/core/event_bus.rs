@@ -236,15 +236,12 @@ impl SessionEventBus {
                     {
                         if is_terminal_run_state(run_status.state) {
                             let mut cursor = last_sent_durable_seq;
-                            loop {
-                                let Ok(page) = store.get_timeline(&pb::GetTimelineRequest {
-                                    session_id: req.session_id.clone(),
-                                    before_seq: None,
-                                    after_seq: Some(cursor),
-                                    limit: 200,
-                                }) else {
-                                    break;
-                                };
+                            while let Ok(page) = store.get_timeline(&pb::GetTimelineRequest {
+                                session_id: req.session_id.clone(),
+                                before_seq: None,
+                                after_seq: Some(cursor),
+                                limit: 200,
+                            }) {
                                 if page.items.is_empty() {
                                     break;
                                 }
