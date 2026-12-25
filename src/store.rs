@@ -697,6 +697,7 @@ impl Store {
         conn.execute_batch(crate::core::store::CORE_SCHEMA_SQL)
             .map_err(ServiceError::storage)?;
         Self::migrate_sessions(&conn)?;
+        Self::migrate_runs(&conn)?;
         let max_event_seq = Self::query_max_event_seq(&conn);
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -744,6 +745,21 @@ impl Store {
         }
         if !cols.iter().any(|c| c == "prompt_digest") {
             conn.execute("ALTER TABLE sessions ADD COLUMN prompt_digest TEXT", [])
+                .map_err(ServiceError::storage)?;
+        }
+        Ok(())
+    }
+    fn migrate_runs(conn: &Connection) -> Result<()> {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(runs)")
+            .map_err(ServiceError::storage)?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(ServiceError::storage)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(ServiceError::storage)?;
+        if !cols.iter().any(|c| c == "finish_reason") {
+            conn.execute("ALTER TABLE runs ADD COLUMN finish_reason TEXT", [])
                 .map_err(ServiceError::storage)?;
         }
         Ok(())

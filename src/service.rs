@@ -1553,6 +1553,7 @@ impl Service {
                 "usage": res.usage,
                 "text_chars": res.text.len(),
                 "tool_calls": res.tool_calls.len(),
+                "finish_reason": res.finish_reason,
             }),
             (_, Some(err)) => json!({"error": err}),
             (None, None) => json!({}),

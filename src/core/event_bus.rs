@@ -224,11 +224,76 @@ impl SessionEventBus {
                 }
             }
 
+            // Close the fast-completion race window for run-scoped subscribers: if the
+            // targeted run already reached a terminal state before (or right around) attach,
+            // drain any final durable items committed before `finish_run` and emit the
+            // persisted terminal `RunStatusChanged` (including `finish_reason` and `error`).
+            let mut sent_terminal_run_id: Option<String> = None;
+            if backfill_after_seq.is_some() {
+                if let Some(expected_run_id) = run_filter.as_deref() {
+                    if let Ok(Some(run_status)) =
+                        store.get_session_run_status(&req.session_id, expected_run_id)
+                    {
+                        if is_terminal_run_state(run_status.state) {
+                            let mut cursor = last_sent_durable_seq;
+                            while let Ok(page) = store.get_timeline(&pb::GetTimelineRequest {
+                                session_id: req.session_id.clone(),
+                                before_seq: None,
+                                after_seq: Some(cursor),
+                                limit: 200,
+                            }) {
+                                if page.items.is_empty() {
+                                    break;
+                                }
+                                for item in page.items {
+                                    cursor = item.seq;
+                                    last_sent_durable_seq = item.seq;
+                                    let ev = pb::SessionEvent {
+                                        session_id: item.session_id.clone(),
+                                        seq: item.seq,
+                                        at_ms: item.created_at_ms,
+                                        ephemeral: false,
+                                        payload: Some(pb::session_event::Payload::ItemAdded(item)),
+                                    };
+                                    if !session_event_matches_run(&ev, run_filter.as_deref()) {
+                                        continue;
+                                    }
+                                    if tx.send(Ok(ev)).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                if !page.has_more {
+                                    break;
+                                }
+                            }
+                            let terminal_ev = pb::SessionEvent {
+                                session_id: req.session_id.clone(),
+                                seq: 0,
+                                at_ms: now_ms(),
+                                ephemeral: false,
+                                payload: Some(pb::session_event::Payload::RunChanged(run_status)),
+                            };
+                            if tx.send(Ok(terminal_ev)).await.is_err() {
+                                return;
+                            }
+                            sent_terminal_run_id = Some(expected_run_id.to_owned());
+                        }
+                    }
+                }
+            }
+
             loop {
                 match live_rx.recv().await {
                     Ok(ev) => {
                         if ev.ephemeral && !req.include_ephemeral {
                             continue;
+                        }
+                        if let Some(pb::session_event::Payload::RunChanged(ref r)) = ev.payload {
+                            if sent_terminal_run_id.as_deref() == Some(r.run_id.as_str())
+                                && is_terminal_run_state(r.state)
+                            {
+                                continue;
+                            }
                         }
                         let is_durable_item =
                             matches!(ev.payload, Some(pb::session_event::Payload::ItemAdded(_)));
@@ -266,6 +331,17 @@ impl SessionEventBus {
         });
         Ok(rx)
     }
+}
+
+fn is_terminal_run_state(state: i32) -> bool {
+    matches!(
+        pb::RunState::try_from(state),
+        Ok(pb::RunState::Completed)
+            | Ok(pb::RunState::MaxSteps)
+            | Ok(pb::RunState::Cancelled)
+            | Ok(pb::RunState::Failed)
+            | Ok(pb::RunState::Interrupted)
+    )
 }
 
 /// Exhaustive run-ID filter for `SubscribeSessionRequest.run_id`.

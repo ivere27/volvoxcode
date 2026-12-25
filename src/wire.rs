@@ -447,7 +447,12 @@ pub fn responses_result(id: &str, result: &TurnResult) -> Value {
             "total_tokens": u.input_tokens.saturating_add(u.output_tokens),
         })
     });
-    json!({"id":id,"object":"response","created_at":now_ms()/1000,"status":"completed","error":null,"incomplete_details":null,"output":output,"model":result.model.as_deref().unwrap_or(GATEWAY_DEFAULT_MODEL),"usage":usage})
+    let (status, incomplete_details) = match result.finish_reason.as_deref() {
+        Some("length" | "max_tokens") => ("incomplete", json!({"reason": "max_output_tokens"})),
+        Some("content_filter") => ("incomplete", json!({"reason": "content_filter"})),
+        _ => ("completed", Value::Null),
+    };
+    json!({"id":id,"object":"response","created_at":now_ms()/1000,"status":status,"error":null,"incomplete_details":incomplete_details,"output":output,"model":result.model.as_deref().unwrap_or(GATEWAY_DEFAULT_MODEL),"usage":usage})
 }
 
 pub fn messages_request(value: &Value, store: &Store) -> Result<TurnRequest> {
@@ -508,8 +513,21 @@ pub fn messages_result(id: &str, result: &TurnResult, input_estimate: usize) -> 
             .div_ceil(3) as u64,
         ),
     };
+    let stop_reason = match result.finish_reason.as_deref() {
+        Some("length" | "max_tokens") => "max_tokens",
+        Some("tool_calls" | "tool_use") => "tool_use",
+        Some("content_filter" | "refusal") => "refusal",
+        Some("stop" | "end_turn") | None => {
+            if result.tool_calls.is_empty() {
+                "end_turn"
+            } else {
+                "tool_use"
+            }
+        }
+        Some(other) => other,
+    };
     json!({"id":id,"type":"message","role":"assistant","model":result.model.as_deref().unwrap_or(GATEWAY_DEFAULT_MODEL),"content":content,
-        "stop_reason":if result.tool_calls.is_empty(){"end_turn"}else{"tool_use"},"stop_sequence":null,"usage":{"input_tokens":in_tok,"output_tokens":out_tok}})
+        "stop_reason":stop_reason,"stop_sequence":null,"usage":{"input_tokens":in_tok,"output_tokens":out_tok}})
 }
 
 pub fn gemini_request(value: &Value, model: &str, store: &Store) -> Result<TurnRequest> {
@@ -661,7 +679,13 @@ pub fn gemini_result(result: &TurnResult) -> Value {
     for c in &result.tool_calls {
         parts.push(json!({"functionCall":{"id":c.id,"name":c.name,"args":c.arguments}}));
     }
-    json!({"candidates":[{"index":0,"content":{"role":"model","parts":parts},"finishReason":"STOP"}],"modelVersion":result.model})
+    let finish_reason = match result.finish_reason.as_deref() {
+        Some("length" | "max_tokens") => "MAX_TOKENS",
+        Some("content_filter") => "SAFETY",
+        Some("stop" | "tool_calls") | None => "STOP",
+        Some(other) => other,
+    };
+    json!({"candidates":[{"index":0,"content":{"role":"model","parts":parts},"finishReason":finish_reason}],"modelVersion":result.model})
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -847,7 +871,7 @@ impl SseStream {
                         "object": "chat.completion.chunk",
                         "created": now_ms() / 1000,
                         "model": model,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": if r.tool_calls.is_empty() { "stop" } else { "tool_calls" }}]
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": r.finish_reason.as_deref().unwrap_or(if r.tool_calls.is_empty() { "stop" } else { "tool_calls" })}]
                     }),
                 ));
                 frames.push(SseFrame {
@@ -940,9 +964,14 @@ impl SseStream {
                         }),
                     ));
                 }
+                let done_event = if response["status"] == "incomplete" {
+                    "response.incomplete"
+                } else {
+                    "response.completed"
+                };
                 frames.push(self.frame(
-                    Some("response.completed"),
-                    json!({"type": "response.completed", "response": response}),
+                    Some(done_event),
+                    json!({"type": done_event, "response": response}),
                 ));
             }
             WireFormat::Messages => {

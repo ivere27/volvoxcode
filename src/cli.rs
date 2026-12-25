@@ -1944,20 +1944,28 @@ fn follow_agent_from(
         let mut cancelled = false;
         let mut locally_resolved = std::collections::HashSet::new();
         let mut final_response = String::new();
+        let mut streamed_step: Option<u32> = None;
+        let mut streamed_text = String::new();
         let mut files_changed = Vec::<String>::new();
         let mut terminal_run: Option<pb::RunStatusChanged> = None;
 
-        // Close the fast-completion race window: if the run already finished before
-        // `SubscribeSession` attached, inspect the timeline and return immediately.
-        let already_idle = client
-            .rpc
-            .session()
-            .get_session(pb::SessionRef { id: id.to_owned() })
-            .await
-            .is_ok_and(|s| {
-                s.status != pb::SessionStatus::Running as i32
-                    && s.status != pb::SessionStatus::WaitingInteraction as i32
-            });
+        // For session-wide follow (`expected_run_id == None`), inspect the timeline and return
+        // immediately if the session is already idle. For run-scoped follow (`Some(run_id)`),
+        // `SubscribeSession` backfills committed items and the persisted terminal `RunChanged`
+        // (including `state`, `error`, and `finish_reason`), so always drain the stream.
+        let already_idle = if expected_run_id.is_none() {
+            client
+                .rpc
+                .session()
+                .get_session(pb::SessionRef { id: id.to_owned() })
+                .await
+                .is_ok_and(|s| {
+                    s.status != pb::SessionStatus::Running as i32
+                        && s.status != pb::SessionStatus::WaitingInteraction as i32
+                })
+        } else {
+            false
+        };
         if already_idle {
             if let Ok(page) = client
                 .rpc
@@ -2234,6 +2242,18 @@ fn follow_agent_from(
                         }
                     }
                 }
+                Some(pb::session_event::Payload::TextDelta(d)) => {
+                    if let Some(expected) = expected_run_id {
+                        if !d.run_id.is_empty() && d.run_id != expected {
+                            continue;
+                        }
+                    }
+                    if streamed_step != Some(d.step) {
+                        streamed_step = Some(d.step);
+                        streamed_text.clear();
+                    }
+                    streamed_text.push_str(&d.text);
+                }
                 Some(pb::session_event::Payload::RunChanged(r)) => {
                     if let Some(expected) = expected_run_id {
                         if !r.run_id.is_empty() && r.run_id != expected {
@@ -2258,6 +2278,10 @@ fn follow_agent_from(
             }
         }
 
+        if final_response.is_empty() && !streamed_text.is_empty() {
+            final_response = streamed_text;
+        }
+        let finish_reason = terminal_run.as_ref().and_then(|r| r.finish_reason.clone());
         let (state_str, err_detail) = match terminal_run {
             Some(r) => {
                 let s = crate::core::model::run_state_str(r.state).to_string();
@@ -2278,11 +2302,22 @@ fn follow_agent_from(
                 (s, None)
             }
         };
-
+        if let Some(reason) = finish_reason.as_deref() {
+            match reason {
+                "length" => eprintln!("warning: response truncated (finish_reason=length)"),
+                "content_filter" => {
+                    eprintln!(
+                        "warning: response stopped by content filter (finish_reason=content_filter)"
+                    )
+                }
+                _ => {}
+            }
+        }
         let job = json!({
             "id": id,
             "conversation_id": id,
             "state": state_str,
+            "finish_reason": finish_reason,
             "result": {
                 "final_response": final_response,
                 "files_changed": files_changed,

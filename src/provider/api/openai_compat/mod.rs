@@ -336,6 +336,27 @@ impl Provider for OpenAiCompatProvider {
             |data_line, emit| acc.feed_data(data_line, emit),
         )?;
 
+        if !acc.is_done() && acc.finish_reason().is_none() {
+            let partial_text = acc.text();
+            let partial_chars = partial_text.chars().count();
+            if partial_chars > 0 {
+                let _ = emit(
+                    "partial_text",
+                    json!({"text": partial_text, "chars": partial_chars}),
+                );
+            }
+            let partial = if partial_chars == 0 {
+                String::new()
+            } else {
+                format!(" (partial text: {partial_chars} chars)")
+            };
+            return Err(ServiceError::new(
+                ErrorCode::TransportDisconnected,
+                "sse",
+                format!("stream ended without finish_reason or [DONE]{partial}"),
+            ));
+        }
+
         let completed = acc.finish()?;
         session.transport = ProviderTransport::Api;
         session.model = Some(model.clone());
@@ -401,5 +422,161 @@ impl ApiProvider for OpenAiCompatProvider {
             account,
             cancel,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn run_generate_against_sse_with_events(
+        sse_body: &'static str,
+    ) -> (Result<TurnResult>, Vec<(String, serde_json::Value)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = sock.read(&mut req_buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse_body}"
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+            sock.flush().unwrap();
+        });
+
+        let provider = OpenAiCompatProvider::new(ProviderManifest {
+            id: "test-compat".into(),
+            name: "Test Compat".into(),
+            version: "v1".into(),
+            kind: "openai_compat".into(),
+            default_model: Some("test-model".into()),
+            openai_compat: Some(OpenAiCompatConfig {
+                base_url: format!("http://{addr}"),
+                preset: Some("local".into()),
+                auth_mode: AuthMode::Optional,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        let account = Account {
+            id: "acct-1".into(),
+            provider: "test-compat".into(),
+            state: "ready".into(),
+            identity: None,
+            label: None,
+            browser: None,
+            api_key_env: None,
+            user_field: None,
+            header_names: Vec::new(),
+            credentials_configured: false,
+        };
+        let mut session = Session {
+            id: "sess-1".into(),
+            provider: "test-compat".into(),
+            account_id: account.id.clone(),
+            mode: SessionMode::Chat,
+            target_id: None,
+            remote_url: None,
+            remote_session_id: None,
+            history: Vec::new(),
+            state: SessionState::Ready,
+            model: None,
+            thinking: None,
+            tool_digest: String::new(),
+            remote_turns: 0,
+            last_used: 0,
+            reuse_scope: None,
+            transport: ProviderTransport::Api,
+        };
+        let ctx = ProviderContext {
+            store: None,
+            secrets: None,
+            inline_secret: None,
+            input_lock: None,
+            tab_pool: None,
+        };
+        let req = TurnRequest::text("hello");
+        let mut events = Vec::new();
+        let mut emit = |kind: &str, data: serde_json::Value| {
+            events.push((kind.to_owned(), data));
+            Ok(())
+        };
+        let res = provider.generate(
+            &ctx,
+            &account,
+            &mut session,
+            &req,
+            CancelToken::new(),
+            &mut emit,
+        );
+        server.join().unwrap();
+        (res, events)
+    }
+
+    fn run_generate_against_sse(sse_body: &'static str) -> Result<TurnResult> {
+        run_generate_against_sse_with_events(sse_body).0
+    }
+
+    #[test]
+    fn generate_rejects_partial_text_stream_without_leaking_text() {
+        let (res, events) = run_generate_against_sse_with_events(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"secret-partial-payload\"}}]}\n\n",
+        );
+        let err = res.unwrap_err();
+        assert_eq!(err.code, ErrorCode::TransportDisconnected);
+        assert!(
+            err.message.contains("partial text: 22 chars"),
+            "got: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("secret-partial-payload"),
+            "raw partial text leaked into error: {}",
+            err.message
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(k, v)| k == "partial_text" && v["text"] == "secret-partial-payload"),
+            "expected partial_text event, got: {events:?}"
+        );
+    }
+
+    #[test]
+    fn generate_rejects_tool_calls_stream_missing_done_and_finish_reason() {
+        let err = run_generate_against_sse(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"ping\",\"arguments\":\"{}\"}}]}}]}\n\n",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::TransportDisconnected);
+    }
+
+    #[test]
+    fn generate_rejects_truncated_tool_call_json_stream_as_transport_disconnected() {
+        let err = run_generate_against_sse(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"\"}}]}}]}\n\n",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::TransportDisconnected);
+        assert!(
+            err.message
+                .contains("stream ended without finish_reason or [DONE]"),
+            "got: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn generate_accepts_non_standard_finish_reason_without_done() {
+        let res = run_generate_against_sse(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"function_call\"}]}\n\n",
+        )
+        .unwrap();
+        assert_eq!(res.text, "ok");
+        assert_eq!(res.finish_reason.as_deref(), Some("function_call"));
     }
 }

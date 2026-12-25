@@ -642,6 +642,7 @@ impl<B: AgentBackend> CodingAgent<B> {
             }
             let step_usage = step_response.usage.clone();
             let step_timing = step_response.timing;
+            let step_finish_reason = step_response.finish_reason.clone();
             let step_thought = crate::domain::StepThought::from_blocks_and_tokens(
                 step_response.thoughts.clone(),
                 step_usage.as_ref().and_then(|u| u.reasoning_tokens),
@@ -683,6 +684,7 @@ impl<B: AgentBackend> CodingAgent<B> {
                     vec![],
                     vec![],
                     notes,
+                    step_finish_reason,
                 ));
                 return Ok(self.result(
                     &scope,
@@ -768,6 +770,7 @@ impl<B: AgentBackend> CodingAgent<B> {
                         vec![],
                         vec![],
                         notes,
+                        step_finish_reason,
                     ));
                     continue;
                 }
@@ -802,6 +805,7 @@ impl<B: AgentBackend> CodingAgent<B> {
                         vec![],
                         vec![],
                         notes,
+                        step_finish_reason,
                     ));
                     continue;
                 }
@@ -834,6 +838,7 @@ impl<B: AgentBackend> CodingAgent<B> {
                     vec![],
                     vec![],
                     notes,
+                    step_finish_reason,
                 ));
                 return Ok(self.result_with_hint(
                     &scope,
@@ -909,6 +914,7 @@ impl<B: AgentBackend> CodingAgent<B> {
                             calls,
                             vec![],
                             notes,
+                            step_finish_reason,
                         ));
                         return Ok(self.result(
                             &scope,
@@ -1184,6 +1190,7 @@ impl<B: AgentBackend> CodingAgent<B> {
                 calls,
                 observations,
                 notes,
+                step_finish_reason,
             ));
             if control.cancel.is_cancelled() {
                 return Ok(self.result(
@@ -1429,6 +1436,7 @@ impl<B: AgentBackend> CodingAgent<B> {
                         vec![],
                         vec![],
                         vec![synth_note],
+                        synth_resp.finish_reason,
                     ));
                 }
                 Err(err) => {
@@ -1477,6 +1485,7 @@ fn record(
     tool_calls: Vec<ToolCallRequest>,
     observations: Vec<ToolOutput>,
     notes: Vec<String>,
+    finish_reason: Option<String>,
 ) -> AgentStepRecord {
     AgentStepRecord {
         step,
@@ -1487,6 +1496,7 @@ fn record(
         tool_calls,
         observations,
         notes,
+        finish_reason,
     }
 }
 

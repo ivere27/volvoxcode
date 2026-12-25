@@ -7248,6 +7248,7 @@ mod tests {
             thought: None,
             timing: crate::domain::StepTiming::default(),
             usage: None,
+            finish_reason: None,
         }];
         let (id, _) = store
             .build_from_turn_steps(&steps, false, AfterTurnPolicy::Fit, true)
@@ -8062,6 +8063,7 @@ mod tests {
                     tools_ms: 0,
                 },
                 usage: None,
+                finish_reason: None,
             };
         let steps = vec![
             make_step(

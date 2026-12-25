@@ -60,6 +60,14 @@ impl AnthropicSseAccumulator {
         self.done
     }
 
+    pub fn finish_reason(&self) -> Option<&str> {
+        self.finish_reason.as_deref()
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
     pub fn feed_data(&mut self, data: &str, emit: Emit<'_>) -> Result<()> {
         let trimmed = data.trim();
         if trimmed.is_empty() {

@@ -713,6 +713,7 @@ impl SessionService for Fixture {
                     error: None,
                     usage: None,
                     elapsed_ms: 1,
+                    finish_reason: None,
                 },
             )),
         });

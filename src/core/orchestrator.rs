@@ -11,6 +11,7 @@ use crate::{
         event_bus::{GlobalEventBus, SessionEventBus},
         interaction_gate::InteractionGate,
         model::{effective_policy, retry_hint_from_str, run_state_from_str},
+        store::RunFinish,
         subagent::{CoreSubagentRunner, SubagentRegistry},
     },
     domain::{
@@ -592,7 +593,7 @@ impl SessionOrchestrator {
             Err(err) => {
                 let _ = self
                     .store
-                    .finish_run(&run.id, "failed", None, None, None, 0);
+                    .finish_run(&run.id, "failed", RunFinish::default());
                 return Err(err);
             }
         };
@@ -777,6 +778,7 @@ impl SessionOrchestrator {
                         error: None,
                         usage: None,
                         elapsed_ms: 0,
+                        finish_reason: None,
                     },
                 )),
             });
@@ -785,6 +787,8 @@ impl SessionOrchestrator {
             let sid = session_id.clone();
             let rid = run_id.clone();
             let rt_clone = rt.clone();
+            let partial_text_buf = Arc::new(Mutex::new(String::new()));
+            let partial_for_exec = Arc::clone(&partial_text_buf);
             let outcome = tokio::task::spawn_blocking(move || {
                 orch_exec.run_blocking(
                     &sid,
@@ -796,20 +800,30 @@ impl SessionOrchestrator {
                     cancel,
                     inbox,
                     rt_clone,
+                    partial_for_exec,
                 )
             })
             .await;
 
             let elapsed_ms = started.elapsed().as_millis() as u64;
             let (terminal_run_event, activity_preview) = match outcome {
-                Ok(Ok((state, answer_preview, usage, model_used))) => {
+                Ok(Ok(RunBlockingOutcome {
+                    state,
+                    answer_preview,
+                    usage,
+                    model_used,
+                    finish_reason,
+                })) => {
                     let _ = orch.store.finish_run(
                         &run_id,
                         &state,
-                        model_used.as_deref(),
-                        usage.as_ref(),
-                        None,
-                        elapsed_ms,
+                        RunFinish {
+                            model_used: model_used.as_deref(),
+                            usage: usage.as_ref(),
+                            error: None,
+                            finish_reason: finish_reason.as_deref(),
+                            elapsed_ms,
+                        },
                     );
                     (
                         Some(pb::RunStatusChanged {
@@ -818,6 +832,7 @@ impl SessionOrchestrator {
                             error: None,
                             usage,
                             elapsed_ms,
+                            finish_reason,
                         }),
                         Some(answer_preview),
                     )
@@ -830,14 +845,34 @@ impl SessionOrchestrator {
                         stage: err.stage.clone(),
                         retry_hint: retry_hint_from_str(&err.retry),
                     };
-                    let _ = orch.store.finish_run(
-                        &run_id,
-                        "failed",
-                        None,
-                        None,
-                        Some(&err_detail),
-                        elapsed_ms,
-                    );
+                    let partial_text = partial_text_buf
+                        .lock()
+                        .map(|s| s.clone())
+                        .unwrap_or_default();
+                    if !partial_text.is_empty() {
+                        if let Ok(partial_item) =
+                            orch.store.append_timeline_item(pb::TimelineItem {
+                                id: String::new(),
+                                session_id: session_id.clone(),
+                                seq: 0,
+                                run_id: Some(run_id.clone()),
+                                created_at_ms: now_ms(),
+                                body: Some(pb::timeline_item::Body::AssistantMessage(
+                                    pb::AssistantMessageItem {
+                                        parts: vec![pb::ContentPart {
+                                            kind: Some(pb::content_part::Kind::Text(partial_text)),
+                                        }],
+                                        model: None,
+                                        usage: None,
+                                        timing: None,
+                                        files_changed: Vec::new(),
+                                    },
+                                )),
+                            })
+                        {
+                            orch.session_bus.publish_item(partial_item);
+                        }
+                    }
                     if let Ok(notice) = orch.store.append_timeline_item(pb::TimelineItem {
                         id: String::new(),
                         session_id: session_id.clone(),
@@ -854,6 +889,15 @@ impl SessionOrchestrator {
                     }) {
                         orch.session_bus.publish_item(notice);
                     }
+                    let _ = orch.store.finish_run(
+                        &run_id,
+                        "failed",
+                        RunFinish {
+                            error: Some(&err_detail),
+                            elapsed_ms,
+                            ..Default::default()
+                        },
+                    );
                     (
                         Some(pb::RunStatusChanged {
                             run_id: run_id.clone(),
@@ -861,6 +905,7 @@ impl SessionOrchestrator {
                             error: Some(err_detail),
                             usage: None,
                             elapsed_ms,
+                            finish_reason: None,
                         }),
                         None,
                     )
@@ -876,10 +921,11 @@ impl SessionOrchestrator {
                     let _ = orch.store.finish_run(
                         &run_id,
                         "failed",
-                        None,
-                        None,
-                        Some(&err_detail),
-                        elapsed_ms,
+                        RunFinish {
+                            error: Some(&err_detail),
+                            elapsed_ms,
+                            ..Default::default()
+                        },
                     );
                     (
                         Some(pb::RunStatusChanged {
@@ -888,6 +934,7 @@ impl SessionOrchestrator {
                             error: Some(err_detail),
                             usage: None,
                             elapsed_ms,
+                            finish_reason: None,
                         }),
                         None,
                     )
@@ -1026,7 +1073,8 @@ impl SessionOrchestrator {
         cancel: CancelToken,
         inbox: SteerInbox,
         runtime: tokio::runtime::Handle,
-    ) -> Result<(String, String, Option<pb::TokenUsage>, Option<String>)> {
+        partial_text_buf: Arc<Mutex<String>>,
+    ) -> Result<RunBlockingOutcome> {
         let session = self.store.get_session(session_id)?;
         let workspace = self.store.get_workspace(&session.workspace_id)?;
         let profile = self.store.get_profile(&session.profile_id)?;
@@ -1255,7 +1303,27 @@ impl SessionOrchestrator {
         > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
 
         let events = EventSink::new(move |ev| match ev {
+            AgentEvent::StepStarted { .. }
+            | AgentEvent::Synthesizing { .. }
+            | AgentEvent::Retrying { .. } => {
+                if let Ok(mut buf) = partial_text_buf.lock() {
+                    buf.clear();
+                }
+            }
             AgentEvent::ModelChunk { step, text } => {
+                if let Ok(mut buf) = partial_text_buf.lock() {
+                    const MAX_PARTIAL_BYTES: usize = 512 * 1024;
+                    if buf.len() + text.len() <= MAX_PARTIAL_BYTES {
+                        buf.push_str(&text);
+                    } else if buf.len() < MAX_PARTIAL_BYTES {
+                        let rem = MAX_PARTIAL_BYTES - buf.len();
+                        let mut end = rem.min(text.len());
+                        while end > 0 && !text.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        buf.push_str(&text[..end]);
+                    }
+                }
                 bus.publish(pb::SessionEvent {
                     session_id: ses_id.clone(),
                     seq: 0,
@@ -1442,13 +1510,10 @@ impl SessionOrchestrator {
             | AgentEvent::ModelInfo { .. }
             | AgentEvent::StepUsage { .. }
             | AgentEvent::Started { .. }
-            | AgentEvent::StepStarted { .. }
-            | AgentEvent::Synthesizing { .. }
             | AgentEvent::StreamAlive
             | AgentEvent::ModelResponse { .. }
             | AgentEvent::ToolApprovalResolved { .. }
             | AgentEvent::Steered { .. }
-            | AgentEvent::Retrying { .. }
             | AgentEvent::Warning { .. }
             | AgentEvent::Finished { .. }
             | AgentEvent::Failed { .. } => {}
@@ -1746,11 +1811,34 @@ impl SessionOrchestrator {
             }
         }
 
+        let had_length_step = run_result
+            .steps
+            .iter()
+            .any(|s| s.finish_reason.as_deref() == Some("length"));
+        let finish_reason = run_result
+            .steps
+            .last()
+            .and_then(|s| s.finish_reason.clone())
+            .or_else(|| had_length_step.then(|| "length".to_string()));
         let state = run_result.status.as_str().to_string();
         let preview: String = run_result.final_response.chars().take(120).collect();
         let model_used = model_selection.and_then(|m| m.model);
-        Ok((state, preview, pb_usage, model_used))
+        Ok(RunBlockingOutcome {
+            state,
+            answer_preview: preview,
+            usage: pb_usage,
+            model_used,
+            finish_reason,
+        })
     }
+}
+
+struct RunBlockingOutcome {
+    state: String,
+    answer_preview: String,
+    usage: Option<pb::TokenUsage>,
+    model_used: Option<String>,
+    finish_reason: Option<String>,
 }
 
 /// Evaluates a resolved `ToolApprovalDecision` into an `ApprovalOutcome`,
@@ -2227,5 +2315,272 @@ mod approval_bridge_tests {
         assert_eq!(outcome.per_position, vec![true, false]);
         assert!(outcome.is_position_approved(0));
         assert!(!outcome.is_position_approved(1));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_subscribe_backfills_length_finish_reason_after_fast_completion() {
+        struct LengthBackend;
+        impl AgentBackend for LengthBackend {
+            fn ask_step(
+                &mut self,
+                _: &str,
+                _: bool,
+                on_chunk: &mut dyn FnMut(&str),
+            ) -> std::result::Result<String, String> {
+                on_chunk("PARTIAL answer");
+                Ok("PARTIAL answer".into())
+            }
+            fn ask_structured(
+                &mut self,
+                _: &crate::agent::AgentStepRequest,
+                on_chunk: &mut dyn FnMut(&str),
+            ) -> std::result::Result<crate::agent::AgentStepResponse, String> {
+                on_chunk("PARTIAL answer");
+                Ok(crate::agent::AgentStepResponse {
+                    text: "PARTIAL answer".into(),
+                    finish_reason: Some("length".into()),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let session_bus = Arc::new(SessionEventBus::new(store.clone()));
+        let global_bus = Arc::new(GlobalEventBus::new());
+        let interactions = Arc::new(InteractionGate::new(
+            store.clone(),
+            Arc::clone(&session_bus),
+            Arc::clone(&global_bus),
+        ));
+        let factory: BackendFactory = Arc::new(|_| Ok(Box::new(LengthBackend)));
+        let orch = Arc::new(SessionOrchestrator::new(
+            store.clone(),
+            Arc::clone(&session_bus),
+            global_bus,
+            interactions,
+            factory,
+        ));
+        let ws = store
+            .create_workspace(pb::CreateWorkspaceRequest {
+                name: "trunc-ws".into(),
+                root_path: Some(dir.path().to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        let session = store
+            .create_session(
+                pb::CreateSessionRequest {
+                    workspace_id: ws.id.clone(),
+                    profile_id: Some("chat".into()),
+                    title: Some("trunc".into()),
+                    temporary: true,
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .unwrap();
+
+        let resp = orch
+            .send_input(
+                pb::SendInputRequest {
+                    session_id: session.id.clone(),
+                    idempotency_key: "trunc-1".into(),
+                    origin: None,
+                    parts: vec![pb::ContentPart {
+                        kind: Some(pb::content_part::Kind::Text("hi".into())),
+                    }],
+                    busy_policy: pb::BusyPolicy::Reject as i32,
+                    model_override: None,
+                },
+                "user_input",
+            )
+            .unwrap();
+        let run_id = resp.run_id.clone().unwrap();
+
+        // Wait until the run has already finished and the session is idle BEFORE subscribing.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(Some(status)) = store.get_session_run_status(&session.id, &run_id) {
+                    if status.state == pb::RunState::Completed as i32
+                        && !orch.is_active(&session.id)
+                    {
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("run did not finish in time");
+
+        let mut sub = session_bus
+            .subscribe(pb::SubscribeSessionRequest {
+                session_id: session.id.clone(),
+                start_from: Some(pb::subscribe_session_request::StartFrom::AfterSeq(resp.seq)),
+                include_ephemeral: true,
+                run_id: Some(run_id.clone()),
+            })
+            .unwrap();
+
+        let mut saw_text = String::new();
+        let terminal = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(Ok(ev)) = sub.recv().await {
+                match ev.payload {
+                    Some(pb::session_event::Payload::ItemAdded(item)) => {
+                        if let Some(pb::timeline_item::Body::AssistantMessage(a)) = item.body {
+                            saw_text = join_text_parts(&a.parts);
+                        }
+                    }
+                    Some(pb::session_event::Payload::RunChanged(r))
+                        if r.state == pb::RunState::Completed as i32 =>
+                    {
+                        return r;
+                    }
+                    _ => {}
+                }
+            }
+            panic!("stream ended without terminal RunChanged");
+        })
+        .await
+        .expect("timed out waiting for backfilled terminal RunChanged");
+
+        assert_eq!(saw_text, "PARTIAL answer");
+        assert_eq!(terminal.run_id, run_id);
+        assert_eq!(terminal.finish_reason.as_deref(), Some("length"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interrupted_stream_preserves_partial_text_and_backfills_failed_status() {
+        struct CutBackend;
+        impl AgentBackend for CutBackend {
+            fn ask_step(
+                &mut self,
+                _: &str,
+                _: bool,
+                on_chunk: &mut dyn FnMut(&str),
+            ) -> std::result::Result<String, String> {
+                on_chunk("PARTIAL answer");
+                Err("stream ended without finish_reason or [DONE] (partial text: 14 chars)".into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let session_bus = Arc::new(SessionEventBus::new(store.clone()));
+        let global_bus = Arc::new(GlobalEventBus::new());
+        let interactions = Arc::new(InteractionGate::new(
+            store.clone(),
+            Arc::clone(&session_bus),
+            Arc::clone(&global_bus),
+        ));
+        let factory: BackendFactory = Arc::new(|_| Ok(Box::new(CutBackend)));
+        let orch = Arc::new(SessionOrchestrator::new(
+            store.clone(),
+            Arc::clone(&session_bus),
+            global_bus,
+            interactions,
+            factory,
+        ));
+        let ws = store
+            .create_workspace(pb::CreateWorkspaceRequest {
+                name: "cut-ws".into(),
+                root_path: Some(dir.path().to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        let session = store
+            .create_session(
+                pb::CreateSessionRequest {
+                    workspace_id: ws.id.clone(),
+                    profile_id: Some("chat".into()),
+                    title: Some("cut".into()),
+                    temporary: true,
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .unwrap();
+
+        let resp = orch
+            .send_input(
+                pb::SendInputRequest {
+                    session_id: session.id.clone(),
+                    idempotency_key: "cut-1".into(),
+                    origin: None,
+                    parts: vec![pb::ContentPart {
+                        kind: Some(pb::content_part::Kind::Text("hi".into())),
+                    }],
+                    busy_policy: pb::BusyPolicy::Reject as i32,
+                    model_override: None,
+                },
+                "user_input",
+            )
+            .unwrap();
+        let run_id = resp.run_id.clone().unwrap();
+
+        // Wait until the failed run has already finished BEFORE subscribing.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(Some(status)) = store.get_session_run_status(&session.id, &run_id) {
+                    if status.state == pb::RunState::Failed as i32 && !orch.is_active(&session.id) {
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("failed run did not settle in time");
+
+        let mut sub = session_bus
+            .subscribe(pb::SubscribeSessionRequest {
+                session_id: session.id.clone(),
+                start_from: Some(pb::subscribe_session_request::StartFrom::AfterSeq(resp.seq)),
+                include_ephemeral: true,
+                run_id: Some(run_id.clone()),
+            })
+            .unwrap();
+
+        let mut saw_partial = String::new();
+        let mut saw_error_notice = false;
+        let terminal = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(Ok(ev)) = sub.recv().await {
+                match ev.payload {
+                    Some(pb::session_event::Payload::ItemAdded(item)) => match item.body {
+                        Some(pb::timeline_item::Body::AssistantMessage(a)) => {
+                            saw_partial = join_text_parts(&a.parts);
+                        }
+                        Some(pb::timeline_item::Body::SystemNotice(n)) if n.level == "error" => {
+                            saw_error_notice = true;
+                        }
+                        _ => {}
+                    },
+                    Some(pb::session_event::Payload::RunChanged(r))
+                        if r.state == pb::RunState::Failed as i32 =>
+                    {
+                        return r;
+                    }
+                    _ => {}
+                }
+            }
+            panic!("stream ended without terminal Failed RunChanged");
+        })
+        .await
+        .expect("timed out waiting for backfilled Failed RunChanged");
+
+        assert_eq!(saw_partial, "PARTIAL answer");
+        assert!(saw_error_notice);
+        assert_eq!(terminal.run_id, run_id);
+        assert_eq!(terminal.state, pb::RunState::Failed as i32);
+        assert!(
+            terminal.error.as_ref().is_some_and(|e| e
+                .message
+                .contains("stream ended without finish_reason or [DONE]")),
+            "unexpected terminal error: {:?}",
+            terminal.error
+        );
     }
 }
