@@ -169,6 +169,8 @@ pub enum RestoredActivity {
         thought: StepThought,
         thinking_ms: u64,
     },
+    /// Intermediate assistant prose emitted before subsequent thoughts, tools, or a final reply.
+    Message { text: String },
     Tool {
         timeline_item_id: String,
         call_id: String,
@@ -307,6 +309,38 @@ fn format_origin_tag(origin: Option<&pb::InputOrigin>) -> String {
     }
 }
 
+fn find_turn_for_run(
+    turns: &[RestoredTurn],
+    open_indices: &[usize],
+    run_id: Option<&str>,
+) -> Option<usize> {
+    if let Some(rid) = run_id.filter(|r| !r.is_empty()) {
+        if let Some(&pos) = open_indices
+            .iter()
+            .find(|&&idx| turns[idx].run_id.as_deref() == Some(rid))
+        {
+            return Some(pos);
+        }
+        if let Some(pos) = turns.iter().rposition(|t| t.run_id.as_deref() == Some(rid)) {
+            return Some(pos);
+        }
+    }
+    find_open_turn_for_run(turns, open_indices, run_id)
+}
+
+fn demote_final_to_activity(turn: &mut RestoredTurn, idx: usize, open_indices: &mut Vec<usize>) {
+    if !turn.final_response.is_empty() {
+        let text = std::mem::take(&mut turn.final_response);
+        turn.activities.push(RestoredActivity::Message { text });
+    }
+    if turn.state == "completed" {
+        turn.state.clear();
+    }
+    if let Err(pos) = open_indices.binary_search(&idx) {
+        open_indices.insert(pos, idx);
+    }
+}
+
 fn find_open_turn_for_run(
     turns: &[RestoredTurn],
     open_indices: &[usize],
@@ -362,8 +396,12 @@ pub fn reconstruct_session(
                 let formatted = format!("{origin_tag}{text}");
                 if u.steered {
                     if let Some(idx) =
-                        find_open_turn_for_run(&turns, &open_indices, item_run_id.as_deref())
+                        find_turn_for_run(&turns, &open_indices, item_run_id.as_deref())
                     {
+                        if turns[idx].run_id.is_none() {
+                            turns[idx].run_id = item_run_id;
+                        }
+                        demote_final_to_activity(&mut turns[idx], idx, &mut open_indices);
                         if !formatted.is_empty() {
                             turns[idx].steered_prompts.push(formatted);
                         }
@@ -375,12 +413,13 @@ pub fn reconstruct_session(
                 } else {
                     // Queued inputs submitted while another run is active carry the active
                     // run's `run_id`; leave their `run_id` unbound until the queued run starts.
-                    let duplicates_open_run = item_run_id.as_deref().is_some_and(|rid| {
-                        open_indices
-                            .iter()
-                            .any(|&idx| turns[idx].run_id.as_deref() == Some(rid))
-                    });
-                    let turn_run_id = if duplicates_open_run {
+                    // Check all existing turns (not only `open_indices`) because intermediate
+                    // `AssistantMessage` items temporarily close the active turn in `open_indices`.
+                    let duplicates_existing_run = item_run_id
+                        .as_deref()
+                        .filter(|rid| !rid.is_empty())
+                        .is_some_and(|rid| turns.iter().any(|t| t.run_id.as_deref() == Some(rid)));
+                    let turn_run_id = if duplicates_existing_run {
                         None
                     } else {
                         item_run_id
@@ -391,21 +430,21 @@ pub fn reconstruct_session(
                 }
             }
             Some(pb::timeline_item::Body::Thought(t)) => {
-                let idx =
-                    match find_open_turn_for_run(&turns, &open_indices, item_run_id.as_deref()) {
-                        Some(idx) => {
-                            if turns[idx].run_id.is_none() {
-                                turns[idx].run_id = item_run_id;
-                            }
-                            idx
+                let idx = match find_turn_for_run(&turns, &open_indices, item_run_id.as_deref()) {
+                    Some(idx) => {
+                        if turns[idx].run_id.is_none() {
+                            turns[idx].run_id = item_run_id;
                         }
-                        None => {
-                            let idx = turns.len();
-                            turns.push(RestoredTurn::new(item_run_id, String::new(), item_ts));
-                            open_indices.push(idx);
-                            idx
-                        }
-                    };
+                        demote_final_to_activity(&mut turns[idx], idx, &mut open_indices);
+                        idx
+                    }
+                    None => {
+                        let idx = turns.len();
+                        turns.push(RestoredTurn::new(item_run_id, String::new(), item_ts));
+                        open_indices.push(idx);
+                        idx
+                    }
+                };
                 if let Some(pb_thought) = t.thought {
                     if let Ok(thought) = codec::step_thought_from(pb_thought) {
                         let thinking_ms = t.timing.map_or(0, |tm| tm.thinking_ms);
@@ -418,21 +457,21 @@ pub fn reconstruct_session(
                 }
             }
             Some(pb::timeline_item::Body::ToolExecution(tool)) => {
-                let idx =
-                    match find_open_turn_for_run(&turns, &open_indices, item_run_id.as_deref()) {
-                        Some(idx) => {
-                            if turns[idx].run_id.is_none() {
-                                turns[idx].run_id = item_run_id;
-                            }
-                            idx
+                let idx = match find_turn_for_run(&turns, &open_indices, item_run_id.as_deref()) {
+                    Some(idx) => {
+                        if turns[idx].run_id.is_none() {
+                            turns[idx].run_id = item_run_id;
                         }
-                        None => {
-                            let idx = turns.len();
-                            turns.push(RestoredTurn::new(item_run_id, String::new(), item_ts));
-                            open_indices.push(idx);
-                            idx
-                        }
-                    };
+                        demote_final_to_activity(&mut turns[idx], idx, &mut open_indices);
+                        idx
+                    }
+                    None => {
+                        let idx = turns.len();
+                        turns.push(RestoredTurn::new(item_run_id, String::new(), item_ts));
+                        open_indices.push(idx);
+                        idx
+                    }
+                };
                 let parsed = parse_call_id_opt(&tool.call_id);
                 let step = if tool.step > 0 {
                     tool.step as usize
@@ -470,26 +509,35 @@ pub fn reconstruct_session(
                 });
             }
             Some(pb::timeline_item::Body::AssistantMessage(a)) => {
-                let idx =
-                    match find_open_turn_for_run(&turns, &open_indices, item_run_id.as_deref()) {
-                        Some(idx) => idx,
-                        None => {
-                            let idx = turns.len();
-                            turns.push(RestoredTurn::new(
-                                item_run_id.clone(),
-                                String::new(),
-                                item_ts,
-                            ));
-                            open_indices.push(idx);
-                            idx
-                        }
-                    };
+                let idx = match find_turn_for_run(&turns, &open_indices, item_run_id.as_deref()) {
+                    Some(idx) => idx,
+                    None => {
+                        let idx = turns.len();
+                        turns.push(RestoredTurn::new(
+                            item_run_id.clone(),
+                            String::new(),
+                            item_ts,
+                        ));
+                        open_indices.push(idx);
+                        idx
+                    }
+                };
                 let cur = &mut turns[idx];
                 if cur.run_id.is_none() {
                     cur.run_id = item_run_id;
                 }
-                cur.final_response = join_content_parts(&a.parts);
-                cur.files_changed = a.files_changed;
+                let text = join_content_parts(&a.parts);
+                if !text.is_empty() {
+                    if !cur.final_response.is_empty() {
+                        let prev = std::mem::take(&mut cur.final_response);
+                        cur.activities
+                            .push(RestoredActivity::Message { text: prev });
+                    }
+                    cur.final_response = text;
+                }
+                if !a.files_changed.is_empty() {
+                    cur.files_changed = a.files_changed;
+                }
                 if a.model.as_deref().is_some_and(|m| !m.is_empty()) {
                     cur.model = a.model;
                 }
@@ -505,21 +553,23 @@ pub fn reconstruct_session(
             }
             Some(pb::timeline_item::Body::SystemNotice(n)) => {
                 if n.level == "error" || n.error.is_some() {
-                    let idx =
-                        match find_open_turn_for_run(&turns, &open_indices, item_run_id.as_deref())
-                        {
-                            Some(idx) => idx,
-                            None => {
-                                let idx = turns.len();
-                                turns.push(RestoredTurn::new(
-                                    item_run_id.clone(),
-                                    String::new(),
-                                    item_ts,
-                                ));
-                                open_indices.push(idx);
-                                idx
-                            }
-                        };
+                    let idx = match find_turn_for_run(&turns, &open_indices, item_run_id.as_deref())
+                    {
+                        Some(idx) => {
+                            demote_final_to_activity(&mut turns[idx], idx, &mut open_indices);
+                            idx
+                        }
+                        None => {
+                            let idx = turns.len();
+                            turns.push(RestoredTurn::new(
+                                item_run_id.clone(),
+                                String::new(),
+                                item_ts,
+                            ));
+                            open_indices.push(idx);
+                            idx
+                        }
+                    };
                     let cur = &mut turns[idx];
                     if cur.run_id.is_none() {
                         cur.run_id = item_run_id;
@@ -545,6 +595,18 @@ pub fn reconstruct_session(
         pb::SessionStatus::try_from(session.status),
         Ok(pb::SessionStatus::Running) | Ok(pb::SessionStatus::WaitingInteraction)
     );
+    if session_active {
+        if let Some(active_rid) = session.active_run_id.as_deref().filter(|r| !r.is_empty()) {
+            if let Some(idx) = turns
+                .iter()
+                .rposition(|t| t.run_id.as_deref() == Some(active_rid))
+            {
+                if turns[idx].state == "completed" {
+                    demote_final_to_activity(&mut turns[idx], idx, &mut open_indices);
+                }
+            }
+        }
+    }
     let last_open = open_indices.last().copied();
     for idx in open_indices {
         let turn = &mut turns[idx];
@@ -1354,5 +1416,623 @@ mod tests {
             restored.turns[0].final_response,
             "Only google:search is available."
         );
+    }
+
+    #[test]
+    fn reconstruct_session_keeps_intermediate_assistant_messages_in_single_turn() {
+        let items = vec![
+            pb::TimelineItem {
+                id: "ti_1".into(),
+                session_id: "ses_test".into(),
+                seq: 1,
+                run_id: Some("run_1".into()),
+                created_at_ms: 100,
+                body: Some(pb::timeline_item::Body::UserMessage(pb::UserMessageItem {
+                    origin: None,
+                    parts: vec![text_part("read a.txt")],
+                    steered: false,
+                })),
+            },
+            pb::TimelineItem {
+                id: "ti_2".into(),
+                session_id: "ses_test".into(),
+                seq: 2,
+                run_id: Some("run_1".into()),
+                created_at_ms: 101,
+                body: Some(pb::timeline_item::Body::Thought(pb::ThoughtItem {
+                    step: 1,
+                    thought: Some(codec::step_thought_to(
+                        StepThought::from_blocks_and_tokens(
+                            vec![ThoughtBlock::plain("thought 1")],
+                            Some(10),
+                        )
+                        .unwrap(),
+                    )),
+                    timing: Some(pb::StepTiming {
+                        thinking_ms: 50,
+                        answer_ms: 0,
+                        tools_ms: 0,
+                    }),
+                })),
+            },
+            pb::TimelineItem {
+                id: "ti_3".into(),
+                session_id: "ses_test".into(),
+                seq: 3,
+                run_id: Some("run_1".into()),
+                created_at_ms: 102,
+                body: Some(pb::timeline_item::Body::AssistantMessage(
+                    pb::AssistantMessageItem {
+                        parts: vec![text_part("Checking a.txt.")],
+                        model: None,
+                        usage: None,
+                        timing: None,
+                        files_changed: vec![],
+                    },
+                )),
+            },
+            pb::TimelineItem {
+                id: "ti_4".into(),
+                session_id: "ses_test".into(),
+                seq: 4,
+                run_id: Some("run_1".into()),
+                created_at_ms: 103,
+                body: Some(pb::timeline_item::Body::ToolExecution(
+                    pb::ToolExecutionItem {
+                        step: 1,
+                        call_id: "s1_c0".into(),
+                        tool_name: "read_file".into(),
+                        args_json: r#"{"path":"a.txt"}"#.into(),
+                        ok: true,
+                        output: "hello".into(),
+                        artifacts: vec![],
+                        elapsed_ms: 12,
+                        pruned: false,
+                        cancelled: false,
+                        call_index: 0,
+                        subagent: None,
+                        summary: Some("1 lines".into()),
+                    },
+                )),
+            },
+            pb::TimelineItem {
+                id: "ti_5".into(),
+                session_id: "ses_test".into(),
+                seq: 5,
+                run_id: Some("run_1".into()),
+                created_at_ms: 104,
+                body: Some(pb::timeline_item::Body::Thought(pb::ThoughtItem {
+                    step: 2,
+                    thought: Some(codec::step_thought_to(
+                        StepThought::from_blocks_and_tokens(
+                            vec![ThoughtBlock::plain("thought 2")],
+                            Some(10),
+                        )
+                        .unwrap(),
+                    )),
+                    timing: Some(pb::StepTiming {
+                        thinking_ms: 40,
+                        answer_ms: 0,
+                        tools_ms: 0,
+                    }),
+                })),
+            },
+            pb::TimelineItem {
+                id: "ti_6".into(),
+                session_id: "ses_test".into(),
+                seq: 6,
+                run_id: Some("run_1".into()),
+                created_at_ms: 105,
+                body: Some(pb::timeline_item::Body::AssistantMessage(
+                    pb::AssistantMessageItem {
+                        parts: vec![text_part("Checked a.txt.")],
+                        model: Some("gemini-pro".into()),
+                        usage: None,
+                        timing: None,
+                        files_changed: vec!["a.txt".into()],
+                    },
+                )),
+            },
+        ];
+
+        let restored = reconstruct_session(
+            make_session(pb::SessionStatus::Idle),
+            items,
+            PathBuf::from("/tmp/ws"),
+            "fallback",
+            false,
+        );
+        assert_eq!(restored.turns.len(), 1);
+        let turn = &restored.turns[0];
+        assert_eq!(turn.state, "completed");
+        assert_eq!(turn.final_response, "Checked a.txt.");
+        assert_eq!(turn.files_changed, vec!["a.txt"]);
+        assert_eq!(turn.activities.len(), 4);
+        assert!(matches!(
+            &turn.activities[0],
+            RestoredActivity::Thought { step: 1, .. }
+        ));
+        assert!(matches!(
+            &turn.activities[1],
+            RestoredActivity::Message { text } if text == "Checking a.txt."
+        ));
+        assert!(matches!(
+            &turn.activities[2],
+            RestoredActivity::Tool { step: 1, tool, .. } if tool == "read_file"
+        ));
+        assert!(matches!(
+            &turn.activities[3],
+            RestoredActivity::Thought { step: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn intermediate_message_before_cancelled_tool_keeps_cancelled_state_and_message_order() {
+        let items = vec![
+            pb::TimelineItem {
+                id: "ti_1".into(),
+                session_id: "ses_test".into(),
+                seq: 1,
+                run_id: Some("run_cancel".into()),
+                created_at_ms: 100,
+                body: Some(pb::timeline_item::Body::UserMessage(pb::UserMessageItem {
+                    origin: None,
+                    parts: vec![text_part("edit a.txt")],
+                    steered: false,
+                })),
+            },
+            pb::TimelineItem {
+                id: "ti_2".into(),
+                session_id: "ses_test".into(),
+                seq: 2,
+                run_id: Some("run_cancel".into()),
+                created_at_ms: 101,
+                body: Some(pb::timeline_item::Body::AssistantMessage(
+                    pb::AssistantMessageItem {
+                        parts: vec![text_part("Inspecting the file first.")],
+                        model: None,
+                        usage: None,
+                        timing: None,
+                        files_changed: vec![],
+                    },
+                )),
+            },
+            pb::TimelineItem {
+                id: "ti_3".into(),
+                session_id: "ses_test".into(),
+                seq: 3,
+                run_id: Some("run_cancel".into()),
+                created_at_ms: 102,
+                body: Some(pb::timeline_item::Body::ToolExecution(
+                    pb::ToolExecutionItem {
+                        step: 1,
+                        call_id: "s1_c0".into(),
+                        tool_name: "read_file".into(),
+                        args_json: r#"{"path":"a.txt"}"#.into(),
+                        ok: false,
+                        output: String::new(),
+                        artifacts: vec![],
+                        elapsed_ms: 0,
+                        pruned: false,
+                        cancelled: true,
+                        call_index: 0,
+                        subagent: None,
+                        summary: Some("cancelled".into()),
+                    },
+                )),
+            },
+        ];
+
+        let restored = reconstruct_session(
+            make_session(pb::SessionStatus::Idle),
+            items,
+            PathBuf::from("/tmp/ws"),
+            "fallback",
+            false,
+        );
+        assert_eq!(restored.turns.len(), 1);
+        let turn = &restored.turns[0];
+        assert_eq!(turn.state, "cancelled");
+        assert!(turn.final_response.is_empty());
+        assert_eq!(turn.activities.len(), 2);
+        assert!(matches!(
+            &turn.activities[0],
+            RestoredActivity::Message { text } if text == "Inspecting the file first."
+        ));
+        assert!(matches!(
+            &turn.activities[1],
+            RestoredActivity::Tool {
+                cancelled: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn empty_metadata_assistant_message_preserves_prior_message_and_attaches_files_changed() {
+        let items = vec![
+            pb::TimelineItem {
+                id: "ti_1".into(),
+                session_id: "ses_test".into(),
+                seq: 1,
+                run_id: Some("run_meta".into()),
+                created_at_ms: 100,
+                body: Some(pb::timeline_item::Body::UserMessage(pb::UserMessageItem {
+                    origin: None,
+                    parts: vec![text_part("fix a.txt")],
+                    steered: false,
+                })),
+            },
+            pb::TimelineItem {
+                id: "ti_2".into(),
+                session_id: "ses_test".into(),
+                seq: 2,
+                run_id: Some("run_meta".into()),
+                created_at_ms: 101,
+                body: Some(pb::timeline_item::Body::AssistantMessage(
+                    pb::AssistantMessageItem {
+                        parts: vec![text_part("Updating it now.")],
+                        model: None,
+                        usage: None,
+                        timing: None,
+                        files_changed: vec![],
+                    },
+                )),
+            },
+            pb::TimelineItem {
+                id: "ti_3".into(),
+                session_id: "ses_test".into(),
+                seq: 3,
+                run_id: Some("run_meta".into()),
+                created_at_ms: 102,
+                body: Some(pb::timeline_item::Body::ToolExecution(
+                    pb::ToolExecutionItem {
+                        step: 1,
+                        call_id: "s1_c0".into(),
+                        tool_name: "edit_file".into(),
+                        args_json: r#"{"path":"a.txt"}"#.into(),
+                        ok: true,
+                        output: "ok".into(),
+                        artifacts: vec![],
+                        elapsed_ms: 5,
+                        pruned: false,
+                        cancelled: false,
+                        call_index: 0,
+                        subagent: None,
+                        summary: Some("-1 +1 lines".into()),
+                    },
+                )),
+            },
+            pb::TimelineItem {
+                id: "ti_4".into(),
+                session_id: "ses_test".into(),
+                seq: 4,
+                run_id: Some("run_meta".into()),
+                created_at_ms: 103,
+                body: Some(pb::timeline_item::Body::AssistantMessage(
+                    pb::AssistantMessageItem {
+                        parts: vec![],
+                        model: Some("gemini-pro".into()),
+                        usage: None,
+                        timing: None,
+                        files_changed: vec!["a.txt".into()],
+                    },
+                )),
+            },
+        ];
+
+        let restored = reconstruct_session(
+            make_session(pb::SessionStatus::Idle),
+            items,
+            PathBuf::from("/tmp/ws"),
+            "fallback",
+            false,
+        );
+        assert_eq!(restored.turns.len(), 1);
+        let turn = &restored.turns[0];
+        assert_eq!(turn.state, "completed");
+        assert_eq!(turn.files_changed, vec!["a.txt"]);
+        assert_eq!(turn.model.as_deref(), Some("gemini-pro"));
+        assert!(turn.final_response.is_empty());
+        assert_eq!(turn.activities.len(), 2);
+        assert!(matches!(
+            &turn.activities[0],
+            RestoredActivity::Message { text } if text == "Updating it now."
+        ));
+        assert!(matches!(
+            &turn.activities[1],
+            RestoredActivity::Tool { tool, .. } if tool == "edit_file"
+        ));
+    }
+
+    #[test]
+    fn steered_input_after_intermediate_message_stays_in_same_turn() {
+        let items = vec![
+            pb::TimelineItem {
+                id: "ti_1".into(),
+                session_id: "ses_test".into(),
+                seq: 1,
+                run_id: Some("run_steer".into()),
+                created_at_ms: 100,
+                body: Some(pb::timeline_item::Body::UserMessage(pb::UserMessageItem {
+                    origin: None,
+                    parts: vec![text_part("read a.txt")],
+                    steered: false,
+                })),
+            },
+            pb::TimelineItem {
+                id: "ti_2".into(),
+                session_id: "ses_test".into(),
+                seq: 2,
+                run_id: Some("run_steer".into()),
+                created_at_ms: 101,
+                body: Some(pb::timeline_item::Body::AssistantMessage(
+                    pb::AssistantMessageItem {
+                        parts: vec![text_part("Checking a.txt.")],
+                        model: None,
+                        usage: None,
+                        timing: None,
+                        files_changed: vec![],
+                    },
+                )),
+            },
+            pb::TimelineItem {
+                id: "ti_3".into(),
+                session_id: "ses_test".into(),
+                seq: 3,
+                run_id: Some("run_steer".into()),
+                created_at_ms: 102,
+                body: Some(pb::timeline_item::Body::UserMessage(pb::UserMessageItem {
+                    origin: None,
+                    parts: vec![text_part("also check b.txt")],
+                    steered: true,
+                })),
+            },
+            pb::TimelineItem {
+                id: "ti_4".into(),
+                session_id: "ses_test".into(),
+                seq: 4,
+                run_id: Some("run_steer".into()),
+                created_at_ms: 103,
+                body: Some(pb::timeline_item::Body::ToolExecution(
+                    pb::ToolExecutionItem {
+                        step: 1,
+                        call_id: "s1_c0".into(),
+                        tool_name: "read_file".into(),
+                        args_json: r#"{"path":"a.txt"}"#.into(),
+                        ok: true,
+                        output: "hello".into(),
+                        artifacts: vec![],
+                        elapsed_ms: 5,
+                        pruned: false,
+                        cancelled: false,
+                        call_index: 0,
+                        subagent: None,
+                        summary: Some("1 lines".into()),
+                    },
+                )),
+            },
+            pb::TimelineItem {
+                id: "ti_5".into(),
+                session_id: "ses_test".into(),
+                seq: 5,
+                run_id: Some("run_steer".into()),
+                created_at_ms: 104,
+                body: Some(pb::timeline_item::Body::AssistantMessage(
+                    pb::AssistantMessageItem {
+                        parts: vec![text_part("Checked both files.")],
+                        model: Some("gemini-pro".into()),
+                        usage: None,
+                        timing: None,
+                        files_changed: vec![],
+                    },
+                )),
+            },
+        ];
+
+        let restored = reconstruct_session(
+            make_session(pb::SessionStatus::Idle),
+            items,
+            PathBuf::from("/tmp/ws"),
+            "fallback",
+            false,
+        );
+        assert_eq!(restored.turns.len(), 1);
+        let turn = &restored.turns[0];
+        assert_eq!(turn.prompt, "read a.txt");
+        assert_eq!(turn.steered_prompts, vec!["also check b.txt"]);
+        assert_eq!(turn.final_response, "Checked both files.");
+        assert_eq!(turn.state, "completed");
+        assert_eq!(turn.activities.len(), 2);
+        assert!(matches!(
+            &turn.activities[0],
+            RestoredActivity::Message { text } if text == "Checking a.txt."
+        ));
+        assert!(matches!(
+            &turn.activities[1],
+            RestoredActivity::Tool { tool, .. } if tool == "read_file"
+        ));
+    }
+
+    #[test]
+    fn queued_input_after_intermediate_message_does_not_hijack_active_run() {
+        let items = vec![
+            pb::TimelineItem {
+                id: "ti_1".into(),
+                session_id: "ses_test".into(),
+                seq: 1,
+                run_id: Some("run_1".into()),
+                created_at_ms: 100,
+                body: Some(pb::timeline_item::Body::UserMessage(pb::UserMessageItem {
+                    origin: None,
+                    parts: vec![text_part("first task")],
+                    steered: false,
+                })),
+            },
+            pb::TimelineItem {
+                id: "ti_2".into(),
+                session_id: "ses_test".into(),
+                seq: 2,
+                run_id: Some("run_1".into()),
+                created_at_ms: 101,
+                body: Some(pb::timeline_item::Body::AssistantMessage(
+                    pb::AssistantMessageItem {
+                        parts: vec![text_part("Checking a.txt.")],
+                        model: None,
+                        usage: None,
+                        timing: None,
+                        files_changed: vec![],
+                    },
+                )),
+            },
+            // Queued while run_1 is mid-tool (carries run_1 as its submission run_id).
+            pb::TimelineItem {
+                id: "ti_3".into(),
+                session_id: "ses_test".into(),
+                seq: 3,
+                run_id: Some("run_1".into()),
+                created_at_ms: 102,
+                body: Some(pb::timeline_item::Body::UserMessage(pb::UserMessageItem {
+                    origin: None,
+                    parts: vec![text_part("second task")],
+                    steered: false,
+                })),
+            },
+            pb::TimelineItem {
+                id: "ti_4".into(),
+                session_id: "ses_test".into(),
+                seq: 4,
+                run_id: Some("run_1".into()),
+                created_at_ms: 103,
+                body: Some(pb::timeline_item::Body::ToolExecution(
+                    pb::ToolExecutionItem {
+                        step: 1,
+                        call_id: "s1_c0".into(),
+                        tool_name: "read_file".into(),
+                        args_json: r#"{"path":"a.txt"}"#.into(),
+                        ok: true,
+                        output: "hello".into(),
+                        artifacts: vec![],
+                        elapsed_ms: 5,
+                        pruned: false,
+                        cancelled: false,
+                        call_index: 0,
+                        subagent: None,
+                        summary: Some("1 lines".into()),
+                    },
+                )),
+            },
+            pb::TimelineItem {
+                id: "ti_5".into(),
+                session_id: "ses_test".into(),
+                seq: 5,
+                run_id: Some("run_1".into()),
+                created_at_ms: 104,
+                body: Some(pb::timeline_item::Body::AssistantMessage(
+                    pb::AssistantMessageItem {
+                        parts: vec![text_part("first done")],
+                        model: Some("gemini-pro".into()),
+                        usage: None,
+                        timing: None,
+                        files_changed: vec![],
+                    },
+                )),
+            },
+            pb::TimelineItem {
+                id: "ti_6".into(),
+                session_id: "ses_test".into(),
+                seq: 6,
+                run_id: Some("run_2".into()),
+                created_at_ms: 105,
+                body: Some(pb::timeline_item::Body::AssistantMessage(
+                    pb::AssistantMessageItem {
+                        parts: vec![text_part("second done")],
+                        model: Some("gemini-pro".into()),
+                        usage: None,
+                        timing: None,
+                        files_changed: vec![],
+                    },
+                )),
+            },
+        ];
+
+        let restored = reconstruct_session(
+            make_session(pb::SessionStatus::Idle),
+            items,
+            PathBuf::from("/tmp/ws"),
+            "fallback",
+            false,
+        );
+        assert_eq!(restored.turns.len(), 2);
+        let t0 = &restored.turns[0];
+        assert_eq!(t0.run_id.as_deref(), Some("run_1"));
+        assert_eq!(t0.prompt, "first task");
+        assert_eq!(t0.final_response, "first done");
+        assert_eq!(t0.activities.len(), 2);
+        assert!(matches!(
+            &t0.activities[0],
+            RestoredActivity::Message { text } if text == "Checking a.txt."
+        ));
+        assert!(matches!(
+            &t0.activities[1],
+            RestoredActivity::Tool { tool, .. } if tool == "read_file"
+        ));
+        let t1 = &restored.turns[1];
+        assert_eq!(t1.run_id.as_deref(), Some("run_2"));
+        assert_eq!(t1.prompt, "second task");
+        assert_eq!(t1.final_response, "second done");
+        assert!(t1.activities.is_empty());
+    }
+
+    #[test]
+    fn active_run_resumed_right_after_intermediate_message_restores_as_running() {
+        let items = vec![
+            pb::TimelineItem {
+                id: "ti_1".into(),
+                session_id: "ses_test".into(),
+                seq: 1,
+                run_id: Some("run_active".into()),
+                created_at_ms: 100,
+                body: Some(pb::timeline_item::Body::UserMessage(pb::UserMessageItem {
+                    origin: None,
+                    parts: vec![text_part("read a.txt")],
+                    steered: false,
+                })),
+            },
+            pb::TimelineItem {
+                id: "ti_2".into(),
+                session_id: "ses_test".into(),
+                seq: 2,
+                run_id: Some("run_active".into()),
+                created_at_ms: 101,
+                body: Some(pb::timeline_item::Body::AssistantMessage(
+                    pb::AssistantMessageItem {
+                        parts: vec![text_part("Checking a.txt.")],
+                        model: None,
+                        usage: None,
+                        timing: None,
+                        files_changed: vec![],
+                    },
+                )),
+            },
+        ];
+
+        let restored = reconstruct_session(
+            make_session(pb::SessionStatus::Running),
+            items,
+            PathBuf::from("/tmp/ws"),
+            "fallback",
+            false,
+        );
+        assert_eq!(restored.turns.len(), 1);
+        let turn = &restored.turns[0];
+        assert_eq!(turn.state, "running");
+        assert!(turn.is_active());
+        assert!(turn.final_response.is_empty());
+        assert_eq!(turn.activities.len(), 1);
+        assert!(matches!(
+            &turn.activities[0],
+            RestoredActivity::Message { text } if text == "Checking a.txt."
+        ));
     }
 }

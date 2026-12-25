@@ -1851,7 +1851,9 @@ impl CoreSubagentRunner {
                                 r.record_model_response(step, &text);
                             }
                         }
-                        AgentEvent::BrowserTurn { .. }
+                        AgentEvent::StepThought { .. }
+                        | AgentEvent::StepCompleted { .. }
+                        | AgentEvent::BrowserTurn { .. }
                         | AgentEvent::BrowserSession { .. }
                         | AgentEvent::RequestPayload { .. }
                         | AgentEvent::ModelInput { .. }

@@ -1079,6 +1079,11 @@ impl ToolBlockStore {
         self.blocks.is_empty()
     }
 
+    #[cfg(test)]
+    pub(super) fn block_ids(&self) -> &[BlockId] {
+        &self.order
+    }
+
     /// Marks the boundary of a newly started live turn so `attach_timeline_item`
     /// only matches blocks created in this turn.
     pub(super) fn mark_turn_boundary(&mut self) {
@@ -2705,6 +2710,7 @@ impl ToolBlockStore {
                     added_bytes = added_bytes.saturating_add(ta.estimated_payload_bytes());
                     items.push(ActivityItem::Thought(ta));
                 }
+                RestoredActivity::Message { .. } => {}
                 RestoredActivity::Tool {
                     timeline_item_id,
                     call_id,
@@ -3697,16 +3703,17 @@ fn activities_from_restored(
     use crate::session_restore::RestoredActivity;
     activities
         .iter()
-        .map(|a| match a {
+        .filter_map(|a| match a {
             RestoredActivity::Thought {
                 step,
                 thought,
                 thinking_ms,
-            } => ActivityItem::Thought(ThoughtActivity::from_step_thought(
+            } => Some(ActivityItem::Thought(ThoughtActivity::from_step_thought(
                 *step,
                 thought,
                 *thinking_ms,
-            )),
+            ))),
+            RestoredActivity::Message { .. } => None,
             RestoredActivity::Tool {
                 timeline_item_id,
                 call_id,
@@ -3721,7 +3728,7 @@ fn activities_from_restored(
                 pruned,
                 summary,
                 ..
-            } => ActivityItem::Tool(ToolItem {
+            } => Some(ActivityItem::Tool(ToolItem {
                 step: *step,
                 index: *index,
                 call_id: if call_id.is_empty() {
@@ -3757,7 +3764,7 @@ fn activities_from_restored(
                     PayloadState::Loaded
                 },
                 rev: 1,
-            }),
+            })),
         })
         .collect()
 }

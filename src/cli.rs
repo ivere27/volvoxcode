@@ -1909,6 +1909,53 @@ fn prompt_approval_yn(call_count: usize, cancel: &crate::agent::CancelToken) -> 
     }
 }
 
+fn extract_latest_idle_response(
+    items: &[crate::rpc::pb::TimelineItem],
+    expected_run_id: Option<&str>,
+) -> (String, Vec<String>) {
+    use crate::rpc::pb;
+    let mut final_response = String::new();
+    let mut files_changed = Vec::new();
+    let mut matched_run_id: Option<&str> = expected_run_id.filter(|r| !r.is_empty());
+    for item in items.iter().rev() {
+        if let Some(expected) = matched_run_id {
+            if item.run_id.as_deref().is_some_and(|rid| rid != expected) {
+                continue;
+            }
+        }
+        match item.body.as_ref() {
+            Some(pb::timeline_item::Body::AssistantMessage(a)) => {
+                if matched_run_id.is_none() {
+                    matched_run_id = item.run_id.as_deref().filter(|rid| !rid.is_empty());
+                }
+                if files_changed.is_empty() && !a.files_changed.is_empty() {
+                    files_changed = a.files_changed.clone();
+                }
+                let text = a
+                    .parts
+                    .iter()
+                    .filter_map(|p| match p.kind.as_ref() {
+                        Some(pb::content_part::Kind::Text(t)) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !text.is_empty() {
+                    final_response = text;
+                    break;
+                }
+            }
+            Some(pb::timeline_item::Body::UserMessage(u))
+                if !u.steered && (!files_changed.is_empty() || matched_run_id.is_some()) =>
+            {
+                break;
+            }
+            _ => {}
+        }
+    }
+    (final_response, files_changed)
+}
+
 fn follow_agent(client: &Client, id: &str, json: bool, quiet: bool) -> Result<()> {
     follow_agent_from(client, id, 0, None, json, quiet)
 }
@@ -1978,26 +2025,10 @@ fn follow_agent_from(
                 })
                 .await
             {
-                for item in page.items.into_iter().rev() {
-                    if let Some(expected) = expected_run_id {
-                        if item.run_id.as_deref().is_some_and(|rid| rid != expected) {
-                            continue;
-                        }
-                    }
-                    if let Some(pb::timeline_item::Body::AssistantMessage(a)) = item.body {
-                        final_response = a
-                            .parts
-                            .into_iter()
-                            .filter_map(|p| match p.kind {
-                                Some(pb::content_part::Kind::Text(t)) => Some(t),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        files_changed = a.files_changed;
-                        break;
-                    }
-                }
+                let (resp_text, changed) =
+                    extract_latest_idle_response(&page.items, expected_run_id);
+                final_response = resp_text;
+                files_changed = changed;
             }
         }
 
@@ -6054,5 +6085,90 @@ mod tests {
         ] {
             assert_eq!(err.code, ErrorCode::InvalidRequest, "{}", err.message);
         }
+    }
+
+    #[test]
+    fn extract_latest_idle_response_preserves_text_across_metadata_item_without_crossing_turns() {
+        use crate::rpc::pb;
+        let text_part = |s: &str| pb::ContentPart {
+            kind: Some(pb::content_part::Kind::Text(s.into())),
+        };
+        let items = vec![
+            pb::TimelineItem {
+                id: "ti_1".into(),
+                session_id: "ses".into(),
+                seq: 1,
+                run_id: Some("run_1".into()),
+                created_at_ms: 1,
+                body: Some(pb::timeline_item::Body::UserMessage(pb::UserMessageItem {
+                    origin: None,
+                    parts: vec![text_part("turn 1")],
+                    steered: false,
+                })),
+            },
+            pb::TimelineItem {
+                id: "ti_2".into(),
+                session_id: "ses".into(),
+                seq: 2,
+                run_id: Some("run_1".into()),
+                created_at_ms: 2,
+                body: Some(pb::timeline_item::Body::AssistantMessage(
+                    pb::AssistantMessageItem {
+                        parts: vec![text_part("Updating it now.")],
+                        ..Default::default()
+                    },
+                )),
+            },
+            pb::TimelineItem {
+                id: "ti_3".into(),
+                session_id: "ses".into(),
+                seq: 3,
+                run_id: Some("run_1".into()),
+                created_at_ms: 3,
+                body: Some(pb::timeline_item::Body::AssistantMessage(
+                    pb::AssistantMessageItem {
+                        parts: vec![],
+                        files_changed: vec!["a.txt".into()],
+                        ..Default::default()
+                    },
+                )),
+            },
+        ];
+        assert_eq!(
+            extract_latest_idle_response(&items, None),
+            ("Updating it now.".into(), vec!["a.txt".into()])
+        );
+
+        let mut two_turns = items;
+        two_turns.push(pb::TimelineItem {
+            id: "ti_4".into(),
+            session_id: "ses".into(),
+            seq: 4,
+            run_id: Some("run_2".into()),
+            created_at_ms: 4,
+            body: Some(pb::timeline_item::Body::UserMessage(pb::UserMessageItem {
+                origin: None,
+                parts: vec![text_part("turn 2")],
+                steered: false,
+            })),
+        });
+        two_turns.push(pb::TimelineItem {
+            id: "ti_5".into(),
+            session_id: "ses".into(),
+            seq: 5,
+            run_id: Some("run_2".into()),
+            created_at_ms: 5,
+            body: Some(pb::timeline_item::Body::AssistantMessage(
+                pb::AssistantMessageItem {
+                    parts: vec![],
+                    files_changed: vec!["b.txt".into()],
+                    ..Default::default()
+                },
+            )),
+        });
+        assert_eq!(
+            extract_latest_idle_response(&two_turns, None),
+            (String::new(), vec!["b.txt".into()])
+        );
     }
 }

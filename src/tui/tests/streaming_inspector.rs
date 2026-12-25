@@ -3080,3 +3080,342 @@ fn inspector_selection_freezes_snapshot_and_scroll_during_live_streaming_and_fol
         "Esc cancellation must preserve user's scrolled Inspector offset"
     );
 }
+
+#[test]
+fn intermediate_assistant_message_commits_prose_and_resume_preserves_order() {
+    use crate::session_restore::{RestoredActivity, RestoredSession, RestoredTurn};
+    let mut state = State::new(PromptOptions::default());
+    apply(
+        &mut state,
+        Update::Started {
+            id: "run-prose-live".into(),
+            conversation_id: "run-prose-live".into(),
+        },
+    );
+
+    apply(
+        &mut state,
+        ev(
+            1,
+            pb::session_event::Payload::TextDelta(pb::TextDelta {
+                run_id: "run-prose-live".into(),
+                step: 1,
+                text: "Checking a.txt.\n```json\n{\"tool_calls\":[{\"tool\":\"read_file\",\"args\":{\"path\":\"a.txt\"}}]}\n```".into(),
+            }),
+        ),
+    );
+    apply(
+        &mut state,
+        ev_assistant_msg(2, "run-prose-live", "Checking a.txt."),
+    );
+    apply(
+        &mut state,
+        ev_tool_started(
+            3,
+            "run-prose-live",
+            1,
+            0,
+            "read_file",
+            json!({"path": "a.txt"}),
+        ),
+    );
+    apply(
+        &mut state,
+        ev_tool_finished(4, "run-prose-live", 1, 0, true, "hello", 8),
+    );
+    apply(
+        &mut state,
+        ev(
+            5,
+            pb::session_event::Payload::TextDelta(pb::TextDelta {
+                run_id: "run-prose-live".into(),
+                step: 2,
+                text: "Checked a.txt.".into(),
+            }),
+        ),
+    );
+    apply(
+        &mut state,
+        ev_assistant_msg(6, "run-prose-live", "Checked a.txt."),
+    );
+    apply(
+        &mut state,
+        Update::Finished(TurnFinished {
+            id: "run-prose-live".into(),
+            conversation_id: "run-prose-live".into(),
+            state: "completed".into(),
+            temporary: Some(false),
+            final_response: "Checked a.txt.".into(),
+            files_changed: Vec::new(),
+            error: None,
+        }),
+    );
+
+    let live_logs = state.logs();
+    let p_intro = live_logs
+        .find("Checking a.txt.")
+        .expect("live intro prose must remain");
+    let p_tool = live_logs.find("read_file").expect("tool block must render");
+    let p_final = live_logs
+        .find("Checked a.txt.")
+        .expect("final reply must render");
+    assert!(
+        p_intro < p_tool && p_tool < p_final,
+        "expected intro < tool < final in live transcript:\n{live_logs}"
+    );
+    assert_eq!(
+        live_logs.matches("Checked a.txt.").count(),
+        1,
+        "final reply must not duplicate:\n{live_logs}"
+    );
+
+    // Resume renders the exact same chronological ordering with normal markdown entries.
+    let restored = RestoredSession {
+        session: pb::Session {
+            id: "ses_prose".into(),
+            status: pb::SessionStatus::Idle as i32,
+            ..Default::default()
+        },
+        workspace: std::path::PathBuf::from("."),
+        account_id: "default".into(),
+        last_seq: 6,
+        truncated: false,
+        turns: vec![RestoredTurn {
+            run_id: Some("run-prose-live".into()),
+            state: "completed".into(),
+            prompt: "read a.txt".into(),
+            steered_prompts: Vec::new(),
+            activities: vec![
+                RestoredActivity::Message {
+                    text: "Checking a.txt.".into(),
+                },
+                RestoredActivity::Tool {
+                    timeline_item_id: "ti_tool".into(),
+                    call_id: "s1_c0".into(),
+                    step: 1,
+                    index: 0,
+                    tool: "read_file".into(),
+                    args: json!({"path": "a.txt"}),
+                    ok: true,
+                    cancelled: false,
+                    output: "hello".into(),
+                    elapsed_ms: 8,
+                    pruned: false,
+                    summary: Some("1 lines".into()),
+                    subagent: None,
+                },
+            ],
+            final_response: "Checked a.txt.".into(),
+            files_changed: Vec::new(),
+            model: None,
+            usage: None,
+            error: None,
+            created_at_ms: 1,
+        }],
+    };
+    state.load(restored);
+    let resumed_logs = state.logs();
+    let r_intro = resumed_logs
+        .find("Checking a.txt.")
+        .expect("resumed intro prose must render");
+    let r_tool = resumed_logs
+        .find("read_file")
+        .expect("resumed tool block must render");
+    let r_final = resumed_logs
+        .find("Checked a.txt.")
+        .expect("resumed final reply must render");
+    assert!(
+        r_intro < r_tool && r_tool < r_final,
+        "expected intro < tool < final in resumed transcript:\n{resumed_logs}"
+    );
+}
+
+#[test]
+fn thought_before_intermediate_prose_splits_blocks_identically_live_and_resumed() {
+    use crate::domain::{StepThought, ThoughtBlock};
+    use crate::session_restore::{RestoredActivity, RestoredSession, RestoredTurn};
+
+    let mut state = State::new(PromptOptions::default());
+    apply(
+        &mut state,
+        Update::Started {
+            id: "run-thought-prose".into(),
+            conversation_id: "run-thought-prose".into(),
+        },
+    );
+    apply(
+        &mut state,
+        ev(
+            1,
+            pb::session_event::Payload::ThoughtDelta(pb::ThoughtDelta {
+                run_id: "run-thought-prose".into(),
+                step: 1,
+                block_index: 0,
+                text: "Let me inspect the file first".into(),
+                parent_call_id: None,
+            }),
+        ),
+    );
+    apply(
+        &mut state,
+        ev(
+            2,
+            pb::session_event::Payload::TextDelta(pb::TextDelta {
+                run_id: "run-thought-prose".into(),
+                step: 1,
+                text: "Checking a.txt.\n```json\n{\"tool_calls\":[{\"tool\":\"read_file\",\"args\":{\"path\":\"a.txt\"}}]}\n```".into(),
+            }),
+        ),
+    );
+    apply(
+        &mut state,
+        ev_assistant_msg(3, "run-thought-prose", "Checking a.txt."),
+    );
+    apply(
+        &mut state,
+        ev_tool_started(
+            4,
+            "run-thought-prose",
+            1,
+            0,
+            "read_file",
+            json!({"path": "a.txt"}),
+        ),
+    );
+    apply(
+        &mut state,
+        ev_tool_finished(5, "run-thought-prose", 1, 0, true, "hello", 8),
+    );
+    apply(
+        &mut state,
+        ev(
+            6,
+            pb::session_event::Payload::ThoughtDelta(pb::ThoughtDelta {
+                run_id: "run-thought-prose".into(),
+                step: 2,
+                block_index: 0,
+                text: "Ready to answer".into(),
+                parent_call_id: None,
+            }),
+        ),
+    );
+    apply(
+        &mut state,
+        ev_assistant_msg(7, "run-thought-prose", "Checked a.txt."),
+    );
+    apply(
+        &mut state,
+        Update::Finished(TurnFinished {
+            id: "run-thought-prose".into(),
+            conversation_id: "run-thought-prose".into(),
+            state: "completed".into(),
+            temporary: Some(false),
+            final_response: "Checked a.txt.".into(),
+            files_changed: Vec::new(),
+            error: None,
+        }),
+    );
+
+    // Live run must seal Thought(1) into its own block before prose, then group Tool(1)+Thought(2) after prose.
+    let live_ids = state.tool_blocks.block_ids().to_vec();
+    assert_eq!(live_ids.len(), 2);
+    let live_b0 = state.tool_blocks.get(live_ids[0]).unwrap();
+    let live_b1 = state.tool_blocks.get(live_ids[1]).unwrap();
+    assert_eq!(live_b0.items.len(), 1);
+    assert!(live_b0.items[0].is_thought());
+    assert_eq!(live_b1.items.len(), 2);
+    assert!(live_b1.items[0].is_tool());
+    assert!(live_b1.items[1].is_thought());
+    let live_logs = state.logs();
+    let p_intro = live_logs.find("Checking a.txt.").expect("live intro prose");
+    let p_tool = live_logs.find("read_file").expect("live tool block");
+    let p_final = live_logs.find("Checked a.txt.").expect("live final reply");
+    assert!(
+        p_intro < p_tool && p_tool < p_final,
+        "expected thought1 < intro < tool+thought2 < final:\n{live_logs}"
+    );
+
+    let restored = RestoredSession {
+        session: pb::Session {
+            id: "ses_thought_prose".into(),
+            status: pb::SessionStatus::Idle as i32,
+            ..Default::default()
+        },
+        workspace: std::path::PathBuf::from("."),
+        account_id: "default".into(),
+        last_seq: 7,
+        truncated: false,
+        turns: vec![RestoredTurn {
+            run_id: Some("run-thought-prose".into()),
+            state: "completed".into(),
+            prompt: "read a.txt".into(),
+            steered_prompts: Vec::new(),
+            activities: vec![
+                RestoredActivity::Thought {
+                    step: 1,
+                    thought: StepThought::from_blocks_and_tokens(
+                        vec![ThoughtBlock::plain("Let me inspect the file first")],
+                        None,
+                    )
+                    .unwrap(),
+                    thinking_ms: 20,
+                },
+                RestoredActivity::Message {
+                    text: "Checking a.txt.".into(),
+                },
+                RestoredActivity::Tool {
+                    timeline_item_id: "ti_tool".into(),
+                    call_id: "s1_c0".into(),
+                    step: 1,
+                    index: 0,
+                    tool: "read_file".into(),
+                    args: json!({"path": "a.txt"}),
+                    ok: true,
+                    cancelled: false,
+                    output: "hello".into(),
+                    elapsed_ms: 8,
+                    pruned: false,
+                    summary: Some("1 lines".into()),
+                    subagent: None,
+                },
+                RestoredActivity::Thought {
+                    step: 2,
+                    thought: StepThought::from_blocks_and_tokens(
+                        vec![ThoughtBlock::plain("Ready to answer")],
+                        None,
+                    )
+                    .unwrap(),
+                    thinking_ms: 15,
+                },
+            ],
+            final_response: "Checked a.txt.".into(),
+            files_changed: Vec::new(),
+            model: None,
+            usage: None,
+            error: None,
+            created_at_ms: 1,
+        }],
+    };
+    state.load(restored);
+    let resumed_ids = state.tool_blocks.block_ids().to_vec();
+    assert_eq!(resumed_ids.len(), 2);
+    let res_b0 = state.tool_blocks.get(resumed_ids[0]).unwrap();
+    let res_b1 = state.tool_blocks.get(resumed_ids[1]).unwrap();
+    assert_eq!(res_b0.items.len(), 1);
+    assert!(res_b0.items[0].is_thought());
+    assert_eq!(res_b1.items.len(), 2);
+    assert!(res_b1.items[0].is_tool());
+    assert!(res_b1.items[1].is_thought());
+    let resumed_logs = state.logs();
+    let r_intro = resumed_logs
+        .find("Checking a.txt.")
+        .expect("resumed intro prose");
+    let r_tool = resumed_logs.find("read_file").expect("resumed tool block");
+    let r_final = resumed_logs
+        .find("Checked a.txt.")
+        .expect("resumed final reply");
+    assert!(
+        r_intro < r_tool && r_tool < r_final,
+        "expected resumed thought1 < intro < tool+thought2 < final:\n{resumed_logs}"
+    );
+}
