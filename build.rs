@@ -152,6 +152,289 @@ fn resolve_build_channel() -> &'static str {
     }
 }
 
+fn parse_ico(ico: &[u8]) -> (Vec<&[u8]>, Vec<u8>) {
+    assert!(ico.len() >= 6, "volvox.ico is truncated");
+    let reserved = u16::from_le_bytes([ico[0], ico[1]]);
+    let icon_type = u16::from_le_bytes([ico[2], ico[3]]);
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    assert_eq!(reserved, 0, "volvox.ico reserved header must be 0");
+    assert_eq!(icon_type, 1, "volvox.ico must be an ICO resource");
+    assert!(count > 0, "volvox.ico must contain at least one icon frame");
+    assert!(
+        ico.len() >= 6 + count * 16,
+        "volvox.ico directory table is truncated"
+    );
+
+    let mut frames = Vec::with_capacity(count);
+    let mut group_icon = Vec::with_capacity(6 + count * 14);
+    group_icon.extend_from_slice(&0u16.to_le_bytes());
+    group_icon.extend_from_slice(&1u16.to_le_bytes());
+    group_icon.extend_from_slice(&(count as u16).to_le_bytes());
+
+    for i in 0..count {
+        let entry = &ico[6 + i * 16..6 + (i + 1) * 16];
+        let size = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+        let offset = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
+        let end = offset
+            .checked_add(size)
+            .filter(|&e| size > 0 && e <= ico.len())
+            .expect("volvox.ico frame offset/size out of bounds");
+        let id = u16::try_from(i + 1).expect("too many icon frames");
+        group_icon.extend_from_slice(&entry[..12]);
+        group_icon.extend_from_slice(&id.to_le_bytes());
+        frames.push(&ico[offset..end]);
+    }
+
+    (frames, group_icon)
+}
+
+fn push_res_entry(
+    out: &mut Vec<u8>,
+    type_id: u16,
+    name_id: u16,
+    mem_flags: u16,
+    lang_id: u16,
+    data: &[u8],
+) {
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&32u32.to_le_bytes());
+    out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    out.extend_from_slice(&type_id.to_le_bytes());
+    out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    out.extend_from_slice(&name_id.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // DataVersion
+    out.extend_from_slice(&mem_flags.to_le_bytes());
+    out.extend_from_slice(&lang_id.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // Version
+    out.extend_from_slice(&0u32.to_le_bytes()); // Characteristics
+    out.extend_from_slice(data);
+    while !out.len().is_multiple_of(4) {
+        out.push(0);
+    }
+}
+
+/// Encodes a standard Win32 `.res` file (accepted directly by MSVC `link.exe` and `lld-link`).
+fn encode_win32_res(ico: &[u8]) -> Vec<u8> {
+    const RT_ICON: u16 = 3;
+    const RT_GROUP_ICON: u16 = 14;
+    const LANG_EN_US: u16 = 0x0409;
+    const MEM_MOVEABLE_DISCARDABLE: u16 = 0x1010;
+    const MEM_MOVEABLE_PURE_DISCARDABLE: u16 = 0x1030;
+
+    let (frames, group_icon) = parse_ico(ico);
+    let mut out = Vec::new();
+    push_res_entry(&mut out, 0, 0, 0, 0, &[]);
+    for (idx, frame) in frames.iter().enumerate() {
+        let id = u16::try_from(idx + 1).expect("too many icon frames");
+        push_res_entry(
+            &mut out,
+            RT_ICON,
+            id,
+            MEM_MOVEABLE_DISCARDABLE,
+            LANG_EN_US,
+            frame,
+        );
+    }
+    push_res_entry(
+        &mut out,
+        RT_GROUP_ICON,
+        1,
+        MEM_MOVEABLE_PURE_DISCARDABLE,
+        LANG_EN_US,
+        &group_icon,
+    );
+    out
+}
+
+fn push_rsrc_dir(out: &mut Vec<u8>, id_entries: u16) {
+    out.extend_from_slice(&0u32.to_le_bytes()); // Characteristics
+    out.extend_from_slice(&0u32.to_le_bytes()); // TimeDateStamp
+    out.extend_from_slice(&0u16.to_le_bytes()); // MajorVersion
+    out.extend_from_slice(&0u16.to_le_bytes()); // MinorVersion
+    out.extend_from_slice(&0u16.to_le_bytes()); // NumberOfNamedEntries
+    out.extend_from_slice(&id_entries.to_le_bytes());
+}
+
+fn push_rsrc_dir_entry(out: &mut Vec<u8>, id: u32, offset: u32, is_dir: bool) {
+    const SUBDIR_FLAG: u32 = 0x8000_0000;
+    out.extend_from_slice(&id.to_le_bytes());
+    let target = if is_dir { offset | SUBDIR_FLAG } else { offset };
+    out.extend_from_slice(&target.to_le_bytes());
+}
+
+/// Encodes a PE/COFF `.rsrc` object (usable directly by GNU `ld` without invoking `windres`).
+fn encode_coff_rsrc(ico: &[u8], target_arch: &str) -> Vec<u8> {
+    const RT_ICON: u32 = 3;
+    const RT_GROUP_ICON: u32 = 14;
+    const LANG_EN_US: u32 = 0x0409;
+    const IMAGE_FILE_LINE_NUMS_STRIPPED: u16 = 0x0004;
+    const IMAGE_SCN_CNT_INITIALIZED_DATA: u32 = 0x0000_0040;
+    const IMAGE_SCN_ALIGN_4BYTES: u32 = 0x0030_0000;
+    const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
+    const IMAGE_SYM_CLASS_STATIC: u8 = 3;
+
+    let (machine, reloc_type) = match target_arch {
+        "x86_64" => (0x8664u16, 0x0003u16),  // IMAGE_REL_AMD64_ADDR32NB
+        "x86" => (0x014cu16, 0x0007u16),     // IMAGE_REL_I386_DIR32NB
+        "aarch64" => (0xaa64u16, 0x0002u16), // IMAGE_REL_ARM64_ADDR32NB
+        other => panic!("unsupported Windows target architecture for icon embedding: {other}"),
+    };
+
+    let (frames, group_icon) = parse_ico(ico);
+    let count = frames.len();
+    let count_u16 = u16::try_from(count).expect("too many icon frames");
+
+    let rt_icon_dir_off = 32u32;
+    let icon_lang_dirs_off = rt_icon_dir_off + 16 + (count as u32) * 8;
+    let rt_group_dir_off = icon_lang_dirs_off + (count as u32) * 24;
+    let group_lang_dir_off = rt_group_dir_off + 24;
+    let data_entries_off = group_lang_dir_off + 24;
+    let payloads_off = data_entries_off + ((count + 1) as u32) * 16;
+
+    let mut rsrc = Vec::new();
+    // Root directory (RT_ICON, RT_GROUP_ICON)
+    push_rsrc_dir(&mut rsrc, 2);
+    push_rsrc_dir_entry(&mut rsrc, RT_ICON, rt_icon_dir_off, true);
+    push_rsrc_dir_entry(&mut rsrc, RT_GROUP_ICON, rt_group_dir_off, true);
+
+    // RT_ICON ID directory
+    push_rsrc_dir(&mut rsrc, count_u16);
+    for i in 0..count {
+        push_rsrc_dir_entry(
+            &mut rsrc,
+            (i + 1) as u32,
+            icon_lang_dirs_off + (i as u32) * 24,
+            true,
+        );
+    }
+
+    // RT_ICON language directories
+    for i in 0..count {
+        push_rsrc_dir(&mut rsrc, 1);
+        push_rsrc_dir_entry(
+            &mut rsrc,
+            LANG_EN_US,
+            data_entries_off + (i as u32) * 16,
+            false,
+        );
+    }
+
+    // RT_GROUP_ICON ID directory
+    push_rsrc_dir(&mut rsrc, 1);
+    push_rsrc_dir_entry(&mut rsrc, 1, group_lang_dir_off, true);
+
+    // RT_GROUP_ICON language directory
+    push_rsrc_dir(&mut rsrc, 1);
+    push_rsrc_dir_entry(
+        &mut rsrc,
+        LANG_EN_US,
+        data_entries_off + (count as u32) * 16,
+        false,
+    );
+
+    assert_eq!(rsrc.len() as u32, data_entries_off);
+
+    let mut payloads = Vec::new();
+    let mut reloc_vas = Vec::with_capacity(count + 1);
+    for frame in &frames {
+        let entry_va = rsrc.len() as u32;
+        let data_off = payloads_off + payloads.len() as u32;
+        rsrc.extend_from_slice(&data_off.to_le_bytes());
+        rsrc.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        rsrc.extend_from_slice(&0u32.to_le_bytes()); // CodePage
+        rsrc.extend_from_slice(&0u32.to_le_bytes()); // Reserved
+        reloc_vas.push(entry_va);
+        payloads.extend_from_slice(frame);
+        while !payloads.len().is_multiple_of(8) {
+            payloads.push(0);
+        }
+    }
+    let grp_entry_va = rsrc.len() as u32;
+    let grp_data_off = payloads_off + payloads.len() as u32;
+    rsrc.extend_from_slice(&grp_data_off.to_le_bytes());
+    rsrc.extend_from_slice(&(group_icon.len() as u32).to_le_bytes());
+    rsrc.extend_from_slice(&0u32.to_le_bytes());
+    rsrc.extend_from_slice(&0u32.to_le_bytes());
+    reloc_vas.push(grp_entry_va);
+    payloads.extend_from_slice(&group_icon);
+    while !payloads.len().is_multiple_of(8) {
+        payloads.push(0);
+    }
+
+    assert_eq!(rsrc.len() as u32, payloads_off);
+    rsrc.extend_from_slice(&payloads);
+
+    let raw_ptr = 20u32 + 40u32;
+    let reloc_ptr = raw_ptr + rsrc.len() as u32;
+    let sym_ptr = reloc_ptr + (reloc_vas.len() as u32) * 10;
+
+    let mut obj = Vec::with_capacity(sym_ptr as usize + 18 + 4);
+    // COFF file header (20 bytes)
+    obj.extend_from_slice(&machine.to_le_bytes());
+    obj.extend_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+    obj.extend_from_slice(&0u32.to_le_bytes()); // TimeDateStamp
+    obj.extend_from_slice(&sym_ptr.to_le_bytes()); // PointerToSymbolTable
+    obj.extend_from_slice(&1u32.to_le_bytes()); // NumberOfSymbols
+    obj.extend_from_slice(&0u16.to_le_bytes()); // SizeOfOptionalHeader
+    obj.extend_from_slice(&IMAGE_FILE_LINE_NUMS_STRIPPED.to_le_bytes());
+
+    // Section header: .rsrc (40 bytes)
+    obj.extend_from_slice(b".rsrc\0\0\0");
+    obj.extend_from_slice(&0u32.to_le_bytes()); // VirtualSize
+    obj.extend_from_slice(&0u32.to_le_bytes()); // VirtualAddress
+    obj.extend_from_slice(&(rsrc.len() as u32).to_le_bytes());
+    obj.extend_from_slice(&raw_ptr.to_le_bytes());
+    obj.extend_from_slice(&reloc_ptr.to_le_bytes());
+    obj.extend_from_slice(&0u32.to_le_bytes()); // PointerToLinenumbers
+    obj.extend_from_slice(&(reloc_vas.len() as u16).to_le_bytes());
+    obj.extend_from_slice(&0u16.to_le_bytes()); // NumberOfLinenumbers
+    obj.extend_from_slice(
+        &(IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_ALIGN_4BYTES | IMAGE_SCN_MEM_READ)
+            .to_le_bytes(),
+    );
+
+    obj.extend_from_slice(&rsrc);
+    for va in reloc_vas {
+        obj.extend_from_slice(&va.to_le_bytes());
+        obj.extend_from_slice(&0u32.to_le_bytes()); // SymbolTableIndex (.rsrc)
+        obj.extend_from_slice(&reloc_type.to_le_bytes());
+    }
+    // Symbol table entry: .rsrc (18 bytes)
+    obj.extend_from_slice(b".rsrc\0\0\0");
+    obj.extend_from_slice(&0u32.to_le_bytes()); // Value
+    obj.extend_from_slice(&1i16.to_le_bytes()); // SectionNumber (1-based)
+    obj.extend_from_slice(&0u16.to_le_bytes()); // Type
+    obj.push(IMAGE_SYM_CLASS_STATIC);
+    obj.push(0); // NumberOfAuxSymbols
+
+    // Empty COFF string table (4-byte size header)
+    obj.extend_from_slice(&4u32.to_le_bytes());
+    obj
+}
+
+fn embed_windows_icon(out_dir: &Path) {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    let icon_path = Path::new("assets/icons/volvox.ico");
+    println!("cargo:rerun-if-changed={}", icon_path.display());
+    let ico = fs::read(icon_path).expect("read assets/icons/volvox.ico for Windows icon embedding");
+
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let res_path = if target_env == "msvc" {
+        let p = out_dir.join("volvox.res");
+        fs::write(&p, encode_win32_res(&ico)).expect("write Windows .res icon resource");
+        p
+    } else {
+        let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+        let p = out_dir.join("volvox.o");
+        fs::write(&p, encode_coff_rsrc(&ico, &target_arch))
+            .expect("write Windows COFF .rsrc icon resource");
+        p
+    };
+    println!("cargo:rustc-link-arg-bin=vxc={}", res_path.display());
+}
+
 fn main() {
     println!(
         "cargo:rustc-env=VOLVOXCODE_BUILD_TARGET={}",
@@ -239,6 +522,7 @@ fn main() {
         "proto changed: run make proto with the pinned Synurang release generator"
     );
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    embed_windows_icon(&output);
     let descriptor = output.join("volvox.v1.bin");
     let full_paths: Vec<String> = proto_files
         .iter()
