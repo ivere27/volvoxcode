@@ -649,6 +649,13 @@ impl<B: AgentBackend> CodingAgent<B> {
             );
             let response = step_response.text.clone();
             last_response = response.clone();
+            if let Some(thought) = &step_thought {
+                ev.emit(AgentEvent::StepThought {
+                    step,
+                    thought: thought.clone(),
+                    timing: step_timing,
+                });
+            }
             ev.emit(AgentEvent::ModelResponse {
                 step,
                 text: response.clone(),
@@ -675,7 +682,7 @@ impl<B: AgentBackend> CodingAgent<B> {
                 });
             }
             if control.cancel.is_cancelled() {
-                steps.push(record(
+                let rec = record(
                     step,
                     response,
                     step_thought,
@@ -685,7 +692,11 @@ impl<B: AgentBackend> CodingAgent<B> {
                     vec![],
                     notes,
                     step_finish_reason,
-                ));
+                );
+                ev.emit_with(|| AgentEvent::StepCompleted {
+                    record: rec.clone(),
+                });
+                steps.push(rec);
                 return Ok(self.result(
                     &scope,
                     AgentStatus::Cancelled,
@@ -761,7 +772,7 @@ impl<B: AgentBackend> CodingAgent<B> {
                         transcript.push_user(part.clone(), false);
                         outgoing.push(part);
                     }
-                    steps.push(record(
+                    let rec = record(
                         step,
                         response,
                         step_thought,
@@ -771,7 +782,11 @@ impl<B: AgentBackend> CodingAgent<B> {
                         vec![],
                         notes,
                         step_finish_reason,
-                    ));
+                    );
+                    ev.emit_with(|| AgentEvent::StepCompleted {
+                        record: rec.clone(),
+                    });
+                    steps.push(rec);
                     continue;
                 }
                 parsed.calls
@@ -796,7 +811,7 @@ impl<B: AgentBackend> CodingAgent<B> {
                             outgoing_msgs.push(user_msg);
                         }
                     }
-                    steps.push(record(
+                    let rec = record(
                         step,
                         response,
                         step_thought,
@@ -806,7 +821,11 @@ impl<B: AgentBackend> CodingAgent<B> {
                         vec![],
                         notes,
                         step_finish_reason,
-                    ));
+                    );
+                    ev.emit_with(|| AgentEvent::StepCompleted {
+                        record: rec.clone(),
+                    });
+                    steps.push(rec);
                     continue;
                 }
 
@@ -829,7 +848,7 @@ impl<B: AgentBackend> CodingAgent<B> {
                     notes.push(hint.clone());
                 }
 
-                steps.push(record(
+                let rec = record(
                     step,
                     response.clone(),
                     step_thought,
@@ -839,7 +858,11 @@ impl<B: AgentBackend> CodingAgent<B> {
                     vec![],
                     notes,
                     step_finish_reason,
-                ));
+                );
+                ev.emit_with(|| AgentEvent::StepCompleted {
+                    record: rec.clone(),
+                });
+                steps.push(rec);
                 return Ok(self.result_with_hint(
                     &scope,
                     AgentStatus::Completed,
@@ -905,7 +928,7 @@ impl<B: AgentBackend> CodingAgent<B> {
                         }
                     }
                     None => {
-                        steps.push(record(
+                        let rec = record(
                             step,
                             response,
                             step_thought,
@@ -915,7 +938,11 @@ impl<B: AgentBackend> CodingAgent<B> {
                             vec![],
                             notes,
                             step_finish_reason,
-                        ));
+                        );
+                        ev.emit_with(|| AgentEvent::StepCompleted {
+                            record: rec.clone(),
+                        });
+                        steps.push(rec);
                         return Ok(self.result(
                             &scope,
                             AgentStatus::Cancelled,
@@ -1181,7 +1208,7 @@ impl<B: AgentBackend> CodingAgent<B> {
             final_timing.tools_ms = observations
                 .iter()
                 .fold(0u64, |acc, o| acc.saturating_add(o.elapsed_ms));
-            steps.push(record(
+            let rec = record(
                 step,
                 response,
                 step_thought,
@@ -1191,7 +1218,11 @@ impl<B: AgentBackend> CodingAgent<B> {
                 observations,
                 notes,
                 step_finish_reason,
-            ));
+            );
+            ev.emit_with(|| AgentEvent::StepCompleted {
+                record: rec.clone(),
+            });
+            steps.push(rec);
             if control.cancel.is_cancelled() {
                 return Ok(self.result(
                     &scope,
@@ -1400,6 +1431,13 @@ impl<B: AgentBackend> CodingAgent<B> {
                         synth_resp.usage.as_ref().and_then(|u| u.reasoning_tokens),
                     );
                     let synth_text = strip_raw_tool_call_blocks(&synth_resp.text);
+                    if let Some(thought) = &synth_thought {
+                        ev.emit(AgentEvent::StepThought {
+                            step: synth_step,
+                            thought: thought.clone(),
+                            timing: synth_resp.timing,
+                        });
+                    }
                     ev.emit(AgentEvent::ModelResponse {
                         step: synth_step,
                         text: synth_text.clone(),
@@ -1427,7 +1465,7 @@ impl<B: AgentBackend> CodingAgent<B> {
                     } else {
                         last_response = strip_raw_tool_call_blocks(&last_response);
                     }
-                    steps.push(record(
+                    let rec = record(
                         synth_step,
                         synth_text,
                         synth_thought,
@@ -1437,7 +1475,11 @@ impl<B: AgentBackend> CodingAgent<B> {
                         vec![],
                         vec![synth_note],
                         synth_resp.finish_reason,
-                    ));
+                    );
+                    ev.emit_with(|| AgentEvent::StepCompleted {
+                        record: rec.clone(),
+                    });
+                    steps.push(rec);
                 }
                 Err(err) => {
                     last_response = strip_raw_tool_call_blocks(&last_response);

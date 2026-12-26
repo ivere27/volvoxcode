@@ -23,12 +23,22 @@ pub(super) fn next_reconnect_delay(current: Duration) -> Duration {
 pub(in crate::tui) struct RunTracker {
     pub run_id: Option<String>,
     pub start_seq: i64,
+    pub last_seen_seq: i64,
+    pub saw_gap: bool,
     pub last_run: Option<pb::RunStatusChanged>,
     pub final_response: String,
     pub files_changed: Vec<String>,
     pub last_usage: Option<pb::TokenUsage>,
     pub tool_finished_count: usize,
     pub seen_tool_item_ids: std::collections::HashSet<String>,
+    pub seen_assistant_item_ids: std::collections::HashSet<String>,
+}
+
+#[derive(Default)]
+struct BackfillAccumulator {
+    last_assistant_text: Option<String>,
+    last_files_changed: Vec<String>,
+    last_usage: Option<pb::TokenUsage>,
 }
 
 impl RunTracker {
@@ -73,9 +83,16 @@ impl RunTracker {
                 {
                     return (false, false);
                 }
+                if item.seq > self.last_seen_seq {
+                    self.last_seen_seq = item.seq;
+                }
                 match item.body.as_ref() {
                     Some(pb::timeline_item::Body::AssistantMessage(a)) => {
+                        if !item.id.is_empty() {
+                            self.seen_assistant_item_ids.insert(item.id.clone());
+                        }
                         let text = join_part_texts(&a.parts);
+                        let has_model = a.model.as_deref().is_some_and(|m| !m.is_empty());
                         if !text.is_empty() {
                             self.final_response = text.clone();
                         }
@@ -85,7 +102,7 @@ impl RunTracker {
                         if a.usage.is_some() {
                             self.last_usage = a.usage;
                         }
-                        (!text.is_empty(), false)
+                        (!text.is_empty() || has_model, false)
                     }
                     Some(pb::timeline_item::Body::UserMessage(_))
                     | Some(pb::timeline_item::Body::SystemNotice(_)) => (true, false),
@@ -110,8 +127,101 @@ impl RunTracker {
                 self.last_run = Some(r.clone());
                 (has_usage, terminal)
             }
-            pb::session_event::Payload::SessionUpdated(_)
-            | pb::session_event::Payload::GapNotice(_) => (false, false),
+            pb::session_event::Payload::GapNotice(_) => {
+                self.saw_gap = true;
+                (false, false)
+            }
+            pb::session_event::Payload::SessionUpdated(_) => (false, false),
+        }
+    }
+
+    pub(super) fn needs_backfill(&self, session_last_seq: i64) -> bool {
+        let cursor_seq = self.last_seen_seq.max(self.start_seq);
+        self.final_response.is_empty()
+            || self.saw_gap
+            || (session_last_seq > 0 && session_last_seq > cursor_seq)
+            || self.seen_tool_item_ids.len() < self.tool_finished_count
+    }
+
+    fn collect_backfill_page(
+        &mut self,
+        session_id: &str,
+        items: Vec<pb::TimelineItem>,
+        acc: &mut BackfillAccumulator,
+    ) -> Vec<pb::SessionEvent> {
+        let mut to_forward = Vec::new();
+        for item in items {
+            if item.seq > 0 && item.seq <= self.start_seq {
+                continue;
+            }
+            if item
+                .run_id
+                .as_deref()
+                .is_some_and(|rid| !self.matches_run(rid))
+            {
+                continue;
+            }
+            let seq = item.seq;
+            let at_ms = item.created_at_ms;
+            match &item.body {
+                Some(pb::timeline_item::Body::ToolExecution(_)) => {
+                    let unseen =
+                        item.id.is_empty() || self.seen_tool_item_ids.insert(item.id.clone());
+                    if unseen {
+                        to_forward.push(pb::SessionEvent {
+                            session_id: session_id.to_owned(),
+                            seq,
+                            at_ms,
+                            ephemeral: false,
+                            payload: Some(pb::session_event::Payload::ItemAdded(item)),
+                        });
+                    }
+                }
+                Some(pb::timeline_item::Body::AssistantMessage(a)) => {
+                    let text = join_part_texts(&a.parts);
+                    let has_model = a.model.as_deref().is_some_and(|m| !m.is_empty());
+                    if !text.is_empty() {
+                        acc.last_assistant_text = Some(text.clone());
+                    }
+                    if !a.files_changed.is_empty() {
+                        acc.last_files_changed = a.files_changed.clone();
+                    }
+                    if a.usage.is_some() {
+                        acc.last_usage = a.usage;
+                    }
+                    let unseen = if !item.id.is_empty() {
+                        self.seen_assistant_item_ids.insert(item.id.clone())
+                    } else {
+                        seq > self.last_seen_seq
+                    };
+                    if unseen && (!text.is_empty() || has_model) {
+                        to_forward.push(pb::SessionEvent {
+                            session_id: session_id.to_owned(),
+                            seq,
+                            at_ms,
+                            ephemeral: false,
+                            payload: Some(pb::session_event::Payload::ItemAdded(item)),
+                        });
+                    }
+                }
+                _ => {}
+            }
+            if seq > self.last_seen_seq {
+                self.last_seen_seq = seq;
+            }
+        }
+        to_forward
+    }
+
+    fn apply_backfill(&mut self, acc: BackfillAccumulator) {
+        if let Some(text) = acc.last_assistant_text {
+            self.final_response = text;
+        }
+        if !acc.last_files_changed.is_empty() {
+            self.files_changed = acc.last_files_changed;
+        }
+        if acc.last_usage.is_some() {
+            self.last_usage = acc.last_usage;
         }
     }
 }
@@ -183,11 +293,9 @@ pub(super) async fn finish_if_terminal(
         || (session.status != pb::SessionStatus::Running as i32
             && session.status != pb::SessionStatus::WaitingInteraction as i32)
     {
-        let needs_backfill = tracker.final_response.is_empty()
-            || tracker.seen_tool_item_ids.len() < tracker.tool_finished_count;
-        if needs_backfill {
+        if tracker.needs_backfill(session.last_seq) {
             let mut after_seq = Some(tracker.start_seq.max(0));
-            let mut last_assistant: Option<pb::AssistantMessageItem> = None;
+            let mut acc = BackfillAccumulator::default();
             loop {
                 let Ok(page) = client
                     .rpc
@@ -203,40 +311,8 @@ pub(super) async fn finish_if_terminal(
                     break;
                 };
                 let last_page_seq = page.items.last().map(|i| i.seq);
-                for item in page.items {
-                    if item.seq > 0 && item.seq <= tracker.start_seq {
-                        continue;
-                    }
-                    if item
-                        .run_id
-                        .as_deref()
-                        .is_some_and(|rid| !tracker.matches_run(rid))
-                    {
-                        continue;
-                    }
-                    match &item.body {
-                        Some(pb::timeline_item::Body::ToolExecution(_)) => {
-                            let unseen = item.id.is_empty()
-                                || tracker.seen_tool_item_ids.insert(item.id.clone());
-                            if unseen {
-                                let seq = item.seq;
-                                let at_ms = item.created_at_ms;
-                                let _ = tx
-                                    .send(Update::SessionEvent(pb::SessionEvent {
-                                        session_id: id.to_owned(),
-                                        seq,
-                                        at_ms,
-                                        ephemeral: false,
-                                        payload: Some(pb::session_event::Payload::ItemAdded(item)),
-                                    }))
-                                    .await;
-                            }
-                        }
-                        Some(pb::timeline_item::Body::AssistantMessage(a)) => {
-                            last_assistant = Some(a.clone());
-                        }
-                        _ => {}
-                    }
+                for ev in tracker.collect_backfill_page(id, page.items, &mut acc) {
+                    let _ = tx.send(Update::SessionEvent(ev)).await;
                 }
                 if !page.has_more {
                     break;
@@ -246,17 +322,7 @@ pub(super) async fn finish_if_terminal(
                     _ => break,
                 }
             }
-            if tracker.final_response.is_empty() {
-                if let Some(a) = last_assistant {
-                    tracker.final_response = join_part_texts(&a.parts);
-                    if tracker.files_changed.is_empty() {
-                        tracker.files_changed = a.files_changed;
-                    }
-                    if tracker.last_usage.is_none() {
-                        tracker.last_usage = a.usage;
-                    }
-                }
-            }
+            tracker.apply_backfill(acc);
         }
         let state = match tracker.last_run.as_ref() {
             Some(r) => crate::core::model::run_state_str(r.state).to_string(),
@@ -334,5 +400,117 @@ mod tests {
         assert!(forward);
         assert!(!terminal);
         assert_eq!(tracker.tool_finished_count, 1);
+    }
+
+    #[test]
+    fn run_tracker_backfills_missed_final_message_and_trailing_metadata_after_intermediate_prose() {
+        let mut tracker = RunTracker {
+            run_id: Some("run_1".into()),
+            start_seq: 1,
+            ..RunTracker::default()
+        };
+
+        // Step 1 intermediate prose observed live on the stream.
+        let step1_msg = pb::TimelineItem {
+            id: "ti_2".into(),
+            session_id: "ses_1".into(),
+            seq: 2,
+            run_id: Some("run_1".into()),
+            created_at_ms: 10,
+            body: Some(pb::timeline_item::Body::AssistantMessage(
+                pb::AssistantMessageItem {
+                    parts: vec![pb::ContentPart {
+                        kind: Some(pb::content_part::Kind::Text("Checking a.txt.".into())),
+                    }],
+                    ..Default::default()
+                },
+            )),
+        };
+        assert_eq!(
+            tracker.observe(&pb::SessionEvent {
+                session_id: "ses_1".into(),
+                seq: 2,
+                at_ms: 10,
+                ephemeral: false,
+                payload: Some(pb::session_event::Payload::ItemAdded(step1_msg.clone())),
+            }),
+            (true, false)
+        );
+        assert_eq!(tracker.final_response, "Checking a.txt.");
+        assert_eq!(tracker.last_seen_seq, 2);
+
+        // Stream disconnected before seq 3..=5 arrived; session.last_seq is now 5.
+        assert!(tracker.needs_backfill(5));
+        assert!(!tracker.needs_backfill(2));
+
+        let step2_final = pb::TimelineItem {
+            id: "ti_4".into(),
+            session_id: "ses_1".into(),
+            seq: 4,
+            run_id: Some("run_1".into()),
+            created_at_ms: 20,
+            body: Some(pb::timeline_item::Body::AssistantMessage(
+                pb::AssistantMessageItem {
+                    parts: vec![pb::ContentPart {
+                        kind: Some(pb::content_part::Kind::Text("Checked a.txt.".into())),
+                    }],
+                    ..Default::default()
+                },
+            )),
+        };
+        let trailing_meta = pb::TimelineItem {
+            id: "ti_5".into(),
+            session_id: "ses_1".into(),
+            seq: 5,
+            run_id: Some("run_1".into()),
+            created_at_ms: 21,
+            body: Some(pb::timeline_item::Body::AssistantMessage(
+                pb::AssistantMessageItem {
+                    parts: vec![],
+                    model: Some("gemini-pro".into()),
+                    files_changed: vec!["a.txt".into()],
+                    ..Default::default()
+                },
+            )),
+        };
+
+        let mut acc = BackfillAccumulator::default();
+        let forwarded = tracker.collect_backfill_page(
+            "ses_1",
+            vec![step1_msg, step2_final, trailing_meta],
+            &mut acc,
+        );
+        tracker.apply_backfill(acc);
+
+        // Already-seen step 1 prose must not be re-forwarded; missed final + metadata model are.
+        assert_eq!(forwarded.len(), 2);
+        assert_eq!(forwarded[0].seq, 4);
+        assert_eq!(forwarded[1].seq, 5);
+        // Final response must be updated to step 2 text and NOT wiped by trailing empty parts.
+        assert_eq!(tracker.final_response, "Checked a.txt.");
+        assert_eq!(tracker.files_changed, vec!["a.txt"]);
+        assert!(!tracker.needs_backfill(5));
+    }
+
+    #[test]
+    fn run_tracker_marks_gap_notice_for_backfill_even_when_last_seq_matches() {
+        let mut tracker = RunTracker {
+            run_id: Some("run_1".into()),
+            start_seq: 1,
+            ..RunTracker::default()
+        };
+        let gap = pb::SessionEvent {
+            session_id: "ses_1".into(),
+            seq: 2,
+            at_ms: 15,
+            ephemeral: false,
+            payload: Some(pb::session_event::Payload::GapNotice(pb::GapNotice {
+                evicted_through_seq: 2,
+                reason: "lagged".into(),
+            })),
+        };
+        assert_eq!(tracker.observe(&gap), (false, false));
+        assert!(tracker.saw_gap);
+        assert!(tracker.needs_backfill(2));
     }
 }

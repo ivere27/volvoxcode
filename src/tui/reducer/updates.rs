@@ -114,15 +114,37 @@ impl State {
                 self.push_entry(&format!("› {steered}"), Entry::prompt(steered.clone()));
             }
             if !turn.activities.is_empty() {
-                let keep_active = is_last_turn && is_active && turn.is_active();
-                if let Some((block_id, plain)) = self.tool_blocks.build_from_activities(
-                    &turn.activities,
-                    self.layout.inspector.after_turn,
-                    self.layout.inspector.follow,
-                    keep_active,
-                ) {
-                    if !keep_active {
-                        self.push_entry_raw(&plain, Entry::ToolBlock(block_id));
+                let mut seg_start = 0usize;
+                for (i, activity) in turn.activities.iter().enumerate() {
+                    if let crate::session_restore::RestoredActivity::Message { text } = activity {
+                        if seg_start < i {
+                            if let Some((block_id, plain)) = self.tool_blocks.build_from_activities(
+                                &turn.activities[seg_start..i],
+                                self.layout.inspector.after_turn,
+                                self.layout.inspector.follow,
+                                false,
+                            ) {
+                                self.push_entry_raw(&plain, Entry::ToolBlock(block_id));
+                            }
+                        }
+                        if !text.is_empty() {
+                            self.log_markdown(text);
+                            self.turn.copy_response = text.clone();
+                        }
+                        seg_start = i + 1;
+                    }
+                }
+                if seg_start < turn.activities.len() {
+                    let keep_active = is_last_turn && is_active && turn.is_active();
+                    if let Some((block_id, plain)) = self.tool_blocks.build_from_activities(
+                        &turn.activities[seg_start..],
+                        self.layout.inspector.after_turn,
+                        self.layout.inspector.follow,
+                        keep_active,
+                    ) {
+                        if !keep_active {
+                            self.push_entry_raw(&plain, Entry::ToolBlock(block_id));
+                        }
                     }
                 }
             }

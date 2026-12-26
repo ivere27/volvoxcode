@@ -1289,6 +1289,7 @@ impl SessionOrchestrator {
         };
 
         // Bridge AgentEvent -> SessionEventBus + InteractionGate (with per-call approvals)
+        let store_for_events = self.store.clone();
         let bus = Arc::clone(&self.session_bus);
         let ix_gate = Arc::clone(&self.interactions);
         let ws_id = workspace.id.clone();
@@ -1301,13 +1302,110 @@ impl SessionOrchestrator {
         let started_tool_args: Arc<
             std::sync::Mutex<std::collections::HashMap<(usize, usize), serde_json::Value>>,
         > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let live_steps = Arc::new(Mutex::new(LiveStepState::default()));
+        let live_steps_for_events = Arc::clone(&live_steps);
+        let model_for_events = model_selection.as_ref().and_then(|m| m.model.clone());
 
         let events = EventSink::new(move |ev| match ev {
-            AgentEvent::StepStarted { .. }
-            | AgentEvent::Synthesizing { .. }
-            | AgentEvent::Retrying { .. } => {
+            AgentEvent::StepStarted { step } | AgentEvent::Synthesizing { step } => {
+                // Flush any prior step's thought/prose before starting the next step (covers
+                // malformed-JSON retries, late steering, and grace synthesis).
+                flush_pending_step_preamble(
+                    &store_for_events,
+                    &bus,
+                    &ses_id,
+                    &r_id,
+                    temporary,
+                    model_for_events.as_deref(),
+                    &live_steps_for_events,
+                    &partial_text_buf,
+                    Some(step),
+                );
                 if let Ok(mut buf) = partial_text_buf.lock() {
                     buf.clear();
+                }
+            }
+            AgentEvent::Retrying { .. } => {
+                if let Ok(mut buf) = partial_text_buf.lock() {
+                    buf.clear();
+                }
+            }
+            AgentEvent::StepThought {
+                step,
+                thought,
+                timing,
+            } => {
+                if let Ok(mut st) = live_steps_for_events.lock() {
+                    st.pending_thought = Some((step, thought, timing));
+                }
+            }
+            AgentEvent::ModelResponse { step, text } => {
+                let prose = extract_step_prose(&text);
+                if !prose.trim().is_empty() {
+                    if let Ok(mut st) = live_steps_for_events.lock() {
+                        st.pending_prose = Some((step, prose));
+                    }
+                }
+            }
+            AgentEvent::StepCompleted { record } => {
+                if !record.tool_calls.is_empty() || !record.observations.is_empty() {
+                    flush_pending_step_preamble(
+                        &store_for_events,
+                        &bus,
+                        &ses_id,
+                        &r_id,
+                        temporary,
+                        model_for_events.as_deref(),
+                        &live_steps_for_events,
+                        &partial_text_buf,
+                        None,
+                    );
+                    if let Ok(mut buf) = partial_text_buf.lock() {
+                        buf.clear();
+                    }
+                    let need_thought = live_steps_for_events
+                        .lock()
+                        .ok()
+                        .is_some_and(|st| !st.persisted_thought_steps.contains(&record.step));
+                    if need_thought {
+                        if let Some(thought) = &record.thought {
+                            if persist_thought_item(
+                                &store_for_events,
+                                &bus,
+                                &ses_id,
+                                &r_id,
+                                temporary,
+                                record.step,
+                                thought,
+                                record.timing,
+                            )
+                            .is_ok()
+                            {
+                                if let Ok(mut st) = live_steps_for_events.lock() {
+                                    st.persisted_thought_steps.insert(record.step);
+                                }
+                            }
+                        }
+                    }
+                    let need_tools = live_steps_for_events
+                        .lock()
+                        .ok()
+                        .is_some_and(|st| !st.persisted_tool_steps.contains(&record.step));
+                    if need_tools
+                        && persist_step_tools(
+                            &store_for_events,
+                            &bus,
+                            &ses_id,
+                            &r_id,
+                            temporary,
+                            &record,
+                        )
+                        .is_ok()
+                    {
+                        if let Ok(mut st) = live_steps_for_events.lock() {
+                            st.persisted_tool_steps.insert(record.step);
+                        }
+                    }
                 }
             }
             AgentEvent::ModelChunk { step, text } => {
@@ -1385,6 +1483,17 @@ impl SessionOrchestrator {
                 if let Ok(mut map) = started_tool_args.lock() {
                     map.insert((step, index), args.clone());
                 }
+                flush_pending_step_preamble(
+                    &store_for_events,
+                    &bus,
+                    &ses_id,
+                    &r_id,
+                    temporary,
+                    model_for_events.as_deref(),
+                    &live_steps_for_events,
+                    &partial_text_buf,
+                    None,
+                );
                 bus.publish(pb::SessionEvent {
                     session_id: ses_id.clone(),
                     seq: 0,
@@ -1480,6 +1589,17 @@ impl SessionOrchestrator {
                 call_indices,
                 source,
             } => {
+                flush_pending_step_preamble(
+                    &store_for_events,
+                    &bus,
+                    &ses_id,
+                    &r_id,
+                    temporary,
+                    model_for_events.as_deref(),
+                    &live_steps_for_events,
+                    &partial_text_buf,
+                    None,
+                );
                 spawn_approval_bridge(
                     &rt_for_events,
                     &ix_gate,
@@ -1501,7 +1621,7 @@ impl SessionOrchestrator {
             // Intentionally not bridged as live SessionEvents (exhaustive match ensures any new
             // `AgentEvent` variant triggers a compile error until explicitly routed or excluded):
             // - Ownership/debug/telemetry events are persisted on the Session/Run/AssistantMessage.
-            // - Lifecycle milestones (Started, ModelResponse, Finished, Failed, etc.) are committed
+            // - Lifecycle milestones (Started, Finished, Failed, etc.) are committed
             //   durably as TimelineItems or RunStatusChanged by the orchestrator itself.
             AgentEvent::BrowserTurn { .. }
             | AgentEvent::BrowserSession { .. }
@@ -1511,7 +1631,6 @@ impl SessionOrchestrator {
             | AgentEvent::StepUsage { .. }
             | AgentEvent::Started { .. }
             | AgentEvent::StreamAlive
-            | AgentEvent::ModelResponse { .. }
             | AgentEvent::ToolApprovalResolved { .. }
             | AgentEvent::Steered { .. }
             | AgentEvent::Warning { .. }
@@ -1656,110 +1775,43 @@ impl SessionOrchestrator {
             &run_result.steps,
         );
 
-        // Persist durable TimelineItems for steps (thoughts + tools) and final assistant message
+        // Persist durable TimelineItems for any steps not already flushed live, plus final assistant message.
+        let (persisted_thoughts, persisted_prose, last_persisted_prose, persisted_tools) =
+            live_steps
+                .lock()
+                .map(|st| {
+                    (
+                        st.persisted_thought_steps.clone(),
+                        st.persisted_prose.clone(),
+                        st.last_persisted_prose.clone(),
+                        st.persisted_tool_steps.clone(),
+                    )
+                })
+                .unwrap_or_default();
         for step in &run_result.steps {
-            if let Some(thought) = &step.thought {
-                let mut pb_thought = convert_step_thought(thought);
-                if temporary {
-                    // /temp privacy policy: stats only, never persist raw thought blocks
-                    pb_thought.status = pb::ThoughtStatus::TempStatsOnly as i32;
-                    pb_thought.blocks.clear();
+            if !persisted_thoughts.contains(&step.step) {
+                if let Some(thought) = &step.thought {
+                    persist_thought_item(
+                        &self.store,
+                        &self.session_bus,
+                        session_id,
+                        run_id,
+                        temporary,
+                        step.step,
+                        thought,
+                        step.timing,
+                    )?;
                 }
-                let item = self.store.append_timeline_item(pb::TimelineItem {
-                    id: String::new(),
-                    session_id: session_id.to_string(),
-                    seq: 0,
-                    run_id: Some(run_id.to_string()),
-                    created_at_ms: now_ms(),
-                    body: Some(pb::timeline_item::Body::Thought(pb::ThoughtItem {
-                        step: step.step as u32,
-                        thought: Some(pb_thought),
-                        timing: Some(pb::StepTiming {
-                            thinking_ms: step.timing.thinking_ms,
-                            answer_ms: step.timing.answer_ms,
-                            tools_ms: step.timing.tools_ms,
-                        }),
-                    })),
-                })?;
-                self.session_bus.publish_item(item);
             }
-            let tool_count = step.tool_calls.len().max(step.observations.len());
-            for idx in 0..tool_count {
-                let tc = step.tool_calls.get(idx);
-                let obs = step.observations.get(idx);
-                let (tool_name, args_val, args_json, call_id, ok, output, elapsed_ms, cancelled) =
-                    match (tc, obs) {
-                        (tc, Some(obs)) => {
-                            let val = tc
-                                .map(|c| c.args.clone())
-                                .unwrap_or_else(|| serde_json::json!({}));
-                            (
-                                obs.tool.clone(),
-                                val.clone(),
-                                val.to_string(),
-                                obs.call_id
-                                    .clone()
-                                    .or_else(|| tc.and_then(|c| c.call_id.clone()))
-                                    .unwrap_or_else(|| format!("s{}_c{idx}", step.step)),
-                                obs.ok,
-                                obs.output.clone(),
-                                obs.elapsed_ms,
-                                false,
-                            )
-                        }
-                        (Some(tc), None) => (
-                            tc.tool.clone(),
-                            tc.args.clone(),
-                            tc.args.to_string(),
-                            tc.call_id
-                                .clone()
-                                .unwrap_or_else(|| format!("s{}_c{idx}", step.step)),
-                            false,
-                            String::new(),
-                            0,
-                            true,
-                        ),
-                        (None, None) => continue,
-                    };
-                let pb_subagent = obs.and_then(|o| o.subagent_trace.as_deref()).map(|trace| {
-                    crate::core::subagent::build_pb_subagent_trace(trace, &call_id, temporary)
-                });
-                let summary = if cancelled {
-                    Some("cancelled".to_owned())
-                } else if let Some(trace) = obs.and_then(|o| o.subagent_trace.as_deref()) {
-                    Some(crate::agent::events::summarize_subagent_trace(
-                        trace, elapsed_ms,
-                    ))
-                } else {
-                    Some(crate::agent::events::summarize_tool_result(
-                        &tool_name, &args_val, ok, &output, elapsed_ms,
-                    ))
-                };
-                let item = self.store.append_timeline_item(pb::TimelineItem {
-                    id: String::new(),
-                    session_id: session_id.to_string(),
-                    seq: 0,
-                    run_id: Some(run_id.to_string()),
-                    created_at_ms: now_ms(),
-                    body: Some(pb::timeline_item::Body::ToolExecution(
-                        pb::ToolExecutionItem {
-                            step: step.step as u32,
-                            call_id,
-                            tool_name,
-                            args_json,
-                            ok,
-                            output,
-                            artifacts: Vec::new(),
-                            elapsed_ms,
-                            pruned: false,
-                            cancelled,
-                            call_index: idx as u32,
-                            subagent: pb_subagent,
-                            summary,
-                        },
-                    )),
-                })?;
-                self.session_bus.publish_item(item);
+            if !persisted_tools.contains(&step.step) {
+                persist_step_tools(
+                    &self.store,
+                    &self.session_bus,
+                    session_id,
+                    run_id,
+                    temporary,
+                    step,
+                )?;
             }
         }
 
@@ -1770,27 +1822,57 @@ impl SessionOrchestrator {
             reasoning_tokens: u.reasoning_tokens,
         });
 
-        let assistant_item = self.store.append_timeline_item(pb::TimelineItem {
-            id: String::new(),
-            session_id: session_id.to_string(),
-            seq: 0,
-            run_id: Some(run_id.to_string()),
-            created_at_ms: now_ms(),
-            body: Some(pb::timeline_item::Body::AssistantMessage(
-                pb::AssistantMessageItem {
-                    parts: vec![pb::ContentPart {
-                        kind: Some(pb::content_part::Kind::Text(
-                            run_result.final_response.clone(),
-                        )),
-                    }],
-                    model: model_selection.as_ref().and_then(|m| m.model.clone()),
-                    usage: pb_usage,
-                    timing: None,
-                    files_changed: run_result.files_changed.clone(),
-                },
-            )),
-        })?;
-        self.session_bus.publish_item(assistant_item);
+        let is_cancelled = run_result.status == crate::agent::events::AgentStatus::Cancelled;
+        let final_text = if is_cancelled {
+            extract_step_prose(&run_result.final_response)
+        } else {
+            run_result.final_response.clone()
+        };
+        let final_prose_norm = extract_step_prose(&final_text);
+        let final_step_already_persisted = run_result.steps.last().is_some_and(|s| {
+            persisted_prose.get(&s.step).is_some_and(|p| {
+                p == &final_prose_norm || s.model_response == run_result.final_response
+            })
+        }) || (!final_prose_norm.is_empty()
+            && last_persisted_prose
+                .as_ref()
+                .is_some_and(|(_, p)| p == &final_prose_norm)
+            && run_result
+                .steps
+                .last()
+                .is_some_and(|s| s.model_response.trim().is_empty()));
+        let has_final_text = !final_step_already_persisted && !final_text.trim().is_empty();
+        let should_append_final = has_final_text
+            || !run_result.files_changed.is_empty()
+            || (!is_cancelled
+                && (pb_usage.is_some()
+                    || (!final_step_already_persisted && persisted_prose.is_empty())));
+        if should_append_final {
+            let final_parts = if has_final_text {
+                vec![pb::ContentPart {
+                    kind: Some(pb::content_part::Kind::Text(final_text)),
+                }]
+            } else {
+                Vec::new()
+            };
+            let assistant_item = self.store.append_timeline_item(pb::TimelineItem {
+                id: String::new(),
+                session_id: session_id.to_string(),
+                seq: 0,
+                run_id: Some(run_id.to_string()),
+                created_at_ms: now_ms(),
+                body: Some(pb::timeline_item::Body::AssistantMessage(
+                    pb::AssistantMessageItem {
+                        parts: final_parts,
+                        model: model_selection.as_ref().and_then(|m| m.model.clone()),
+                        usage: pb_usage,
+                        timing: None,
+                        files_changed: run_result.files_changed.clone(),
+                    },
+                )),
+            })?;
+            self.session_bus.publish_item(assistant_item);
+        }
 
         if let Some(hint) = run_result.user_hint {
             if let Ok(notice) = self.store.append_timeline_item(pb::TimelineItem {
@@ -2031,6 +2113,13 @@ fn load_prior_history(store: &Store, session_id: &str, current_user_seq: i64) ->
             Some(pb::timeline_item::Body::AssistantMessage(a)) => {
                 let text = join_text_parts(&a.parts);
                 if !text.trim().is_empty() {
+                    if let Some(prev) = messages.last_mut().filter(|m| m.role == Role::Assistant) {
+                        if let Some(Block::Text { text: prev_text }) = prev.blocks.last_mut() {
+                            prev_text.push_str("\n\n");
+                            prev_text.push_str(&text);
+                            continue;
+                        }
+                    }
                     messages.push(Message {
                         role: Role::Assistant,
                         blocks: vec![Block::Text { text }],
@@ -2133,6 +2222,230 @@ fn extract_parts(parts: &[pb::ContentPart]) -> (String, Vec<String>) {
         }
     }
     (texts.join("\n"), artifacts)
+}
+
+#[derive(Default)]
+struct LiveStepState {
+    pending_thought: Option<(usize, crate::domain::StepThought, crate::domain::StepTiming)>,
+    pending_prose: Option<(usize, String)>,
+    persisted_thought_steps: std::collections::HashSet<usize>,
+    persisted_prose: std::collections::HashMap<usize, String>,
+    last_persisted_prose: Option<(usize, String)>,
+    persisted_tool_steps: std::collections::HashSet<usize>,
+}
+
+fn extract_step_prose(text: &str) -> String {
+    crate::tools::codec::parse(text)
+        .map(|(_, prose)| prose)
+        .unwrap_or_else(|_| crate::tools::codec::visible_prose(text).trim().to_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_thought_item(
+    store: &Store,
+    bus: &SessionEventBus,
+    session_id: &str,
+    run_id: &str,
+    temporary: bool,
+    step: usize,
+    thought: &crate::domain::StepThought,
+    timing: crate::domain::StepTiming,
+) -> Result<()> {
+    let mut pb_thought = convert_step_thought(thought);
+    if temporary {
+        // /temp privacy policy: stats only, never persist raw thought blocks
+        pb_thought.status = pb::ThoughtStatus::TempStatsOnly as i32;
+        pb_thought.blocks.clear();
+    }
+    let item = store.append_timeline_item(pb::TimelineItem {
+        id: String::new(),
+        session_id: session_id.to_string(),
+        seq: 0,
+        run_id: Some(run_id.to_string()),
+        created_at_ms: now_ms(),
+        body: Some(pb::timeline_item::Body::Thought(pb::ThoughtItem {
+            step: step as u32,
+            thought: Some(pb_thought),
+            timing: Some(pb::StepTiming {
+                thinking_ms: timing.thinking_ms,
+                answer_ms: timing.answer_ms,
+                tools_ms: timing.tools_ms,
+            }),
+        })),
+    })?;
+    bus.publish_item(item);
+    Ok(())
+}
+
+fn persist_step_tools(
+    store: &Store,
+    bus: &SessionEventBus,
+    session_id: &str,
+    run_id: &str,
+    temporary: bool,
+    step: &crate::agent::events::AgentStepRecord,
+) -> Result<()> {
+    let tool_count = step.tool_calls.len().max(step.observations.len());
+    for idx in 0..tool_count {
+        let tc = step.tool_calls.get(idx);
+        let obs = step.observations.get(idx);
+        let (tool_name, args_val, args_json, call_id, ok, output, elapsed_ms, cancelled) =
+            match (tc, obs) {
+                (tc, Some(obs)) => {
+                    let val = tc
+                        .map(|c| c.args.clone())
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    (
+                        obs.tool.clone(),
+                        val.clone(),
+                        val.to_string(),
+                        obs.call_id
+                            .clone()
+                            .or_else(|| tc.and_then(|c| c.call_id.clone()))
+                            .unwrap_or_else(|| format!("s{}_c{idx}", step.step)),
+                        obs.ok,
+                        obs.output.clone(),
+                        obs.elapsed_ms,
+                        false,
+                    )
+                }
+                (Some(tc), None) => (
+                    tc.tool.clone(),
+                    tc.args.clone(),
+                    tc.args.to_string(),
+                    tc.call_id
+                        .clone()
+                        .unwrap_or_else(|| format!("s{}_c{idx}", step.step)),
+                    false,
+                    String::new(),
+                    0,
+                    true,
+                ),
+                (None, None) => continue,
+            };
+        let pb_subagent = obs.and_then(|o| o.subagent_trace.as_deref()).map(|trace| {
+            crate::core::subagent::build_pb_subagent_trace(trace, &call_id, temporary)
+        });
+        let summary = if cancelled {
+            Some("cancelled".to_owned())
+        } else if let Some(trace) = obs.and_then(|o| o.subagent_trace.as_deref()) {
+            Some(crate::agent::events::summarize_subagent_trace(
+                trace, elapsed_ms,
+            ))
+        } else {
+            Some(crate::agent::events::summarize_tool_result(
+                &tool_name, &args_val, ok, &output, elapsed_ms,
+            ))
+        };
+        let item = store.append_timeline_item(pb::TimelineItem {
+            id: String::new(),
+            session_id: session_id.to_string(),
+            seq: 0,
+            run_id: Some(run_id.to_string()),
+            created_at_ms: now_ms(),
+            body: Some(pb::timeline_item::Body::ToolExecution(
+                pb::ToolExecutionItem {
+                    step: step.step as u32,
+                    call_id,
+                    tool_name,
+                    args_json,
+                    ok,
+                    output,
+                    artifacts: Vec::new(),
+                    elapsed_ms,
+                    pruned: false,
+                    cancelled,
+                    call_index: idx as u32,
+                    subagent: pb_subagent,
+                    summary,
+                },
+            )),
+        })?;
+        bus.publish_item(item);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_pending_step_preamble(
+    store: &Store,
+    bus: &SessionEventBus,
+    session_id: &str,
+    run_id: &str,
+    temporary: bool,
+    model: Option<&str>,
+    live_steps: &Mutex<LiveStepState>,
+    partial_text_buf: &Mutex<String>,
+    before_step: Option<usize>,
+) {
+    let (thought_to_persist, prose_to_persist) = {
+        let Ok(mut st) = live_steps.lock() else {
+            return;
+        };
+        let should_flush_thought = st
+            .pending_thought
+            .as_ref()
+            .is_some_and(|(s, _, _)| before_step.is_none_or(|next| *s != next));
+        let should_flush_prose = st
+            .pending_prose
+            .as_ref()
+            .is_some_and(|(s, _)| before_step.is_none_or(|next| *s != next));
+        let thought = if should_flush_thought {
+            st.pending_thought
+                .take()
+                .filter(|(s, _, _)| !st.persisted_thought_steps.contains(s))
+        } else {
+            None
+        };
+        let prose = if should_flush_prose {
+            st.pending_prose
+                .take()
+                .filter(|(s, _)| !st.persisted_prose.contains_key(s))
+        } else {
+            None
+        };
+        (thought, prose)
+    };
+    if let Some((step, thought, timing)) = thought_to_persist {
+        if persist_thought_item(
+            store, bus, session_id, run_id, temporary, step, &thought, timing,
+        )
+        .is_ok()
+        {
+            if let Ok(mut st) = live_steps.lock() {
+                st.persisted_thought_steps.insert(step);
+            }
+        }
+    }
+    if let Some((step, prose)) = prose_to_persist {
+        if let Ok(item) = store.append_timeline_item(pb::TimelineItem {
+            id: String::new(),
+            session_id: session_id.to_string(),
+            seq: 0,
+            run_id: Some(run_id.to_string()),
+            created_at_ms: now_ms(),
+            body: Some(pb::timeline_item::Body::AssistantMessage(
+                pb::AssistantMessageItem {
+                    parts: vec![pb::ContentPart {
+                        kind: Some(pb::content_part::Kind::Text(prose.clone())),
+                    }],
+                    model: model.map(str::to_owned),
+                    usage: None,
+                    timing: None,
+                    files_changed: Vec::new(),
+                },
+            )),
+        }) {
+            bus.publish_item(item);
+            if let Ok(mut buf) = partial_text_buf.lock() {
+                buf.clear();
+            }
+            if let Ok(mut st) = live_steps.lock() {
+                st.last_persisted_prose = Some((step, prose.clone()));
+                st.persisted_prose.insert(step, prose);
+            }
+        }
+    }
 }
 
 fn convert_step_thought(t: &crate::domain::StepThought) -> pb::StepThought {
@@ -2582,5 +2895,583 @@ mod approval_bridge_tests {
             "unexpected terminal error: {:?}",
             terminal.error
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_step_tool_prose_is_emitted_and_persisted_in_chronological_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ProseToolBackend {
+            calls: AtomicUsize,
+        }
+        impl AgentBackend for ProseToolBackend {
+            fn ask_step(
+                &mut self,
+                _: &str,
+                _: bool,
+                on_chunk: &mut dyn FnMut(&str),
+            ) -> std::result::Result<String, String> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let s = "Checking a.txt.\n```json\n{\"tool_calls\":[{\"tool\":\"read_file\",\"args\":{\"path\":\"a.txt\"}}]}\n```";
+                    on_chunk(s);
+                    Ok(s.into())
+                } else {
+                    let s = "Checked a.txt.";
+                    on_chunk(s);
+                    Ok(s.into())
+                }
+            }
+            fn ask_structured(
+                &mut self,
+                _: &crate::agent::AgentStepRequest,
+                on_chunk: &mut dyn FnMut(&str),
+            ) -> std::result::Result<crate::agent::AgentStepResponse, String> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let s = "Checking a.txt.\n```json\n{\"tool_calls\":[{\"tool\":\"read_file\",\"args\":{\"path\":\"a.txt\"}}]}\n```";
+                    on_chunk(s);
+                    Ok(crate::agent::AgentStepResponse {
+                        text: s.into(),
+                        thoughts: vec![crate::domain::ThoughtBlock::Plain {
+                            text: "thought 1".into(),
+                            signature: None,
+                        }],
+                        ..Default::default()
+                    })
+                } else {
+                    let s = "Checked a.txt.";
+                    on_chunk(s);
+                    Ok(crate::agent::AgentStepResponse {
+                        text: s.into(),
+                        thoughts: vec![crate::domain::ThoughtBlock::Plain {
+                            text: "thought 2".into(),
+                            signature: None,
+                        }],
+                        ..Default::default()
+                    })
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let session_bus = Arc::new(SessionEventBus::new(store.clone()));
+        let global_bus = Arc::new(GlobalEventBus::new());
+        let interactions = Arc::new(InteractionGate::new(
+            store.clone(),
+            Arc::clone(&session_bus),
+            Arc::clone(&global_bus),
+        ));
+        let factory: BackendFactory = Arc::new(|_| {
+            Ok(Box::new(ProseToolBackend {
+                calls: AtomicUsize::new(0),
+            }))
+        });
+        let orch = Arc::new(SessionOrchestrator::new(
+            store.clone(),
+            Arc::clone(&session_bus),
+            global_bus,
+            interactions,
+            factory,
+        ));
+        let ws = store
+            .create_workspace(pb::CreateWorkspaceRequest {
+                name: "prose-ws".into(),
+                root_path: Some(dir.path().to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        let session = store
+            .create_session(
+                pb::CreateSessionRequest {
+                    workspace_id: ws.id.clone(),
+                    profile_id: Some("coding".into()),
+                    title: Some("prose".into()),
+                    temporary: false,
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mut sub = session_bus
+            .subscribe(pb::SubscribeSessionRequest {
+                session_id: session.id.clone(),
+                start_from: Some(pb::subscribe_session_request::StartFrom::AfterSeq(0)),
+                include_ephemeral: true,
+                run_id: None,
+            })
+            .unwrap();
+
+        let resp = orch
+            .send_input(
+                pb::SendInputRequest {
+                    session_id: session.id.clone(),
+                    idempotency_key: "prose-1".into(),
+                    origin: None,
+                    parts: vec![pb::ContentPart {
+                        kind: Some(pb::content_part::Kind::Text("read a.txt".into())),
+                    }],
+                    busy_policy: pb::BusyPolicy::Reject as i32,
+                    model_override: None,
+                },
+                "user_input",
+            )
+            .unwrap();
+        let run_id = resp.run_id.clone().unwrap();
+
+        let mut live_order = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(Ok(ev)) = sub.recv().await {
+                match ev.payload {
+                    Some(pb::session_event::Payload::ItemAdded(item)) => match item.body {
+                        Some(pb::timeline_item::Body::Thought(t)) => {
+                            live_order.push(format!("thought:{}", t.step));
+                        }
+                        Some(pb::timeline_item::Body::AssistantMessage(a)) => {
+                            live_order.push(format!("msg:{}", join_text_parts(&a.parts)));
+                        }
+                        Some(pb::timeline_item::Body::ToolExecution(te)) => {
+                            live_order.push(format!("tool_item:{}", te.tool_name));
+                        }
+                        _ => {}
+                    },
+                    Some(pb::session_event::Payload::ToolStarted(t)) => {
+                        live_order.push(format!("tool_started:{}", t.tool_name));
+                    }
+                    Some(pb::session_event::Payload::RunChanged(r))
+                        if r.run_id == run_id && r.state == pb::RunState::Completed as i32 =>
+                    {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for completed run");
+
+        assert_eq!(
+            live_order,
+            vec![
+                "thought:1",
+                "msg:Checking a.txt.",
+                "tool_started:read_file",
+                "tool_item:read_file",
+                "thought:2",
+                "msg:Checked a.txt.",
+            ]
+        );
+
+        let page = store
+            .get_timeline(&pb::GetTimelineRequest {
+                session_id: session.id.clone(),
+                before_seq: None,
+                after_seq: None,
+                limit: 50,
+            })
+            .unwrap();
+        let stored_order: Vec<String> = page
+            .items
+            .into_iter()
+            .filter_map(|item| match item.body {
+                Some(pb::timeline_item::Body::UserMessage(_)) => Some("user".to_string()),
+                Some(pb::timeline_item::Body::Thought(t)) => Some(format!("thought:{}", t.step)),
+                Some(pb::timeline_item::Body::AssistantMessage(a)) => {
+                    Some(format!("msg:{}", join_text_parts(&a.parts)))
+                }
+                Some(pb::timeline_item::Body::ToolExecution(te)) => {
+                    Some(format!("tool:{}", te.tool_name))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            stored_order,
+            vec![
+                "user",
+                "thought:1",
+                "msg:Checking a.txt.",
+                "tool:read_file",
+                "thought:2",
+                "msg:Checked a.txt.",
+            ]
+        );
+
+        // Prior history merges consecutive assistant messages cleanly for alternating-role APIs.
+        let history = load_prior_history(&store, &session.id, 999);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1].role, Role::Assistant);
+        assert_eq!(history[1].blocks.len(), 1);
+        match &history[1].blocks[0] {
+            Block::Text { text } => assert_eq!(text, "Checking a.txt.\n\nChecked a.txt."),
+            other => panic!("expected merged text block, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn malformed_tool_retry_preserves_step_prose_without_broken_json() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MalformedOnceBackend {
+            calls: AtomicUsize,
+        }
+        impl AgentBackend for MalformedOnceBackend {
+            fn ask_step(
+                &mut self,
+                _: &str,
+                _: bool,
+                on_chunk: &mut dyn FnMut(&str),
+            ) -> std::result::Result<String, String> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let s = if n == 0 {
+                    "Checking it.\n```json\n{\"tool_calls\":[{oops}]}\n```"
+                } else {
+                    "Done."
+                };
+                on_chunk(s);
+                Ok(s.into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let session_bus = Arc::new(SessionEventBus::new(store.clone()));
+        let global_bus = Arc::new(GlobalEventBus::new());
+        let interactions = Arc::new(InteractionGate::new(
+            store.clone(),
+            Arc::clone(&session_bus),
+            Arc::clone(&global_bus),
+        ));
+        let factory: BackendFactory = Arc::new(|_| {
+            Ok(Box::new(MalformedOnceBackend {
+                calls: AtomicUsize::new(0),
+            }))
+        });
+        let orch = Arc::new(SessionOrchestrator::new(
+            store.clone(),
+            Arc::clone(&session_bus),
+            global_bus,
+            interactions,
+            factory,
+        ));
+        let ws = store
+            .create_workspace(pb::CreateWorkspaceRequest {
+                name: "malformed-ws".into(),
+                root_path: Some(dir.path().to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        let session = store
+            .create_session(
+                pb::CreateSessionRequest {
+                    workspace_id: ws.id.clone(),
+                    profile_id: Some("coding".into()),
+                    title: Some("malformed".into()),
+                    temporary: false,
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let resp = orch
+            .send_input(
+                pb::SendInputRequest {
+                    session_id: session.id.clone(),
+                    idempotency_key: "malformed-1".into(),
+                    origin: None,
+                    parts: vec![pb::ContentPart {
+                        kind: Some(pb::content_part::Kind::Text("test".into())),
+                    }],
+                    busy_policy: pb::BusyPolicy::Reject as i32,
+                    model_override: None,
+                },
+                "user_input",
+            )
+            .unwrap();
+        let run_id = resp.run_id.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(Some(status)) = store.get_session_run_status(&session.id, &run_id) {
+                    if status.state == pb::RunState::Completed as i32
+                        && !orch.is_active(&session.id)
+                    {
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for malformed retry run");
+
+        let page = store
+            .get_timeline(&pb::GetTimelineRequest {
+                session_id: session.id,
+                before_seq: None,
+                after_seq: None,
+                limit: 50,
+            })
+            .unwrap();
+        let msgs: Vec<String> = page
+            .items
+            .into_iter()
+            .filter_map(|item| match item.body {
+                Some(pb::timeline_item::Body::AssistantMessage(a)) => {
+                    Some(join_text_parts(&a.parts))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(msgs, vec!["Checking it.", "Done."]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn max_steps_with_failed_or_empty_synthesis_does_not_duplicate_flushed_prose() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MaxStepsBackend {
+            calls: AtomicUsize,
+            empty_synth: bool,
+        }
+        impl AgentBackend for MaxStepsBackend {
+            fn ask_step(
+                &mut self,
+                _: &str,
+                _: bool,
+                on_chunk: &mut dyn FnMut(&str),
+            ) -> std::result::Result<String, String> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let s = "Checking a.txt.\n```json\n{\"tool_calls\":[{\"tool\":\"read_file\",\"args\":{\"path\":\"a.txt\"}}]}\n```";
+                    on_chunk(s);
+                    Ok(s.into())
+                } else if self.empty_synth {
+                    // Grace synthesis ignores the no-tools instruction and emits only raw tool JSON.
+                    Ok("```json\n{\"tool_calls\":[{\"tool\":\"read_file\",\"args\":{\"path\":\"a.txt\"}}]}\n```".into())
+                } else {
+                    Err("grace synthesis timed out".into())
+                }
+            }
+        }
+
+        for (case_idx, empty_synth) in [false, true].into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+            let store = Store::open(dir.path()).unwrap();
+            let mut one_step_profile = store.get_profile("coding").unwrap();
+            one_step_profile.id = "one-step".into();
+            one_step_profile.default_max_steps = 1;
+            store.upsert_profile(one_step_profile).unwrap();
+
+            let session_bus = Arc::new(SessionEventBus::new(store.clone()));
+            let global_bus = Arc::new(GlobalEventBus::new());
+            let interactions = Arc::new(InteractionGate::new(
+                store.clone(),
+                Arc::clone(&session_bus),
+                Arc::clone(&global_bus),
+            ));
+            let factory: BackendFactory = Arc::new(move |_| {
+                Ok(Box::new(MaxStepsBackend {
+                    calls: AtomicUsize::new(0),
+                    empty_synth,
+                }))
+            });
+            let orch = Arc::new(SessionOrchestrator::new(
+                store.clone(),
+                Arc::clone(&session_bus),
+                global_bus,
+                interactions,
+                factory,
+            ));
+            let ws = store
+                .create_workspace(pb::CreateWorkspaceRequest {
+                    name: format!("maxsteps-ws-{case_idx}"),
+                    root_path: Some(dir.path().to_string_lossy().into_owned()),
+                    ..Default::default()
+                })
+                .unwrap();
+            let session = store
+                .create_session(
+                    pb::CreateSessionRequest {
+                        workspace_id: ws.id.clone(),
+                        profile_id: Some("one-step".into()),
+                        title: Some("maxsteps".into()),
+                        temporary: false,
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                )
+                .unwrap();
+
+            let resp = orch
+                .send_input(
+                    pb::SendInputRequest {
+                        session_id: session.id.clone(),
+                        idempotency_key: format!("maxsteps-{case_idx}"),
+                        origin: None,
+                        parts: vec![pb::ContentPart {
+                            kind: Some(pb::content_part::Kind::Text("read a.txt".into())),
+                        }],
+                        busy_policy: pb::BusyPolicy::Reject as i32,
+                        model_override: None,
+                    },
+                    "user_input",
+                )
+                .unwrap();
+            let run_id = resp.run_id.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if let Ok(Some(status)) = store.get_session_run_status(&session.id, &run_id) {
+                        if status.state == pb::RunState::MaxSteps as i32
+                            && !orch.is_active(&session.id)
+                        {
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("timed out waiting for max_steps run");
+
+            let page = store
+                .get_timeline(&pb::GetTimelineRequest {
+                    session_id: session.id,
+                    before_seq: None,
+                    after_seq: None,
+                    limit: 50,
+                })
+                .unwrap();
+            let msgs: Vec<String> = page
+                .items
+                .into_iter()
+                .filter_map(|item| match item.body {
+                    Some(pb::timeline_item::Body::AssistantMessage(a)) => {
+                        let t = join_text_parts(&a.parts);
+                        (!t.is_empty()).then_some(t)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                msgs,
+                vec!["Checking a.txt."],
+                "empty_synth={empty_synth} must not duplicate flushed prose"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn post_tool_error_does_not_dump_stale_partial_text_or_raw_tool_json() {
+        struct FailAfterToolBackend;
+        impl AgentBackend for FailAfterToolBackend {
+            fn ask_step(
+                &mut self,
+                _: &str,
+                _: bool,
+                on_chunk: &mut dyn FnMut(&str),
+            ) -> std::result::Result<String, String> {
+                let s = "Checking a.txt.\n```json\n{\"tool_calls\":[{\"tool\":\"read_file\",\"args\":{\"path\":\"a.txt\"}}]}\n```";
+                on_chunk(s);
+                Ok(s.into())
+            }
+            fn set_step_artifacts(&mut self, _: &[String]) -> std::result::Result<(), String> {
+                Err("artifact sync failed".into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let session_bus = Arc::new(SessionEventBus::new(store.clone()));
+        let global_bus = Arc::new(GlobalEventBus::new());
+        let interactions = Arc::new(InteractionGate::new(
+            store.clone(),
+            Arc::clone(&session_bus),
+            Arc::clone(&global_bus),
+        ));
+        let factory: BackendFactory = Arc::new(|_| Ok(Box::new(FailAfterToolBackend)));
+        let orch = Arc::new(SessionOrchestrator::new(
+            store.clone(),
+            Arc::clone(&session_bus),
+            global_bus,
+            interactions,
+            factory,
+        ));
+        let ws = store
+            .create_workspace(pb::CreateWorkspaceRequest {
+                name: "post-tool-err-ws".into(),
+                root_path: Some(dir.path().to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        let session = store
+            .create_session(
+                pb::CreateSessionRequest {
+                    workspace_id: ws.id.clone(),
+                    profile_id: Some("coding".into()),
+                    title: Some("post-tool-err".into()),
+                    temporary: false,
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .unwrap();
+
+        let resp = orch
+            .send_input(
+                pb::SendInputRequest {
+                    session_id: session.id.clone(),
+                    idempotency_key: "post-tool-err-1".into(),
+                    origin: None,
+                    parts: vec![pb::ContentPart {
+                        kind: Some(pb::content_part::Kind::Text("read a.txt".into())),
+                    }],
+                    busy_policy: pb::BusyPolicy::Reject as i32,
+                    model_override: None,
+                },
+                "user_input",
+            )
+            .unwrap();
+        let run_id = resp.run_id.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(Some(status)) = store.get_session_run_status(&session.id, &run_id) {
+                    if status.state == pb::RunState::Failed as i32 && !orch.is_active(&session.id) {
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for failed run");
+
+        let page = store
+            .get_timeline(&pb::GetTimelineRequest {
+                session_id: session.id,
+                before_seq: None,
+                after_seq: None,
+                limit: 50,
+            })
+            .unwrap();
+        let msgs: Vec<String> = page
+            .items
+            .into_iter()
+            .filter_map(|item| match item.body {
+                Some(pb::timeline_item::Body::AssistantMessage(a)) => {
+                    Some(join_text_parts(&a.parts))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(msgs, vec!["Checking a.txt."]);
     }
 }

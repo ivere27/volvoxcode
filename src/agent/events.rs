@@ -217,6 +217,17 @@ pub enum AgentEvent {
         step: usize,
         text: String,
     },
+    /// Thought blocks and timing captured for a completed model reply, emitted immediately before
+    /// [`AgentEvent::ModelResponse`] so hosts can persist `Thought` ahead of step prose.
+    StepThought {
+        step: usize,
+        thought: crate::domain::StepThought,
+        timing: crate::domain::StepTiming,
+    },
+    /// Emitted once a step record (tool calls, observations, timing, and notes) is finalized.
+    StepCompleted {
+        record: AgentStepRecord,
+    },
     ToolApprovalRequested {
         id: String,
         step: usize,
@@ -306,6 +317,12 @@ impl EventSink {
     pub fn emit(&self, ev: AgentEvent) {
         if let Some(f) = &self.0 {
             f(ev);
+        }
+    }
+
+    pub fn emit_with(&self, make_event: impl FnOnce() -> AgentEvent) {
+        if let Some(f) = &self.0 {
+            f(make_event());
         }
     }
 }
